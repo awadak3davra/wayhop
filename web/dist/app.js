@@ -10015,8 +10015,7 @@ async function openReviewChanges(opts) {
 // with tooltips saying which was which). The compact card lost the distinction: it called
 // foElected() and printed "Live exit", so a latency guess was rendered exactly like the
 // authoritative election — including when /api/failover/state had simply failed.
-// foReachedExits is a group's exits as the daemon counts them for the kernel: its members in order,
-// a member that is itself a group replaced by that group's own, each exit once.
+// foReachedExits: a group's exits, nested groups opened, each once (the daemon's kernel count).
 function foReachedExits(g) {
   const out = [], seen = new Set(), open = new Set();
   const walk = grp => {
@@ -10383,11 +10382,7 @@ function foChainCard(g, defRule) {
   // Silent when there is nothing to correct — every member routable, or the kernel routes none of
   // this group's lists — so the ordinary card is unchanged.
   const kernelIDs = (failoverState.kernel_members || {})[g.id];
-  // Against the exits the group reaches, a nested group's members in its place: the kernel list names
-  // them, so the direct members alone hid the line for a group of groups that is in fact shallow.
   if (kernelIDs && kernelIDs.length < foReachedExits(g).length) {
-    // Counted over the kernel's own list: it names the members of a nested group too, which are no
-    // direct member of this one.
     const kernelUp = kernelIDs.filter(id => (healthMap[id] || {}).state !== "down").length;
     // What happens once those are gone is the part worth knowing: without a kill switch the table
     // keeps a route through a dead link, the fwmark lookup finds nothing usable and falls through to

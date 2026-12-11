@@ -274,16 +274,10 @@ func (m *Manager) run(ctx context.Context, myEpoch int64, check func() Health, r
 	}
 }
 
-// expire rolls the window back when its keep window has ended without Keep: ActRollback once, then
-// ActNone. A window already rolling back, or whose rollback failed, is left to the rules it is under.
-func (m *Manager) expire(now int64) Action {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.expireLocked(now)
-}
-
-// expireFor is expire for the window epoch names: ActDone, touching nothing, once a newer window
-// replaced it, so the run() of the old one ends.
+// expireFor rolls the window epoch names back when its keep window has ended without Keep:
+// ActRollback once, then ActNone. A window already rolling back, or whose rollback failed, is left to
+// the rules it is under; ActDone, touching nothing, once a newer window replaced it, so the run() of
+// the old one ends.
 func (m *Manager) expireFor(epoch, now int64) Action {
 	m.mu.Lock()
 	defer m.mu.Unlock()

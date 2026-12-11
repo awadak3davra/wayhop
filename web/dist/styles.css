@@ -383,6 +383,10 @@ details.form-adv > summary, details.import-adv > summary { cursor:pointer; color
 .dash-h-item:hover .dash-h-pill { filter:brightness(1.12); }
 .dash-h-item:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
 .pill.st.dash-h-pill { text-transform:none; letter-spacing:normal; font-size:var(--fs-small); white-space:normal; }
+/* The lists' summary ("14 OK · 42 down · 9 off") in its card head: a long count in a wide script did
+   not wrap and ran 10px past the edge of a 375px screen (RTL, the CI runner's fonts). */
+#dashrl-sum { min-width:0; }
+#dashrl-sum .pill.st { white-space:normal; }
 .dashboard-hero-actions { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:8px; margin-left:auto; }
 .dashboard-hero-actions .btn { display:inline-flex; align-items:center; }
 /* Top talkers and Live connections stack, one under the other, at every width.

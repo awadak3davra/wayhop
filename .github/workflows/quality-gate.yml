@@ -73,11 +73,11 @@ jobs:
       # alternative was excluding the finding, which would have hidden the platform gap instead.
       - name: golangci-lint (linux)
         uses: golangci/golangci-lint-action@4afd733a84b1f43292c63897423277bb7f4313a9 # v8
-        with: { version: v2.12.2 }
+        with: { version: v2.16.0 }
         env: { GOOS: linux }
       - name: golangci-lint (windows)
         uses: golangci/golangci-lint-action@4afd733a84b1f43292c63897423277bb7f4313a9 # v8
-        with: { version: v2.12.2 }
+        with: { version: v2.16.0 }
         env: { GOOS: windows }
       - name: govulncheck (blocking)
         run: |

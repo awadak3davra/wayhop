@@ -311,7 +311,11 @@ const DIST = 'web/dist';
 // +300 B (287029 B measured): the Russian labels for those named controls, and six daemon sentences
 // ("7 routing lists match by domain, ...", "16 lists in force") registered whole as health templates,
 // because the count-and-noun piece alone stayed English inside a translated line on a real router.
-const BUDGET = 266 * 1000 + 12105 + 4200 + 4000 + 400 + 100 + 300;
+// +200 B for 0.6.1 (287199 B measured by CI on its runner, which compresses about 400 B larger than a
+// local Node does): the Failover card's kernel depth line counts the exits a group reaches through a
+// nested group (foReachedExits), as the daemon's kernel elector now does. Code, not comments: those
+// were trimmed and the payload moved by 4 B.
+const BUDGET = 266 * 1000 + 12105 + 4200 + 4000 + 400 + 100 + 300 + 200;
 
 const gz = (buf) => zlib.gzipSync(buf, { level: 9 }).length;
 

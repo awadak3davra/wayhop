@@ -326,6 +326,10 @@ if wget -q -O /dev/null "$FEED/awg/openwrt/$REL/$TGT/$PT_INDEX" 2>/dev/null; the
   # SIGTERM in the middle of a real install (during the stubbed verification): rolled back.
   # shellcheck disable=SC2090
   export AWG_INSTALL_TEST_VERIFY='sleep 3'
+  # Emptied first: the previous case's stderr carries the same marker, and the background job's own
+  # redirection truncates the file only once it runs, so the wait below could read the old marker
+  # and signal the installer before it reached verification (a CI run did: exit 143, no result).
+  : > /tmp/awg.err; : > /tmp/awg.out
   AWG_INSTALL_TEST_KEYS="$KEYS" sh /w/install-awg.sh --feed "$FEED" --yes --json > /tmp/awg.out 2> /tmp/awg.err < /dev/null &
   BGPID=$!
   i=0
