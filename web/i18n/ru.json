@@ -632,7 +632,7 @@
   "Preview the generated sing-box dns block": "Предпросмотр сгенерированного блока DNS для sing-box",
   "One-click encrypted DoH via the tunnel + local for in-country, leak-proof": "Шифрованный DoH одним кликом через туннель + локальный DNS для своей страны, без утечек",
   "Secure defaults": "Безопасные настройки",
-  "DNS is not managed by WayHop yet — sing-box uses its default resolver. Click “Secure defaults” for one-click encrypted, failover-aware DNS, or add resolvers manually.": "DNS пока не управляется WayHop — sing-box использует свой резолвер по умолчанию. Нажмите «Безопасные настройки», чтобы включить шифрованный DNS с поддержкой резервирования, или добавьте резолверы вручную.",
+  "DNS is not managed by WayHop yet — the router's own resolver answers lookups. Click “Secure defaults” for one-click encrypted, failover-aware DNS, or add resolvers manually.": "DNS пока не управляется WayHop — на запросы отвечает собственный резолвер роутера. Нажмите «Безопасные настройки», чтобы включить шифрованный DNS с поддержкой резервирования, или добавьте резолверы вручную.",
   "Enable DNS management": "Управлять DNS",
   "Leak protection (encrypted-only)": "Защита от утечек (только шифрованный DNS)",
   "FakeIP domain routing": "Маршрутизация доменов через FakeIP",
@@ -2223,7 +2223,9 @@
   "IPv4 only suits tunnels without IPv6: DNS cannot leak over v6 then.": "«Только IPv4» подходит, когда туннели без IPv6: DNS не утечёт через v6.",
   "Privacy check": "Проверка",
   "DNS page sections": "Разделы страницы DNS",
-  "No proxy engine is installed. sing-box is required for VLESS, VMess, Trojan and SOCKS exits; AmneziaWG runs as a plugin.": "Прокси-ядро не установлено. sing-box нужен для выходов VLESS, VMess, Trojan и SOCKS; AmneziaWG работает как плагин.",
+  "No proxy engine is installed, which is normal when the router carries the tunnels itself. sing-box is needed only for VLESS, VMess, Trojan, Hysteria2 and SOCKS exits.": "Прокси-ядро не установлено, и это нормально, когда роутер сам держит туннели. sing-box нужен только для выходов VLESS, VMess, Trojan, Hysteria2 и SOCKS.",
+  "Running without sing-box": "Работает без sing-box",
+  "sing-box cannot run": "sing-box не может работать",
   "It matches the package catalog, so there is nothing to update. Removing it or going back to an older build runs through {0} below.": "Версия совпадает с каталогом пакетов, обновлять нечего. Удаление и откат на старую сборку делаются через {0} ниже.",
   "The installed package is newer than anything the catalog offers, so there is nothing to update to.": "Установленный пакет новее всего, что есть в каталоге, обновляться не на что.",
   "This will run, in order:": "Будет выполнено по порядку:",
@@ -4150,7 +4152,7 @@
   "Close without saving?": "Закрыть без сохранения?",
   "Close without saving": "Закрыть без сохранения",
   "Keep editing": "Продолжить редактирование",
-  "On: the resolvers and rules below answer lookups. Off: sing-box keeps its own default resolver.": "Вкл.: на запросы отвечают резолверы и правила ниже. Выкл.: sing-box использует свой резолвер по умолчанию.",
+  "On: the resolvers and rules below answer lookups. Off: the router's own resolver answers them.": "Вкл.: на запросы отвечают резолверы и правила ниже. Выкл.: отвечает собственный резолвер роутера.",
   "Turning it on also turns on the separate DNS cache it needs; turning it off puts that cache back.": "При включении включается и нужный для этого отдельный кэш DNS; при выключении этот кэш возвращается как был.",
   "Test configuration is live": "Тестовая конфигурация работает",
   "Starting the connectivity check and the rollback countdown…": "Запускаю проверку связи и отсчёт до отката…",
@@ -4479,5 +4481,8 @@
   "{0} lists in force · {1} not checked here": "действует списков: {0} · не проверено здесь: {1}",
   "1 list in force": "действует один список",
   "1 list in force · {0} not checked here": "действует один список · не проверено здесь: {0}",
-  "the uplink is {0}": "выход в интернет через {0}"
+  "the uplink is {0}": "выход в интернет через {0}",
+  "Apply and switch routing on": "Применить и включить маршрутизацию",
+  "Routing is switched off": "Маршрутизация выключена",
+  "Apply and switch routing on applies the saved configuration and switches routing on only if it works; otherwise routing stays off.": "«Применить и включить маршрутизацию» применяет сохранённую конфигурацию и включает маршрутизацию, только если это удалось; иначе маршрутизация остаётся выключенной."
 }

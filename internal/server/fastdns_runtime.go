@@ -528,58 +528,76 @@ type fastFresh struct {
 func (s *Server) FastDNSLoop(ctx context.Context) {
 	t := time.NewTicker(fastDNSTick)
 	defer t.Stop()
-	var st, kst fastFresh
-	warmed, kwarmed := false, false
+	var ls fastDNSLoopState
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
 		}
-		cfg := s.config()
-		if !cfg.Demo {
-			// After a back-out, or a Test the watch rolled back to a plan of any mode.
-			s.fastDNSRestartOwed(ctx)
-		}
-		// KeeneticOS fast mode (keeneticfast.go): the same retry, warm-up and fresh-address reset over
-		// the plane's ipset wd_ sets.
-		if !cfg.Demo && s.keeneticFastOn(cfg) {
-			kst = s.keeneticFastTick(ctx, kst, &kwarmed)
-			continue
-		}
-		kst, kwarmed = fastFresh{}, false
-		if cfg.Demo || !s.fastDNSOn(cfg) {
-			st = fastFresh{}
-			continue
-		}
-		s.fastRemoteRefresh(ctx, time.Now())
-		plan := s.installedKernelPlan()
-		if plan == nil || !plan.FastDNS {
-			st = fastFresh{}
-			continue
-		}
-		s.fastDNS.mu.Lock()
-		backedOut := s.fastDNS.backedOut
-		s.fastDNS.mu.Unlock()
-		if backedOut {
-			s.fastDNSRestore(ctx, plan)
-		} else {
-			s.fastRemoteReload(ctx, plan)
-		}
-		// The large lists' tables are compared and repaired every tick: a failed or partial
-		// load, a device that came back, routes someone flushed.
-		s.repairRoutedTables(ctx)
-		if len(plan.DlistSets()) == 0 {
-			st = fastFresh{}
-			continue
-		}
-		if !warmed {
-			warmed = true
-			s.goBackground(func() { s.fastDNSWarmUp(ctx, plan) })
-		}
-		s.fastDNSResponsive(ctx)
-		st = s.fastFreshTick(ctx, st, plan)
+		s.fastDNSLoopTick(ctx, &ls)
 	}
+}
+
+// fastDNSLoopState is what FastDNSLoop carries from one tick to the next.
+type fastDNSLoopState struct {
+	st, kst         fastFresh
+	warmed, kwarmed bool
+}
+
+// fastDNSLoopTick is one tick of FastDNSLoop.
+func (s *Server) fastDNSLoopTick(ctx context.Context, ls *fastDNSLoopState) {
+	cfg := s.config()
+	if !cfg.Demo {
+		// After a back-out, or a Test the watch rolled back to a plan of any mode.
+		s.fastDNSRestartOwed(ctx)
+	}
+	// Routing switched off: the plane was torn down with its dnsmasq snippet or policy file, and the
+	// committed plan these ticks read is not in force. Left to run, the Keenetic tick took the missing
+	// policy file for a back-out and wrote it back (and could put the DNS enforcement back), and the
+	// OpenWrt one re-wrote the snippet for a remote list and re-filled the routed tables.
+	if s.routingIsOff() {
+		*ls = fastDNSLoopState{}
+		return
+	}
+	// KeeneticOS fast mode (keeneticfast.go): the same retry, warm-up and fresh-address reset over
+	// the plane's ipset wd_ sets.
+	if !cfg.Demo && s.keeneticFastOn(cfg) {
+		ls.kst = s.keeneticFastTick(ctx, ls.kst, &ls.kwarmed)
+		return
+	}
+	ls.kst, ls.kwarmed = fastFresh{}, false
+	if cfg.Demo || !s.fastDNSOn(cfg) {
+		ls.st = fastFresh{}
+		return
+	}
+	s.fastRemoteRefresh(ctx, time.Now())
+	plan := s.installedKernelPlan()
+	if plan == nil || !plan.FastDNS {
+		ls.st = fastFresh{}
+		return
+	}
+	s.fastDNS.mu.Lock()
+	backedOut := s.fastDNS.backedOut
+	s.fastDNS.mu.Unlock()
+	if backedOut {
+		s.fastDNSRestore(ctx, plan)
+	} else {
+		s.fastRemoteReload(ctx, plan)
+	}
+	// The large lists' tables are compared and repaired every tick: a failed or partial
+	// load, a device that came back, routes someone flushed.
+	s.repairRoutedTables(ctx)
+	if len(plan.DlistSets()) == 0 {
+		ls.st = fastFresh{}
+		return
+	}
+	if !ls.warmed {
+		ls.warmed = true
+		s.goBackground(func() { s.fastDNSWarmUp(ctx, plan) })
+	}
+	s.fastDNSResponsive(ctx)
+	ls.st = s.fastFreshTick(ctx, ls.st, plan)
 }
 
 // fastRemoteReload puts the remote lists' current RAM copy into the installed plan's rlist sets and

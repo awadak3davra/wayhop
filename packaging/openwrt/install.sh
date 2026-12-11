@@ -124,11 +124,15 @@ native_have() {
 }
 native_summary() {
   hdr "Native VPN support"
-  present=""
-  if native_have amneziawg awg /lib/netifd/proto/amneziawg.sh; then present="$present amneziawg"
-  else info "for native amneziawg: $PMINST kmod-amneziawg amneziawg-tools  (proto handler: luci-proto-amneziawg)"; fi
+  present=""; awg_native=0
+  if native_have amneziawg awg /lib/netifd/proto/amneziawg.sh; then present="$present amneziawg"; awg_native=1
+  elif [ "${WITH_AWG:-0}" = 1 ]; then info "amneziawg: --with-awg installs it next"
+  else info "for native amneziawg: re-run with --with-awg (kmod-amneziawg + amneziawg-tools from WayHop's feed), or install AmneziaWG on the Components page"; fi
+  # The amneziawg kmod is a WireGuard superset: WayHop runs plain WireGuard on it with zero
+  # obfuscation, so kmod-wireguard is not needed beside it (platform.decideOpenWrt says the same).
   if native_have wireguard wg /lib/netifd/proto/wireguard.sh; then present="$present wireguard"
-  else info "for native wireguard: $PMINST kmod-wireguard wireguard-tools"; fi
+  elif [ "$awg_native" = 1 ]; then present="$present wireguard(via-amneziawg)"
+  else info "for native wireguard: $PMINST kmod-wireguard wireguard-tools  (or the amneziawg kmod above, which carries plain WireGuard too)"; fi
   if [ -n "$present" ]; then ok "native:$present"
   else info "native: none detected -- WayHop will tunnel these via sing-box instead"; fi
   info "(advisory only -- nothing was installed; WayHop carries non-native protocols via sing-box)"
@@ -676,7 +680,11 @@ else
   # Unlike Entware on USB, this writes to the overlay, and sing-box is several MB on a flash that is
   # often 16 MB total. Offer it only where the earlier free-space probe leaves real room; below that
   # a silent auto-install is how an installer fills someone's flash and takes the router down.
-  if [ -n "$PKG" ] && [ -n "$avail_kb" ] && [ "$avail_kb" -ge 25000 ] &&
+  # An upgrade never offers it: on a router WayHop already runs, an absent sing-box is the operator's
+  # choice (removed on the Components page, or never needed), and -y would otherwise put it back.
+  if [ -x "$INITD/wayhop" ]; then
+    info "sing-box: not installed -- left as it is on an upgrade"
+  elif [ -n "$PKG" ] && [ -n "$avail_kb" ] && [ "$avail_kb" -ge 25000 ] &&
      ask "Install sing-box via $PKG now (only needed for VLESS, Hysteria2, Trojan and other proxy protocols) ?" n; then
     run sh -c "$PMINST sing-box" || warn "$PMINST sing-box failed -- install it later"
     if [ -x "$SB" ]; then ok "sing-box: $SB"
@@ -1075,7 +1083,7 @@ say "open  ->  http://${IP:-<router-ip>}:$PORT"
 native_summary
 echo ""
 echo "  status: $INITD/wayhop status   |   logs: logread -e wayhop"
-[ -x "$SB" ] || echo "  install sing-box ($PMINST sing-box) so you can Apply configs"
+[ -x "$SB" ] || echo "  sing-box is not installed: only proxy protocols (VLESS, Hysteria2, Trojan, ...) and routing modes other than fast need it; the Components page names what does ($PMINST sing-box)"
 if [ -f "$ETC/uninstall.sh" ]; then echo "  uninstall: sh $ETC/uninstall.sh   (add --purge to also delete config)"
 elif [ -f "$SRC/uninstall.sh" ]; then echo "  uninstall: sh ./uninstall.sh   (add --purge to also delete config)"
 else warn "uninstall.sh not found -- re-download the tarball to remove WayHop later"; fi

@@ -123,7 +123,8 @@ func (s *Server) armFailSafe(live *appliedRevision) {
 	// read a native-only Test that a failed Roll back left running as a stopped core, and escalated a
 	// window whose every ping answered.
 	coreExpected := func() bool {
-		if live == nil || c.Demo {
+		// Routing switched off (a Test that switched it on, undone): no core is WayHop's to expect.
+		if live == nil || c.Demo || s.routingIsOff() {
 			return false
 		}
 		runs := s.supervisedBaseline()
@@ -147,6 +148,8 @@ func (s *Server) armFailSafe(live *appliedRevision) {
 	exitNow := func() string {
 		runs := s.supervisedBaseline()
 		switch {
+		case s.routingIsOff():
+			return "" // nothing of WayHop's routes: the ping alone decides
 		case runs == nil:
 			return "" // neither configuration is in place: the ping alone decides
 		case runs.Desired != nil:
@@ -219,7 +222,15 @@ func (s *Server) armFailSafe(live *appliedRevision) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		plane, err := s.rollbackTo(ctx, s.productionExecOps(), s.committedRevision(), failed)
+		if mark := s.liveSwitchedOnFromOff(live); mark != nil {
+			// This Test switched routing on from the off state: the configuration before it was routing
+			// off, not the committed one (which could not run then). Undoing it switches routing off.
+			err := s.rollbackLiveToOffLocked(ctx, live, mark, routingByRollback)
+			defer s.setStage("")
+			s.alert(failSafeRollbackAlert(lost, timedOut, err) + " Routing is switched off again, as it was before the test.")
+			return err
+		}
+		plane, err := s.rollbackTo(ctx, s.productionExecOps(), s.rollbackBase(), failed)
 		// Notify (fire-and-forget, async) so a remote operator learns what happened to their Apply. Sent
 		// once the outcome is known: it used to say "rolled back" before the rollback ran and stayed the
 		// only word on a rollback that then failed.

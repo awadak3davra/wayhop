@@ -42,6 +42,10 @@ type applyRequest struct {
 	Rev    string   `json:"rev"`
 	Ack    []string `json:"ack"`
 	Detail bool     `json:"detail"`
+	// SwitchOn applies the saved configuration while WayHop's routing is switched off, switching it
+	// on when the Apply works (applyoff.go). Without it an Apply is refused while routing is off.
+	// Ignored while routing is on.
+	SwitchOn bool `json:"switch_on"`
 }
 
 // decodeApplyRequest reads the body leniently: empty → defaults, malformed JSON → an error the
@@ -204,11 +208,14 @@ func (s *Server) runApply(ctx context.Context, req applyRequest) (*applyResult, 
 	}()
 
 	// Routing switched off: an Apply would put WayHop's routing back without anyone deciding to.
-	// Switching on restores the committed configuration; the change is applied after that.
-	if s.routingIsOff() {
+	// Switching on restores the committed configuration; the change is applied after that. Or the
+	// operator decides it here: switch_on applies the saved configuration from the off state and
+	// switches routing on only if that works (applyoff.go).
+	fromOff := s.routingOffRecord()
+	if fromOff != nil && !req.SwitchOn {
 		return nil, &applyError{Status: http.StatusConflict, Code: routingCodeOff,
 			Message: "WayHop's routing is switched off",
-			Remedy:  "Switch routing on first (it restores the last applied configuration), then apply this change."}
+			Remedy:  routingOffRemedy}
 	}
 	desired, err := s.captureDesiredSnapshot()
 	if err != nil {
@@ -276,17 +283,7 @@ func (s *Server) runApply(ctx context.Context, req applyRequest) (*applyResult, 
 	// materialize compiles the kernel plan once it holds the native plan, which on KeeneticOS names the
 	// device each NDM-created tunnel lives on. The options are this capture's: its access-policy marks
 	// and the flowtable the capture could resolve.
-	var kernelOptions *pbr.Options
-	var offloadWarning string
-	if mode := desiredRoutingMode(desired.Config); mode == "hybrid" || mode == "fast" {
-		options := s.pbrCompileOptions(desired.Config)
-		options.NDMPolicies = ndmPolicies
-		// A urltest group's table is seeded with the member the elector holds it on, not the first
-		// one: a table this Apply re-seeds keeps its exit instead of flipping there and back.
-		options.ElectedMembers = s.electedPins(&desired.Profile)
-		options, offloadWarning = kernelOffloadForHost(options, host.Host)
-		kernelOptions = &options
-	}
+	kernelOptions, offloadWarning := s.applyKernelOptions(desired, ndmPolicies, host)
 	baseline := s.appliedBaseline()
 	var previous *executionMaterializationV1
 	if baseline != nil && baseline.Materialization.known() {
@@ -300,6 +297,11 @@ func (s *Server) runApply(ctx context.Context, req applyRequest) (*applyResult, 
 		if committed := s.committedRevision(); committed != nil {
 			previous = ownershipBaseline(previous, &committed.Materialization, nativeCapture)
 		}
+	}
+	if fromOff != nil {
+		// Nothing of the committed revision but its tunnels and plugins is on the router: the Apply
+		// goes from the off state, not from the committed configuration.
+		previous = routingOffBaseline(fromOff, s.committedRevision(), nativeCapture)
 	}
 	m, warnings, err := materialize(materializeInput{
 		desired: desired, host: host, native: nativeCapture, previous: previous, kernelOptions: kernelOptions,
@@ -348,6 +350,19 @@ func (s *Server) runApply(ctx context.Context, req applyRequest) (*applyResult, 
 	// Only this forward run refuses a changed WayHop-created interface; the rollback below gets the
 	// plain ctx and leaves such an interface as it is (withStrictNativePrepare).
 	res, execErr := executeMaterialization(withStrictNativePrepare(ctx), ops, &m, previous, s.setStage)
+	if fromOff != nil && execErr == nil && len(fromOff.DNSChain) > 0 {
+		// The DNS page's chain last, as switching on writes it: a row may name WayHop's own resolver,
+		// which only the configuration just executed runs.
+		s.setStage("dns_chain")
+		if err := s.restoreDNSChainFor(ctx, fromOff.DNSChain, &appliedRevision{Rev: desired.DesiredRev,
+			Desired: &appliedDesired{Profile: desired.Profile, Config: desired.Config}, Materialization: m}); err != nil {
+			s.stopNativeResolver() // started for the chain's trial; routing stays off
+			return nil, s.failApplyFromOff(ctx, ops, fromOff, previous, &m, desired.DesiredRev, true, "dns_chain", err)
+		}
+	}
+	if execErr != nil && fromOff != nil {
+		return nil, s.failApplyFromOff(ctx, ops, fromOff, previous, &m, desired.DesiredRev, res.Mutated, "execute", execErr)
+	}
 	if execErr != nil {
 		rolledBack := false
 		if res.Mutated {
@@ -358,7 +373,7 @@ func (s *Server) runApply(ctx context.Context, req applyRequest) (*applyResult, 
 				// (the one that had broken connectivity), reported it as "the previous configuration was
 				// restored", and left the mark on it: the reconcile loop then kept the committed plane
 				// under that Test's core and interfaces.
-				target = s.committedRevision()
+				target = s.rollbackBase()
 			}
 			plane, rbErr := s.rollbackTo(ctx, ops, target, &m)
 			if rbErr == nil && outstanding != nil {
@@ -465,8 +480,8 @@ func (s *Server) runApply(ctx context.Context, req applyRequest) (*applyResult, 
 	var prev *pbr.Plan
 	// The plan the live flows' marks came from: the plane the router ran, which after a failed rollback
 	// is the committed one while the record's Live is still the tested plan (diffing that against itself
-	// flushed nothing).
-	if base := s.runningBaseline(); base != nil {
+	// flushed nothing). From the off state there was none.
+	if base := s.runningBaseline(); base != nil && fromOff == nil {
 		prev = base.Materialization.kernelPlan()
 	}
 	s.flushStaleFlows(prev, m.kernelPlan())
@@ -491,13 +506,17 @@ func (s *Server) runApply(ctx context.Context, req applyRequest) (*applyResult, 
 		}
 	}
 	if saved {
-		s.recordApplied(true, rev)
+		s.recordAppliedFrom(true, rev, fromOff)
 		if s.failsafe != nil {
 			s.failsafe.Confirm()
 		}
 	} else {
-		s.recordApplied(false, rev)
+		s.recordAppliedFrom(false, rev, fromOff)
 		s.armFailSafe(rev)
+	}
+	if fromOff != nil {
+		log.Printf("routing: switched on by an Apply of the saved configuration %s (saved: %v)", desired.DesiredRev, saved)
+		s.alert("WayHop: routing was switched back on by applying the saved configuration.")
 	}
 
 	result := &applyResult{
@@ -513,6 +532,23 @@ func (s *Server) runApply(ctx context.Context, req applyRequest) (*applyResult, 
 		result.Failsafe = s.failsafe.Status()
 	}
 	return result, nil
+}
+
+// applyKernelOptions is the kernel plane's compile options for desired, from this capture's
+// access-policy marks and host: nil when the routing mode has no kernel plane. The core guard
+// materializes its core-free form with the same options (coreguard.go).
+func (s *Server) applyKernelOptions(desired DesiredSnapshot, ndmPolicies map[string]uint32, host ExecutionHostFactsV1) (*pbr.Options, string) {
+	mode := desiredRoutingMode(desired.Config)
+	if mode != "hybrid" && mode != "fast" {
+		return nil, ""
+	}
+	options := s.pbrCompileOptions(desired.Config)
+	options.NDMPolicies = ndmPolicies
+	// A urltest group's table is seeded with the member the elector holds it on, not the first
+	// one: a table this Apply re-seeds keeps its exit instead of flipping there and back.
+	options.ElectedMembers = s.electedPins(&desired.Profile)
+	options, offloadWarning := kernelOffloadForHost(options, host.Host)
+	return &options, offloadWarning
 }
 
 // applyNDMPolicies is the access policies by name → mark an Apply compiles its planes with: the
@@ -1047,7 +1083,23 @@ func (s *Server) applyRollback(ctx context.Context, window string) (int, map[str
 		s.applyMu.Unlock()
 		return windowChanged()
 	}
-	plane, err := s.rollbackTo(ctx, s.productionExecOps(), s.committedRevision(), &live.Materialization)
+	if mark := s.liveSwitchedOnFromOff(live); mark != nil {
+		// The Test switched routing on: undoing it switches routing off again.
+		err := s.rollbackLiveToOffLocked(ctx, live, mark, routingByRollback)
+		s.setStage("")
+		s.applyMu.Unlock()
+		if err != nil {
+			return http.StatusInternalServerError, map[string]any{"code": routingCodeIncomplete,
+				"rolled_back": false, "error": err.Error()}
+		}
+		resp := map[string]any{"rolled_back": true, "routing_off": true,
+			"message": "the test switched routing on; undoing it switched routing off again"}
+		if s.failsafe != nil {
+			resp["failsafe"] = s.failsafe.Status()
+		}
+		return http.StatusOK, resp
+	}
+	plane, err := s.rollbackTo(ctx, s.productionExecOps(), s.rollbackBase(), &live.Materialization)
 	if err == nil {
 		// Only a rollback that worked ends the live state: after a failure the record must still name
 		// what is left to undo, or the next Roll back finds nothing and says the committed

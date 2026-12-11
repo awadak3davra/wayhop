@@ -299,6 +299,12 @@ type Server struct {
 	// platformOf is nil in production (platform.Detect); injected so the refusal paths below can be
 	// exercised on a dev box, which is never OpenWrt and would otherwise stop every test at the door.
 	platformOf func() platform.Platform
+	// coreGuard is the core guard's bookkeeping (coreguard.go). coreGuardObserveOf and
+	// coreGuardBuildOf are nil in production (the core manager and watchdog; the real derive and
+	// materialize); tests answer for them.
+	coreGuard          coreGuardRuntime
+	coreGuardObserveOf func() coreObservation
+	coreGuardBuildOf   func(context.Context, *appliedRevision) (*coreGuardForm, error)
 	// coreVer remembers the configured sing-box's `version` answer per binary identity, for the
 	// generator's schema gate (see coreversion.go). coreVersionOf is nil in production (runs the
 	// binary); tests answer for it.

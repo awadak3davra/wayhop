@@ -63,12 +63,18 @@ func (s *Server) installedKernelPlan() *pbr.Plan {
 // the kernel-plane reconcile loop.
 func (s *Server) StartApply(ctx context.Context, startupConfigPath string) {
 	dir := filepath.Dir(startupConfigPath)
+	before := s.stateDir()
 	s.applyState.mu.Lock()
 	s.applyStateDir = dir
 	if s.applyState.loaded && s.applyState.path != filepath.Join(dir, applyStateFileName) {
 		s.applyState.loaded = false
 	}
 	s.applyState.mu.Unlock()
+	if before != dir {
+		// The remote lists' copy on flash lives in the state directory, which the daemon's start read
+		// (LoadFastDNSRemoteCache) before it was pointed here: read it from here, before the converge.
+		s.LoadFastDNSRemoteCache()
+	}
 	if s.detectedPlatform() == platform.Keenetic && !s.config().Demo && s.nativeOperations == nil {
 		s.nativeOperations = keeneticProductionNativeOperations()
 	}
@@ -90,6 +96,7 @@ func (s *Server) StartApply(ctx context.Context, startupConfigPath string) {
 		s.monitor.SetKernelGroupResolver(s.selfSwitchingGroups)
 	}
 	s.removeStaleCoreTemps()
+	s.noteCoreLeftoverRecord()
 	s.reapStrayCore()
 	s.reapStrayPlugins()
 	go func() {
@@ -102,6 +109,8 @@ func (s *Server) StartApply(ctx context.Context, startupConfigPath string) {
 		cancel()
 		go s.killSwitchMirrorLoop(ctx)
 		s.convergeOnBoot(ctx)
+		// After boot converge had its turn: the guard's first judgement must not race it.
+		go s.coreGuardLoop(ctx)
 		// Does this build generate the committed configuration differently? Once, after boot settled.
 		s.enableEngineCheck(ctx)
 		s.reconcileLoop(ctx)
@@ -187,13 +196,21 @@ func (s *Server) convergeOnBoot(ctx context.Context) {
 	committed := s.committedRevision()
 	if committed == nil {
 		log.Printf("apply: nothing applied before — nothing to converge")
+		s.cleanupCoreLeftoversOnBoot(ctx)
 		return
 	}
 	if !committed.Materialization.known() {
 		log.Printf("apply: the committed state %s predates this record — nothing to converge", committed.Rev)
+		s.cleanupCoreLeftoversOnBoot(ctx)
 		return
 	}
 	if s.config().Demo || materializationIsDemo(&committed.Materialization) {
+		return
+	}
+	// The committed revision needs a core whose binary is gone: converging it would fail at the core
+	// step and leave the core-only lists handed to nothing. The core guard runs its core-free form
+	// instead (coreguard.go); when it cannot, converge goes ahead as before.
+	if s.coreGuardOnBoot(ctx, committed) {
 		return
 	}
 	var lastErr error
@@ -219,6 +236,20 @@ func (s *Server) convergeOnBoot(ctx context.Context) {
 		return
 	}
 	go s.convergeRetryLoop(ctx, committed, lastErr)
+}
+
+// cleanupCoreLeftoversOnBoot runs the leftover cleanup when boot starts no core and converge, whose
+// core step would have run it, has nothing to execute. A previous daemon's sing-box that died
+// uncleanly would otherwise keep its nft redirect in place across the daemon restart. A core-free
+// committed plan gets it from the core step itself. Under applyMu, so an Apply cannot start a core
+// half way through.
+func (s *Server) cleanupCoreLeftoversOnBoot(ctx context.Context) {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+	if s.singbox != nil && s.singbox.Desired() {
+		return
+	}
+	s.cleanupCoreLeftovers(ctx, "no applied configuration runs a core")
 }
 
 // convergeRetryLoop keeps converging to the committed revision after boot gave up on it. Nothing else
@@ -270,6 +301,12 @@ func (s *Server) convergeOnBootOnceNoting(ctx context.Context, committed *applie
 	defer s.applyMu.Unlock()
 	if s.routingIsOff() || s.committedRevision() != committed || s.liveRevision() != nil {
 		log.Printf("apply: converge to %s skipped: the applied state changed since this process started", committed.Rev)
+		return true, nil
+	}
+	if s.coreGuardRecordNow() != nil {
+		// The core guard runs the core-free form in its place; it puts this revision back itself once
+		// the core can run.
+		log.Printf("apply: converge to %s skipped: the core guard runs it without sing-box", committed.Rev)
 		return true, nil
 	}
 	if err := s.convergeLocked(ctx, committed); err != nil {
@@ -372,7 +409,15 @@ func (s *Server) rollbackLiveOnBootOnce(ctx context.Context, live *appliedRevisi
 	}
 	s.setStage("converge")
 	defer s.setStage("")
-	if plane, err := s.rollbackTo(ctx, s.productionExecOps(), s.committedRevision(), &live.Materialization); err != nil {
+	if mark := s.liveSwitchedOnFromOff(live); mark != nil {
+		// The Test switched routing on from the off state: undoing it switches routing off again. A
+		// removal that fails stays in the off record, which the switch retries; nothing is left here.
+		if err := s.rollbackLiveToOffLocked(ctx, live, mark, routingByRollback); err != nil {
+			log.Printf("apply: undoing the unsaved state %s: %v", live.Rev, err)
+		}
+		return true, nil
+	}
+	if plane, err := s.rollbackTo(ctx, s.productionExecOps(), s.rollbackBase(), &live.Materialization); err != nil {
 		// Keep the record and mark it with how far it got: the reconcile loop must keep the plane the
 		// rollback left rather than reinstall the Test's over a committed one, or the committed one
 		// under the Test's core; and Keep must not save a half-undone Test.
@@ -565,6 +610,14 @@ func (s *Server) convergeAfterInstall(ctx context.Context) (bool, error) {
 	// What was applied is the Test while a window is open: converging the committed revision ran its
 	// core and plane under a record and a panel that named the Test, and Keep then saved the Test.
 	// A Test whose rollback failed part way runs as neither; Roll back finishes it.
+	// The core guard stands in for the committed revision because the core could not run: the
+	// install is what it waits for, and lifting it is this converge.
+	if s.liveRevision() == nil && s.liveRollbackFailed() == nil && s.coreGuardRecordNow() != nil {
+		if err := s.liftCoreGuardLocked(ctx, "sing-box was installed"); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
 	base := s.appliedBaseline()
 	if base == nil || !base.Materialization.known() || s.liveRollbackFailed() != nil {
 		return false, nil

@@ -6,5 +6,5 @@
 window.WR_DICTS = window.WR_DICTS || {};
 window.WR_LANGS = [{"code":"auto","name":"Auto (browser)"},{"code":"en","name":"English"},{"code":"ru","name":"Русский"},{"code":"fa","name":"فارسی"},{"code":"tr","name":"Türkçe"},{"code":"es","name":"Español"},{"code":"fr","name":"Français"},{"code":"de","name":"Deutsch"},{"code":"pt","name":"Português"},{"code":"uk","name":"Українська"},{"code":"be","name":"Беларуская"},{"code":"zh-CN","name":"简体中文"}];
 window.WR_RTL = ["fa"];
-window.WR_I18N_VERSION = "d3e29dc2bff066c570984b613f506bf9c3dccf0b6cad15a8ef93861e802854e5";
+window.WR_I18N_VERSION = "72a1df5d611e848cdd0936ee4754a8431d27c48d6fdd76108a12e13b08e861b6";
 window.WR_I18N_PAGES = ["page-connections","page-diagnostics","page-dns","page-failover","page-routing","page-server","page-telegram","page-updater"];

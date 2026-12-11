@@ -976,6 +976,15 @@ func detourNativelyRoutable(p *model.Profile, detour string, planes RoutePlanes)
 	return false
 }
 
+// DNSPlaneCoreReasons is dnsPlaneCoreReasons for a caller outside this backend: OpenWrt asks the same
+// question of the same DNS block when WayHop's own resolver may answer its clients there too.
+func DNSPlaneCoreReasons(p *model.Profile, planes RoutePlanes) []string {
+	if p == nil {
+		return nil
+	}
+	return dnsPlaneCoreReasons(p, planes)
+}
+
 // dnsPlaneCoreReasons names WHICH part of the DNS block asks for the core. A bare yes would leave the
 // panel reciting the four things that might have caused it; where the DNS plane is the single reason
 // sing-box runs at all, "an encrypted resolver, a fakeip plane, a detour, or a per-name rule" is a
@@ -995,11 +1004,11 @@ func dnsPlaneCoreReasons(p *model.Profile, planes RoutePlanes) []string {
 			reasons = append(reasons, "the DNS plane serves clients, and without WayHop's own resolver only the core can answer them")
 		} else if ok, why := NativeResolverCarriesDefault(p, planes); !ok {
 			reasons = append(reasons, "the DNS plane serves clients and WayHop's own resolver cannot answer them: "+why)
-		} else if p.DNS.Strategy != "" || p.DNS.ClientSubnet != "" {
-			// WayHop's forwarder neither filters by address family nor sends a client subnet: with it,
-			// an ipv4_only plane answered AAAA again and names in IPv4-only lists left over IPv6 by the
-			// WAN (OPUS-D33). The core applies both.
-			reasons = append(reasons, "the DNS plane sets an address-family strategy or a client subnet, which only the core applies")
+		} else if strings.TrimSpace(p.DNS.ClientSubnet) != "" {
+			// WayHop's forwarder sends no client subnet (EDNS0 ECS); the core does. The address-family
+			// strategy is no reason any more: the forwarder applies it to every reply (dnsfwd/strategy.go),
+			// so an ipv4_only plane does not answer AAAA again (OPUS-D33).
+			reasons = append(reasons, "the DNS plane sets a client subnet, which only the core applies")
 		}
 	}
 	for i := range p.DNS.Servers {

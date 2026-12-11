@@ -687,6 +687,31 @@ func orMissing(err error) error {
 	return os.ErrNotExist
 }
 
+// Rows reads back the chain this path wrote, in order, so it can be written again later with Apply
+// (the routing switch keeps it while WayHop's routing is off). nil with no error: the upstream file is
+// not one this path wrote, so there is no chain of its own to keep. An error: it is, and it no longer
+// reads as a chain Apply would take.
+func (h ChainHost) Rows() ([]ChainRow, error) {
+	data, err := os.ReadFile(h.UpstreamConf)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read the upstream file: %w", err)
+	}
+	if !ownChain(data) {
+		return nil, nil
+	}
+	var rows []ChainRow
+	for _, r := range ReadDnsmasqD(string(data), "").Resolvers {
+		rows = append(rows, ChainRow{Address: r.Address, Port: r.Port, Iface: r.Iface})
+	}
+	if err := ValidateChain(rows); err != nil {
+		return nil, fmt.Errorf("the chain in %s: %w", h.UpstreamConf, err)
+	}
+	return rows, nil
+}
+
 // BoundIfaces lists the interfaces a rendered chain binds to, each once.
 func BoundIfaces(upstreamConf string) []string {
 	nd := ReadDnsmasqD(upstreamConf, "")

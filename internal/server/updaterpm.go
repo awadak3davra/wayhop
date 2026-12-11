@@ -467,6 +467,17 @@ func (s *Server) handleUpdaterPMApply(w http.ResponseWriter, r *http.Request) {
 	// package manager, then this — in the daemon's own timestamps.
 	log.Printf("updater: %s %s finished", action, e.ID)
 	s.forgetCapabilities()
+	if action == updater.PlanRemove && e.ID == "sing-box" {
+		// The package is gone and nothing will start the core again to undo its kernel state: the
+		// incident this exists for was a Components-page removal leaving `table inet sing-box`
+		// redirecting every TCP connection to a dead port.
+		s.applyMu.Lock()
+		s.cleanupCoreLeftovers(ctx, "sing-box was removed")
+		s.applyMu.Unlock()
+		// As the panel's own uninstall does: the core guard moves a committed configuration that still
+		// needs the core off it now, not at its next tick. This is the path the OpenWrt incident took.
+		s.kickCoreGuard()
+	}
 
 	// Replacing the file does not replace the PROCESS. apk unlinks the old inode and writes a new one,
 	// so a running sing-box keeps executing the build that was there before — and the panel would then

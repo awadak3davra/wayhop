@@ -398,6 +398,12 @@ func (s *Server) handleDNSChainSet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.writeChainReport(w, rev, func(ctx context.Context, host nativedns.ChainHost) nativedns.ChainReport {
+		// Checked under applyMu, which the routing switch holds: a chain written while routing is off
+		// would send the LAN's lookups through the tunnels again.
+		if s.routingIsOff() {
+			return nativedns.ChainReport{Steps: []nativedns.ChainStep{}, Error: "WayHop's routing is switched off, " +
+				"so the router uses its own DNS upstreams. Switch routing on first; the chain kept from before is written back then."}
+		}
 		return host.Apply(ctx, rows)
 	})
 }
@@ -416,6 +422,15 @@ func (s *Server) handleDNSChainRestore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.writeChainReport(w, body.Rev, func(ctx context.Context, host nativedns.ChainHost) nativedns.ChainReport {
+		// While routing is off the chain lives in the routing-off record: restoring forgets it there,
+		// so switching on does not write back what the operator took away.
+		if off := s.routingOffRecord(); off != nil && len(off.DNSChain) > 0 {
+			s.publishRoutingOff(withDNSChain(off, nil), false)
+			if !host.Managed() {
+				log.Printf("dns chain: the chain kept while routing is off was forgotten")
+				return nativedns.ChainReport{OK: true, Steps: []nativedns.ChainStep{{Step: "forget the chain kept for when routing is switched on", OK: true}}}
+			}
+		}
 		return host.Restore(ctx)
 	})
 }
@@ -474,7 +489,10 @@ func (s *Server) chainGuardTick(ctx context.Context, seen map[string]int) {
 		return
 	}
 	host := s.chainHost()
-	if !host.Managed() {
+	// While routing is off the chain is set aside (routingswitchdns.go) and dnsmasq is the router's
+	// own; a chain found then is one the switch has yet to remove, and restarting the service for it
+	// would only keep it bound to the tunnels.
+	if s.routingIsOff() || !host.Managed() {
 		clear(seen)
 		return
 	}

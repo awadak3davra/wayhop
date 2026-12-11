@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"wayhop/internal/config"
+	"wayhop/internal/core"
 	"wayhop/internal/model"
 )
 
@@ -49,6 +50,10 @@ func TestMain(m *testing.M) {
 		return filepath.Join(aside, filepath.Base(path))
 	}
 	fastRemoteAutoFetch = false
+	coreLeftoverRecording = false
+	coreLeftoverCleanup = func(context.Context, *core.SingBox, map[int]bool) (core.LeftoverReport, error) {
+		return core.LeftoverReport{Skipped: "test"}, nil
+	}
 	fastDNSResolverProblem = func(context.Context) string { return "" }
 	fastDNSUpstream = func(context.Context) error { return nil }
 	fastDNSIsRAM = func(string) bool { return true }

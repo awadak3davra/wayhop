@@ -576,7 +576,7 @@
   "Preview the generated sing-box dns block": "Oluşturulan sing-box dns bloğunu önizle",
   "One-click encrypted DoH via the tunnel + local for in-country, leak-proof": "Tek tıkla tünel üzerinden şifreli DoH + ülke içi için yerel, sızıntısız",
   "Secure defaults": "Güvenli varsayılanlar",
-  "DNS is not managed by WayHop yet — sing-box uses its default resolver. Click “Secure defaults” for one-click encrypted, failover-aware DNS, or add resolvers manually.": "DNS henüz WayHop tarafından yönetilmiyor — sing-box varsayılan çözümleyicisini kullanır. Tek tıkla şifreli, yük devrine duyarlı DNS için “Güvenli varsayılanlar”a tıklayın veya çözümleyicileri elle ekleyin.",
+  "DNS is not managed by WayHop yet — the router's own resolver answers lookups. Click “Secure defaults” for one-click encrypted, failover-aware DNS, or add resolvers manually.": "DNS henüz WayHop tarafından yönetilmiyor — sorguları yönlendiricinin kendi çözümleyicisi yanıtlar. Tek tıkla şifreli, yük devrine duyarlı DNS için “Güvenli varsayılanlar”a tıklayın veya çözümleyicileri elle ekleyin.",
   "Enable DNS management": "DNS yönetimini etkinleştir",
   "Leak protection (encrypted-only)": "Sızıntı koruması (yalnızca şifreli)",
   "FakeIP domain routing": "FakeIP alan adı yönlendirmesi",
@@ -2185,7 +2185,9 @@
   "IPv4 only suits tunnels without IPv6: DNS cannot leak over v6 then.": "«Yalnızca IPv4» yalnızca IPv6'sız tüneller için uygundur; böylece DNS v6 üzerinden sızamaz.",
   "Privacy check": "Gizlilik denetimi",
   "DNS page sections": "DNS sayfası bölümleri",
-  "No proxy engine is installed. sing-box is required for VLESS, VMess, Trojan and SOCKS exits; AmneziaWG runs as a plugin.": "Proxy motoru kurulu değil. VLESS, VMess, Trojan ve SOCKS çıkışları için sing-box gerekir; AmneziaWG bir eklenti olarak çalışır.",
+  "No proxy engine is installed, which is normal when the router carries the tunnels itself. sing-box is needed only for VLESS, VMess, Trojan, Hysteria2 and SOCKS exits.": "Proxy motoru kurulu değil; yönlendirici tünelleri kendisi taşıyorsa bu normaldir. sing-box yalnızca VLESS, VMess, Trojan, Hysteria2 ve SOCKS çıkışları için gerekir.",
+  "Running without sing-box": "sing-box olmadan çalışıyor",
+  "sing-box cannot run": "sing-box çalışamıyor",
   "It matches the package catalog, so there is nothing to update. Removing it or going back to an older build runs through {0} below.": "Paket kataloğuyla eşleşiyor, güncellenecek bir şey yok. Kaldırma veya eski bir sürüme dönme işlemi aşağıdaki {0} üzerinden yapılır.",
   "The installed package is newer than anything the catalog offers, so there is nothing to update to.": "Kurulu paket katalogdaki hiçbir sürümden yeni, bu yüzden güncellenecek bir sürüm yok.",
   "This will run, in order:": "Sırayla çalıştırılacak:",
@@ -3504,7 +3506,7 @@
   "Close without saving?": "Kaydetmeden kapatılsın mı?",
   "Close without saving": "Kaydetmeden kapat",
   "Keep editing": "Düzenlemeye devam et",
-  "On: the resolvers and rules below answer lookups. Off: sing-box keeps its own default resolver.": "Açık: sorguları aşağıdaki çözümleyiciler ve kurallar yanıtlar. Kapalı: sing-box kendi varsayılan çözümleyicisini kullanır.",
+  "On: the resolvers and rules below answer lookups. Off: the router's own resolver answers them.": "Açık: sorguları aşağıdaki çözümleyiciler ve kurallar yanıtlar. Kapalı: yönlendiricinin kendi çözümleyicisi yanıtlar.",
   "Turning it on also turns on the separate DNS cache it needs; turning it off puts that cache back.": "Açmak, gerektirdiği ayrı DNS önbelleğini de açar; kapatmak o önbelleği eski haline getirir.",
   "Test configuration is live": "Test yapılandırması etkin",
   "Starting the connectivity check and the rollback countdown…": "Bağlantı denetimi ve geri alma geri sayımı başlatılıyor…",
@@ -3795,5 +3797,8 @@
   "{0} lists in force · {1} not checked here": "Yürürlükteki listeler: {0} · burada denetlenmedi: {1}",
   "1 list in force": "Yürürlükte 1 liste",
   "1 list in force · {0} not checked here": "Yürürlükte 1 liste · burada denetlenmedi: {0}",
-  "the uplink is {0}": "internet çıkışı: {0}"
+  "the uplink is {0}": "internet çıkışı: {0}",
+  "Apply and switch routing on": "Uygula ve yönlendirmeyi aç",
+  "Routing is switched off": "Yönlendirme kapalı",
+  "Apply and switch routing on applies the saved configuration and switches routing on only if it works; otherwise routing stays off.": "“Uygula ve yönlendirmeyi aç”, kaydedilen yapılandırmayı uygular ve yönlendirmeyi yalnızca bu başarılı olursa açar; aksi halde yönlendirme kapalı kalır."
 }

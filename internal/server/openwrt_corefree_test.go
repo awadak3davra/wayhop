@@ -110,8 +110,9 @@ func (f openwrtCoreFreeFixture) materialize(t *testing.T) executionMaterializati
 	return m
 }
 
-// A remote list keeps the core: its content lives in RAM, and after a reboot the core carries the list
-// by name until the daemon has fetched it again (pbr CorePin, TestCorePinHeldForRemoteLists).
+// A remote list with no copy on flash keeps the core: its content lives in RAM, and after a reboot the
+// core carries the list by name until the daemon has fetched it again (pbr CorePin,
+// TestCorePinHeldForRemoteLists). With the copy it does not (TestOpenWrtCoreFreeFastDurableRemoteList).
 func TestOpenWrtCoreFreeFastRemoteListKeepsCore(t *testing.T) {
 	f := openwrtCoreFreeTestFixture(t, nil)
 	m := f.materialize(t)

@@ -52,7 +52,7 @@ func coreDependentsWith(prof model.Profile, caps platform.Capabilities, nativeRe
 		// its state rather than dropped. Silence here would read as "nothing uses this" one click
 		// before enabling it does.
 		if !e.Enabled {
-			name += " (off)"
+			name += offDependentSuffix
 		}
 		out = append(out, name)
 	}
@@ -62,6 +62,21 @@ func coreDependentsWith(prof model.Profile, caps platform.Capabilities, nativeRe
 	// MISSING_BINARY without the core, and nothing on the components page connected the two.
 	if enc := encryptedDNSTags(prof, nativeResolver); len(enc) > 0 {
 		out = append(out, "encrypted DNS ("+strings.Join(enc, ", ")+")")
+	}
+	return out
+}
+
+// offDependentSuffix marks a disabled endpoint in coreDependentsWith's answer.
+const offDependentSuffix = " (off)"
+
+// activeCoreDependents drops the disabled endpoints from coreDependentsWith's answer: they are a reason
+// to keep the core installed, never a reason the running configuration needs it.
+func activeCoreDependents(users []string) []string {
+	var out []string
+	for _, u := range users {
+		if !strings.HasSuffix(u, offDependentSuffix) {
+			out = append(out, u)
+		}
 	}
 	return out
 }
@@ -101,6 +116,28 @@ func isIPLiteral(s string) bool {
 	_, err := netip.ParseAddr(strings.TrimSpace(s))
 	return err == nil
 }
+
+// coreUsers is the one answer to "who needs sing-box here" that the Components page and its hints give:
+// the connections and resolvers that need the core, the Telegram bot when it sends through the core's
+// proxy (telegramNeedsCore, which the Apply predicate also reads), and otherwise "routing" when the
+// datapath runs the core for nothing more specific (datapathRequiresCore).
+func (s *Server) coreUsers(prof model.Profile, caps platform.Capabilities) []string {
+	cfg := s.config()
+	users := coreDependentsWith(prof, caps, nativeResolverHere(s.detectedPlatform(), cfg))
+	if telegramNeedsCore(cfg) {
+		users = append(users, coreUserTelegram)
+	}
+	if len(users) == 0 && routesThroughCore(prof, s.datapathRequiresCore(cfg, prof)) {
+		users = []string{coreUserRouting}
+	}
+	return users
+}
+
+// coreUsers' entries that are not a configured object's own name.
+const (
+	coreUserRouting  = "routing"
+	coreUserTelegram = "Telegram bot"
+)
 
 // routesThroughCore is whether the core carries this profile's routing itself, with no connection or
 // DNS server that needs it on its own account: a routing mode other than fast, a domain rule, a default

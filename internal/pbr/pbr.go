@@ -144,6 +144,12 @@ type Zone struct {
 	// RouteList is the routing list a Routed zone is (the generator lets the core carry it while the
 	// TUN waits).
 	RouteList string `json:"route_list,omitempty"`
+	// KillSwitchBlock: a "block" zone that stands in for a kill-switched one (the core guard's form
+	// blocks a kill-switched list or rule whose tunnel only sing-box carried; Options.KillSwitchBlocks).
+	// Its destinations are held by the KeeneticOS kill switch backstop like a fail-closed tunnel's, so
+	// they do not leave by the WAN while NDM rebuilds netfilter (KillSwitchBackstop). An ordinary block
+	// list does not have it.
+	KillSwitchBlock bool `json:"kill_switch_block,omitempty"`
 	// DNSNoV6 keeps a domain zone of the fast DNS plane IPv4-only: its egress is a tunnel the v4-only
 	// posture covers (egressV4OnlyPosture), so the resolver must not put AAAA answers into a set that
 	// would mark them into a tunnel that cannot carry them. No IPv6 marking line and no ip -6 rule; an
@@ -246,6 +252,12 @@ type Plan struct {
 	// LANIfaces are the LAN's devices (the LAN side the kill-switch guard computes), the only input
 	// devices wr_corepin and the DNS enforcement act on. Empty: neither renders.
 	LANIfaces []string `json:"lan_ifaces,omitempty"`
+	// RefusedNames are names the plane's resolver refuses (NXDOMAIN, the name and every name under it)
+	// instead of resolving, and RefuseAllNames refuses every name nothing more specific answers
+	// (refuse.go). Set only by the core guard's form (Options.RefuseNames), so a plan compiled by an
+	// Apply renders byte for byte as before.
+	RefusedNames   []string `json:"refused_names,omitempty"`
+	RefuseAllNames bool     `json:"refuse_all_names,omitempty"`
 }
 
 // GuardNameSet is one kill-switched list or rule whose names only the core can match.
@@ -298,6 +310,15 @@ type Options struct {
 	// Any other value is ignored. nil: the first member, as before.
 	ElectedMembers map[string]string
 
+	// RefuseNames and RefuseAllNames are the names the plane's resolver refuses (Plan.RefusedNames,
+	// Plan.RefuseAllNames; refuse.go). Only the core guard's form sets them.
+	RefuseNames    []string
+	RefuseAllNames bool
+	// KillSwitchBlocks names the "block" lists and rules that stand in for kill-switched ones
+	// (Zone.KillSwitchBlock), keyed ZoneFromList+":"+id or ZoneFromRule+":"+id. Only the core guard's
+	// form sets it.
+	KillSwitchBlocks map[string]bool
+
 	// CollectDomainZones, when true, makes Compile gather a list/rule's domain entries into
 	// Zone.Domains (for the Keenetic dnsmasq-ipset plane) instead of warning-and-dropping them.
 	// Default false → the OpenWrt nft path is byte-identical (domains stay warnings).
@@ -309,7 +330,7 @@ type Options struct {
 	// a rule's Domain/DomainSuffix literals are routed as a list's names are. Off: byte-identical.
 	FastDNS bool
 	// RemoteSets is the content of remote rule-set lists (RoutingList.Source), keyed by list id, as
-	// the daemon fetched and decompiled it (RAM only). Read only with FastDNS; a list whose content is
+	// the daemon fetched and decoded it (RAM, and on flash where Durable). Read only with FastDNS; a list whose content is
 	// absent, or was fetched for another source URL, is warned about as before.
 	RemoteSets map[string]RemoteSet
 	// LANIfaces are the LAN's devices, for wr_corepin and the DNS enforcement (FastDNS only).
@@ -547,6 +568,10 @@ func Compile(p *model.Profile, opt Options) (*Plan, []Warning, error) {
 	}
 	device := func(e *model.Endpoint) string { return KernelDevice(e, opt.Devices) }
 	plan := &Plan{Table: opt.Table, Mask: opt.MarkMask, Zones: []Zone{}}
+	plan.RefusedNames, plan.RefuseAllNames = RefusableNames(opt.RefuseNames), opt.RefuseAllNames
+	if len(plan.RefusedNames) == 0 {
+		plan.RefusedNames = nil
+	}
 	var warns []Warning
 	warn := func(scope, msg string) { warns = append(warns, Warning{Scope: scope, Msg: msg}) }
 	// collect: a list's or rule's names become Zone.Domains (the Keenetic ipset plane, or the fast DNS
@@ -1232,12 +1257,14 @@ func Compile(p *model.Profile, opt Options) (*Plan, []Warning, error) {
 			}
 			named = named || len(z.Domains) > 0 || remoteNamed
 		}
-		// A remote list keeps the TUN too: its content lives in RAM only, so
-		// after a reboot the kernel holds none of it until the daemon fetched it again, and until then
-		// the core, which keeps every list by name while the TUN exists, has to carry it unpinned.
+		// A remote list whose content lives in RAM only keeps the TUN too: after a reboot the kernel
+		// holds none of it until the daemon fetched it again, and until then the core, which keeps
+		// every list by name while the TUN exists, has to carry it unpinned. Content with a copy on
+		// flash (RemoteSet.Durable) is loaded at boot before the plane is installed, so the kernel
+		// carries it from the start and the list is no reason for the pin.
 		remoteZone := false
 		for _, z := range append(append([]Zone(nil), plan.Zones...), plan.CoreZones...) {
-			remoteZone = remoteZone || z.RemoteList != ""
+			remoteZone = remoteZone || z.RemoteList != "" && !opt.RemoteSets[z.RemoteList].Durable
 		}
 		plan.CorePin = len(plan.CoreZones) > 0 || remoteZone
 		for _, e := range plan.Egresses {
@@ -1296,6 +1323,18 @@ func Compile(p *model.Profile, opt Options) (*Plan, []Warning, error) {
 		// no offload
 	default:
 		warn("offload", "unknown offload mode "+opt.Offload+" (want off|sw|hw) — skipped")
+	}
+	if len(opt.KillSwitchBlocks) > 0 {
+		kind := map[string]EgressKind{}
+		for _, e := range plan.Egresses {
+			kind[e.Tag] = e.Kind
+		}
+		for i := range plan.Zones {
+			z := &plan.Zones[i]
+			if kind[z.EgressTag] == EgressBlackhole && opt.KillSwitchBlocks[z.origin.Kind+":"+z.origin.ID] {
+				z.KillSwitchBlock = true
+			}
+		}
 	}
 	return plan, warns, nil
 }

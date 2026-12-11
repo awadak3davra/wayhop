@@ -591,7 +591,7 @@
   "Preview the generated sing-box dns block": "Папярэдні прагляд згенераванага блока dns для sing-box",
   "One-click encrypted DoH via the tunnel + local for in-country, leak-proof": "Шыфраваны DoH адным клікам праз тунэль + лакальны для ўнутрыкраінавых запытаў, без уцечак",
   "Secure defaults": "Бяспечныя прадвызначаныя значэнні",
-  "DNS is not managed by WayHop yet — sing-box uses its default resolver. Click “Secure defaults” for one-click encrypted, failover-aware DNS, or add resolvers manually.": "DNS пакуль не кіруецца WayHop — sing-box выкарыстоўвае свой прадвызначаны рэзолвер. Націсніце «Бяспечныя прадвызначаныя значэнні» для шыфраванага DNS з улікам пераключэння адным клікам або дадайце рэзолверы ўручную.",
+  "DNS is not managed by WayHop yet — the router's own resolver answers lookups. Click “Secure defaults” for one-click encrypted, failover-aware DNS, or add resolvers manually.": "DNS пакуль не кіруецца WayHop — на запыты адказвае ўласны рэзолвер роўтара. Націсніце «Бяспечныя прадвызначаныя значэнні» для шыфраванага DNS з улікам пераключэння адным клікам або дадайце рэзолверы ўручную.",
   "Enable DNS management": "Уключыць кіраванне DNS",
   "Leak protection (encrypted-only)": "Абарона ад уцечак (толькі шыфраванне)",
   "FakeIP domain routing": "Маршрутызацыя даменаў праз FakeIP",
@@ -2185,7 +2185,9 @@
   "IPv4 only suits tunnels without IPv6: DNS cannot leak over v6 then.": "«Толькі IPv4» падыходзіць для тунэляў без IPv6: тады DNS не ўцячэ праз v6.",
   "Privacy check": "Праверка прыватнасці",
   "DNS page sections": "Раздзелы старонкі DNS",
-  "No proxy engine is installed. sing-box is required for VLESS, VMess, Trojan and SOCKS exits; AmneziaWG runs as a plugin.": "Проксі-ядро не ўсталявана. sing-box патрэбны для выхадаў VLESS, VMess, Trojan і SOCKS; AmneziaWG працуе як плагін.",
+  "No proxy engine is installed, which is normal when the router carries the tunnels itself. sing-box is needed only for VLESS, VMess, Trojan, Hysteria2 and SOCKS exits.": "Проксі-ядро не ўсталявана, і гэта нармальна, калі роўтар сам трымае тунэлі. sing-box патрэбны толькі для выхадаў VLESS, VMess, Trojan, Hysteria2 і SOCKS.",
+  "Running without sing-box": "Працуе без sing-box",
+  "sing-box cannot run": "sing-box не можа працаваць",
   "It matches the package catalog, so there is nothing to update. Removing it or going back to an older build runs through {0} below.": "Версія адпавядае каталогу пакетаў, таму абнаўляць нічога. Выдаленне або вяртанне да старой зборкі робіцца праз {0} ніжэй.",
   "The installed package is newer than anything the catalog offers, so there is nothing to update to.": "Усталяваны пакет навейшы за ўсё, што ёсць у каталогу, таму абнаўляцца няма на што.",
   "This will run, in order:": "Будзе выканана па чарзе:",
@@ -3506,7 +3508,7 @@
   "Close without saving?": "Закрыць без захавання?",
   "Close without saving": "Закрыць без захавання",
   "Keep editing": "Працягнуць рэдагаванне",
-  "On: the resolvers and rules below answer lookups. Off: sing-box keeps its own default resolver.": "Уключана: на запыты адказваюць рэзолверы і правілы ніжэй. Выключана: sing-box выкарыстоўвае свой рэзолвер па змаўчанні.",
+  "On: the resolvers and rules below answer lookups. Off: the router's own resolver answers them.": "Уключана: на запыты адказваюць рэзолверы і правілы ніжэй. Выключана: адказвае ўласны рэзолвер роўтара.",
   "Turning it on also turns on the separate DNS cache it needs; turning it off puts that cache back.": "Пры ўключэнні ўключаецца і патрэбны для гэтага асобны кэш DNS; пры выключэнні кэш вяртаецца як было.",
   "Test configuration is live": "Тэставая канфігурацыя працуе",
   "Starting the connectivity check and the rollback countdown…": "Запускаю праверку сувязі і адлік да адкату…",
@@ -3797,5 +3799,8 @@
   "{0} lists in force · {1} not checked here": "Дзейнічае спісаў: {0} · не праверана тут: {1}",
   "1 list in force": "Дзейнічае адзін спіс",
   "1 list in force · {0} not checked here": "Дзейнічае адзін спіс · не праверана тут: {0}",
-  "the uplink is {0}": "выхад у інтэрнэт праз {0}"
+  "the uplink is {0}": "выхад у інтэрнэт праз {0}",
+  "Apply and switch routing on": "Ужыць і ўключыць маршрутызацыю",
+  "Routing is switched off": "Маршрутызацыя выключана",
+  "Apply and switch routing on applies the saved configuration and switches routing on only if it works; otherwise routing stays off.": "«Ужыць і ўключыць маршрутызацыю» ўжывае захаваную канфігурацыю і ўключае маршрутызацыю, толькі калі гэта ўдалося; інакш маршрутызацыя застаецца выключанай."
 }

@@ -1257,8 +1257,20 @@ func (pl *Plan) DnsmasqIpsetConfig(io IpsetOptions, maxLine int) string {
 				failClosed: failClosed[z.EgressTag], fakeIP: z.FakeIP && fakeOn})
 		}
 	}
-	if len(zones) == 0 {
+	if len(zones) == 0 && !pl.RefusesNames() {
 		return ""
+	}
+	// Refused names (refuse.go) fill no set and are pinned nowhere: no line may contradict the refusal.
+	if refused := pl.refused(); len(refused) > 0 {
+		for i := range zones {
+			var keep []string
+			for _, d := range zones[i].domains {
+				if !refused[d] {
+					keep = append(keep, d)
+				}
+			}
+			zones[i].domains = keep
+		}
 	}
 	sort.Slice(zones, func(i, j int) bool { return zones[i].sets < zones[j].sets })
 	var b strings.Builder
@@ -1359,6 +1371,9 @@ func (pl *Plan) DnsmasqIpsetConfig(io IpsetOptions, maxLine int) string {
 			batch("server", pinned, "/"+io.KillSwitchDNS)
 		}
 	}
+	for _, line := range pl.refusalLines(maxLine) {
+		b.WriteString(line + "\n")
+	}
 	return b.String()
 }
 
@@ -1397,7 +1412,8 @@ func (pl *Plan) KillSwitchScopedZones() []string {
 	}
 	var out []string
 	for _, z := range pl.Zones {
-		if (z.SrcScoped || z.NDMPolicy != "") && failClosed[z.EgressTag] { // A policy's list too
+		// A policy's list too, and a block zone standing in for a kill-switched one (KillSwitchBlock).
+		if (z.SrcScoped || z.NDMPolicy != "") && (failClosed[z.EgressTag] || z.KillSwitchBlock) {
 			out = append(out, z.Name)
 		}
 	}

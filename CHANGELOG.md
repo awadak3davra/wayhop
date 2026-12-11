@@ -3,6 +3,39 @@
 All notable changes to WayHop are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.6.2] — 2026-12-11
+
+WayHop no longer depends on sing-box unless a connection needs it. Removing sing-box from a router
+whose setup is WireGuard/AmneziaWG-only used to break DNS and routing; now the panel, DNS and every
+list keep working without it, and WayHop cleans up after a core that is gone.
+
+### Added
+- **OpenWrt: WayHop's own resolver answers the DNS plane.** DoH, DoT and plain DNS no longer need
+  sing-box in fast mode, and the DNS page's "IPv4 only" / "IPv6 only" strategy is applied by it too.
+- **Native `.srs` rule-set reader.** Remote lists in sing-box's binary format (versions 1 to 5) are
+  read by WayHop itself, kept on flash (rewritten only when they change) and filled at boot, so a
+  remote list is no longer a reason to run the core.
+- **Apply and switch routing on.** While routing is off, the saved configuration can be applied as
+  the switch-on, instead of replaying the last applied one. A failure leaves routing off.
+- **Core-absent protection.** When sing-box is removed or stays down, WayHop moves what it carried
+  to a core-free form and puts it back when the core returns. Kill-switched lists stay blocked: the
+  router's resolver refuses their names, and where that is impossible WayHop alerts instead of acting.
+  The panel shows this state in the routing banner.
+
+### Changed
+- **Routing off also turns WayHop's DNS steering off** (OpenWrt fast DNS, Keenetic dnsmasq chain);
+  switching on restores it.
+- **Components and Diagnostics say why sing-box is needed**, from the same rule Apply uses, and an
+  update check refused at once explains the likely cause. The installers no longer recommend
+  `kmod-wireguard` beside AmneziaWG, and an upgrade no longer reinstalls a removed sing-box.
+
+### Fixed
+- **Leftover sing-box rules after removal.** A core that died without cleaning up could leave its
+  nftables redirect and `ip rule` behind, resetting every connection and sending DNS to a dead
+  address. WayHop records what the core installs and removes it when the core should be gone.
+- **Panel:** a failed routing switch shows its reason and remedy instead of a raw log toast; small
+  layout, wording and contrast fixes.
+
 ## [0.6.1] — 2026-12-11
 
 A fix release: a review loop over 0.6.0 (security first, then correctness) and the components

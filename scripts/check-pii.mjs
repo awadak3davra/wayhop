@@ -282,10 +282,19 @@ for (const file of listPublishable(TREE)) {
   // the "keys" this detector first reported were module hashes. Skipping the file is honest — a
   // credential cannot be hidden there, because `go mod verify` would reject a hand-edited line.
   const isHashFile = /(?:^|\/)go\.sum$/.test(file.rel);
+  // The .srs reader's goldens are `sing-box rule-set decompile` output of public third-party
+  // rule-sets (geoip-ru, Discord voice ranges, geosite-netflix, ...) and the itdoginfo .lst a .srs
+  // was compiled from: thousands of public prefixes and service domains by construction. Only the
+  // address and hostname detectors are skipped, only for a .json/.lst beside a .srs of the same
+  // name, and the srs tests fail if that file stops matching its .srs, so a value cannot be slipped
+  // in by editing it alone.
+  const isRuleSetGolden = /^internal\/srs\/testdata\/[^/]+\.(?:json|lst)$/.test(file.rel) &&
+    fs.existsSync(file.full.replace(/\.(?:json|lst)$/, '.srs'));
   const text = scrub(raw);
   const lines = text.split('\n');
   for (const det of DETECTORS) {
     if (isHashFile && (det.id === 'wg-key' || det.id === 'secret-hex')) continue;
+    if (isRuleSetGolden && (det.id === 'ipv4' || det.id === 'ipv6' || det.id === 'hostname')) continue;
     for (let i = 0; i < lines.length; i++) {
       det.re.lastIndex = 0;
       let m;

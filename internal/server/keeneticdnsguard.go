@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"wayhop/internal/atomicfile"
+	"wayhop/internal/pbr"
 )
 
 // keeneticdnsguard.go guards the restart of Entware dnsmasq that a Keenetic fast-mode Apply makes for
@@ -145,10 +146,12 @@ func keeneticBackoutPolicy(previous keeneticPolicyFile, installed []byte) []byte
 	return []byte(b.String())
 }
 
-// keeneticPinLine is a line of the policy file's kill-switch section (pbr DnsmasqIpsetConfig): its
-// header or a server= pin. The file has no other server= lines.
+// keeneticPinLine is a line of the policy file's kill-switch sections (pbr DnsmasqIpsetConfig): a
+// header, a server= pin, or a refusal (an address= line without an address, pbr refuse.go: the core
+// guard's form refuses the names of kill-switched lists it blocks). The file has no other server=
+// lines, and its only other address= line is the canary, which carries an address.
 func keeneticPinLine(line string) bool {
-	return strings.HasPrefix(line, "server=") || strings.HasPrefix(line, "# Kill switch:")
+	return strings.HasPrefix(line, "server=") || strings.HasPrefix(line, "# Kill switch:") || pbr.IsRefusalLine(line)
 }
 
 // reloadKeeneticDnsmasqGuarded checks the real Entware configuration with the new policy file, restarts

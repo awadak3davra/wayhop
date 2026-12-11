@@ -5,9 +5,11 @@ package server
 // kernel needs as text, the dnsmasq snippet that fills the dlist sets, the carry-over of those sets
 // across an Apply, and what Review and Diagnostics say about it all.
 //
-// Flash: nothing here is written outside /tmp. The decompiled rule-sets, the snippet (dnsmasq's
-// conf-dir on OpenWrt is /tmp/dnsmasq.<instance>.d) and the copy of the sets kept over a daemon
-// restart all live in RAM and are gone after a reboot.
+// Flash: one file only, remote-lists.json.gz beside apply-state.json (remotepersist.go): the last good
+// content of the remote lists, so a reboot finds them before the first fetch. It is written only when
+// that content changed. Everything else (the snippet: dnsmasq's conf-dir on OpenWrt is
+// /tmp/dnsmasq.<instance>.d; the copies of the lists and of the sets kept over a daemon restart)
+// lives in RAM and is gone after a reboot.
 
 import (
 	"bytes"
@@ -15,6 +17,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -36,6 +39,7 @@ import (
 	"wayhop/internal/model"
 	"wayhop/internal/pbr"
 	"wayhop/internal/platform"
+	"wayhop/internal/srs"
 )
 
 // Paths and commands, variables so tests can point them elsewhere.
@@ -64,7 +68,8 @@ var (
 		out, err := exec.CommandContext(ctx, "dnsmasq", "--version").CombinedOutput()
 		return string(out), err
 	}
-	// fastDNSDecompile turns a binary rule-set into its JSON source with the installed core.
+	// fastDNSDecompile turns a binary rule-set into its JSON source with the installed core: the
+	// fallback for a rule-set version internal/srs does not know.
 	fastDNSDecompile = func(ctx context.Context, bin, in, out string) error {
 		res, err := exec.CommandContext(ctx, bin, "rule-set", "decompile", in, "-o", out).CombinedOutput()
 		if err != nil {
@@ -85,10 +90,14 @@ const (
 	fastDNSCarryFile = "dlist-cache.nft"
 	// fastRemoteMaxBytes bounds one downloaded rule-set.
 	fastRemoteMaxBytes = 16 << 20
-	// fastRemoteMaxJSON bounds the decompiled source of one rule-set.
+	// fastRemoteMaxJSON bounds the decompiled source of one rule-set, and the names the native reader
+	// takes from one.
 	fastRemoteMaxJSON = 8 << 20
 	// fastRemoteMaxCIDRs bounds the prefixes of one remote list.
 	fastRemoteMaxCIDRs = 100000
+	// fastRemoteMaxPrefixes bounds the prefixes internal/srs produces from one rule-set (a refusal,
+	// where more than fastRemoteMaxCIDRs is content the kernel does not carry).
+	fastRemoteMaxPrefixes = 1 << 20
 	// fastNamesMax bounds the names the snippet carries across every list (Review refuses beyond).
 	fastNamesMax = 50000
 	// fastListMaxBytes bounds one read of the dlist sets.
@@ -100,7 +109,7 @@ const (
 // fastDNSRuntime is the plane's state in the daemon.
 type fastDNSRuntime struct {
 	mu sync.Mutex
-	// remote is each remote list's decompiled content, by list id.
+	// remote is each remote list's content as read (natively or decompiled), by list id.
 	remote map[string]fastRemoteEntry
 	// inflight is the lists being fetched now.
 	inflight map[string]bool
@@ -151,6 +160,10 @@ type fastDNSRuntime struct {
 	// keenetic is the KeeneticOS fast plane's share of this state (keeneticfast.go); the fields above
 	// that are not nft-specific (the watch, back-out and retry bookkeeping) serve it too.
 	keenetic keeneticFastState
+	// persist is what remote-lists.json.gz on flash holds (remotepersist.go); persistMu serializes
+	// its writers (taken before mu, never under it).
+	persist   remotePersistState
+	persistMu sync.Mutex
 }
 
 // fastRemoteEntry is one remote list's content.
@@ -226,6 +239,7 @@ func (s *Server) fastRemoteSets(c config.Config) map[string]pbr.RemoteSet {
 		if rl.Outbound == model.OutboundDirect {
 			set.Unrepresentable = nil
 		}
+		set.Durable = s.fastDNS.persist.holds(rl.ID, rl.Source)
 		out[rl.ID] = set
 	}
 	s.fastDNS.mu.Unlock()
@@ -244,6 +258,12 @@ func (s *Server) fastRemoteRefresh(ctx context.Context, now time.Time) {
 		return
 	}
 	p := s.store.Profile()
+	loaded := false
+	defer func() {
+		if loaded {
+			s.persistRemoteLists(now)
+		}
+	}()
 	for _, rl := range p.RoutingLists {
 		if !rl.Enabled || rl.Source == "" {
 			continue
@@ -279,6 +299,7 @@ func (s *Server) fastRemoteRefresh(ctx context.Context, now time.Time) {
 		} else {
 			changed := e.fetched.IsZero() || !sameRemoteSet(e.set, set)
 			e.set, e.fetched, e.err = set, now, ""
+			loaded = true
 			if changed {
 				// FastDNSLoop reloads the installed sets and snippet from the new copy.
 				s.fastDNS.remoteGen++
@@ -298,8 +319,9 @@ func sameRemoteSet(a, b pbr.RemoteSet) bool {
 
 // fetchRemoteSet downloads a list's rule-set by the list's own download path (the same client the
 // CIDR and domain feeds use: a socket bound to the tunnel the list names, because the router's own
-// direct HTTPS may not get through), decompiles a binary one with the installed core, and reads the
-// result. Both files are in /tmp and removed afterwards.
+// direct HTTPS may not get through) and reads it: a binary one with internal/srs, or, when that does
+// not know the rule-set's version, decompiled by the installed core (ViaCore; both files are in /tmp
+// and removed afterwards).
 func (s *Server) fetchRemoteSet(ctx context.Context, rl model.RoutingList) (pbr.RemoteSet, error) {
 	via := s.feedVia(rl)
 	iface, err := s.feedIface(via)
@@ -326,7 +348,21 @@ func (s *Server) fetchRemoteSet(ctx context.Context, rl model.RoutingList) (pbr.
 		return pbr.RemoteSet{}, fmt.Errorf("download: larger than %d MiB", fastRemoteMaxBytes>>20)
 	}
 	src := body
+	viaCore := false
 	if fastRemoteFormat(rl) == "binary" {
+		rs, err := srs.DecodeLimits(bytes.NewReader(body), srs.Limits{MaxNameBytes: fastRemoteMaxJSON, MaxPrefixes: fastRemoteMaxPrefixes})
+		switch {
+		case err == nil:
+			set := remoteSetFromSRS(rs)
+			set.Source = rl.Source
+			return set, nil
+		case errors.Is(err, srs.ErrTooLarge):
+			return pbr.RemoteSet{}, fmt.Errorf("rule-set: larger than WayHop reads (%d MiB of names, %d prefixes): %w", fastRemoteMaxJSON>>20, fastRemoteMaxPrefixes, err)
+		case !errors.Is(err, srs.ErrUnknownVersion):
+			return pbr.RemoteSet{}, fmt.Errorf("rule-set: %w", err)
+		}
+		log.Printf("fast path: remote list %q: %v; decompiling it with the core", rl.ID, err)
+		viaCore = true
 		dir := filepath.Join(fastDNSRunDir, "fastpath")
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return pbr.RemoteSet{}, err
@@ -357,12 +393,13 @@ func (s *Server) fetchRemoteSet(ctx context.Context, rl model.RoutingList) (pbr.
 		return pbr.RemoteSet{}, err
 	}
 	set.Source = rl.Source
+	set.ViaCore = viaCore
 	return set, nil
 }
 
-// saveRemoteCopy keeps a list's decompiled content in RAM-backed /tmp, so a daemon restart (procd
-// respawn, an upgrade) has it before the boot converge reinstalls the plane.
-// A reboot clears it: the plane then holds the core pin until the lists are fetched again.
+// saveRemoteCopy keeps a list's content in RAM-backed /tmp, so a daemon restart (procd respawn, an
+// upgrade) has the newest content before the boot converge reinstalls the plane. A reboot clears it;
+// the copy on flash (remotepersist.go) is what survives that.
 func saveRemoteCopy(id string, set pbr.RemoteSet) {
 	dir := filepath.Join(fastDNSRunDir, "fastpath")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -381,45 +418,74 @@ func saveRemoteCopy(id string, set pbr.RemoteSet) {
 	_ = atomicfile.Write(filepath.Join(dir, safeFileName(id)+".remote.json.gz"), buf.Bytes(), 0o600)
 }
 
-// LoadFastDNSRemoteCache reads the copies saveRemoteCopy left in /tmp for the profile's remote lists
-// (same source only), as loaded at the file's time. Called at daemon start, before the boot converge.
+// LoadFastDNSRemoteCache loads the profile's remote lists (same source only) at daemon start, before
+// the boot converge: the copy saveRemoteCopy left in /tmp (a daemon restart: the newest), else the copy
+// on flash (a reboot), each as loaded at its file's time. A list that has a /tmp copy but none on
+// flash (an upgrade from a build that kept none) is written to flash at once.
 func (s *Server) LoadFastDNSRemoteCache() {
 	if s == nil || s.store == nil {
 		return
 	}
 	p := s.store.Profile()
+	flash, sum, flashAt, flashOK := readRemoteLists(s.remoteListsPath())
 	dir := filepath.Join(fastDNSRunDir, "fastpath")
 	s.fastDNS.mu.Lock()
-	defer s.fastDNS.mu.Unlock()
+	// What this directory's copy holds, and nothing else: a copy read from another one does not
+	// survive a reboot here.
+	s.fastDNS.persist = remotePersistState{}
+	if flashOK {
+		src := map[string]string{}
+		for id, set := range flash {
+			src[id] = set.Source
+		}
+		s.fastDNS.persist = remotePersistState{has: true, sum: sum, at: flashAt, src: src}
+	}
+	missing := false
 	for _, rl := range p.RoutingLists {
 		if !rl.Enabled || rl.Source == "" {
 			continue
 		}
-		file := filepath.Join(dir, safeFileName(rl.ID)+".remote.json.gz")
-		st, err := os.Stat(file)
-		if err != nil || st.Size() > fastRemoteMaxJSON {
-			continue
-		}
-		f, err := os.Open(file)
-		if err != nil {
-			continue
-		}
-		var set pbr.RemoteSet
-		zr, err := gzip.NewReader(f)
-		if err == nil {
-			err = json.NewDecoder(io.LimitReader(zr, fastRemoteMaxJSON)).Decode(&set)
-		}
-		f.Close()
-		if err != nil || set.Source != rl.Source {
+		set, at, ok := readRemoteCopy(filepath.Join(dir, safeFileName(rl.ID)+".remote.json.gz"), rl.Source)
+		if ok {
+			missing = missing || !s.fastDNS.persist.holds(rl.ID, rl.Source)
+		} else if set, ok = flash[rl.ID]; ok && set.Source == rl.Source {
+			at = flashAt
+		} else {
 			continue
 		}
 		if s.fastDNS.remote == nil {
 			s.fastDNS.remote = map[string]fastRemoteEntry{}
 			s.fastDNS.inflight = map[string]bool{}
 		}
-		s.fastDNS.remote[rl.ID] = fastRemoteEntry{set: set, fetched: st.ModTime()}
+		s.fastDNS.remote[rl.ID] = fastRemoteEntry{set: set, fetched: at}
 		s.fastDNS.remoteGen++
 	}
+	s.fastDNS.mu.Unlock()
+	if missing {
+		s.persistRemoteLists(time.Now())
+	}
+}
+
+// readRemoteCopy reads one /tmp copy of source's content.
+func readRemoteCopy(file, source string) (pbr.RemoteSet, time.Time, bool) {
+	var set pbr.RemoteSet
+	st, err := os.Stat(file)
+	if err != nil || st.Size() > fastRemoteMaxJSON {
+		return set, time.Time{}, false
+	}
+	f, err := os.Open(file)
+	if err != nil {
+		return set, time.Time{}, false
+	}
+	defer f.Close()
+	zr, err := gzip.NewReader(f)
+	if err == nil {
+		err = json.NewDecoder(io.LimitReader(zr, fastRemoteMaxJSON)).Decode(&set)
+	}
+	if err != nil || set.Source != source {
+		return pbr.RemoteSet{}, time.Time{}, false
+	}
+	return set, st.ModTime(), true
 }
 
 // fastRemoteFormat mirrors the generator's ruleSetFormat: explicit Format, else .json is source.
@@ -459,15 +525,14 @@ func parseRuleSetSource(src []byte) (pbr.RemoteSet, error) {
 	if err := json.Unmarshal(src, &doc); err != nil {
 		return pbr.RemoteSet{}, fmt.Errorf("rule-set source: %w", err)
 	}
-	var set pbr.RemoteSet
-	bad := map[string]bool{}
+	var acc remoteSetAcc
 	for _, r := range doc.Rules {
 		if t := jsonString(r["type"]); t != "" && t != "default" {
-			bad[t+" rule"] = true
+			acc.refuse(t + " rule")
 			continue
 		}
 		if inv := strings.TrimSpace(string(r["invert"])); inv == "true" {
-			bad["invert"] = true
+			acc.refuse("invert")
 			continue
 		}
 		ok := true
@@ -475,19 +540,70 @@ func parseRuleSetSource(src []byte) (pbr.RemoteSet, error) {
 			switch k {
 			case "type", "invert", "domain", "domain_suffix", "ip_cidr":
 			default:
-				bad[k] = true
+				acc.refuse(k)
 				ok = false
 			}
 		}
 		if !ok {
 			continue
 		}
-		for _, d := range append(jsonStrings(r["domain"]), jsonStrings(r["domain_suffix"])...) {
-			if d = strings.TrimPrefix(strings.TrimSpace(d), "."); d != "" {
-				set.Domains = append(set.Domains, d)
+		acc.add(append(jsonStrings(r["domain"]), jsonStrings(r["domain_suffix"])...), jsonStrings(r["ip_cidr"]))
+	}
+	return acc.finish(), nil
+}
+
+// remoteSetFromSRS reads a natively decoded binary rule-set exactly as parseRuleSetSource reads the
+// JSON `sing-box rule-set decompile` prints for it: a logical rule ("logical rule"), an inverted one
+// ("invert") and every other matcher (by its JSON key) are named in Unrepresentable, never dropped;
+// domain and domain_suffix become Domains, ip_cidr CIDRs. srs.Rule.Others is those JSON keys, plus
+// "adguard_domain", which decompile would have dropped.
+func remoteSetFromSRS(rs *srs.RuleSet) pbr.RemoteSet {
+	var acc remoteSetAcc
+	for _, r := range rs.Rules {
+		switch {
+		case r.Logical:
+			acc.refuse("logical rule")
+		case r.Invert:
+			acc.refuse("invert")
+		case len(r.Others) > 0:
+			for _, k := range r.Others {
+				acc.refuse(k)
 			}
+		default:
+			acc.add(append(append([]string(nil), r.Domain...), r.DomainSuffix...), r.IPCIDR)
 		}
-		set.CIDRs = append(set.CIDRs, jsonStrings(r["ip_cidr"])...)
+	}
+	return acc.finish()
+}
+
+// remoteSetAcc gathers a rule-set's content and the matchers it cannot express.
+type remoteSetAcc struct {
+	set pbr.RemoteSet
+	bad map[string]bool
+}
+
+func (a *remoteSetAcc) refuse(what string) {
+	if a.bad == nil {
+		a.bad = map[string]bool{}
+	}
+	a.bad[what] = true
+}
+
+// add takes one default rule's names (domain and domain_suffix: both suffixes to dnsmasq, the leading
+// dot of a subdomains-only suffix dropped) and prefixes.
+func (a *remoteSetAcc) add(names, cidrs []string) {
+	for _, d := range names {
+		if d = strings.TrimPrefix(strings.TrimSpace(d), "."); d != "" {
+			a.set.Domains = append(a.set.Domains, d)
+		}
+	}
+	a.set.CIDRs = append(a.set.CIDRs, cidrs...)
+}
+
+func (a *remoteSetAcc) finish() pbr.RemoteSet {
+	set, bad := a.set, a.bad
+	if bad == nil {
+		bad = map[string]bool{}
 	}
 	if len(set.CIDRs) > fastRemoteMaxCIDRs {
 		bad[fmt.Sprintf("more than %d prefixes", fastRemoteMaxCIDRs)] = true
@@ -501,7 +617,7 @@ func parseRuleSetSource(src []byte) (pbr.RemoteSet, error) {
 	sort.Strings(set.Unrepresentable)
 	sort.Strings(set.Domains)
 	sort.Strings(set.CIDRs)
-	return set, nil
+	return set
 }
 
 func jsonString(raw json.RawMessage) string {
@@ -1188,7 +1304,7 @@ func fastDNSFindings(cfg config.Config, prof *model.Profile, plan *pbr.Plan, fac
 		label := listName(&rl)
 		if why, ok := facts.remoteErr[rl.ID]; ok {
 			detail := fmt.Sprintf("The list %q is a remote rule-set. In fast mode the kernel needs its names and prefixes as text, "+
-				"which the daemon fetches and decompiles; it has not loaded them yet", label)
+				"which the daemon fetches and reads; it has not loaded them yet", label)
 			if why != "" {
 				detail += ": " + why
 			}

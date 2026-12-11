@@ -708,7 +708,13 @@ func (s *Server) nativeOnlyCheck(ctx context.Context) healthRow {
 		row.Status = "warn"
 		row.Summary = "sing-box is needed but not installed"
 		row.Detail = "Part of this profile runs in the sing-box core, and the core is not installed on this router, so that part carries nothing."
-		if why := s.datapathCoreReasons(s.config(), p); len(why) > 0 {
+		why := s.datapathCoreReasons(s.config(), p)
+		if len(why) == 0 {
+			// No reason walk on this platform (OpenWrt): name what the Components page names, the
+			// connections and resolvers that need the core, so the two pages agree about one router.
+			why = activeCoreDependents(s.coreUsers(p, platform.DetectCapabilities()))
+		}
+		if len(why) > 0 {
 			row.Detail = "sing-box is required by: " + strings.Join(why, "; ") + ". It is not installed on this router, so those carry nothing."
 		}
 		row.Fix = "Install sing-box in Components, or move what needs it to connections the router carries natively."

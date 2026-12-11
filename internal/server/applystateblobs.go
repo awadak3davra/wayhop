@@ -70,6 +70,7 @@ type applyStateDisk struct {
 	Last                applyLastResult      `json:"last"`
 	RoutingOff          *routingOffRecord    `json:"routing_off,omitempty"`
 	RollbackOutstanding *rollbackOutstanding `json:"rollback_outstanding,omitempty"`
+	LiveFromOff         *liveFromOff         `json:"live_from_off,omitempty"`
 }
 
 // revBlobs memoizes the blob names of one published revision.
@@ -237,6 +238,7 @@ func (s *Server) encodeApplyState() ([]byte, map[string]bool, error) {
 	disk := applyStateDisk{
 		Schema: applyStateSchema, Committed: committed, Live: live, InFlight: rec.InFlight,
 		Acks: rec.Acks, Last: rec.Last, RoutingOff: rec.RoutingOff, RollbackOutstanding: rec.RollbackOutstanding,
+		LiveFromOff: rec.LiveFromOff,
 	}
 	b, err := json.Marshal(disk)
 	return b, keep, err
@@ -309,6 +311,7 @@ func (s *Server) decodeApplyState(raw []byte) (applyStateRecord, error) {
 	rec := applyStateRecord{
 		Schema: applyStateSchema, InFlight: disk.InFlight, Acks: disk.Acks, Last: disk.Last,
 		RoutingOff: disk.RoutingOff, RollbackOutstanding: disk.RollbackOutstanding,
+		LiveFromOff: disk.LiveFromOff,
 	}
 	var err error
 	if rec.Committed, err = load(disk.Committed); err != nil {

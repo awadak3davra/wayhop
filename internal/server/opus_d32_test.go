@@ -36,9 +36,19 @@ func TestOpusD32ServeClientsOffStopsTheOnlyResolverDnsmasqForwardsTo(t *testing.
 			}
 		}
 	}
-	before := openwrtCoreFreeTestFixture(t, dns(true))
+	// With WayHop's own resolver switched off, serving clients is the core's job again (with it on,
+	// the plane stays core-free and the resolver answers the port, as the second fixture shows).
+	noNative := false
+	before := openwrtCoreFreeTestFixture(t, func(c *config.Config, p *model.Profile) {
+		dns(true)(c, p)
+		c.NativeResolver = &noNative
+	})
 	if m := before.materialize(t); m.Core.Action != ExecutionEnsurePresent {
-		t.Fatalf("setup: serve_clients on must run the core, got %v", m.Core.Action)
+		t.Fatalf("setup: serve_clients on without the native resolver must run the core, got %v", m.Core.Action)
+	}
+	native := openwrtCoreFreeTestFixture(t, dns(true))
+	if m := native.materialize(t); m.Core.Action != ExecutionEnsureAbsent {
+		t.Fatalf("serve_clients on with the native resolver: WayHop's own resolver answers the port, the core is not needed; got %v", m.Core.Action)
 	}
 	after := openwrtCoreFreeTestFixture(t, dns(false))
 	if m := after.materialize(t); m.Core.Action != ExecutionEnsureAbsent {
@@ -89,12 +99,15 @@ func TestOpusD32CoreFreeStopsTheBotsLocalProxy(t *testing.T) {
 }
 
 // core-free -> add a remote list. Until its content is loaded the list compiles to no zone, so the
-// plan has no CorePin and datapathRequiresCore answers "no core" for a profile whose every passable
-// Apply runs one (TestOpenWrtCoreFreeFastRemoteListKeepsCore). The content of a binary rule-set is
-// decompiled with the sing-box binary (fetchRemoteSet), which the core.stops finding invites the
-// operator to remove on this very plane. Then the fetch fails for want of the binary, Review blocks on
-// fast_path.remote_not_loaded with no core.unavailable, and the Components page lists sing-box as used
-// by nothing (routesThroughCore reads the same answer): nothing points to the way out.
+// plan has no CorePin and datapathRequiresCore answered "no core" for a profile whose every passable
+// Apply runs one (TestOpenWrtCoreFreeFastRemoteListKeepsCore). The content of a binary rule-set was
+// decompiled with the sing-box binary (fetchRemoteSet), which the core.stops finding invited the
+// operator to remove on this very plane; then the fetch failed for want of the binary, Review blocked on
+// fast_path.remote_not_loaded with no core.unavailable, and the Components page listed sing-box as
+// used by nothing (routesThroughCore reads the same answer): nothing pointed to the way out.
+// WayHop now reads the usual rule-set versions itself (internal/srs), but an unloaded list's content
+// is still unknown: it may hold matchers only the core matches, or a version only the binary reads.
+// Only a list the kernel holds by itself (generator.FastPlaneCoreFreeHeld) frees the core.
 func TestOpusD32UnloadedRemoteListStillNeedsTheCore(t *testing.T) {
 	old := fastRemoteAutoFetch
 	fastRemoteAutoFetch = false

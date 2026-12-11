@@ -155,17 +155,34 @@ native_have() {
 native_summary() {
   hdr "Native VPN support"
   present=""
-  # AmneziaWG (kernel module 'amneziawg', userland 'awg', or a netifd proto handler)
-  if native_have amneziawg awg /lib/netifd/proto/amneziawg.sh /opt/lib/netifd/proto/amneziawg.sh; then
-    present="$present amneziawg"
+  if [ "${PLATFORM:-}" = keenetic ]; then
+    # KeeneticOS carries WireGuard, and AmneziaWG from 4.2 on (`wireguard asc`), in its own
+    # "wireguard" firmware component, never in an Entware package; the panel's capability probe
+    # (platform.decideKeenetic) reads the same `ndmc -c 'show version'` components line.
+    if ndmc -c 'show version' 2>/dev/null | grep -qi 'wireguard'; then
+      present=" wireguard amneziawg(KeeneticOS 4.2+)"
+    else
+      info "for native wireguard/amneziawg: add the WireGuard firmware component (web UI: System settings > Component options)"
+    fi
   else
-    info "for native amneziawg: opkg install amneziawg-go  (or kmod-amneziawg + amneziawg-tools)"
-  fi
-  # WireGuard (kernel module 'wireguard', userland 'wg', or a netifd proto handler)
-  if native_have wireguard wg /lib/netifd/proto/wireguard.sh /opt/lib/netifd/proto/wireguard.sh; then
-    present="$present wireguard"
-  else
-    info "for native wireguard: opkg install wireguard-tools  (+ kmod-wireguard)"
+    # AmneziaWG (kernel module 'amneziawg', userland 'awg', or a netifd proto handler)
+    awg_native=0
+    if native_have amneziawg awg /lib/netifd/proto/amneziawg.sh /opt/lib/netifd/proto/amneziawg.sh; then
+      present="$present amneziawg"; awg_native=1
+    elif [ "${WITH_AWG:-0}" = 1 ]; then
+      info "amneziawg: --with-awg installs it next"
+    else
+      info "for amneziawg: re-run with --with-awg (amneziawg-go from WayHop's feed), or install AmneziaWG on the Components page"
+    fi
+    # WireGuard (kernel module 'wireguard', userland 'wg', or a netifd proto handler). The amneziawg
+    # module is a WireGuard superset, so plain WireGuard rides it with no extra package.
+    if native_have wireguard wg /lib/netifd/proto/wireguard.sh /opt/lib/netifd/proto/wireguard.sh; then
+      present="$present wireguard"
+    elif [ "$awg_native" = 1 ]; then
+      present="$present wireguard(via-amneziawg)"
+    else
+      info "for native wireguard: opkg install wireguard-tools  (+ kmod-wireguard)"
+    fi
   fi
   if [ -n "$present" ]; then ok "native:$present"
   else info "native: none detected -- WayHop will tunnel these via sing-box instead"; fi
@@ -757,8 +774,13 @@ else
   # sing-box carries the protocols the router itself cannot (VLESS, Hysteria2, Trojan, ...). WireGuard
   # and AmneziaWG tunnels, routing lists, failover groups and encrypted DNS run without it in routing
   # mode "fast", and the Components page installs it the day a connection needs it. So the default
-  # is no: about 60 MB of Entware storage and 50 MB of RAM stay free until then. -y still installs it.
-  if command -v opkg >/dev/null 2>&1 && ask "Install sing-box via opkg now (only needed for VLESS, Hysteria2, Trojan and other proxy protocols) ?" n; then
+  # is no: about 60 MB of Entware storage and 50 MB of RAM stay free until then. -y still installs it
+  # on a fresh install.
+  # An upgrade never offers it: on a router WayHop already runs, an absent sing-box is the operator's
+  # choice (removed on the Components page, or never needed), and -y would otherwise put it back.
+  if [ -x "$INITD/S99wayhop" ] || [ -x /opt/sbin/wayhop ]; then
+    info "sing-box: not installed -- left as it is on an upgrade"
+  elif command -v opkg >/dev/null 2>&1 && ask "Install sing-box via opkg now (only needed for VLESS, Hysteria2, Trojan and other proxy protocols) ?" n; then
     run sh -c "opkg update && opkg install sing-box" || warn "opkg install sing-box failed -- install it later"
     if [ -x "$SB" ]; then ok "sing-box: $SB"
     elif command -v sing-box >/dev/null 2>&1; then SB="$(command -v sing-box)"; ok "sing-box: $SB"; fi

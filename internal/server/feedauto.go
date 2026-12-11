@@ -83,6 +83,9 @@ const (
 	feedHoldTest       = "a Safe Test is running"
 	feedHoldApply      = "an Apply is running"
 	feedHoldRoutingOff = "WayHop's routing is switched off"
+	// The core guard runs the committed configuration without sing-box (coreguard.go): an update
+	// built from the committed configuration would put the core's plane back over the form.
+	feedHoldCoreGuard  = "sing-box cannot run, and WayHop runs the configuration without it until it can"
 	feedHoldEmpty      = "the new list is empty"
 	feedHoldRecent     = "this list was updated automatically less than 6 hours ago"
 	feedHoldViaWAN     = "the feed was downloaded over your provider although the list downloads through a tunnel"
@@ -443,6 +446,8 @@ func (s *Server) feedBusy() string {
 		return feedHoldApply
 	case s.routingIsOff():
 		return feedHoldRoutingOff
+	case s.coreGuardRecordNow() != nil:
+		return feedHoldCoreGuard
 	}
 	return ""
 }
@@ -939,6 +944,9 @@ func (s *Server) feedApplyJudged(ctx context.Context, ids []string, judged map[s
 	}
 	if s.routingIsOff() {
 		return holdAll(feedHoldRoutingOff)
+	}
+	if s.coreGuardRecordNow() != nil {
+		return holdAll(feedHoldCoreGuard)
 	}
 	s.applyInProgress.Store(true)
 	s.setStage("list_update")

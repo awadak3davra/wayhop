@@ -45,6 +45,13 @@ func TestKeeneticBackoutPolicyKeepsPins(t *testing.T) {
 	if got := string(keeneticBackoutPolicy(prev, installed)); got != want {
 		t.Fatalf("back-out with a previous file = %q, want %q", got, want)
 	}
+	// The core guard's refusals (pbr refuse.go) are fail-closed lines too: kept, the canary is not one.
+	refusing := []byte("ipset=/b.example/wd_list_b_4,wd_list_b_6\naddress=/wayhop-canary.home.arpa/192.0.2.53\n" +
+		pbr.RefuseHeader + "\naddress=/bank.example/\naddress=/#/\n")
+	want = "ipset=/a.example/wr_list_a_4,wr_list_a_6\n" + pbr.RefuseHeader + "\naddress=/bank.example/\naddress=/#/\n"
+	if got := string(keeneticBackoutPolicy(prev, refusing)); got != want {
+		t.Fatalf("back-out of a refusing file = %q, want %q", got, want)
+	}
 }
 
 type keeneticFastFakes struct {

@@ -236,8 +236,10 @@ func materialize(in materializeInput) (executionMaterializationV1, []string, err
 	// which would change its IPv6 posture along with its name. The native plan supplies only the
 	// device NDM put each of its tunnels on.
 	var kernelPlan *pbr.Plan
+	var kernelHeld func(string) bool // the remote lists the kernel holds by itself (remoteHeld)
 	if in.kernelOptions != nil {
 		options := *in.kernelOptions
+		kernelHeld = remoteHeld(&desired.Profile, options.RemoteSets)
 		if keeneticNative {
 			devices, devicesErr := keeneticKernelDevices(nativeMaterialization.Delta.Reconcile.Target)
 			if devicesErr != nil {
@@ -380,7 +382,7 @@ func materialize(in materializeInput) (executionMaterializationV1, []string, err
 		coreAction = ExecutionDemoNoop
 	} else if !keeneticNative && !coreEndpoint && generator.DatapathNativeOnly(&profile, mode) {
 		coreAction = ExecutionEnsureAbsent
-	} else if !keeneticNative && !coreEndpoint && gotPlatform == platform.OpenWrt && openwrtFastCoreFree(kernelPlan, &profile, mode) &&
+	} else if !keeneticNative && !coreEndpoint && gotPlatform == platform.OpenWrt && openwrtFastCoreFree(kernelPlan, &profile, mode, openwrtNativeDNS(gotPlatform, desired.Config, profile), kernelHeld) &&
 		!telegramNeedsCore(desired.Config) {
 		// The fast plane pins nothing to the core: it has no TUN and carries nothing (FastPlaneCoreFree).
 		coreAction = ExecutionEnsureAbsent

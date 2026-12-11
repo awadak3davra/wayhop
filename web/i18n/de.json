@@ -580,7 +580,7 @@
   "Preview the generated sing-box dns block": "Den generierten sing-box-dns-Block als Vorschau anzeigen",
   "One-click encrypted DoH via the tunnel + local for in-country, leak-proof": "Verschlüsseltes DoH per Klick über den Tunnel + lokal für Inland, leaksicher",
   "Secure defaults": "Sichere Standardwerte",
-  "DNS is not managed by WayHop yet — sing-box uses its default resolver. Click “Secure defaults” for one-click encrypted, failover-aware DNS, or add resolvers manually.": "DNS wird noch nicht von WayHop verwaltet — sing-box nutzt seinen Standard-Resolver. Klicke auf „Sichere Standardwerte“ für verschlüsseltes, failover-fähiges DNS per Klick, oder füge Resolver manuell hinzu.",
+  "DNS is not managed by WayHop yet — the router's own resolver answers lookups. Click “Secure defaults” for one-click encrypted, failover-aware DNS, or add resolvers manually.": "DNS wird noch nicht von WayHop verwaltet — Anfragen beantwortet der eigene Resolver des Routers. Klicke auf „Sichere Standardwerte“ für verschlüsseltes, failover-fähiges DNS per Klick, oder füge Resolver manuell hinzu.",
   "Enable DNS management": "DNS-Verwaltung aktivieren",
   "Leak protection (encrypted-only)": "Leak-Schutz (nur verschlüsselt)",
   "FakeIP domain routing": "FakeIP-Domain-Routing",
@@ -2188,7 +2188,9 @@
   "IPv4 only suits tunnels without IPv6: DNS cannot leak over v6 then.": "„Nur IPv4“ passt zu Tunneln ohne IPv6: DNS kann dann nicht über v6 durchsickern.",
   "Privacy check": "Datenschutzprüfung",
   "DNS page sections": "Abschnitte der DNS-Seite",
-  "No proxy engine is installed. sing-box is required for VLESS, VMess, Trojan and SOCKS exits; AmneziaWG runs as a plugin.": "Keine Proxy-Engine installiert. sing-box wird für VLESS-, VMess-, Trojan- und SOCKS-Ausgänge benötigt; AmneziaWG läuft als Plugin.",
+  "No proxy engine is installed, which is normal when the router carries the tunnels itself. sing-box is needed only for VLESS, VMess, Trojan, Hysteria2 and SOCKS exits.": "Keine Proxy-Engine installiert – normal, wenn der Router die Tunnel selbst trägt. sing-box wird nur für VLESS-, VMess-, Trojan-, Hysteria2- und SOCKS-Ausgänge benötigt.",
+  "Running without sing-box": "Läuft ohne sing-box",
+  "sing-box cannot run": "sing-box kann nicht laufen",
   "It matches the package catalog, so there is nothing to update. Removing it or going back to an older build runs through {0} below.": "Es entspricht dem Paketkatalog, daher gibt es nichts zu aktualisieren. Entfernen oder Zurückgehen auf einen älteren Build erfolgt über {0} unten.",
   "The installed package is newer than anything the catalog offers, so there is nothing to update to.": "Das installierte Paket ist neuer als alles im Katalog, daher gibt es nichts zu aktualisieren.",
   "This will run, in order:": "Folgendes wird der Reihe nach ausgeführt:",
@@ -3507,7 +3509,7 @@
   "Close without saving?": "Ohne Speichern schließen?",
   "Close without saving": "Ohne Speichern schließen",
   "Keep editing": "Weiter bearbeiten",
-  "On: the resolvers and rules below answer lookups. Off: sing-box keeps its own default resolver.": "Ein: Die Resolver und Regeln unten beantworten Anfragen. Aus: sing-box behält seinen eigenen Standard-Resolver.",
+  "On: the resolvers and rules below answer lookups. Off: the router's own resolver answers them.": "Ein: Die Resolver und Regeln unten beantworten Anfragen. Aus: der eigene Resolver des Routers beantwortet sie.",
   "Turning it on also turns on the separate DNS cache it needs; turning it off puts that cache back.": "Beim Einschalten wird auch der dafür nötige eigene DNS-Cache aktiviert; beim Ausschalten wird dieser Cache zurückgesetzt.",
   "Test configuration is live": "Testkonfiguration ist aktiv",
   "Starting the connectivity check and the rollback countdown…": "Verbindungsprüfung und Countdown bis zum Zurücksetzen werden gestartet…",
@@ -3798,5 +3800,8 @@
   "{0} lists in force · {1} not checked here": "Aktive Listen: {0} · hier nicht geprüft: {1}",
   "1 list in force": "1 Liste aktiv",
   "1 list in force · {0} not checked here": "1 Liste aktiv · hier nicht geprüft: {0}",
-  "the uplink is {0}": "der Uplink ist {0}"
+  "the uplink is {0}": "der Uplink ist {0}",
+  "Apply and switch routing on": "Anwenden und Routing einschalten",
+  "Routing is switched off": "Routing ist ausgeschaltet",
+  "Apply and switch routing on applies the saved configuration and switches routing on only if it works; otherwise routing stays off.": "„Anwenden und Routing einschalten“ wendet die gespeicherte Konfiguration an und schaltet das Routing nur ein, wenn das gelingt; sonst bleibt das Routing aus."
 }

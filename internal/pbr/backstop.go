@@ -140,19 +140,26 @@ func (b Backstop) Active() bool { return len(b.V4)+len(b.V6)+len(b.Sets4)+len(b.
 func (b Backstop) Routes() int { return len(b.V4) + len(b.V6) }
 
 // KillSwitchBackstop collects the destinations of every zone that covers all sources and routes to a
-// fail-closed egress (a kill-switched group, or a list's own egress under a kill switch or "block").
+// fail-closed egress (a kill-switched group, or a list's own egress under a kill switch or "block"),
+// and of every "block" zone that stands in for a kill-switched one (Zone.KillSwitchBlock: the core
+// guard's form). An ordinary block list is not backstopped: it would put every router with one under
+// the backstop's route cap and boot hold, and its NDM-window exposure is the operator's own choice.
 func (pl *Plan) KillSwitchBackstop(io IpsetOptions) Backstop {
 	io.withDefaults()
 	failClosed := map[string]bool{}
+	blackhole := map[string]bool{}
 	for _, e := range pl.Egresses {
 		if e.Kind == EgressInterface && e.FailClosed {
 			failClosed[e.Tag] = true
+		}
+		if e.Kind == EgressBlackhole {
+			blackhole[e.Tag] = true
 		}
 	}
 	var b Backstop
 	var v4, v6 []netip.Prefix
 	for _, z := range pl.Zones {
-		if z.SrcScoped || z.NDMPolicy != "" || !failClosed[z.EgressTag] {
+		if z.SrcScoped || z.NDMPolicy != "" || !(failClosed[z.EgressTag] || z.KillSwitchBlock && blackhole[z.EgressTag]) {
 			continue
 		}
 		for _, c := range z.V4 {

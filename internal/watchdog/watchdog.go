@@ -56,6 +56,9 @@ type Stats struct {
 	// also in Restarts, because the crash path is what brings the process back.
 	WedgeRestarts int    `json:"wedge_restarts,omitempty"`
 	LastWedge     string `json:"last_wedge,omitempty"` // RFC3339 UTC
+	// DownSince is when the process was first found dead while desired, RFC3339 UTC; empty while it is
+	// up and stable (see DownFor).
+	DownSince string `json:"down_since,omitempty"`
 }
 
 // Watchdog supervises one Supervisor on a fixed tick.
@@ -86,6 +89,10 @@ type Watchdog struct {
 	nextAttempt   time.Time
 	wedgeRestarts int
 	lastWedge     time.Time
+	// downSince is the first tick that found the process dead while desired. A restart does not clear
+	// it: only a run that outlived `stable` (the backoff cleared) or the process no longer being
+	// desired does, so a crash loop whose runs last seconds counts as one outage (DownFor).
+	downSince time.Time
 }
 
 // New builds a watchdog with router-friendly defaults (3s tick, 1s→60s backoff).
@@ -160,6 +167,9 @@ func (w *Watchdog) tick() {
 			w.backoff = 0
 			w.nextAttempt = time.Time{}
 		}
+		if w.backoff == 0 {
+			w.downSince = time.Time{} // up, and stable since its last restart (or never restarted)
+		}
 		w.mu.Unlock()
 		w.checkWedge(now)
 		return
@@ -169,6 +179,10 @@ func (w *Watchdog) tick() {
 	// Snapshot the pre-advance backoff so it can be rolled back if the "crash" turns
 	// out to be a deliberate Stop() that raced this tick (native-only apply).
 	w.mu.Lock()
+	prevDownSince := w.downSince
+	if w.downSince.IsZero() {
+		w.downSince = now
+	}
 	if !w.nextAttempt.IsZero() && now.Before(w.nextAttempt) {
 		w.mu.Unlock()
 		return
@@ -199,6 +213,7 @@ func (w *Watchdog) tick() {
 		// next tick will early-return via the Desired() gate).
 		w.mu.Lock()
 		w.backoff, w.nextAttempt = prevBackoff, prevNextAttempt
+		w.downSince = prevDownSince
 		w.mu.Unlock()
 		return
 	}
@@ -255,7 +270,21 @@ func (w *Watchdog) clearBackoff() {
 	w.mu.Lock()
 	w.backoff = 0
 	w.nextAttempt = time.Time{}
+	w.downSince = time.Time{}
 	w.mu.Unlock()
+}
+
+// DownFor is how long the supervised process has been down while desired, counted from the first tick
+// that found it dead; restarts that die again within the stable period do not reset it. Zero while it
+// is up and stable, or not desired. The server's core guard reads it to tell an outage the watchdog's
+// crash-restart is not curing from the seconds a normal restart takes.
+func (w *Watchdog) DownFor(now time.Time) time.Duration {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.downSince.IsZero() || now.Before(w.downSince) {
+		return 0
+	}
+	return now.Sub(w.downSince)
 }
 
 // Stats returns the current supervision state for the API/UI.
@@ -272,6 +301,9 @@ func (w *Watchdog) Stats() Stats {
 	}
 	if !w.lastRestart.IsZero() {
 		st.LastRestart = w.lastRestart.UTC().Format(time.RFC3339)
+	}
+	if !w.downSince.IsZero() {
+		st.DownSince = w.downSince.UTC().Format(time.RFC3339)
 	}
 	st.WedgeRestarts = w.wedgeRestarts
 	if !w.lastWedge.IsZero() {

@@ -591,7 +591,7 @@
   "Preview the generated sing-box dns block": "Попередній перегляд згенерованого блоку dns для sing-box",
   "One-click encrypted DoH via the tunnel + local for in-country, leak-proof": "Шифрований DoH одним кліком через тунель + локальний для внутрішньокраїнних запитів, без витоків",
   "Secure defaults": "Безпечні типові значення",
-  "DNS is not managed by WayHop yet — sing-box uses its default resolver. Click “Secure defaults” for one-click encrypted, failover-aware DNS, or add resolvers manually.": "DNS поки не керується WayHop — sing-box використовує свій резолвер за замовчуванням. Натисніть «Безпечні типові значення» для шифрованого DNS з урахуванням перемикання одним кліком або додайте резолвери вручну.",
+  "DNS is not managed by WayHop yet — the router's own resolver answers lookups. Click “Secure defaults” for one-click encrypted, failover-aware DNS, or add resolvers manually.": "DNS поки не керується WayHop — на запити відповідає власний резолвер роутера. Натисніть «Безпечні типові значення» для шифрованого DNS з урахуванням перемикання одним кліком або додайте резолвери вручну.",
   "Enable DNS management": "Увімкнути керування DNS",
   "Leak protection (encrypted-only)": "Захист від витоків (лише шифрування)",
   "FakeIP domain routing": "Маршрутизація доменів через FakeIP",
@@ -2185,7 +2185,9 @@
   "IPv4 only suits tunnels without IPv6: DNS cannot leak over v6 then.": "«Лише IPv4» підходить для тунелів без IPv6: тоді DNS не витече через v6.",
   "Privacy check": "Перевірка приватності",
   "DNS page sections": "Розділи сторінки DNS",
-  "No proxy engine is installed. sing-box is required for VLESS, VMess, Trojan and SOCKS exits; AmneziaWG runs as a plugin.": "Проксі-ядро не встановлено. sing-box потрібен для виходів VLESS, VMess, Trojan і SOCKS; AmneziaWG працює як плагін.",
+  "No proxy engine is installed, which is normal when the router carries the tunnels itself. sing-box is needed only for VLESS, VMess, Trojan, Hysteria2 and SOCKS exits.": "Проксі-ядро не встановлено, і це нормально, коли роутер сам тримає тунелі. sing-box потрібен лише для виходів VLESS, VMess, Trojan, Hysteria2 і SOCKS.",
+  "Running without sing-box": "Працює без sing-box",
+  "sing-box cannot run": "sing-box не може працювати",
   "It matches the package catalog, so there is nothing to update. Removing it or going back to an older build runs through {0} below.": "Версія відповідає каталогу пакетів, тож оновлювати нічого. Видалення або повернення до старішої збірки виконується через {0} нижче.",
   "The installed package is newer than anything the catalog offers, so there is nothing to update to.": "Встановлений пакет новіший за все, що є в каталозі, тож оновлювати нема на що.",
   "This will run, in order:": "Буде виконано в такому порядку:",
@@ -3506,7 +3508,7 @@
   "Close without saving?": "Закрити без збереження?",
   "Close without saving": "Закрити без збереження",
   "Keep editing": "Продовжити редагування",
-  "On: the resolvers and rules below answer lookups. Off: sing-box keeps its own default resolver.": "Увімкнено: на запити відповідають резолвери та правила нижче. Вимкнено: sing-box використовує власний резолвер за замовчуванням.",
+  "On: the resolvers and rules below answer lookups. Off: the router's own resolver answers them.": "Увімкнено: на запити відповідають резолвери та правила нижче. Вимкнено: відповідає власний резолвер роутера.",
   "Turning it on also turns on the separate DNS cache it needs; turning it off puts that cache back.": "Під час увімкнення також вмикається потрібний для цього окремий кеш DNS; під час вимкнення цей кеш повертається як був.",
   "Test configuration is live": "Тестова конфігурація працює",
   "Starting the connectivity check and the rollback countdown…": "Запускаю перевірку зв'язку та відлік до відкату…",
@@ -3797,5 +3799,8 @@
   "{0} lists in force · {1} not checked here": "Чинних списків: {0} · не перевірено тут: {1}",
   "1 list in force": "Чинний один список",
   "1 list in force · {0} not checked here": "Чинний один список · не перевірено тут: {0}",
-  "the uplink is {0}": "вихід в інтернет через {0}"
+  "the uplink is {0}": "вихід в інтернет через {0}",
+  "Apply and switch routing on": "Застосувати й увімкнути маршрутизацію",
+  "Routing is switched off": "Маршрутизацію вимкнено",
+  "Apply and switch routing on applies the saved configuration and switches routing on only if it works; otherwise routing stays off.": "«Застосувати й увімкнути маршрутизацію» застосовує збережену конфігурацію та вмикає маршрутизацію, лише якщо це вдалося; інакше маршрутизація лишається вимкненою."
 }

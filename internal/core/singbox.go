@@ -36,6 +36,11 @@ type SingBox struct {
 	// preStart runs before every spawn (Start, Reload, the watchdog's restart): it puts in place the
 	// files the config reads besides itself (the routing lists' local rule-sets). nil does nothing.
 	preStart func() error
+	// stateFile records the ip rules a started core installed (leftovers.go); "" = no record.
+	stateFile string
+	// recMu serializes the record file between the start recorder and CleanupLeftovers. Lock order:
+	// mu before recMu.
+	recMu sync.Mutex
 }
 
 // SetPreStart installs the hook every spawn runs first; an error from it refuses the spawn (sing-box
@@ -392,6 +397,7 @@ func (s *SingBox) startLocked() error {
 		}
 	}
 	sweepLeakedLoopTables(filepath.Base(s.bin))
+	before := s.beginRecordLocked()
 	cmd := exec.Command(s.bin, "run", "-c", s.config)
 	dieWithDaemon(cmd) // Linux: the core does not outlive a daemon that dies uncleanly
 	// One writer value for both streams: os/exec then shares a single pipe and a
@@ -415,6 +421,9 @@ func (s *SingBox) startLocked() error {
 		s.mu.Unlock()
 		close(done)
 	}()
+	if before != nil {
+		go s.recordStarted(s.stateFile, before, done)
+	}
 	return nil
 }
 

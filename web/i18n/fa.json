@@ -582,7 +582,7 @@
   "Preview the generated sing-box dns block": "پیش‌نمایش بلوک dns تولیدشدهٔ sing-box",
   "One-click encrypted DoH via the tunnel + local for in-country, leak-proof": "DoH رمزنگاری‌شده با یک کلیک از طریق تونل + محلی برای داخل کشور، بدون نشتی",
   "Secure defaults": "پیش‌فرض‌های امن",
-  "DNS is not managed by WayHop yet — sing-box uses its default resolver. Click “Secure defaults” for one-click encrypted, failover-aware DNS, or add resolvers manually.": "DNS هنوز توسط WayHop مدیریت نمی‌شود — sing-box از resolver پیش‌فرض خود استفاده می‌کند. برای DNS رمزنگاری‌شده و آگاه از failover با یک کلیک، روی «پیش‌فرض‌های امن» بزنید، یا resolverها را دستی اضافه کنید.",
+  "DNS is not managed by WayHop yet — the router's own resolver answers lookups. Click “Secure defaults” for one-click encrypted, failover-aware DNS, or add resolvers manually.": "DNS هنوز توسط WayHop مدیریت نمی‌شود — resolver خود روتر به درخواست‌ها پاسخ می‌دهد. برای DNS رمزنگاری‌شده و آگاه از failover با یک کلیک، روی «پیش‌فرض‌های امن» بزنید، یا resolverها را دستی اضافه کنید.",
   "Enable DNS management": "فعال‌سازی مدیریت DNS",
   "Leak protection (encrypted-only)": "محافظت در برابر نشتی (فقط رمزنگاری‌شده)",
   "FakeIP domain routing": "مسیریابی دامنه با FakeIP",
@@ -2189,7 +2189,9 @@
   "IPv4 only suits tunnels without IPv6: DNS cannot leak over v6 then.": "«فقط IPv4» برای تونل‌های بدون IPv6 مناسب است: آن‌وقت DNS از طریق v6 نشت نمی‌کند.",
   "Privacy check": "بررسی حریم خصوصی",
   "DNS page sections": "بخش‌های صفحه DNS",
-  "No proxy engine is installed. sing-box is required for VLESS, VMess, Trojan and SOCKS exits; AmneziaWG runs as a plugin.": "موتور پراکسی نصب نشده است. برای خروجی‌های VLESS، VMess، Trojan و SOCKS به sing-box نیاز است؛ AmneziaWG به‌صورت افزونه اجرا می‌شود.",
+  "No proxy engine is installed, which is normal when the router carries the tunnels itself. sing-box is needed only for VLESS, VMess, Trojan, Hysteria2 and SOCKS exits.": "هیچ موتور پروکسی نصب نیست و وقتی روتر خودش تونل‌ها را حمل می‌کند این عادی است. sing-box فقط برای خروجی‌های VLESS، VMess، Trojan، Hysteria2 و SOCKS لازم است.",
+  "Running without sing-box": "در حال کار بدون sing-box",
+  "sing-box cannot run": "sing-box نمی‌تواند اجرا شود",
   "It matches the package catalog, so there is nothing to update. Removing it or going back to an older build runs through {0} below.": "با کاتالوگ بسته مطابقت دارد، پس چیزی برای به‌روزرسانی نیست. حذف آن یا بازگشت به نسخه قدیمی‌تر از طریق {0} زیر انجام می‌شود.",
   "The installed package is newer than anything the catalog offers, so there is nothing to update to.": "بسته نصب‌شده از هر آنچه کاتالوگ ارائه می‌دهد جدیدتر است، پس نسخه‌ای برای به‌روزرسانی وجود ندارد.",
   "This will run, in order:": "به ترتیب اجرا خواهد شد:",
@@ -3508,7 +3510,7 @@
   "Close without saving?": "بدون ذخیره بسته شود؟",
   "Close without saving": "بستن بدون ذخیره",
   "Keep editing": "ادامه ویرایش",
-  "On: the resolvers and rules below answer lookups. Off: sing-box keeps its own default resolver.": "روشن: حل‌کننده‌ها و قوانین زیر به درخواست‌ها پاسخ می‌دهند. خاموش: sing-box حل‌کننده پیش‌فرض خودش را نگه می‌دارد.",
+  "On: the resolvers and rules below answer lookups. Off: the router's own resolver answers them.": "روشن: حل‌کننده‌ها و قوانین زیر به درخواست‌ها پاسخ می‌دهند. خاموش: حل‌کننده خود روتر پاسخ می‌دهد.",
   "Turning it on also turns on the separate DNS cache it needs; turning it off puts that cache back.": "روشن کردن آن، حافظه نهان DNS جداگانه‌ای را که لازم دارد نیز روشن می‌کند؛ خاموش کردن، آن حافظه نهان را به حالت قبلی برمی‌گرداند.",
   "Test configuration is live": "پیکربندی آزمایشی فعال است",
   "Starting the connectivity check and the rollback countdown…": "در حال شروع بررسی اتصال و شمارش معکوس برگشت…",
@@ -3799,5 +3801,8 @@
   "{0} lists in force · {1} not checked here": "فهرست‌های فعال: {0} · اینجا بررسی نشده: {1}",
   "1 list in force": "1 فهرست فعال",
   "1 list in force · {0} not checked here": "1 فهرست فعال · اینجا بررسی نشده: {0}",
-  "the uplink is {0}": "خروجی اینترنت {0} است"
+  "the uplink is {0}": "خروجی اینترنت {0} است",
+  "Apply and switch routing on": "اعمال و روشن کردن مسیریابی",
+  "Routing is switched off": "مسیریابی خاموش است",
+  "Apply and switch routing on applies the saved configuration and switches routing on only if it works; otherwise routing stays off.": "«اعمال و روشن کردن مسیریابی» پیکربندی ذخیره‌شده را اعمال می‌کند و فقط در صورت موفقیت مسیریابی را روشن می‌کند؛ وگرنه مسیریابی خاموش می‌ماند."
 }

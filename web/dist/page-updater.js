@@ -455,7 +455,7 @@ function updSelfErrorDetails(s) {
 // updSelfErrorReport is the plain-text form an operator can paste somewhere. It is built from the
 // same redacted fields the panel shows, so copying cannot widen what was disclosed.
 function updSelfErrorReport(s) {
-  const lines = ["WayHop self-update check failed", s.error_summary || s.error || ""];
+  const lines = ["WayHop self-update check failed", s.error_summary || s.error || "", s.error_hint || ""];
   for (const a of (s.attempts || [])) {
     lines.push([
       "  " + (a.source === "direct" ? "direct" : "mirror"),
@@ -500,8 +500,9 @@ const ENGINE_ROLE_HINT = { "core": "core", "kernel-plugin": "kernel plugin", "so
 // errors and the source-build version picker. Returns the pieces the callers fill in.
 function updItem(id) {
   const item = el("div", { class: "upd-item", "data-upd": id });
-  const inst = el("span", { class: "upd-inst" }, "—");
-  const latest = el("span", { class: "upd-latest" }, "—");
+  // data-l names the column where the header row is hidden (phone width, styles.css).
+  const inst = el("span", { class: "upd-inst", "data-l": t("Installed") }, "—");
+  const latest = el("span", { class: "upd-latest", "data-l": t("Latest") }, "—");
   const state = el("span", { class: "upd-state" }, updStatePill("unchecked"));
   const acts = el("span", { class: "upd-acts" });
   const name = el("span", { class: "upd-name" });
@@ -673,6 +674,9 @@ function selfUpdateRow() {
       // Cleared first, above, so a repeated "Check all" replaces this panel instead of stacking a
       // second copy of it under the row.
       if (s.error) p.vbox.appendChild(updSelfErrorDetails(s));
+      // Why a check was refused at once, in the daemon's words (internal/server/updater.go refusedHint):
+      // the sentence that turns "cannot connect" into "sing-box is gone and still carries your lists".
+      if (s.error_hint) p.vbox.appendChild(el("div", { class: "upd-target-warn" }, s.error_hint));
       // A rollback or a failed update, as the update supervisor recorded it (the daemon's sentence).
       if (s.last_update_note) p.vbox.appendChild(el("div", { class: "upd-target-warn" }, s.last_update_note));
       if (undecidable) {

@@ -19,6 +19,7 @@ import (
 	"wayhop/internal/config"
 	"wayhop/internal/core"
 	"wayhop/internal/model"
+	"wayhop/internal/nativedns"
 )
 
 // The apply-state record is the one thing WayHop remembers about what it last applied: the desired
@@ -95,6 +96,42 @@ type applyStateRecord struct {
 	// It is persisted so a restart still knows, and omitempty keeps a record without it byte-identical
 	// to one written before it existed (an older record loads with it unset).
 	RollbackOutstanding *rollbackOutstanding `json:"rollback_outstanding,omitempty"`
+	// LiveFromOff is set while Live is a Test that switched routing on from the off state (an Apply with
+	// switch_on): undoing it means switching routing off again, not restoring the committed revision,
+	// which was not running. Named by Rev and At like RollbackOutstanding; omitempty as above.
+	LiveFromOff *liveFromOff `json:"live_from_off,omitempty"`
+}
+
+// liveFromOff names the live Test that switched routing on, and the DNS-page chain the off state kept
+// (written again by the switch-on, kept again when the Test is undone).
+type liveFromOff struct {
+	Rev      string               `json:"rev"`
+	At       int64                `json:"at"`
+	DNSChain []nativedns.ChainRow `json:"dns_chain,omitempty"`
+}
+
+// liveFromOffLocked is the record's LiveFromOff when it names the current Live, nil otherwise.
+// Caller holds applyState.mu.
+func liveFromOffLocked(rec *applyStateRecord) *liveFromOff {
+	m := rec.LiveFromOff
+	if m == nil || rec.Live == nil || m.Rev != rec.Live.Rev || m.At != rec.Live.At {
+		return nil
+	}
+	return m
+}
+
+// liveSwitchedOnFromOff is the LiveFromOff mark when live is the record's Live and switched routing on
+// from the off state; nil otherwise.
+func (s *Server) liveSwitchedOnFromOff(live *appliedRevision) *liveFromOff {
+	s.applyState.mu.Lock()
+	defer s.applyState.mu.Unlock()
+	rec := s.stateLocked()
+	m := liveFromOffLocked(rec)
+	if m == nil || !sameRevision(rec.Live, live) {
+		return nil
+	}
+	out := *m
+	return &out
 }
 
 // rollbackOutstanding names the live revision whose rollback failed (by Rev and At, which together
@@ -150,6 +187,9 @@ type applyStateStore struct {
 	saveErr string // last persistence failure, surfaced by /api/state; cleared by the next good write
 	// blobMemo maps the revisions the record holds to their blob names (applystateblobs.go).
 	blobMemo map[*appliedRevision]revBlobs
+	// guard is the core guard's core-free form while it stands in for the committed revision
+	// (coreguard.go). In memory only: the condition is judged again after a restart.
+	guard *coreGuardRecord
 }
 
 // known reports whether a materialization was actually recorded (as opposed to the zero value an
@@ -298,7 +338,26 @@ func (s *Server) appliedBaseline() *appliedRevision {
 	if rec.Live != nil {
 		return rec.Live
 	}
+	return s.committedRunningLocked(rec)
+}
+
+// committedRunningLocked is what the router runs in place of the committed revision: the core guard's
+// core-free form while it stands in for exactly this committed revision, else the committed revision.
+// Caller holds applyState.mu.
+func (s *Server) committedRunningLocked(rec *applyStateRecord) *appliedRevision {
+	if g := s.applyState.guard; g != nil && sameRevision(g.Committed, rec.Committed) {
+		return g.Form
+	}
 	return rec.Committed
+}
+
+// rollbackBase is what a rollback of a Test puts back: the committed revision as the router runs it,
+// which is the core guard's core-free form while the guard is engaged (the committed revision itself
+// needs the core that cannot run).
+func (s *Server) rollbackBase() *appliedRevision {
+	s.applyState.mu.Lock()
+	defer s.applyState.mu.Unlock()
+	return s.committedRunningLocked(s.stateLocked())
 }
 
 // supervisedBaseline is the revision the supervision loops put back when the router drops part of it
@@ -313,13 +372,13 @@ func (s *Server) supervisedBaseline() *appliedRevision {
 	defer s.applyState.mu.Unlock()
 	rec := s.stateLocked()
 	if rec.Live == nil {
-		return rec.Committed
+		return s.committedRunningLocked(rec)
 	}
 	switch mark := rollbackOutstandingLocked(rec); {
 	case mark == nil || mark.KernelPlane == rollbackPlaneTested:
 		return rec.Live
 	case mark.KernelPlane == rollbackPlaneCommitted:
-		return rec.Committed
+		return s.committedRunningLocked(rec)
 	}
 	return nil
 }
@@ -440,6 +499,18 @@ func (s *Server) applyStateSnapshot() (rec applyStateRecord, saveErr string) {
 // recordApplied advances the record after a successful execution: a saving Apply becomes the
 // committed state (and closes any window), a Test becomes the live state.
 func (s *Server) recordApplied(save bool, rev *appliedRevision) {
+	s.recordAppliedFrom(save, rev, nil)
+}
+
+// recordAppliedFrom is recordApplied; fromOff, when not nil, is the routing-off record this Apply
+// switched routing on from (runApply with switch_on): the same write clears it, so the record never
+// says both "off" and "this revision runs", and a Test is marked so that undoing it switches routing
+// off again (LiveFromOff). A Test applied over such a Test inherits the mark: the committed revision
+// was not running before either of them.
+func (s *Server) recordAppliedFrom(save bool, rev *appliedRevision, fromOff *routingOffRecord) {
+	if fromOff != nil {
+		defer s.kickEngineCheck() // skipped while routing was off
+	}
 	// The forwarder follows the applied revision; tell its loop now rather than at its next tick.
 	defer s.kickNativeResolver()
 	defer s.kickFakeIP()
@@ -452,13 +523,27 @@ func (s *Server) recordApplied(save bool, rev *appliedRevision) {
 	s.applyState.mu.Lock()
 	defer s.applyState.mu.Unlock()
 	rec := s.stateLocked()
+	var mark *liveFromOff
+	if fromOff != nil {
+		rec.RoutingOff = nil
+		mark = &liveFromOff{DNSChain: fromOff.DNSChain}
+	} else if prev := liveFromOffLocked(rec); prev != nil {
+		inherited := *prev
+		mark = &inherited
+	}
+	rec.LiveFromOff = nil
 	if save {
 		rec.Committed = rev
 		rec.Live = nil
+		s.applyState.guard = nil // a new committed revision; the core guard judges it afresh
 	} else {
 		live := *rev
 		live.BootID = s.bootID()
 		rec.Live = &live
+		if mark != nil {
+			mark.Rev, mark.At = live.Rev, live.At
+			rec.LiveFromOff = mark
+		}
 	}
 	rec.RollbackOutstanding = nil // whatever was left to undo, this Apply executed over it
 	rec.InFlight = nil
@@ -491,8 +576,10 @@ func (s *Server) recordCommit() {
 	if rec.Live != nil {
 		rec.Committed = rec.Live
 		rec.Live = nil
+		s.applyState.guard = nil // a new committed revision; the core guard judges it afresh
 	}
 	rec.RollbackOutstanding = nil
+	rec.LiveFromOff = nil
 	s.persistLocked()
 	s.flushListCachesOnCommit()
 }
@@ -510,6 +597,7 @@ func (s *Server) recordRollback() {
 	rec := s.stateLocked()
 	rec.Live = nil
 	rec.RollbackOutstanding = nil
+	rec.LiveFromOff = nil
 	rec.InFlight = nil
 	s.persistLocked()
 }
@@ -942,6 +1030,11 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	view := s.pendingView(desired)
 	base := s.appliedBaseline()
 	verdict, reason := s.effectiveState(base)
+	if g := s.coreGuardRecordNow(); g != nil && s.liveRevision() == nil {
+		// What runs is the committed configuration without what needed sing-box: say that, not only
+		// that the plane it runs is verified.
+		reason = g.Message
+	}
 	// §1.1 lifecycle: which of the five distinct states this configuration is in, with the label,
 	// plain-language detail and the actions valid HERE — so the UI never shows an ambiguous
 	// "Saved"/"Applied" that could mean stored-but-inactive, running-but-revertible, or verified.
@@ -995,6 +1088,11 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		resp["engine_update"] = changes.EngineUpdate
 	}
 	resp["routing"] = s.routingSwitchView()
+	// The core guard (coreguard.go): sing-box cannot run, so the committed configuration runs without
+	// what needed it. Present only while it has something to say.
+	if g := s.coreGuardStateView(); g != nil {
+		resp["core_guard"] = g
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, resp)
 }

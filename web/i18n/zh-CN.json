@@ -576,7 +576,7 @@
   "Preview the generated sing-box dns block": "预览生成的 sing-box dns 配置块",
   "One-click encrypted DoH via the tunnel + local for in-country, leak-proof": "一键启用通过隧道的加密 DoH + 本地解析（面向境内），防泄漏",
   "Secure defaults": "安全默认值",
-  "DNS is not managed by WayHop yet — sing-box uses its default resolver. Click “Secure defaults” for one-click encrypted, failover-aware DNS, or add resolvers manually.": "WayHop 尚未接管 DNS——sing-box 使用其默认解析器。点击“安全默认值”可一键启用加密、感知故障转移的 DNS，或手动添加解析器。",
+  "DNS is not managed by WayHop yet — the router's own resolver answers lookups. Click “Secure defaults” for one-click encrypted, failover-aware DNS, or add resolvers manually.": "WayHop 尚未接管 DNS——由路由器自身的解析器应答查询。点击“安全默认值”可一键启用加密、感知故障转移的 DNS，或手动添加解析器。",
   "Enable DNS management": "启用 DNS 管理",
   "Leak protection (encrypted-only)": "防泄漏保护（仅加密）",
   "FakeIP domain routing": "FakeIP 域名路由",
@@ -1399,7 +1399,9 @@
   "Repaired adoption metadata for {0}": "已修复 {0} 的接管元数据",
   "Text to copy": "要复制的文本",
   "No VPN connections added": "尚未添加 VPN 连接",
-  "No proxy engine is installed. sing-box is required for VLESS, VMess, Trojan and SOCKS exits; AmneziaWG runs as a plugin.": "未安装任何代理引擎。VLESS、VMess、Trojan 和 SOCKS 出口需要 sing-box；AmneziaWG 以插件方式运行。",
+  "No proxy engine is installed, which is normal when the router carries the tunnels itself. sing-box is needed only for VLESS, VMess, Trojan, Hysteria2 and SOCKS exits.": "未安装代理引擎；路由器自行承载隧道时这很正常。只有 VLESS、VMess、Trojan、Hysteria2 和 SOCKS 出口才需要 sing-box。",
+  "Running without sing-box": "在没有 sing-box 的情况下运行",
+  "sing-box cannot run": "sing-box 无法运行",
   "Import from the router →": "从路由器导入 →",
   "Install an engine →": "安装引擎 →",
   "routing list (list download)": "路由列表（列表下载）",
@@ -3504,7 +3506,7 @@
   "Close without saving?": "不保存就关闭？",
   "Close without saving": "不保存并关闭",
   "Keep editing": "继续编辑",
-  "On: the resolvers and rules below answer lookups. Off: sing-box keeps its own default resolver.": "开启：下方的解析器和规则负责应答查询。关闭：sing-box 保留其自身的默认解析器。",
+  "On: the resolvers and rules below answer lookups. Off: the router's own resolver answers them.": "开启：下方的解析器和规则负责应答查询。关闭：由路由器自身的解析器应答。",
   "Turning it on also turns on the separate DNS cache it needs; turning it off puts that cache back.": "开启时也会开启其所需的独立 DNS 缓存；关闭时会将该缓存恢复原状。",
   "Test configuration is live": "测试配置已生效",
   "Starting the connectivity check and the rollback countdown…": "正在启动连接检查和回滚倒计时…",
@@ -3795,5 +3797,8 @@
   "{0} lists in force · {1} not checked here": "生效中的列表：{0} · 此处未检查：{1}",
   "1 list in force": "1 个列表生效中",
   "1 list in force · {0} not checked here": "1 个列表生效中 · 此处未检查：{0}",
-  "the uplink is {0}": "互联网出口为 {0}"
+  "the uplink is {0}": "互联网出口为 {0}",
+  "Apply and switch routing on": "应用并开启路由",
+  "Routing is switched off": "路由已关闭",
+  "Apply and switch routing on applies the saved configuration and switches routing on only if it works; otherwise routing stays off.": "“应用并开启路由”会应用已保存的配置，仅在成功时开启路由；否则路由保持关闭。"
 }

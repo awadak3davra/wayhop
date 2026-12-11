@@ -8,8 +8,10 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"slices"
 	"time"
 
+	"wayhop/internal/nativedns"
 	"wayhop/internal/nativeplan"
 	"wayhop/internal/platform"
 )
@@ -29,6 +31,8 @@ import (
 //     them by name whatever the plane's own switches were; for a plane recorded before it did
 // the executor adds those deletes from the plane's own program
 //     (keeneticTeardownProgram).
+//   - The DNS page's dnsmasq upstream chain on KeeneticOS, whose rows are bound to the tunnels: the
+//     router's own upstreams go back and the rows are kept in the record (routingswitchdns.go).
 //   - A native plan's routing is removed and its tunnels are kept: on KeeneticOS its `ip route`s go
 //     and the `ip global` ladder is lowered below the router's own connections, then saved so a
 //     reboot does not bring them back from flash; OpenWrt tunnels carry no routes of their own.
@@ -40,8 +44,11 @@ import (
 // engine supervisor keep running.
 //
 // On restores exactly the COMMITTED configuration: the materialization recorded in apply-state.json,
-// re-executed the way boot does (converge). Saved-but-unapplied edits stay pending, and an Apply is
-// refused while routing is off (it would switch routing back on as a side effect).
+// re-executed the way boot does (converge). Saved-but-unapplied edits stay pending, and a plain Apply
+// is refused while routing is off (it would switch routing back on as a side effect). The other way on
+// is an Apply that asks for it ({"switch_on": true}, applyoff.go): the SAVED configuration is applied
+// from the off state, for a committed one that can no longer run (an engine removed since). It clears
+// the switch only when it worked; a Test made that way is undone by switching routing off again.
 //
 // The state is persisted in apply-state.json (see applyStateRecord.RoutingOff) BEFORE anything is
 // removed, so a daemon that dies half way boots into the off state and finishes the job, and every
@@ -57,6 +64,8 @@ import (
 const (
 	routingByPanel    = "panel"
 	routingByTelegram = "telegram"
+	// routingByRollback: a Test that switched routing on was undone, which switches it off again.
+	routingByRollback = "rollback"
 )
 
 // routingSwitchTimeout bounds one switch. The switch runs detached from the request that asked for
@@ -84,6 +93,10 @@ type routingOffRecord struct {
 	// removed with the rest and its window closed; switching on reconciles it away (as a rollback
 	// would) so the tunnels only it created do not outlive it.
 	Leftover *appliedRevision `json:"leftover,omitempty"`
+	// DNSChain is the DNS page's dnsmasq upstream chain (KeeneticOS) that was in force when routing
+	// was switched off; the router's own upstreams replace it while off and switching on writes it
+	// again. Empty: there was none.
+	DNSChain []nativedns.ChainRow `json:"dns_chain,omitempty"`
 	// Error is why the last attempt to remove or restore routing did not fully succeed; "" = clean.
 	Error string `json:"error,omitempty"`
 }
@@ -136,6 +149,7 @@ func (s *Server) publishRoutingOff(off *routingOffRecord, dropLive bool) string 
 	if dropLive {
 		rec.Live = nil
 		rec.RollbackOutstanding = nil
+		rec.LiveFromOff = nil
 		rec.InFlight = nil
 	}
 	s.persistLocked()
@@ -194,8 +208,9 @@ func (s *Server) routingOffLocked(ctx context.Context, by string) *applyError {
 	live := s.liveRevision()
 	committed := s.committedRevision()
 	off := &routingOffRecord{At: time.Now().Unix(), By: by}
+	var keptChain []nativedns.ChainRow
 	if prev != nil {
-		off.At, off.By, off.Leftover = prev.At, prev.By, prev.Leftover
+		off.At, off.By, off.Leftover, keptChain = prev.At, prev.By, prev.Leftover, prev.DNSChain
 	}
 	if live != nil {
 		off.Leftover = live
@@ -203,10 +218,23 @@ func (s *Server) routingOffLocked(ctx context.Context, by string) *applyError {
 	if committed != nil {
 		off.Rev = committed.Rev
 	}
+	// What switching on writes back goes into the record with it.
+	chain, keepErr := s.keepDNSChain(keptChain)
+	off.DNSChain = chain
 	// The intent goes to disk before anything is removed (see the file comment).
 	saveErr := s.publishRoutingOff(off, true)
 	if !s.config().Demo {
-		err := removeRouting(ctx, s.productionExecOps(), off.Leftover, committed)
+		// The core guard's core-free form is what runs in the committed revision's place: its plane goes
+		// too. The guard is dropped once that removal worked (switching on judges the core afresh); a
+		// removal that failed keeps it, so the retry removes the form again.
+		var form *appliedRevision
+		if g := s.coreGuardRecordNow(); g != nil {
+			form = g.Form
+		}
+		err := errors.Join(s.removeRoutingAndDNS(ctx, s.productionExecOps(), off.Leftover, form, committed), keepErr)
+		if err == nil {
+			s.publishCoreGuard(nil)
+		}
 		s.markKernelPlane(kernelPlaneUnknown)
 		if err != nil {
 			msg := err.Error()
@@ -224,6 +252,9 @@ func (s *Server) routingOffLocked(ctx context.Context, by string) *applyError {
 		// With the plane gone a tunnel-marked flow would leave by the WAN under its tunnel's NAT
 		// binding, dead but kept alive by its own retries; drop it so it reconnects.
 		was := off.Leftover
+		if was == nil {
+			was = form // the plane the router ran in the committed revision's place
+		}
 		if was == nil {
 			was = committed
 		}
@@ -258,8 +289,9 @@ func (s *Server) routingOnLocked(ctx context.Context, by string) *applyError {
 		!materializationIsDemo(&committed.Materialization)
 	leftover := off.Leftover != nil && off.Leftover.Materialization.known() &&
 		!materializationIsDemo(&off.Leftover.Materialization)
+	chain := len(off.DNSChain) > 0
 	var leftoverErr error
-	if !s.config().Demo && (committedRuns || leftover) {
+	if !s.config().Demo && (committedRuns || leftover || chain) {
 		var err error
 		if leftover {
 			// A Test state was running when routing went off: the committed configuration goes back
@@ -272,12 +304,35 @@ func (s *Server) routingOnLocked(ctx context.Context, by string) *applyError {
 				// leftover stays on record as an outstanding rollback, which Roll back retries.
 				leftoverErr, err = err, nil
 			}
-		} else if err = s.convergeLocked(ctx, committed); err == nil && committedRuns {
-			s.flushStaleFlows(nil, committed.Materialization.kernelPlan())
+		} else if committedRuns && s.coreGuardWantedLocked(committed) &&
+			s.engageCoreGuardQuietLocked(ctx, committed, coreGuardAbsent) == nil {
+			// The committed revision needs a core that cannot run: switching on ran its core-free form
+			// (the core guard) rather than failing at the core step and staying off. When there is no
+			// such form, the converge below goes ahead as before.
+		} else if committedRuns {
+			if err = s.convergeLocked(ctx, committed); err == nil {
+				s.flushStaleFlows(nil, committed.Materialization.kernelPlan())
+			}
+		}
+		// The DNS chain last: a row may name WayHop's own resolver, which only the restored
+		// configuration runs.
+		if err == nil && chain {
+			err = s.restoreDNSChain(ctx, off.DNSChain)
 		}
 		if err != nil {
 			msg := "routing could not be switched back on: " + err.Error()
-			if rmErr := removeRouting(ctx, ops, off.Leftover, committed); rmErr != nil {
+			if chain {
+				s.stopNativeResolver() // started for the chain's trial; routing stays off
+			}
+			var form *appliedRevision
+			if g := s.coreGuardRecordNow(); g != nil {
+				form = g.Form // switching on ran the core guard's form: it goes again too
+			}
+			rmErr := s.removeRoutingAndDNS(ctx, ops, off.Leftover, form, committed)
+			if rmErr == nil {
+				s.publishCoreGuard(nil)
+			}
+			if rmErr != nil {
 				msg += "; removing what was restored failed as well: " + rmErr.Error()
 			} else {
 				msg += " — WayHop's routing was removed again, so the router keeps routing on its own"
@@ -418,7 +473,13 @@ func (s *Server) reassertRoutingOff(ctx context.Context) error {
 	}
 	tctx, cancel := context.WithTimeout(ctx, routingSwitchTimeout)
 	defer cancel()
-	err := removeRouting(tctx, s.productionExecOps(), off.Leftover, s.committedRevision())
+	// A chain in force now (written back by hand, or a restore that failed) is kept before it goes.
+	chain, keepErr := s.keepDNSChain(off.DNSChain)
+	if !slices.Equal(chain, off.DNSChain) {
+		off = withDNSChain(off, chain)
+		s.publishRoutingOff(off, false)
+	}
+	err := errors.Join(s.removeRoutingAndDNS(tctx, s.productionExecOps(), off.Leftover, s.committedRevision()), keepErr)
 	s.markKernelPlane(kernelPlaneUnknown)
 	switch {
 	case err != nil:

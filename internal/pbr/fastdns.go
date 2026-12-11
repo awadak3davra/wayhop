@@ -36,6 +36,13 @@ type RemoteSet struct {
 	// Unrepresentable names the matchers the kernel and the resolver cannot express (domain_keyword,
 	// domain_regex, geosite, ports, processes...). A list with any is not fast-pathed.
 	Unrepresentable []string
+	// ViaCore says the content was decompiled by the sing-box binary because WayHop's own reader
+	// (internal/srs) did not know the rule-set's version: refreshing the list needs the binary.
+	ViaCore bool `json:",omitempty"`
+	// Durable says a copy of this content (same Source) is on flash and is loaded at boot before the
+	// first fetch, so the kernel holds the list from the start after a reboot (Compile: no core pin).
+	// Set by the daemon per compile, never stored.
+	Durable bool `json:"-"`
 }
 
 // DlistTimeout is how long an address stays in a dlist set after the resolver added it or a packet
@@ -811,13 +818,16 @@ func (pl *Plan) fastDnsmasq(remote map[string][]string) (string, []string) {
 	names := pl.FastNames(remote)
 	zoneOf := map[string]Zone{}
 	byName := map[string][]string{} // name -> zones holding it
+	refused := pl.refused()         // refused names fill no set: no line may contradict the refusal
 	for _, z := range pl.fastZones() {
 		zoneOf[z.Name] = z
 		for _, d := range validNames(names[z.Name]) {
-			byName[d] = append(byName[d], z.Name)
+			if !refused[d] {
+				byName[d] = append(byName[d], z.Name)
+			}
 		}
 	}
-	if len(byName) == 0 {
+	if len(byName) == 0 && !pl.RefusesNames() {
 		return "", nil
 	}
 	var overfull []string
@@ -875,6 +885,7 @@ func (pl *Plan) fastDnsmasq(remote map[string][]string) (string, []string) {
 		sort.Strings(doms)
 		lines = append(lines, chunkNftset(doms, target, fastDnsmasqLineMax)...)
 	}
+	lines = append(lines, pl.refusalLines(fastDnsmasqLineMax)...)
 	lines = append(lines, "address=/"+FastCanaryName+"/"+FastCanaryAddr)
 	return FastDnsmasqHeader + "\n" + strings.Join(lines, "\n") + "\n", overfull
 }

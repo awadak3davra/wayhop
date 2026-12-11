@@ -532,6 +532,22 @@ func TestCorePinHeldForRemoteLists(t *testing.T) {
 	if got := plan.RenderPinElements(true); got != "flush set inet wayhop_pbr corepin_lan\nadd element inet wayhop_pbr corepin_lan { \"br-lan\" }\n" {
 		t.Errorf("ready: %q", got)
 	}
+
+	// With a copy on flash the content is in the kernel from boot on: the list is no reason for the
+	// pin, and the zone still carries it.
+	durable := opt.RemoteSets["srs"]
+	durable.Durable = true
+	opt.RemoteSets = map[string]RemoteSet{"srs": durable}
+	plan, _, err = Compile(p, opt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.CorePin || strings.Contains(plan.RenderNft(), "corepin_lan") {
+		t.Fatalf("durable remote list still pins the core:\n%s", plan.RenderNft())
+	}
+	if got := plan.RemoteLists(); len(got) != 1 || got[0] != "srs" {
+		t.Fatalf("durable remote list left the plan: %v", got)
+	}
 }
 
 // TestRenderFastDnsmasqManyZones (polish 1a): a name under more zones than one line holds is left out

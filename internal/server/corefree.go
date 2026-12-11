@@ -13,6 +13,12 @@ func (s *Server) coreFreeDatapath() bool {
 	if s.config().Demo || s.routingIsOff() {
 		return false
 	}
+	return s.coreFreeBaseline()
+}
+
+// coreFreeBaseline is coreFreeDatapath with the routing switch left out: whether the plan switching
+// routing on restores runs without a core.
+func (s *Server) coreFreeBaseline() bool {
 	// The plane the router actually runs (supervisedBaseline): after a rollback that failed past its
 	// kernel step that is the committed plan, while the record's Live still names the tested one. Read
 	// from Live, a revert from a Test with a core to a core-free committed plan left neither the core

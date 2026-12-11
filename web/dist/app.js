@@ -661,6 +661,7 @@ function setApplyPhase(p, autoClearMs) {
 // applyStageText makes the server's stage token readable ("kernel_plane" → "kernel plane"). The
 // server names the plane it is working on; this never invents a phase it was not told about.
 function applyStageText(stage) { return String(stage || "").replace(/[_-]+/g, " ").trim(); }
+const routingIsOff = () => { const r = state.applyState && state.applyState.routing; return !!r && !r.enabled; };
 function renderApplyBanner() {
   const host = document.getElementById("apply-banner");
   if (!host) return;
@@ -668,7 +669,8 @@ function renderApplyBanner() {
   let cls = "", role = "status", msg = "", acts = [];
   if (phase === "applying")            { cls = "ab-info"; msg = t("Applying changes…"); }
   else if (phase === "applied")        { cls = "ab-ok";   msg = t("Changes applied successfully."); }
-  else if (phase === "failed")         { cls = "ab-err"; role = "alert"; msg = t("Apply failed — the previous configuration is still active."); acts = ["review"]; }
+  // With routing switched off nothing was active to keep: the failed Apply was a switch-on attempt.
+  else if (phase === "failed")         { cls = "ab-err"; role = "alert"; msg = routingIsOff() ? t("Apply failed") : t("Apply failed — the previous configuration is still active."); acts = ["review"]; }
   else if (phase === "failed-attention"){ cls = "ab-err"; role = "alert"; msg = t("Applied, but a component needs attention:"); acts = ["diag", "review"]; }
   // Plain "unapplied changes" no longer gets a banner (UI review stage 3): the header pill and its
   // Review button already say it on every page, and the banner repeated it. Only the apply phases
@@ -711,8 +713,12 @@ function renderRoutingSwitch() {
   if (!box || !host) return;
   if (!r) { box.hidden = true; host.hidden = true; return; }
   const on = !!r.enabled;
+  // The core guard (server/coreguard.go): sing-box cannot run, so the committed configuration runs
+  // without what needed it, or could not. Its sentence is the daemon's own.
+  const g = on && state.applyState.core_guard;
   // Rebuilt only when something shown changed: the 10 s poll must not take focus off the switch.
-  const sig = [on, r.error, routingBusy, t("Routing")].join("|");
+  const alt = !on && (!r.restorable || !!r.error);
+  const sig = [on, r.error, alt, routingBusy, t("Routing"), JSON.stringify(g)].join("|");
   if (box.dataset.sig === sig) return;
   box.dataset.sig = sig;
   paintHero();
@@ -722,13 +728,26 @@ function renderRoutingSwitch() {
   if (routingBusy) sw.setAttribute("aria-disabled", "true");
   box.classList.toggle("off", !on);
   box.append(el("span", { class: "rs-label", "aria-hidden": "true" }, t("Routing")), sw);
-  if (on) { host.hidden = true; host.textContent = ""; return; }
-  host.hidden = false;
+  host.hidden = !!on && !g;
   host.textContent = "";
+  host.classList.toggle("ab-err", !!g && !g.engaged);
+  if (g) {
+    host.appendChild(el("div", { class: "ab-row" },
+      el("span", { class: "ab-msg" }, el("b", {}, g.engaged ? t("Running without sing-box") : t("sing-box cannot run")),
+        " " + (g.engaged ? g.message || "" : ""), g.error ? el("span", { class: "ab-stage" }, (g.engaged ? " — " : "") + g.error) : null),
+      el("div", { class: "ab-actions" }, el("button", { class: "btn btn-sm" + (g.reason === "absent" ? " btn-primary" : ""), type: "button",
+        onclick: () => { location.hash = g.reason === "absent" ? "#updater" : "#diagnostics"; } }, g.reason === "absent" ? t("Install sing-box") : t("Open Diagnostics")))));
+  }
+  if (on) return;
   host.appendChild(el("div", { class: "ab-row" },
     el("span", { class: "ab-msg" }, t("WayHop's routing is off: all traffic goes straight out through the WAN."),
       r.error ? el("span", { class: "ab-stage" }, " — " + r.error) : null),
-    el("div", { class: "ab-actions" }, el("button", { class: "btn btn-primary btn-sm", type: "button",
+    el("div", { class: "ab-actions" },
+      // Nothing applied to restore, or the last switch-on failed: Switch on can only repeat that, and
+      // applying the saved configuration as the switch-on is the way back (server/applyoff.go).
+      alt ? el("button", { class: "btn btn-primary btn-sm", type: "button", disabled: routingBusy || applyInFlight ? "" : null,
+        onclick: () => { hideApplyError(); applyConfig(true, { switchOn: true }); } }, t("Apply and switch routing on")) : null,
+      el("button", { class: "btn btn-sm" + (alt ? "" : " btn-primary"), type: "button",
       disabled: routingBusy ? "" : null, onclick: () => toggleRouting(true) }, t("Switch on")))));
 }
 async function toggleRouting(enable) {
@@ -744,8 +763,13 @@ async function toggleRouting(enable) {
     const r = await api.post("/api/routing/switch", { enabled: enable });
     if (r && r.routing) state.applyState.routing = r.routing;
   } catch (e) {
-    if (e.data && e.data.routing) state.applyState.routing = e.data.routing;
-    toast(e.message + (e.data && e.data.detail ? ": " + e.data.detail : ""), "err");
+    const d = e.data || {};
+    if (d.routing) state.applyState.routing = d.routing;
+    toast(e.message, "err");
+    // The detail (up to 2 KiB of tool output) and the remedy do not fit a toast: the failure card keeps
+    // them, and a switch-on that failed offers the saved configuration as the other way on.
+    showApplyError({ title: t("Routing"), message: e.message, detail: d.detail, note: d.remedy || "",
+      switchOn: enable && d.code === "APPLY_FAILED", save: true, review: false, diag: true });
   } finally { routingBusy = false; renderRoutingSwitch(); refreshApplyState(); }
 }
 const findEndpoint = id => state.profile.endpoints.find(e => e.id === id);
@@ -1902,7 +1926,7 @@ async function renderDashboard(view) {
       // look for a crash that never happened.
       if (hh.singbox && !hh.singbox.available) {
         inner.appendChild(el("div", { class: "hint", style: "margin-top:3px" },
-          t("No proxy engine is installed. sing-box is required for VLESS, VMess, Trojan and SOCKS exits; AmneziaWG runs as a plugin.")));
+          t("No proxy engine is installed, which is normal when the router carries the tunnels itself. sing-box is needed only for VLESS, VMess, Trojan, Hysteria2 and SOCKS exits.")));
       }
       const actions = el("div", { style: "margin-top:8px;display:flex;gap:8px;flex-wrap:wrap" });
       actions.appendChild(el("button", {
@@ -5137,6 +5161,8 @@ function hideApplyError() {
 //   detail              — tool output tail / cause, shown verbatim in a <pre> (never a toast)
 //   note                — the consequence ("the previous configuration was restored")
 //   retry (bool), save  — offer Retry only where retrying can help; it re-runs applyConfig(save)
+//   switchOn (bool)     — routing is switched off: offer to apply the saved configuration as the
+//                         switch-on (applyConfig(save, {switchOn}); server/applyoff.go)
 //   review (bool)       — offer "Review changes"
 //   diag (bool)         — offer "Open Diagnostics"
 function showApplyError(spec) {
@@ -5146,6 +5172,7 @@ function showApplyError(spec) {
   if (!b) { toast(t("Apply failed: {0}", msg), "err"); return; }
   b.style.display = "block"; b.innerHTML = "";
   const acts = el("div", { class: "acts ae-acts" });
+  if (spec.switchOn) acts.appendChild(el("button", { class: "btn btn-primary btn-sm", type: "button", onclick: () => { hideApplyError(); applyConfig(!!spec.save, { switchOn: true }); } }, t("Apply and switch routing on")));
   if (spec.retry) acts.appendChild(el("button", { class: "btn btn-primary btn-sm", type: "button", onclick: () => { hideApplyError(); applyConfig(!!spec.save); } }, t("Retry")));
   if (spec.review !== false) acts.appendChild(el("button", { class: "btn btn-sm", type: "button", onclick: () => { hideApplyError(); openReviewChanges(); } }, t("Review changes")));
   if (spec.diag) acts.appendChild(el("button", { class: "btn btn-ghost btn-sm", type: "button", onclick: () => { location.hash = "#diagnostics"; } }, t("Open Diagnostics")));
@@ -5190,7 +5217,7 @@ function watchServerApply(onDone) {
   tick();
 }
 
-async function applyConfig(save) {
+async function applyConfig(save, opts) {
   const btn = $("#applybtn");
   if (applyInFlight) { toast(t("Apply in progress — finish it first"), "err"); return; } // block re-entry so two /api/apply POSTs can't race + one's finally can't clear applyInFlight while the other runs
   save = !!save;
@@ -5198,6 +5225,10 @@ async function applyConfig(save) {
   // The panel's checked boxes; pre-checked (persisted) ones ride along too, which the server merges
   // harmlessly. Sent every time, so a required finding acknowledged here is not asked about again.
   const payload = { save, rev: plan && plan.rev ? String(plan.rev) : "", ack: [...ackedFindings] };
+  // Routing switched off: the operator chose to apply the saved configuration as the switch-on. The
+  // server switches routing on only if the Apply works; otherwise it stays off with the reason.
+  const switchOn = !!(opts && opts.switchOn);
+  if (switchOn) payload.switch_on = true;
   const pendingBefore = _backendPending; // only an Apply clears "pending" — the one signal that a lost answer still succeeded
   const label = btn ? btn.textContent : "";
   if (btn) {
@@ -5276,6 +5307,13 @@ async function applyConfig(save) {
       toast(t("The configuration was rejected — nothing was applied."), "err");
       showApplyError({ title: t("The configuration was rejected"), message: msg, detail: data.detail,
         note: data.remedy || t("Fix the configuration and apply again — retrying as-is cannot help."), review: true });
+    } else if (code === "APPLY_FAILED" && switchOn) {
+      // The switch-on Apply failed: what it installed was removed and routing stays off (the
+      // daemon's message says so); the committed configuration was never running to be restored.
+      setApplyPhase("failed");
+      toast(t("Apply failed: {0}", msg), "err");
+      showApplyError({ title: t("Apply failed"), message: (data.stage ? t("Stage: {0}", applyStageText(data.stage)) + " — " : "") + msg,
+        detail: data.detail, note: data.remedy || "", switchOn: true, save, review: true, diag: data.rolled_back !== true });
     } else if (code === "APPLY_FAILED") {
       setApplyPhase("failed");
       toast(t("Apply failed: {0}", msg), "err");
@@ -5284,6 +5322,14 @@ async function applyConfig(save) {
         detail: data.detail,
         note: restored ? t("The previous configuration was restored.") : t("The previous configuration was NOT restored — check Diagnostics."),
         retry: true, save, review: true, diag: !restored });
+    } else if (code === "ROUTING_OFF") {
+      // Not a failure: nothing was touched. Switching on restores the LAST APPLIED configuration, which
+      // may be the very one that cannot run any more; applying the saved one is the other way on.
+      setApplyPhase("");
+      toast(msg, "info");
+      showApplyError({ title: t("Routing is switched off"),
+        note: t("Apply and switch routing on applies the saved configuration and switches routing on only if it works; otherwise routing stays off."),
+        switchOn: true, save, review: true });
     } else if (code === "BUSY") {
       setApplyPhase("applying");
       toast(t("The router is busy — another apply is still running."), "err");
@@ -5458,7 +5504,7 @@ async function renderDNS(view) {
   // list of resolvers that don't actually exist — the template is loaded on demand via ?template=1.
   const configured = !!(resp && resp.configured);
   // Unconfigured seed uses enabled:false so the "Enable DNS management" toggle reads OFF, matching the
-  // "DNS is not managed yet" empty state (off = sing-box's default resolver). Enabling the toggle or
+  // "DNS is not managed yet" empty state (off = the router's own resolver). Enabling the toggle or
   // clicking "Secure defaults" (which replaces dnsState from the server template) turns management on.
   dnsState = (configured && resp && resp.dns) ? resp.dns : { enabled: false, servers: [], rules: [] };
   // The version this plane was read at. Every write echoes it back so the daemon can refuse a write
@@ -5476,7 +5522,7 @@ async function renderDNS(view) {
   if (!configured) {
     view.appendChild(el("div", { class: "card dns-unmanaged" },
       el("div", { class: "hint" },
-        t("DNS is not managed by WayHop yet — sing-box uses its default resolver. Click “Secure defaults” for one-click encrypted, failover-aware DNS, or add resolvers manually.")),
+        t("DNS is not managed by WayHop yet — the router's own resolver answers lookups. Click “Secure defaults” for one-click encrypted, failover-aware DNS, or add resolvers manually.")),
       el("div", { class: "acts" }, secureDefaults("btn btn-primary"))));
   }
 
@@ -5503,7 +5549,7 @@ async function renderDNS(view) {
   g.appendChild(el("div", { class: "card-head" }, el("div", { class: "card-title" }, t("Settings"))));
   const togs = el("div", { class: "dns-tog-grid" });
   g.appendChild(togs);
-  togs.appendChild(dnsToggleRow(t("Enable DNS management"), "enabled", t("On: the resolvers and rules below answer lookups. Off: sing-box keeps its own default resolver.")));
+  togs.appendChild(dnsToggleRow(t("Enable DNS management"), "enabled", t("On: the resolvers and rules below answer lookups. Off: the router's own resolver answers them.")));
   togs.appendChild(dnsToggleRow(t("Leak protection (encrypted-only)"), "leak_proof", t("Only encrypted resolvers are allowed, so the provider cannot read lookups even without a tunnel.")));
   const serveClientsRow = dnsToggleRow(t("Answer clients through these encrypted resolvers"), "serve_clients",
     t("Home devices get answers through these resolvers after Apply. On a router with a chain, add WayHop's resolver to it, with the tunnel rows behind."));

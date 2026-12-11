@@ -56,6 +56,9 @@ type Config struct {
 	// returns with handled=true goes to the client as is (the client's ID already in it) and is not
 	// cached; handled=false resolves the query as usual.
 	Handler func(ctx context.Context, query []byte) (reply []byte, handled bool)
+	// Strategy is the DNS plane's address-family strategy (strategy.go): "" or prefer_* pass answers
+	// through, ipv4_only / ipv6_only leave the other family out of every reply.
+	Strategy string
 }
 
 // Stats is a point-in-time snapshot of server counters.
@@ -229,6 +232,11 @@ func prepareConfig(cfg Config) (Config, error) {
 	if len(cfg.Upstreams) == 0 {
 		return Config{}, errors.New("dnsfwd: no upstreams")
 	}
+	strategy, err := normalizeStrategy(cfg.Strategy)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.Strategy = strategy
 	cfg.Upstreams = append([]Upstream(nil), cfg.Upstreams...)
 	for i := range cfg.Upstreams {
 		up := &cfg.Upstreams[i]
@@ -530,6 +538,8 @@ func (s *Server) Resolve(ctx context.Context, query []byte) (reply []byte, err e
 
 	msg, err := s.exchange(ctx, query, info)
 	if err == nil {
+		// Before the cache: what it keeps, and what the waiters on this flight get, is the filtered reply.
+		msg = applyStrategy(s.cfg.Strategy, query, info, msg)
 		s.cacheStore(info, msg)
 	}
 	current.msg, current.err = msg, err // read by waiters only after done is closed

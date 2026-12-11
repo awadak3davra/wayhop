@@ -291,7 +291,7 @@ func (s *Server) runtimeFacts(ctx context.Context) platform.RuntimeFacts {
 		rt.NativeDNSRead = true
 	}
 	rt.NativeDNSWrite = false
-	rt.NativeResolver = platform.Detect() == platform.Keenetic && keeneticNativeResolver(c)
+	rt.NativeResolver = nativeResolverHere(s.detectedPlatform(), c)
 
 	rt.IPv6Routable = hasRoutableIPv6()
 	return rt
@@ -611,10 +611,14 @@ func (s *Server) datapathRequiresCore(cfg config.Config, prof model.Profile) boo
 	if generator.DatapathNativeOnly(&prof, mode) {
 		return false
 	}
-	if s.detectedPlatform() == platform.OpenWrt && !cfg.Demo && mode == "fast" && generator.FastPlaneCoreFree(&prof) &&
-		!telegramNeedsCore(cfg) {
-		plan, _, err := pbr.Compile(&prof, s.pbrCompileOptions(cfg))
-		return err != nil || !openwrtFastCoreFree(plan, &prof, mode)
+	if s.detectedPlatform() == platform.OpenWrt && !cfg.Demo && mode == "fast" {
+		nativeDNS := openwrtNativeDNS(platform.OpenWrt, cfg, prof)
+		opts := s.pbrCompileOptions(cfg)
+		held := remoteHeld(&prof, opts.RemoteSets)
+		if generator.FastPlaneCoreFreeHeld(&prof, nativeDNS, held) && !telegramNeedsCore(cfg) {
+			plan, _, err := pbr.Compile(&prof, opts)
+			return err != nil || !openwrtFastCoreFree(plan, &prof, mode, nativeDNS, held)
+		}
 	}
 	return true
 }
@@ -627,9 +631,10 @@ func telegramNeedsCore(cfg config.Config) bool {
 
 // openwrtFastCoreFree reports an OpenWrt fast plan that needs no core: the fast DNS plane carries the
 // lists' names, nothing is pinned to the core (so it would run without a TUN), and the profile asks
-// nothing else of it (generator.FastPlaneCoreFree).
-func openwrtFastCoreFree(plan *pbr.Plan, prof *model.Profile, mode string) bool {
-	return mode == "fast" && plan != nil && plan.FastDNS && !plan.CorePin && generator.FastPlaneCoreFree(prof)
+// nothing else of it (generator.FastPlaneCoreFreeHeld; held is remoteHeld of the compile's
+// RemoteSets: the remote lists the kernel holds by itself).
+func openwrtFastCoreFree(plan *pbr.Plan, prof *model.Profile, mode string, nativeDNS bool, held func(string) bool) bool {
+	return mode == "fast" && plan != nil && plan.FastDNS && !plan.CorePin && generator.FastPlaneCoreFreeHeld(prof, nativeDNS, held)
 }
 
 // unfetchedFeedFindings names a routing list whose feed has never been fetched. Such a list holds

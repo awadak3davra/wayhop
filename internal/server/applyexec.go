@@ -416,6 +416,9 @@ func (s *Server) coreStep(ctx context.Context, artifact executionCoreArtifactV1)
 		if err := s.singbox.Stop(); err != nil {
 			return fmt.Errorf("stop sing-box: %w", err)
 		}
+		// A core that did not exit cleanly (SIGKILLed after the grace, or dead before this) left its
+		// nft redirect and ip rules behind, and nothing will start it to take them down again.
+		s.cleanupCoreLeftovers(ctx, "the applied configuration runs no core")
 		return nil
 	case ExecutionEnsurePresent:
 	default:

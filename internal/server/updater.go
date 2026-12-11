@@ -57,10 +57,7 @@ func (s *Server) handleUpdaterEngines(w http.ResponseWriter, r *http.Request) {
 	// Read the profile once, for the same reason: coreDependents walks endpoints and DNS servers, and
 	// that answer is identical for every engine in the list.
 	prof := s.store.Profile()
-	coreUsers := coreDependentsWith(prof, caps, platform.Detect() == platform.Keenetic && keeneticNativeResolver(s.config()))
-	if len(coreUsers) == 0 && routesThroughCore(prof, s.datapathRequiresCore(s.config(), prof)) {
-		coreUsers = []string{"routing"}
-	}
+	coreUsers := s.coreUsers(prof, caps)
 	out := make([]item, 0, len(updater.Engines))
 	for _, e := range updater.Engines {
 		pkg := s.updater.EnginePackageStatus(ctx, e)
@@ -522,6 +519,14 @@ func (s *Server) handleUpdaterUninstall(w http.ResponseWriter, r *http.Request) 
 		s.syncTelegramBridge() // stopped above; it now reads as waiting for its binary
 	}
 	s.setUpdErr(e.ID, "") // a removed engine carries no stale failure reason
+	if e.ID == "sing-box" {
+		// The binary is gone and nothing will start the core again to undo its kernel state.
+		s.cleanupCoreLeftovers(r.Context(), "sing-box was removed")
+		// The core guard moves the committed configuration off it now rather than at its next tick. It
+		// takes applyMu, held here until this handler returns.
+		s.forgetCapabilities()
+		s.kickCoreGuard()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"removed": e.ID, "stopped": stopped})
 }
 
@@ -621,6 +626,9 @@ func (s *Server) selfStatus(parent context.Context) map[string]any {
 		if errors.As(err, &fe) {
 			out["error_summary"] = fe.Summary()
 			out["attempts"] = fe.Attempts
+			if hint := s.refusedHint(fe.Attempts); hint != "" {
+				out["error_hint"] = hint
+			}
 			// A release endpoint that answers 404 is not a broken check — it is a build with nowhere to
 			// update FROM, which is what a private repository (this one, for now) and a repository with
 			// no releases both look like to an unauthenticated client. Reported apart from `error` so
@@ -948,4 +956,50 @@ func engineFirstStart(converge, rollback func() (bool, error), binarySuspect fun
 		res.back = "and nothing applied runs the core now"
 	}
 	return res
+}
+
+// refusedHint explains a check GitHub refused at once. A refusal inside a fraction of a second is not
+// a slow or censored internet, which times out; it is a reject on this side, and on a router running
+// WayHop the usual one is WayHop's own: a routing list that sends GitHub to an exit that is not
+// running. Seen on OpenWrt after sing-box was removed: the lists it carried kept being handed to it,
+// GitHub with them, and the panel said only "cannot connect".
+func (s *Server) refusedHint(attempts []updater.Attempt) string {
+	if !directRefusedAtOnce(attempts) {
+		return ""
+	}
+	const base = "GitHub refused the connection at once, which a slow or blocked internet does not do: " +
+		"something on this router or its network rejected it."
+	coreDown := s.singbox == nil || !s.singbox.Running()
+	if coreDown && s.store != nil {
+		prof := s.store.Profile()
+		// The bot sends nothing GitHub-bound, so it is no explanation for a refused download.
+		var users []string
+		for _, u := range s.coreUsers(prof, platform.DetectCapabilities()) {
+			if u != coreUserTelegram {
+				users = append(users, u)
+			}
+		}
+		if len(users) > 0 {
+			what := strings.Join(users, ", ")
+			if len(users) == 1 && users[0] == coreUserRouting {
+				what = "its routing"
+			}
+			return base + " This profile still needs sing-box (" + what + ") and sing-box is not running, so " +
+				"the traffic handed to it goes nowhere. Install sing-box, or move what needs it to another exit " +
+				"or switch it off, then Apply."
+		}
+	}
+	return base + " A routing list that sends GitHub through an exit that is down does exactly this: check " +
+		"Routing, or set \u201cDownload components through\u201d to the router's ordinary path."
+}
+
+// directRefusedAtOnce: the direct attempt was refused (not timed out) within half a second.
+func directRefusedAtOnce(attempts []updater.Attempt) bool {
+	for _, a := range attempts {
+		if a.Source == "direct" && a.Category == updater.CatConnect && a.MS < 500 &&
+			strings.Contains(a.Detail, "connection refused") {
+			return true
+		}
+	}
+	return false
 }

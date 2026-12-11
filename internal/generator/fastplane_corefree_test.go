@@ -16,9 +16,20 @@ func TestFastPlaneCoreFree(t *testing.T) {
 			},
 		}
 	}
-	// A remote list keeps the core (it pins its content there, and fetches a binary rule-set through it).
+	// A remote list keeps the core unless the kernel holds it (loaded natively, expressible, on flash).
 	if FastPlaneCoreFree(base()) {
 		t.Fatal("a remote list was called core-free")
+	}
+	if FastPlaneCoreFreeHeld(base(), false, func(string) bool { return false }) {
+		t.Fatal("a remote list the kernel does not hold was called core-free")
+	}
+	if !FastPlaneCoreFreeHeld(base(), false, func(id string) bool { return id == "remote" }) {
+		t.Fatal("a remote list the kernel holds by itself still needs the core")
+	}
+	twoRemote := base()
+	twoRemote.RoutingLists = append(twoRemote.RoutingLists, model.RoutingList{ID: "other", Enabled: true, Outbound: "awg", Source: "https://example.org/b.srs"})
+	if FastPlaneCoreFreeHeld(twoRemote, false, func(id string) bool { return id == "remote" }) {
+		t.Fatal("one held remote list freed the core of another that is not held")
 	}
 	manualOnly := base()
 	manualOnly.RoutingLists = manualOnly.RoutingLists[:1]

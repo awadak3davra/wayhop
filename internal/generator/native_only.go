@@ -312,18 +312,36 @@ func ProfileNativeOnly(p *model.Profile) bool {
 // kernel carries every list, names included (dnsmasq nftset), and the core sees no LAN traffic at all.
 // What remains for it is what this rules out: a proxy endpoint, a default routed out a tunnel, the DNS
 // listener for clients (dns.serve_clients) and IPv6 carve-outs beside an External egress.
-func FastPlaneCoreFree(p *model.Profile) bool {
+func FastPlaneCoreFree(p *model.Profile) bool { return FastPlaneCoreFreeWith(p, false) }
+
+// FastPlaneCoreFreeWith is FastPlaneCoreFree where nativeDNS says WayHop's own resolver (internal/dnsfwd)
+// answers the DNS plane's clients on the port the core's DNS inbound would have used: serving clients
+// is then no reason for the core. The caller decides that from the DNS plane itself
+// (keenetic.DNSPlaneCoreReasons); this predicate only stops assuming the core is the one answering.
+func FastPlaneCoreFreeWith(p *model.Profile, nativeDNS bool) bool {
+	return FastPlaneCoreFreeHeld(p, nativeDNS, nil)
+}
+
+// FastPlaneCoreFreeHeld is FastPlaneCoreFreeWith where held(listID) says the kernel holds an enabled
+// remote list by itself: the daemon decoded its content natively (internal/srs, no sing-box binary),
+// everything in it is expressible (or the list is direct), and a copy of it is on flash that is loaded
+// at boot before the first fetch (pbr RemoteSet.Durable, so the plan does not pin it either). Such a
+// list is no reason for the core. held nil holds none.
+func FastPlaneCoreFreeHeld(p *model.Profile, nativeDNS bool, held func(listID string) bool) bool {
 	if !ProfileNativeOnly(p) {
 		return false
 	}
-	if p.DNS != nil && p.DNS.Enabled && p.DNS.ServeClients {
+	if p.DNS != nil && p.DNS.Enabled && p.DNS.ServeClients && !nativeDNS {
 		return false
 	}
-	// A remote list keeps the core whether or not its content is loaded yet: loaded, the plan pins it
-	// (CorePin); not yet, the core is what fetches and decompiles a binary rule-set, and calling the plane
-	// core-free invited the operator to remove the binary the list cannot load without (OPUS-D32).
+	// A remote list keeps the core unless the kernel holds it (held). Not loaded yet, its content is
+	// unknown and may hold matchers only the core can match; loaded with such matchers, only the core
+	// carries it; decompiled by the binary (a rule-set version WayHop's reader does not know), it cannot
+	// be refreshed without the binary, and calling the plane core-free invited the operator to remove
+	// it (OPUS-D32); without a copy on flash, a reboot leaves the kernel without it until the next
+	// fetch, which the core carries in the meantime (the plan's CorePin).
 	for i := range p.RoutingLists {
-		if rl := &p.RoutingLists[i]; rl.Enabled && rl.Source != "" {
+		if rl := &p.RoutingLists[i]; rl.Enabled && rl.Source != "" && (held == nil || !held(rl.ID)) {
 			return false
 		}
 	}

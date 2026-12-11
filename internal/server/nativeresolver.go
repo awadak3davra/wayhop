@@ -151,36 +151,75 @@ func nativeResolverIfaces(p *model.Profile, detour string, bindings map[string]s
 }
 
 // nativeResolverWanted is the forwarder config the applied revision calls for, with its identity, or
-// ok false when none should run: not KeeneticOS, the setting off in that revision, a plan that runs a
-// core, a DNS plane that does not serve clients, or a default server it cannot carry.
-func (s *Server) nativeResolverWanted() (cfg dnsfwd.Config, key string, skipped []string, ok bool) {
-	if platform.Detect() != platform.Keenetic || !s.coreFreeDatapath() {
-		return dnsfwd.Config{}, "", nil, false
+// ok false when none should run: not KeeneticOS or OpenWrt, routing switched off, the setting off in
+// that revision, a plan that runs a core, a DNS plane that does not serve clients, or a default server
+// it cannot carry. evenOff leaves the routing switch out, for switching on before it is cleared.
+func (s *Server) nativeResolverWanted(evenOff bool) (cfg dnsfwd.Config, key string, skipped []string, ok bool) {
+	return s.nativeResolverWantedFor(nil, evenOff)
+}
+
+// nativeResolverWantedFor is nativeResolverWanted for rev, a revision just executed and not yet in the
+// record (switching routing on by an Apply); nil reads the record.
+func (s *Server) nativeResolverWantedFor(rev *appliedRevision, evenOff bool) (cfg dnsfwd.Config, key string, skipped []string, ok bool) {
+	free := s.coreFreeDatapath()
+	if evenOff {
+		free = !s.config().Demo && s.coreFreeBaseline()
 	}
 	base := s.supervisedBaseline() // the plane the router runs, as coreFreeDatapath reads it
+	if rev != nil {
+		base = rev
+		free = !s.config().Demo && rev.Materialization.known() && rev.Materialization.Core.Action == ExecutionEnsureAbsent
+	}
+	plat := s.detectedPlatform()
+	if (plat != platform.Keenetic && plat != platform.OpenWrt) || !free {
+		return dnsfwd.Config{}, "", nil, false
+	}
 	if base == nil || base.Desired == nil {
 		return dnsfwd.Config{}, "", nil, false
 	}
 	applied := base.Desired.Config
-	if !keeneticNativeResolver(applied) {
-		return dnsfwd.Config{}, "", nil, false
-	}
 	prof := base.Desired.Profile
+	var bindings map[string]string
+	switch plat {
+	case platform.Keenetic:
+		if !keeneticNativeResolver(applied) {
+			return dnsfwd.Config{}, "", nil, false
+		}
+		bindings, _ = s.currentNativeInterfaceBindings()
+	case platform.OpenWrt:
+		// The same test the Apply that made this plan core-free passed (openwrtFastCoreFree): read
+		// again from the applied revision, so a setting saved since cannot start or stop it.
+		if !openwrtNativeDNS(plat, applied, prof) {
+			return dnsfwd.Config{}, "", nil, false
+		}
+		bindings, _ = openwrtKernelBindings(base.Materialization.kernelPlan())
+	}
 	port := servedDNSPort(applied, prof)
 	if port <= 0 {
 		return dnsfwd.Config{}, "", nil, false
 	}
-	bindings, _ := s.currentNativeInterfaceBindings()
 	ups, skipped := nativeResolverUpstreams(&prof, bindings)
 	if len(ups) == 0 {
 		return dnsfwd.Config{}, "", skipped, false
 	}
-	cfg = dnsfwd.Config{Listen: net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), Upstreams: ups, Control: netdiag.BindToDevice}
+	// The plane's address-family strategy is the forwarder's to apply (dnsfwd/strategy.go); a value it
+	// does not know is left to the core's validation, and a forwarder without it answers as before.
+	cfg = dnsfwd.Config{Listen: net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), Upstreams: ups,
+		Control: netdiag.BindToDevice, Strategy: nativeResolverStrategy(&prof)}
 	raw, _ := json.Marshal(struct {
 		Listen    string
 		Upstreams []dnsfwd.Upstream
-	}{cfg.Listen, ups})
+		Strategy  string `json:",omitempty"`
+	}{cfg.Listen, ups, cfg.Strategy})
 	return cfg, string(raw), skipped, true
+}
+
+// nativeResolverStrategy is the DNS plane's strategy as the forwarder takes it.
+func nativeResolverStrategy(p *model.Profile) string {
+	if p == nil || p.DNS == nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(p.DNS.Strategy))
 }
 
 // NativeResolverLoop keeps the forwarder matching the applied revision until ctx ends.
@@ -208,7 +247,18 @@ func (s *Server) reconcileNativeResolver() {
 		return
 	}
 	defer s.applyMu.Unlock()
-	cfg, key, skipped, want := s.nativeResolverWanted()
+	s.reconcileNativeResolverLocked(false)
+}
+
+// reconcileNativeResolverLocked is reconcileNativeResolver's work; caller holds applyMu. evenOff is
+// the routing switch's (nativeResolverWanted).
+func (s *Server) reconcileNativeResolverLocked(evenOff bool) {
+	s.reconcileNativeResolverFor(nil, evenOff)
+}
+
+// reconcileNativeResolverFor is reconcileNativeResolverLocked for rev (nativeResolverWantedFor).
+func (s *Server) reconcileNativeResolverFor(rev *appliedRevision, evenOff bool) {
+	cfg, key, skipped, want := s.nativeResolverWantedFor(rev, evenOff)
 	r := &s.nativeResolver
 	r.mu.Lock()
 	r.skipped = skipped

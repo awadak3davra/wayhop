@@ -109,7 +109,7 @@ button { color:inherit; font-family:inherit; }
 /* Apply failure card: the server's own message, the cause verbatim, the consequence, and only the
    actions that can help (Retry is offered only where retrying can change the outcome). */
 #apply-error .ae-card { margin:0; border-left:3px solid var(--err); }
-#apply-error .ae-head { align-items:flex-start; gap:10px; }
+#apply-error .ae-head { flex-direction:row; align-items:flex-start; gap:10px; }
 #apply-error .ae-x { cursor:pointer; color:var(--ink-2); font-size:18px; line-height:1; padding:0 4px; flex:none; }
 #apply-error .ae-msg { margin-top:6px; overflow-wrap:anywhere; }
 #apply-error .ae-detail { margin:8px 0 0; padding:8px 10px; max-height:30vh; overflow:auto; white-space:pre-wrap;
@@ -369,12 +369,7 @@ input[type=checkbox]:focus-visible, input[type=radio]:focus-visible, a:focus-vis
 details.form-adv, details.import-adv { margin-top:var(--sp-3); border-top:1px solid var(--divider); padding-top:var(--sp-2); }
 details.form-adv > summary, details.import-adv > summary { cursor:pointer; color:var(--ink-2); font-size:var(--fs-small); padding:4px 0 8px; }
 .import-what { margin-top:4px; color:var(--ink-2); overflow-wrap:anywhere; }
-.hero-ip { margin-top:4px; font-size:var(--fs-small); color:var(--ink-2); }
-.hero-ip b { color:var(--ink); font-family:ui-monospace,Menlo,Consolas,monospace; font-weight:600; }
 .dashboard-hero .hero-text { flex:1 1 260px; }
-.dashboard-facts { display:flex; flex-wrap:wrap; gap:5px 14px; margin-top:7px;
-  color:var(--ink-2); font-size:var(--fs-small); }
-.dashboard-facts span + span::before { content:"•"; margin-right:14px; color:var(--ink-3); }
 /* Health line in the dashboard hero (paintDashHealth): one linked status pill per part that can break.
    Sentence case here: it is a short phrase with numbers, not a one-word state. */
 .dash-health { display:flex; flex-wrap:wrap; gap:6px 8px; margin-top:9px; }
@@ -387,8 +382,6 @@ details.form-adv > summary, details.import-adv > summary { cursor:pointer; color
    not wrap and ran 10px past the edge of a 375px screen (RTL, the CI runner's fonts). */
 #dashrl-sum { min-width:0; }
 #dashrl-sum .pill.st { white-space:normal; }
-.dashboard-hero-actions { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:8px; margin-left:auto; }
-.dashboard-hero-actions .btn { display:inline-flex; align-items:center; }
 /* Top talkers and Live connections stack, one under the other, at every width.
    They were side by side, and the pair never fit: the connections card carries a four-reading
    summary ("686 active · 2% of 32768 · direct 495.7 GB · grp-all-vpn 11.5 KB") and a table of rows
@@ -402,9 +395,6 @@ details.form-adv > summary, details.import-adv > summary { cursor:pointer; color
   .hero { align-items:flex-start; gap:11px; padding:15px 16px; }
   .dashboard-hero { flex-wrap:wrap; }
   .hero-verdict { white-space:normal; }
-  .dashboard-hero-actions { width:100%; margin-left:0; justify-content:flex-start; }
-  .dashboard-hero-actions .btn { flex:1 1 130px; justify-content:center; }
-  .dashboard-facts span + span::before { content:none; }
 }
 
 /* system-health strip: RAM / CPU load / uptime / CPU temp / WAN now (5 tiles) */
@@ -621,7 +611,6 @@ input[type=checkbox], input[type=radio] { accent-color:var(--accent); }
 .proto-card input { width:auto; margin-top:2px; flex:none; }
 .proto-card .pt { font-weight:600; font-size:var(--fs-control); }
 .proto-card .pd { font-size:var(--fs-small); color:var(--ink-2); margin-top:3px; line-height:1.45; }
-.server-actions { display:flex; align-items:center; justify-content:space-between; gap:14px; flex-wrap:wrap; margin-top:20px; }
 .hint.lock { color:var(--ink-2); }
 @media (max-width:680px){ .install-grid { grid-template-columns:1fr; } }
 .opt-details { margin:8px 0 0; padding-left:16px; color:var(--ink-3); font-size:var(--fs-caption); line-height:1.55; }
@@ -745,7 +734,6 @@ input[type=checkbox], input[type=radio] { accent-color:var(--accent); }
 .fr-step-body { display:flex; flex-direction:column; gap:2px; min-width:0; }
 .fr-step-t { font-size:var(--fs-control); font-weight:600; color:var(--ink); }
 .fr-step-d { font-size:var(--fs-small); color:var(--ink-3); line-height:1.5; }
-.fr-alt { margin-top:var(--sp-2); }
 @media (max-width:560px) { .fr-steps { max-width:100%; } }
 .row-between { display:flex; align-items:center; justify-content:space-between; }
 /* Section header — echoes a panel block-header: prominent title + muted
@@ -774,7 +762,6 @@ input[type=checkbox], input[type=radio] { accent-color:var(--accent); }
    in both themes; --ink-2 reads clearly while still staying quieter than body ink,
    so the muted-helper hierarchy is preserved. */
 .hint { font-size:var(--fs-small); color:var(--ink-2); margin-top:6px; }
-.protocol-dot { width:8px; height:8px; border-radius:2px; display:inline-block; }
 /* Routing page — fixed-column "table" so the Route via / Download via dropdowns
    align in their own columns on every row, instead of flowing inline after the
    variable-width source text (which drifted them left/right by ~200px per row). */
@@ -1259,12 +1246,9 @@ input[type=checkbox], input[type=radio] { accent-color:var(--accent); }
 .cs-preflight-row + .cs-preflight-row { border-top:1px solid var(--divider); padding-top:10px; }
 .cs-preflight-hd { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
 .cs-preflight-title { font-weight:600; color:var(--ink); }
-.cs-preflight-scope { color:var(--ink-3); font-size:12px; }
 .cs-preflight-reason { font-size:13px; line-height:1.45; }
-.cs-preflight-remedy { font-size:13px; opacity:.8; }
 .cs-preflight-fix { padding:8px 10px; border-radius:var(--radius-sm); background:var(--card);
   color:var(--ink-2); font-size:13px; line-height:1.45; }
-.cs-preflight-nav { align-self:flex-start; }
 .cs-preflight-tech { color:var(--ink-3); font-size:12px; }
 .cs-preflight-tech > summary { cursor:pointer; user-select:none; }
 .cs-preflight-tech code { display:block; margin-top:5px; overflow-wrap:anywhere; }
@@ -1279,7 +1263,9 @@ input[type=checkbox], input[type=radio] { accent-color:var(--accent); }
    that unrelated declaration would have silently reversed. Measured: 921px of refusal in a 360px
    box. The measure limit stays for both; only the chip clamps. */
 .upd-err { max-width:min(360px, 100%); }
-.pill.upd-err { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+/* Wraps rather than ellipsizes: the label is one of the daemon's short fixed summaries, and an ellipsis
+   cut "Update check failed: cannot connect" to "UPDATE CHECK FAILED: CANN" with nothing to reveal the rest. */
+.pill.upd-err { white-space:normal; overflow-wrap:anywhere; text-align:start; }
 
 /* The reachable half of a failed check. The chip above stays one line because it now carries a short
    label; everything that used to be crushed into it — and into a hover-only title — lives here, where
@@ -1390,23 +1376,6 @@ input[type=checkbox], input[type=radio] { accent-color:var(--accent); }
 /* The elected exit is the one fact the old design never showed. Give it its own panel. */
 .fo-g-exit { border:1px solid var(--accent-active); background:var(--accent-tint);
   border-radius:var(--radius-sm); padding:var(--sp-2) var(--sp-3); }
-.fo-g-exit-lbl { font-size:var(--fs-caption); letter-spacing:var(--ls-caps); text-transform:uppercase;
-  color:var(--ink-2); display:flex; align-items:center; gap:6px; }
-.fo-g-exit-name { font-size:var(--fs-lg); font-weight:600; word-break:break-word; }
-.fo-g-exit-name small { color:var(--ink-2); font-weight:400; }
-.fo-g-exit-name.muted { color:var(--ink-3); font-weight:400; font-size:var(--fs-body); }
-
-.fo-g-roster { list-style:none; margin:0; padding:0; display:flex; flex-direction:column; gap:2px; }
-.fo-g-mem { display:flex; align-items:center; gap:var(--sp-2); font-size:var(--fs-small); min-width:0; }
-.fo-g-mem .n { color:var(--ink-3); width:1.2em; flex:none; font-variant-numeric:tabular-nums; }
-.fo-g-mem .nm { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.fo-g-mem .nm.muted { color:var(--ink-3); }
-.fo-g-mem .role { margin-left:auto; font-size:var(--fs-caption); letter-spacing:var(--ls-caps);
-  color:var(--ink-3); flex:none; }
-.fo-g-mem.live .nm { font-weight:600; }
-.fo-g-mem.live .role { color:var(--ok); }
-.fo-g-mem.down { opacity:.55; }
-.fo-g-mem.down .role { color:var(--err); }
 
 .fo-warn { border-left:3px solid var(--warn); background:var(--warn-tint); margin-bottom:var(--sp-4); }
 .fo-warn-t { font-weight:600; color:var(--warn); margin-bottom:2px; }
@@ -1415,9 +1384,6 @@ input[type=checkbox], input[type=radio] { accent-color:var(--accent); }
 .fo-pool { display:flex; flex-direction:column; gap:var(--sp-3); }
 .fo-e { padding:var(--sp-4); margin:0; display:flex; flex-direction:column; gap:6px; }
 .fo-e.live { border-left:3px solid var(--accent); }
-.fo-e-head { display:flex; align-items:baseline; justify-content:space-between; gap:var(--sp-3); flex-wrap:wrap; }
-.fo-e-name { font-size:var(--fs-lg); font-weight:600; min-width:0; word-break:break-word;
-  display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
 .fo-e-share { font-size:var(--fs-small); color:var(--ink-2); flex:none; font-variant-numeric:tabular-nums; }
 
 /* Membership, inverted: the groups that use this endpoint, and whether it is their live exit. */
@@ -1480,23 +1446,7 @@ input[type=checkbox], input[type=radio] { accent-color:var(--accent); }
 /* Settings section navigator — one group of cards at a time, so the page opens at about one
    screen instead of 3.5. Segmented rather than underlined (like .tab) because these switch a
    whole region of the page, not a view of one card, and the heavier control says so. */
-.settings-nav { display:flex; flex-wrap:wrap; gap:6px; margin:0 0 16px;
-  padding:5px; border:1px solid var(--divider); border-radius:var(--radius); background:var(--card); }
-.settings-nav-item { display:inline-flex; align-items:center; gap:7px; padding:8px 14px;
-  border:0; border-radius:calc(var(--radius) - 4px); background:transparent; color:var(--ink-2);
-  cursor:pointer; font-size:var(--fs-control); font-weight:600;
-  transition:background var(--t) linear, color var(--t) linear; }
-.settings-nav-item:hover { color:var(--ink); background:var(--divider); }
-.settings-nav-item.active { background:var(--accent); color:#fff; }
-.settings-nav-item.active:hover { background:var(--accent); }
-.settings-nav-count { min-width:18px; padding:1px 5px; border-radius:9px; font-size:11px;
-  font-weight:700; background:var(--divider); color:var(--ink-2); text-align:center; }
-.settings-nav-item.active .settings-nav-count { background:rgba(255,255,255,.24); color:#fff; }
 .settings-body { display:flex; flex-direction:column; gap:16px; }
-@media (max-width:560px) {
-  .settings-nav { gap:4px; padding:4px; }
-  .settings-nav-item { flex:1 1 auto; justify-content:center; padding:8px 10px; }
-}
 
 /* Page group heading — separates cards you ACT on from cards that REPORT, without hiding either.
    Used where a tab navigator would cost a click on the page's primary job (Diagnostics). */
@@ -1536,7 +1486,6 @@ body[data-health-stale] [data-health] { opacity:.55; }
 
 /* An unreadable failover state. Not an error state — an ABSENCE of knowledge, styled as neither
    healthy nor failed so it cannot be read as either. */
-.fo-g-exit[data-failover-unknown] .fo-g-exit-lbl { color:var(--warn, var(--ink-2)); }
 .fo-g-exit-note { margin-top:3px; font-size:11px; color:var(--ink-2); }
 
 /* ── Exit inspector (Connections) ──────────────────────────────────────────────
@@ -1557,8 +1506,6 @@ body[data-health-stale] [data-health] { opacity:.55; }
 .insp-list-h { display:flex; justify-content:space-between; align-items:center; gap:var(--sp-2);
   padding:10px var(--sp-3); border-bottom:1px solid var(--divider); background:var(--card-2);
   font-size:var(--fs-caption); text-transform:uppercase; letter-spacing:var(--ls-caps); color:var(--ink-3); }
-.insp-list-warn { color:var(--warn); }
-.insp-list-ok { color:var(--ok); }
 .insp-row { display:flex; align-items:center; gap:var(--sp-2); padding:9px var(--sp-3); cursor:pointer;
   border-bottom:1px solid var(--divider); border-left:3px solid transparent; min-width:0; }
 .insp-row:last-child { border-bottom:0; }
@@ -1632,7 +1579,6 @@ span.insp-pick { cursor:default; width:calc(var(--sp-3) + 16px); }
 .conn-next-t { font-weight:600; margin-bottom:2px; }
 .conn-next-acts { display:flex; gap:8px; flex-wrap:wrap; margin-top:8px; }
 /* Subscription import: the selection line and the import button under the list they act on (A-08). */
-.sub-sel { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin:4px 0 8px; }
 .sub-host { color:var(--ink-3); font:var(--fs-caption) var(--mono); }
 .sub-go { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-top:10px; }
 .sub-done { display:flex; flex-direction:column; gap:12px; }
@@ -1730,9 +1676,9 @@ span.insp-pick { cursor:default; width:calc(var(--sp-3) + 16px); }
 .fo-hop.now .fo-hop-r { color:var(--ok); }
 .fo-hop.now.guess { background:var(--warn-tint); border-color:var(--warn); }
 .fo-hop.now.guess .fo-hop-r { color:var(--warn); }
-.fo-hop.dead { opacity:.5; }
-/* G3-02 (wave 8A): no strike-through: it read as "removed by you"; the red state word says it. */
-.fo-hop.dead .fo-hop-n { text-decoration:none; }
+/* G3-02 (wave 8A): no strike-through: it read as "removed by you"; the red state word says it. A dead
+   hop is quieted by its name's colour, not by opacity: .5 took its reason (why it is down) to ~2:1. */
+.fo-hop.dead .fo-hop-n { text-decoration:none; color:var(--ink-2); }
 .fo-hop.end { background:transparent; border-style:dashed; }
 .fo-hop.end.thin { border-color:var(--err); }
 .fo-hop.end.thin .fo-hop-r { color:var(--err); }
@@ -1983,9 +1929,6 @@ details.upd-storage > .upd-target { margin-top:var(--sp-2); }
 .upd-remedy strong { color:var(--ink-1); font-size:var(--fs-control); }
 .upd-auto-note { padding-top:2px; }
 .upd-foot { margin-top:var(--sp-3); }
-.upd-adv { margin-top:var(--sp-4); }
-.upd-adv > summary { cursor:pointer; font-weight:600; padding:8px 0; }
-.upd-adv-note { margin:2px 0 12px; max-width:60ch; }
 
 @media (max-width:860px) {
   .upd-head { display:none; }
@@ -1996,6 +1939,7 @@ details.upd-storage > .upd-target { margin-top:var(--sp-2); }
      a cell with a long unbreakable run lands in that column. */
   .upd-row { grid-template-columns:minmax(0,1fr); row-gap:6px; }
   .upd-acts { justify-content:flex-start; }
+  .upd-inst::before, .upd-latest::before { content:attr(data-l) " "; color:var(--ink-3); font-size:var(--fs-caption); }
 }
 
 /* ── Ask the router + Flight recorder (Diagnostics) ────────────────────────────
@@ -2178,7 +2122,6 @@ details.upd-storage > .upd-target { margin-top:var(--sp-2); }
 .dashrl-det > summary, .ns-det > summary { cursor:pointer; margin-top:var(--sp-2); }
 .dashrl-det[open] > summary, .ns-det[open] > summary { margin-bottom:var(--sp-2); }
 .ns-sum { font-size:var(--fs-control); font-weight:500; }
-.talker-more { margin-top:var(--sp-2); }
 
 /* Capacity bands: the header is the verdict, the rows are enumeration. Same fold as the routing
    strip, the exit grid and the protocol matrix. */
@@ -2255,10 +2198,10 @@ svg.ico { display:block; }
    closed, the summary was a bare line of text floating on the page background between two cards, so
    it read as something that had come loose rather than as a section that is folded. Give the closed
    state the same block the open one has. */
-.fo-bands-more, .fo-g-more, .fo-log-more, .upd-adv, .diag-adv { border:1px solid var(--divider); border-radius:var(--radius);
+.fo-bands-more, .fo-g-more, .fo-log-more, .diag-adv { border:1px solid var(--divider); border-radius:var(--radius);
   background:var(--card); padding:0 var(--sp-3); }
-.fo-bands-more > summary, .fo-g-more > summary, .upd-adv > summary, .diag-adv > summary { padding:var(--sp-3) 0; }
-.fo-bands-more[open], .fo-g-more[open], .upd-adv[open], .diag-adv[open] { padding-bottom:var(--sp-3); }
+.fo-bands-more > summary, .fo-g-more > summary, .diag-adv > summary { padding:var(--sp-3) 0; }
+.fo-bands-more[open], .fo-g-more[open], .diag-adv[open] { padding-bottom:var(--sp-3); }
 
 /* A single word alone on the last line reads as a mistake. Modern engines can balance the rag; where
    unsupported this is simply ignored. */
@@ -2840,7 +2783,6 @@ details.rl-how > summary { cursor:pointer; }
 .fo-more-list { position:absolute; right:0; bottom:calc(100% + 4px); z-index:20; display:grid; gap:4px; min-width:200px;
   padding:6px; background:var(--card); border:1px solid var(--divider-strong); border-radius:var(--radius-sm); box-shadow:var(--shadow-elevated); }
 .fo-more-list .btn { justify-content:flex-start; text-align:left; width:100%; }
-.fo-empty { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
 
 
 /* ---------- Shared components (app.js: statusPill, emptyBlock, addButton, foldList, asSwitch) ---------- */
