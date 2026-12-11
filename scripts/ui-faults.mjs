@@ -1175,7 +1175,8 @@ try {
   // not the same one again, which would loop on the identical refusal forever.
   const answered = await c.eval(`(() => {
     const dlg = document.querySelector('.modal[role=dialog]');
-    const ok = dlg ? [...dlg.querySelectorAll('button')].find(b => (b.textContent || '').trim() === 'OK') : null;
+    // The yes button names its action since 23c0a675 ("Stop it and continue"), not a bare "OK".
+    const ok = dlg ? [...dlg.querySelectorAll('button')].find(b => /^Stop it and continue$/.test((b.textContent || '').trim())) : null;
     if (!ok) return false;
     ok.click(); return true;
   })()`);
@@ -1500,7 +1501,10 @@ try {
     const demoLabel = [...document.querySelectorAll('label')].find(l => /Demo mode/.test(l.textContent || ''));
     const demo = demoLabel && demoLabel.querySelector('input[type=checkbox]');
     if (demo) demo.click();
-    const save = [...document.querySelectorAll('button')].find(b => /Save settings/.test(b.textContent || ''));
+    // The save bar's primary since 6b2d7322 ("Save" / "Save and restart"); "Save settings" is gone.
+    // Missing it left the page dirty, and the next hash change stopped on the native
+    // unsaved-changes confirm(), which blocks every later Runtime.evaluate: the 30 s CDP hang.
+    const save = document.querySelector('#view [data-settings-save]');
     if (save) save.click();
     return !!demo && !!save;
   })()`);

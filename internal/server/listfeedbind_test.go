@@ -73,7 +73,7 @@ func TestGroupFeedPathWalksTheOperatorsOrder(t *testing.T) {
 		{"tunnel before direct", wan, map[string]bool{"fin": true}, "nwg1", false},
 		{"then the provider", wan, nil, "", false},
 	} {
-		iface, err := groupFeedPath(&p, tc.g, tc.alive)
+		iface, err := groupFeedPath(&p, tc.g, tc.alive, nil)
 		if iface != tc.iface || (err != nil) != tc.down {
 			t.Errorf("%s: iface %q err %v", tc.name, iface, err)
 		}

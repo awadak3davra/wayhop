@@ -122,13 +122,14 @@ func TestStaleNftHybrid(t *testing.T) {
 	})
 }
 
-// iptables + ipset (Keenetic): the restore does not end the chain, so a matching zone re-marks the flow;
-// only a destination no zone matches keeps the restored mark.
+// iptables + ipset (Keenetic): the restore does not end the chain, so a matching zone re-marks the flow,
+// but its NAT binding (and the fast NAT path) stays with the exit its first packet took: a flow whose
+// exit changes is stale. A destination no zone matches keeps the restored mark.
 func TestStaleIpset(t *testing.T) {
 	old, cur := movePlans()
 	d := newDecider(old, cur, Options{Plane: PlaneIpset})
 	checkStale(t, d, []staleCase{
-		{"moved list: the zone re-marks it to awg1", entry("198.18.7.51", 0x30000), false},
+		{"moved list: re-marked to awg1, bound to the old exit", entry("198.18.7.51", 0x30000), true},
 		{"removed list: restored to its tunnel, no zone to override", entry("203.0.113.9", 0x20000), true},
 		{"WAN traffic", entry("198.19.200.1", 0), false},
 		{"a firmware mark in no zone routes main", entry("198.19.200.1", 0x0ffffaab), false},

@@ -44,6 +44,26 @@ type Event struct {
 	// Quiet keeps the event in the log but out of the Telegram bot's alerts (a routing list whose
 	// owner did not ask to be told, or a repeat inside the list's 10-minute alert window).
 	Quiet bool `json:"quiet,omitempty"`
+	// Underlay marks a tunnel's carrier event (internal/underlay: fail | switch | direct | down | back
+	// | manual); ID is then "underlay:<tunnel id>", From/To are carrier names and Kind keeps the log's
+	// meaning (switch, or down/up around an outage) so readers that know only those still read it right.
+	Underlay string `json:"underlay,omitempty"`
+	TookS    int    `json:"took_s,omitempty"`
+	// Detail is the reason of a "list_update" event that was held or reverted (RecordListUpdate).
+	Detail string `json:"detail,omitempty"`
+}
+
+// RecordUnderlay logs a carried tunnel's carrier event, stamped now when e.At is 0.
+func (m *Monitor) RecordUnderlay(e Event) {
+	if m == nil || e.ID == "" {
+		return
+	}
+	if e.At == 0 {
+		e.At = time.Now().UnixMilli()
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pushEvent(e)
 }
 
 // pushEvent appends to the ring. The caller must hold m.mu — record() already does, and keeping the
@@ -170,6 +190,11 @@ func (m *Monitor) sampleElection(ctx context.Context) {
 	}
 	now := nowMS()
 	groups := m.store.Profile().Groups
+	// A group the daemon's own elector steers is carried by the routing table that elector points,
+	// whatever the core's copy of the group elects for itself. The core's pick moving between
+	// members was logged as a switch, and alerted by the bot, naming a member the table never used,
+	// next to the real switch the elector records (RecordSwitch). Asked before the lock is taken.
+	kernel := m.currentKernelGroups()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.elected == nil {
@@ -177,6 +202,9 @@ func (m *Monitor) sampleElection(ctx context.Context) {
 	}
 	seen := map[string]bool{}
 	for _, g := range groups {
+		if kernel[g.ID] {
+			continue // forgotten below, so a group that leaves the kernel plane starts from a baseline
+		}
 		p, ok := proxies[g.ID]
 		if !ok || p.Now == "" {
 			continue
@@ -225,6 +253,63 @@ func (m *Monitor) RecordListSwitch(id, name, from, to string, latencyMs int, qui
 	})
 }
 
+// RecordListUpdate logs what the feed auto-apply did with a routing list's downloaded update: Kind
+// "list_update", ID "listupd:<list id>", From the outcome (applied | held | reverted), To the change
+// ("+399 -0") and Detail why it was held or reverted.
+func (m *Monitor) RecordListUpdate(id, name, outcome, change, detail string) {
+	if m == nil || id == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pushEvent(Event{
+		At: time.Now().UnixMilli(), Kind: "list_update",
+		ID: id, Name: name, From: outcome, To: change, Detail: detail,
+	})
+}
+
+// RecordComponentUpdate logs what the component updater found or did (C4B-U7): Kind
+// "component_update", ID "comp:<component id>", Name the component, From the outcome (available |
+// installed | held | rolled_back), To the versions ("1.2.0 → 1.3.0") and Detail why it was held or
+// rolled back.
+func (m *Monitor) RecordComponentUpdate(id, name, outcome, versions, detail string) {
+	if m == nil || id == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pushEvent(Event{
+		At: time.Now().UnixMilli(), Kind: "component_update",
+		ID: "comp:" + id, Name: name, From: outcome, To: versions, Detail: detail,
+	})
+}
+
+// RecordPendingChanges logs that saved changes have waited unapplied for a day (C4B-U6): Kind
+// "pending_changes", ID "pending:<saved revision>", To how long they have waited ("26 h").
+func (m *Monitor) RecordPendingChanges(rev, waited string) {
+	if m == nil || rev == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pushEvent(Event{At: time.Now().UnixMilli(), Kind: "pending_changes", ID: "pending:" + rev, To: waited})
+}
+
+// RecordSubUpdate logs that a subscription refresh added new servers to an exit group by itself
+// (config.Subscription.TargetGroup): Kind "sub_update", ID "subupd:<group id>", Name the group,
+// To the change ("+2").
+func (m *Monitor) RecordSubUpdate(groupID, groupName, change string) {
+	if m == nil || groupID == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pushEvent(Event{
+		At: time.Now().UnixMilli(), Kind: "sub_update",
+		ID: "subupd:" + groupID, Name: groupName, To: change,
+	})
+}
+
 // RecordSwitch logs an election the DAEMON made — as opposed to one the proxy core reported. The
 // kernel plane's routing-list failover is the first such writer: it re-points a list's routing table
 // at another member of the group, which is a switch by every meaning the log already has, and
@@ -238,5 +323,24 @@ func (m *Monitor) RecordSwitch(groupID, name, from, to string) {
 	m.pushEvent(Event{
 		At: time.Now().UnixMilli(), Kind: "switch",
 		ID: groupID, Name: name, From: from, To: to,
+	})
+}
+
+// EventDNSResolverFail is the kind of a RecordDNSResolverFail entry.
+const EventDNSResolverFail = "dns_resolver_fail"
+
+// RecordDNSResolverFail logs that the DNS plane's default resolver failed `failures` encrypted-resolver
+// measurements in a row while other resolvers answered on the same path (server/dnsauto.go, C4B-U9):
+// Kind "dns_resolver_fail", ID "dns:default", Name the resolver, To the way out it was measured
+// through and Detail the message. Told once per streak; a measurement it answers ends the streak.
+func (m *Monitor) RecordDNSResolverFail(name, via, detail string, failures int) {
+	if m == nil || failures <= 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pushEvent(Event{
+		At: time.Now().UnixMilli(), Kind: EventDNSResolverFail,
+		ID: "dns:default", Name: name, To: via, Detail: detail,
 	})
 }

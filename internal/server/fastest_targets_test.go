@@ -169,6 +169,44 @@ func TestProbeScheduleFairAndBounded(t *testing.T) {
 	}
 }
 
+// A budget that reaches a third of the keys in a cycle reaches all of them in a few: the next cycle
+// starts at the first key this one did not measure. Started one key further each cycle, the keys at the
+// far end went unmeasured for as many cycles as the budget was short by.
+func TestProbeScheduleContinuesWhereTheBudgetRanOut(t *testing.T) {
+	const keysN, perCycle = 60, 20
+	var keys []failover.ProbeKey
+	for i := 0; i < keysN; i++ {
+		keys = append(keys, failover.ProbeKey{Iface: fmt.Sprintf("nwg%d", i), Target: "t:443"})
+	}
+	resolve := func(ctx context.Context, t string) (string, error) { return "198.51.100.1:443", nil }
+	probeRotation.Store(0)
+	measured := map[failover.ProbeKey]bool{}
+	// Which attempts fit the budget depends on how the workers interleave, so the count of cycles is
+	// not exact: a few with the cycle continuing where it stopped, more than thirty when it moved on
+	// by one key a cycle (20 keys reached at first, one more each cycle after).
+	const cycles = 15
+	for cycle := 0; cycle < cycles; cycle++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		var calls atomic.Int32
+		dial := func(ctx context.Context, _, _ string) (int, bool, bool) {
+			if calls.Add(1) > perCycle {
+				cancel() // the cycle's budget is spent
+				return 0, false, false
+			}
+			return 0, false, true // a handshake that timed out
+		}
+		for k, r := range probeKeysWith(ctx, keys, resolve, dial) {
+			if r.Ran {
+				measured[k] = true
+			}
+		}
+		cancel()
+	}
+	if len(measured) != keysN {
+		t.Fatalf("%d of %d keys were measured in %d cycles of %d attempts each, want all of them", len(measured), keysN, cycles, perCycle)
+	}
+}
+
 // Review F6: a candidate the cycle did not measure is never preferred over measured ones.
 func TestUnmeasuredCandidateNotPreferred(t *testing.T) {
 	u := failover.TableUnit{Candidates: []string{"a", "b"}, Iface: map[string]string{"a": "nwg1", "b": "nwg2"}, Targets: []string{"x:443"}}

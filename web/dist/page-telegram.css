@@ -5,7 +5,7 @@
 .tg-status { display:flex; align-items:center; gap:var(--sp-2); flex-wrap:wrap; }
 .tg-status-line { color:var(--ink-2); font-size:var(--fs-small); flex:1; min-width:0; overflow-wrap:anywhere; }
 .tg-section { display:flex; flex-direction:column; gap:var(--sp-2); padding-top:var(--sp-3); border-top:1px solid var(--divider); }
-.tg-sub { font-size:var(--fs-caption); letter-spacing:var(--ls-caps); font-weight:700; color:var(--ink-2); text-transform:uppercase; }
+.tg-sub { font-size:var(--fs-lg); font-weight:600; color:var(--ink); letter-spacing:var(--ls-tight); }
 .tg-section > .field { margin-bottom:0; }
 .tg-token { display:flex; gap:var(--sp-2); align-items:center; flex-wrap:wrap; }
 .tg-token > input { flex:1; min-width:220px; font-family:var(--mono); }
@@ -50,3 +50,7 @@
 .tg-link { flex:1; min-width:0; font-family:var(--mono); font-size:var(--fs-small); overflow-wrap:anywhere; user-select:all;
   padding:6px 10px; border-radius:var(--radius-sm); background:var(--card-2); }
 .tg-btns { display:flex; align-items:center; gap:var(--sp-2); flex-wrap:wrap; margin-left:auto; }
+/* Wave 8 (C3B-S1): Alerts fold under their own summary; the dialog opens on token and chats. */
+.tg-alerts > summary { cursor:pointer; list-style-position:inside; }
+.tg-alerts > summary::marker { color:var(--ink-3); }
+.tg-status .btn { margin-left:auto; }

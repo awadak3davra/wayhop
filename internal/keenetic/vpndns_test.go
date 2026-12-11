@@ -15,7 +15,7 @@ func TestDNSPlaneNeedsCoreForVPNResolvers(t *testing.T) {
 		{Tag: "isp", Type: "udp", Server: "192.0.2.53", Enabled: true},
 		{Tag: "office-dns", Type: "openvpn", Endpoint: "ovpn", Enabled: true},
 	}}}
-	reasons := dnsPlaneCoreReasons(p)
+	reasons := dnsPlaneCoreReasons(p, RoutePlanes{})
 	if len(reasons) != 1 || !strings.Contains(reasons[0], `"office-dns"`) || !strings.Contains(reasons[0], `"ovpn"`) {
 		t.Fatalf("reasons = %q", reasons)
 	}

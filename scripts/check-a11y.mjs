@@ -83,7 +83,7 @@ must(/const deviceLabel = d\.hostname \|\| d\.ip \|\| d\.mac/.test(app)
 // shipped with "Copy" as their entire accessible name. Measured on a live Keenetic: six
 // buttons called "Copy", nothing to say which check or which command each one takes. The object was
 // already in hand at both sites (hcLabel for the row, proto for the command).
-must(diagnostics.includes('"aria-label": t("Copy") + " " + t(hcLabel(id, r))'),
+must(diagnostics.includes('"aria-label": t("Copy") + " " + hcText(hcLabel(id, r))'),
   'page-diagnostics.js: the battery row Copy button must name its check');
 must(diagnostics.includes('"aria-label": t("Copy command") + " " + proto'),
   'page-diagnostics.js: the copy-command button must name its protocol');

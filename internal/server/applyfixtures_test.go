@@ -117,7 +117,7 @@ func (f *applytest_ops) ops() applyExecOps {
 			defer f.mu.Unlock()
 			return f.coreRunning
 		},
-		checkCore: func(context.Context, []byte) error {
+		checkCore: func(context.Context, executionCoreArtifactV1) error {
 			f.record("checkCore")
 			return f.checkErr
 		},

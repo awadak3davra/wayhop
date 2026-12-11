@@ -339,7 +339,7 @@ func dnsRuleTakesHTTPS(p *model.Profile, r *model.DNSRule, name string) bool {
 		}
 		named = true
 		for _, tag := range tags {
-			if tag != "rsm-"+id {
+			if tag != "rsm-"+id && tag != ruleSetFileTag(id) {
 				continue // fetched from a URL: not read here
 			}
 			for i := range p.RoutingLists {

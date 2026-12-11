@@ -6,9 +6,13 @@
 package generator
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -282,10 +286,34 @@ type Options struct {
 	// coreversion.go); those replacements are unknown fields to 1.12/1.13, hence the gate.
 	CoreVersion string
 
+	// BlockQUIC rejects QUIC (UDP to 443) on what the core routes to a tunnel (blockquic.go), so apps
+	// fall back to TCP. false leaves the config byte-identical.
+	BlockQUIC bool
+
 	// CoreOverride is the operator's override of the finished config (config.Config.CoreOverride;
 	// see override.go), applied after everything above. "" leaves the generated config as it is.
 	CoreOverride string
+
+	// RuleSetDir moves the downloaded part of each routing list (its CIDRCache and DomainCache) out of
+	// the config into a local rule-set file in this directory (tag "rsf-<id>", Result.RuleSetFiles);
+	// the typed entries stay in the inline "rsm-<id>" set. sing-box reloads a local rule-set when its
+	// file changes (since 1.10), so a feed update is a file write, not a core restart, and the config
+	// itself does not change with the feed. The directory belongs in RAM (no flash wear). "" keeps
+	// the feeds inline, as before.
+	RuleSetDir string
 }
+
+// RuleSetFile is one local rule-set the generated config names: its tag, the path the config reads it
+// from and the source-format JSON that must be there before the core starts.
+type RuleSetFile struct {
+	Tag     string
+	Path    string
+	Content []byte
+}
+
+// ruleSetSourceVersion is the source-format version of the generated rule-set files: version 3
+// (sing-box 1.11) is read by 1.12 and 1.13 alike, and the files use nothing newer.
+const ruleSetSourceVersion = 3
 
 // Plugin is an endpoint a non-sing-box engine must realize, plus the local
 // SOCKS port sing-box chains into.
@@ -298,6 +326,9 @@ type Plugin struct {
 type Result struct {
 	Config  map[string]any
 	Plugins []Plugin
+	// RuleSetFiles are the local rule-sets the config reads (Options.RuleSetDir), in list order;
+	// empty without that option or without a downloaded feed.
+	RuleSetFiles []RuleSetFile
 }
 
 // Generate builds a sing-box config from the profile.
@@ -422,6 +453,7 @@ func Generate(p *model.Profile, opts Options) (*Result, error) {
 		if e.Protocol == model.ProtoSSH {
 			sshCoreExtras(e, ob, opts.CoreVersion)
 		}
+		xhttpTransport(e, ob, opts.CoreVersion)
 		echCoreExtras(e, ob, opts.CoreVersion)
 		quicTuning(e, ob, opts.CoreVersion)
 		pinCoreExtras(e, ob, opts.CoreVersion)
@@ -549,7 +581,8 @@ func Generate(p *model.Profile, opts Options) (*Result, error) {
 	// inline manual) plus referencing rules (reject lists first). Compose the final
 	// rule order: user rules, then list rules, then — only now — the block-by-default
 	// catch-all, so a block default never shadows the list rules.
-	sets, listRules := routingFromFor(p, hybrid, opts.FastDNS, opts.RuleSetDetour)
+	sets, listRules, files := routingFromDir(p, hybrid, opts.FastDNS, opts.RuleSetDetour, opts.RuleSetDir)
+	res.RuleSetFiles = files
 	// Prepend the rule-sets synthesised from geosite/geoip rule matchers (empty for a
 	// profile without such rules, so the rule_set / cache_file below are unchanged).
 	sets = append(geoSets, sets...)
@@ -595,6 +628,10 @@ func Generate(p *model.Profile, opts Options) (*Result, error) {
 	rules = append(rules, listRules...)
 	if blockDefault {
 		rules = append(rules, blockAllRule())
+	}
+	if opts.BlockQUIC {
+		final, _ := route["final"].(string)
+		rules = withQUICRejects(rules, routeGuards, final, blockDefault)
 	}
 	if len(rules) > 0 {
 		route["rules"] = rules
@@ -700,6 +737,13 @@ func routingFrom(p *model.Profile, hybrid bool, ruleSetDetour string) (sets []ma
 
 // routingFromFor is routingFrom with the fast DNS plane's list split (kernelRoutedList).
 func routingFromFor(p *model.Profile, hybrid, fastDNS bool, ruleSetDetour string) (sets []map[string]any, rules []map[string]any) {
+	sets, rules, _ = routingFromDir(p, hybrid, fastDNS, ruleSetDetour, "")
+	return sets, rules
+}
+
+// routingFromDir is routingFromFor with the downloaded feeds put in local rule-set files under
+// ruleSetDir (Options.RuleSetDir); "" keeps them inline.
+func routingFromDir(p *model.Profile, hybrid, fastDNS bool, ruleSetDetour, ruleSetDir string) (sets []map[string]any, rules []map[string]any, files []RuleSetFile) {
 	var rejects, routes []map[string]any
 	for i := range p.RoutingLists {
 		rl := &p.RoutingLists[i]
@@ -760,15 +804,7 @@ func routingFromFor(p *model.Profile, hybrid, fastDNS bool, ruleSetDetour string
 			sets = append(sets, set)
 			tags = append(tags, tag)
 		}
-		domains, ips := listEntries(rl)
-		if hybrid && kernelEgress(p, rl.Outbound) && rl.Source == "" && len(rl.CIDRCache) > 0 &&
-			(rl.ScopeMode == "" || rl.ScopeMode == "all") {
-			// The list stays here for its names, but pbr routes its fetched IP feed and the TUN excludes
-			// those prefixes, so no packet to them reaches this set: a refilter-sized feed would only
-			// cost the core memory and check time. Typed IPs stay, as before the feed
-			// joined. Scoped lists keep everything: their zones are not excluded from the TUN.
-			domains, ips = splitDomainsIPs(append(append(make([]string, 0, len(rl.Manual)+len(rl.DomainCache)), rl.Manual...), rl.DomainCache...))
-		}
+		domains, ips, feedDomains, feedIPs := listCoreEntries(p, rl, hybrid, ruleSetDir != "")
 		if len(domains) > 0 || len(ips) > 0 {
 			// "rsm-" (not "rs-"+id+"-manual"): a manual tag can never collide with a
 			// remote tag "rs-"+id, since "rs-…" and "rsm-…" differ at the 3rd char.
@@ -791,6 +827,15 @@ func routingFromFor(p *model.Profile, hybrid, fastDNS bool, ruleSetDetour string
 			}
 			sets = append(sets, map[string]any{"tag": tag, "type": "inline", "rules": rules})
 			tags = append(tags, tag)
+		}
+		if len(feedDomains) > 0 || len(feedIPs) > 0 {
+			// The downloaded part, in its own local rule-set file: sing-box reloads it when the file
+			// changes, so a feed update never touches this config. Tags of one rule_set field are OR'd,
+			// so the rule below matches the typed entries or the downloaded ones, as one inline set did.
+			file := ruleSetFileFor(rl.ID, ruleSetDir, feedDomains, feedIPs)
+			sets = append(sets, map[string]any{"tag": file.Tag, "type": "local", "format": "source", "path": file.Path})
+			files = append(files, file)
+			tags = append(tags, file.Tag)
 		}
 		if len(tags) == 0 {
 			continue
@@ -816,7 +861,7 @@ func routingFromFor(p *model.Profile, hybrid, fastDNS bool, ruleSetDetour string
 			routes = append(routes, rule)
 		}
 	}
-	return sets, append(rejects, routes...)
+	return sets, append(rejects, routes...), files
 }
 
 // dnsFrom builds the sing-box 1.12.x dns{} block from the profile's DNS plane, returning it plus any
@@ -933,7 +978,7 @@ func dnsFrom(p *model.Profile, opts Options, seen map[string]bool) (map[string]a
 		m := map[string]any{}
 		var listTags, geoTags []string
 		for _, listID := range r.RuleSets {
-			listTags = append(listTags, dnsListTagsFor(p, listID, opts.Hybrid, opts.FastDNS)...)
+			listTags = append(listTags, dnsListTagsFor(p, listID, opts.Hybrid, opts.FastDNS, opts.RuleSetDir)...)
 		}
 		if len(r.RuleSets) > 0 && len(listTags) == 0 {
 			// Every list the rule names emits no set here (switched off, kernel-routed in hybrid, gone).
@@ -1080,11 +1125,12 @@ func dnsDefaultResolverTag(block map[string]any) string {
 // referencing a list resolves via that list's already-emitted set. A disabled/absent list yields
 // nothing (the reference silently drops), never a dangling tag that would fail `sing-box check`.
 func dnsListTags(p *model.Profile, listID string, hybrid bool) []string {
-	return dnsListTagsFor(p, listID, hybrid, false)
+	return dnsListTagsFor(p, listID, hybrid, false, "")
 }
 
-// dnsListTagsFor is dnsListTags with the fast DNS plane's list split (kernelRoutedList).
-func dnsListTagsFor(p *model.Profile, listID string, hybrid, fastDNS bool) []string {
+// dnsListTagsFor is dnsListTags with the fast DNS plane's list split (kernelRoutedList) and the
+// downloaded feeds' own "rsf-<id>" set when they live in a file (Options.RuleSetDir).
+func dnsListTagsFor(p *model.Profile, listID string, hybrid, fastDNS bool, ruleSetDir string) []string {
 	for i := range p.RoutingLists {
 		rl := &p.RoutingLists[i]
 		if rl.ID != listID || !rl.Enabled {
@@ -1105,13 +1151,18 @@ func dnsListTagsFor(p *model.Profile, listID string, hybrid, fastDNS bool) []str
 		if rl.Source != "" && singboxConsumableSource(rl) {
 			tags = append(tags, "rs-"+rl.ID)
 		}
-		if dom, ips := listEntries(rl); len(dom) > 0 || len(ips) > 0 {
-			// Mirror routingFrom's hybrid skip: a PURE-IP manual list at a kernel egress is
-			// kernel-routed by pbr and emits NO rsm-<id> set into sing-box, so a DNS rule
-			// referencing it must not emit the tag either — that would be a dangling rule_set
-			// (sing-box check FATAL). Only when it is purely IPs with no remote Source.
-			if !hybrid || !hybridKernelRoutedList(p, rl) {
+		// Mirror routingFrom's hybrid skip: a PURE-IP manual list at a kernel egress is
+		// kernel-routed by pbr and emits NO rsm-<id> set into sing-box, so a DNS rule
+		// referencing it must not emit the tag either — that would be a dangling rule_set
+		// (sing-box check FATAL). Only when it is purely IPs with no remote Source.
+		if !hybrid || !hybridKernelRoutedList(p, rl) {
+			// The same split routingFromDir makes, so each tag named here is a set emitted there.
+			dom, ips, feedDom, feedIPs := listCoreEntries(p, rl, hybrid, ruleSetDir != "")
+			if len(dom) > 0 || len(ips) > 0 {
 				tags = append(tags, "rsm-"+rl.ID)
+			}
+			if len(feedDom) > 0 || len(feedIPs) > 0 {
+				tags = append(tags, ruleSetFileTag(rl.ID))
 			}
 		}
 		return tags
@@ -1177,6 +1228,83 @@ func listEntries(rl *model.RoutingList) (domains, ips []string) {
 		entries = append(append(append(entries, rl.Manual...), rl.CIDRCache...), rl.DomainCache...)
 	}
 	return splitDomainsIPs(entries)
+}
+
+// listCoreEntries is what a list puts in the core: the entries of its inline "rsm-<id>" set and, when
+// separateFeed (Options.RuleSetDir), the downloaded entries of its "rsf-<id>" file, which are then not
+// in the inline set. Without separateFeed everything is inline, as listEntries reads it.
+//
+// In hybrid and fast mode a list at a kernel egress with a fetched IP feed stays in the core for its
+// names, but pbr routes the IP feed and the TUN excludes those prefixes, so no packet to them reaches
+// this set: a refilter-sized feed would only cost the core memory and check time. Typed IPs stay, as
+// before the feed joined. Scoped lists keep everything: their zones are not excluded from the TUN.
+func listCoreEntries(p *model.Profile, rl *model.RoutingList, hybrid, separateFeed bool) (domains, ips, feedDomains, feedIPs []string) {
+	cidrFeed := rl.CIDRCache
+	if hybrid && kernelEgress(p, rl.Outbound) && rl.Source == "" && len(rl.CIDRCache) > 0 &&
+		(rl.ScopeMode == "" || rl.ScopeMode == "all") {
+		cidrFeed = nil
+	}
+	feed := make([]string, 0, len(cidrFeed)+len(rl.DomainCache))
+	feed = append(append(feed, cidrFeed...), rl.DomainCache...)
+	if separateFeed {
+		domains, ips = splitDomainsIPs(rl.Manual)
+		feedDomains, feedIPs = splitDomainsIPs(feed)
+		return domains, ips, feedDomains, feedIPs
+	}
+	if len(feed) == 0 {
+		domains, ips = splitDomainsIPs(rl.Manual)
+		return domains, ips, nil, nil
+	}
+	domains, ips = splitDomainsIPs(append(append(make([]string, 0, len(rl.Manual)+len(feed)), rl.Manual...), feed...))
+	return domains, ips, nil, nil
+}
+
+// ruleSetFileTag is the tag of a list's downloaded-feed rule-set ("rsf-", distinct at the third
+// character from "rs-" and "rsm-", like those two from each other).
+func ruleSetFileTag(id string) string { return "rsf-" + id }
+
+// ruleSetFileFor renders a list's downloaded entries as a source-format rule-set file in dir. Names and
+// prefixes go in separate headless rules (OR'd within a set), as in the inline set.
+func ruleSetFileFor(id, dir string, domains, ips []string) RuleSetFile {
+	rules := []map[string]any{}
+	if len(domains) > 0 {
+		rules = append(rules, map[string]any{"domain_suffix": domains})
+	}
+	if len(ips) > 0 {
+		rules = append(rules, map[string]any{"ip_cidr": ips})
+	}
+	content, _ := json.Marshal(struct {
+		Version int              `json:"version"`
+		Rules   []map[string]any `json:"rules"`
+	}{ruleSetSourceVersion, rules}) // strings only: Marshal cannot fail
+	tag := ruleSetFileTag(id)
+	return RuleSetFile{Tag: tag, Path: path.Join(dir, ruleSetFileName(id)), Content: content}
+}
+
+// ruleSetFileName is the file a list's feed rule-set is written to: its tag, with anything that is not
+// a plain file-name character replaced and a short hash of the id added, so two ids never share a file
+// and no id reaches outside the directory.
+func ruleSetFileName(id string) string {
+	safe := true
+	for _, r := range id {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
+			safe = false
+			break
+		}
+	}
+	if safe && id != "" {
+		return ruleSetFileTag(id) + ".json"
+	}
+	var b strings.Builder
+	for _, r := range id {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	sum := sha256.Sum256([]byte(id))
+	return "rsf-" + b.String() + "-" + hex.EncodeToString(sum[:4]) + ".json"
 }
 
 // CoreInlineEntries counts the names and prefixes the core's inline list sets hold for this profile,
@@ -1278,7 +1406,18 @@ func groupOutbound(g *model.Group) map[string]any {
 		return ob
 	}
 	switch g.Type {
-	case model.GroupURLTest, model.GroupFallback:
+	case model.GroupFallback:
+		// "In order" is a selector the daemon moves (failover.CoreElector, server/coreorder.go): the
+		// first member that works, the next on failure, back to an earlier one after the group's
+		// failback time. sing-box has no strict-order outbound, and the urltest this used to be kept the
+		// fastest member within a tolerance instead. The members stay in the operator's order and the
+		// first is the default, which is what a core with no cached selection starts on before the
+		// daemon's first tick; the cache_file below keeps the daemon's choice across a core restart.
+		ob["type"] = "selector"
+		if len(g.Members) > 0 {
+			ob["default"] = g.Members[0]
+		}
+	case model.GroupURLTest:
 		ob["type"] = "urltest"
 		url, interval, tol := defaultHealthURL, "1m", 50
 		ivSec := 60 // effective interval in seconds, for the idle_timeout invariant below
@@ -2005,6 +2144,11 @@ func tlsCapable(p model.Protocol) bool {
 
 func transportJSON(t *model.Transport) map[string]any {
 	if t == nil || t.Type == "" {
+		return nil
+	}
+	if strings.EqualFold(t.Type, model.TransportXHTTP) {
+		// Only sing-box-extended has it, and upstream refuses the type: xhttpTransport writes it for
+		// that core alone (xhttp.go).
 		return nil
 	}
 	out := map[string]any{"type": t.Type}

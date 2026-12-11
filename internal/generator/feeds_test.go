@@ -136,6 +136,12 @@ func feedSingBoxCheck(t *testing.T, res *Result) {
 	if err := os.WriteFile(f, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// `check` opens every local rule-set the config names (Options.RuleSetDir).
+	for _, rs := range res.RuleSetFiles {
+		if err := os.WriteFile(rs.Path, rs.Content, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if out, err := exec.Command(bin, "check", "-c", f).CombinedOutput(); err != nil {
 		t.Fatalf("sing-box check rejected the config: %v\n%s", err, strings.TrimSpace(string(out)))
 	}

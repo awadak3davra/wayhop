@@ -128,3 +128,22 @@ func TestMissingAdoptedTunnels_IgnoreIsPerObjectNotGlobal(t *testing.T) {
 		t.Errorf("an unrelated dismissal must not suppress a new disappearance: %+v", got)
 	}
 }
+
+// The router's missing list is what the health monitor reports down: enabled ones only (a switched-off
+// connection is not a problem), with whether the router deleted it.
+func TestNotRunningIDsEnabledOnly(t *testing.T) {
+	got := notRunningIDs([]MissingTunnel{
+		{EndpointID: "a", Enabled: true, Deleted: true},
+		{EndpointID: "b", Enabled: true},
+		{EndpointID: "off", Enabled: false, Deleted: true},
+	})
+	if len(got) != 2 || !got["a"] || got["b"] {
+		t.Fatalf("notRunningIDs = %v, want map[a:true b:false]", got)
+	}
+	if _, ok := got["off"]; ok {
+		t.Errorf("a switched-off connection was reported as not running")
+	}
+	if len(notRunningIDs(nil)) != 0 {
+		t.Errorf("no missing tunnels must clear the set")
+	}
+}

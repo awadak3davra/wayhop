@@ -110,3 +110,30 @@ func TestOfflineNeverInventsASelfUpdate(t *testing.T) {
 		t.Errorf("engine lookups must still answer: %d, %v", len(rs), err)
 	}
 }
+
+// A component reports its own version line in demo, never sing-box's: the Telegram bridge was offered
+// as v1.13.19 with sing-box's versions in its update check.
+func TestOfflineCatalogueIsPerComponent(t *testing.T) {
+	tg := EngineByID("tg-ws-proxy")
+	sb := EngineByID("sing-box")
+	if tg == nil || sb == nil {
+		t.Fatal("engines missing from the registry")
+	}
+	tgRels := offlineReleases(tg.Repo, "arm64", 0)
+	sbRels := offlineReleases(sb.Repo, "arm64", 0)
+	if len(tgRels) == 0 || len(sbRels) == 0 {
+		t.Fatalf("empty catalogue: tg %d, sing-box %d", len(tgRels), len(sbRels))
+	}
+	seen := map[string]bool{}
+	for _, r := range sbRels {
+		seen[r.Tag] = true
+	}
+	for _, r := range tgRels {
+		if seen[r.Tag] {
+			t.Errorf("Telegram bridge offered sing-box's version %s", r.Tag)
+		}
+	}
+	if got := LatestStable(tgRels); got != "v2.5.8" {
+		t.Errorf("Telegram bridge latest = %q, want its own v2.5.8", got)
+	}
+}

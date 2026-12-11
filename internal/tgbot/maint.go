@@ -390,7 +390,7 @@ func firstN(ss []string, n int) []string {
 func (b *Bot) run(ctx context.Context, v view, m *Message, cf confirmation, who string) {
 	switch cf.action {
 	case actApply:
-		b.detach(func() { b.applyTest(ctx, v, m, cf.arg, who) })
+		b.detachAction(func() { b.applyTest(ctx, v, m, cf.arg, who) })
 	case actRestart:
 		// Said first: the restart takes this process down with it.
 		b.show(ctx, m, v.t("mt.restart.run"), nil)
@@ -405,9 +405,9 @@ func (b *Bot) run(ctx context.Context, v view, m *Message, cf confirmation, who 
 	case actRoutingOff, actRoutingOn:
 		// Up to two minutes of tearing routes down or putting them back, so like an Apply it runs
 		// outside the handler slots.
-		b.detach(func() { b.switchRouting(ctx, v, m, cf.action == actRoutingOn, who) })
+		b.detachAction(func() { b.switchRouting(ctx, v, m, cf.action == actRoutingOn, who) })
 	case actInstall:
-		b.detach(func() { b.install(ctx, v, m, cf.arg) })
+		b.detachAction(func() { b.install(ctx, v, m, cf.arg) })
 	case actSpeed:
 		// Up to a minute of measuring must not hold one of the handler slots other chats' presses
 		// wait for; the speed-test lock already keeps tests one at a time.
@@ -415,11 +415,17 @@ func (b *Bot) run(ctx context.Context, v view, m *Message, cf confirmation, who 
 	}
 }
 
+// detachedAction: an Apply, a routing switch and an install change what the router runs, and each is
+// given a context that the bot's own stop does not cancel (context.WithoutCancel), under its own
+// time limit. The bot is restarted when its token, API server or route is saved in the panel, and
+// that cancelled the action it had started part-way through. The messages around the action still
+// use the bot's context: once the bot has stopped there is nobody to send them.
+
 // applyTest is the confirmed Apply, as a test: the watcher sees the window open and sends Keep /
 // Roll back to every owner.
 func (b *Bot) applyTest(ctx context.Context, v view, m *Message, rev, who string) {
 	b.show(ctx, m, v.t("mt.apply.run"), nil)
-	cctx, cancel := context.WithTimeout(ctx, applyWait)
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), applyWait) // see detachedAction
 	err := b.be.ApplyTest(cctx, rev)
 	cancel()
 	if err != nil {
@@ -436,7 +442,7 @@ func (b *Bot) switchRouting(ctx context.Context, v view, m *Message, on bool, wh
 		running, done = "rt.on.run", "rt.on.done"
 	}
 	b.show(ctx, m, v.t(running), nil)
-	cctx, cancel := context.WithTimeout(ctx, routingWait)
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), routingWait) // see detachedAction
 	err := b.be.SetRouting(cctx, on)
 	cancel()
 	back := &Keyboard{Rows: [][]InlineButton{{btn(v.t("b.maint.back"), cbMaint), btn(v.t("b.status"), cbStatus)}}}

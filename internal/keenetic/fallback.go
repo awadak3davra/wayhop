@@ -27,6 +27,10 @@ type FallbackOptions struct {
 	// CoreVersion is the detected sing-box, for the options only some versions carry (Hysteria2's
 	// gecko and Realm need 1.14). Empty is "unknown", as everywhere in the generator.
 	CoreVersion string
+	// BlockQUIC rejects QUIC (UDP to 443) arriving on the connections' TUNs, so apps fall back to TCP
+	// (generator.QUICRejectRule). Every TUN here leads to a tunnel; the SOCKS inbounds (health probes)
+	// are left alone. false leaves the config as before.
+	BlockQUIC bool
 }
 
 func (o *FallbackOptions) defaults() {
@@ -93,6 +97,16 @@ func SingboxFallback(endpoints []*model.Endpoint, opt FallbackOptions) (*Fallbac
 		outbounds = append(outbounds, ob)
 		rules = append(rules, map[string]any{"inbound": []string{tunTag, socksTag}, "outbound": e.ID})
 		plan.IfaceFor[e.ID] = tunIface
+	}
+	if opt.BlockQUIC && len(endpoints) > 0 {
+		// Ahead of the connections' rules, which would otherwise send the QUIC into the tunnel.
+		tuns := make([]string, 0, len(endpoints))
+		for _, e := range endpoints {
+			tuns = append(tuns, "tun-"+e.ID)
+		}
+		quic := generator.QUICRejectRule()
+		quic["inbound"] = tuns
+		rules = append([]map[string]any{quic}, rules...)
 	}
 
 	// One probe user per outbound, its rules first like the generator's. Not when the port lands in

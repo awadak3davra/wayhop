@@ -66,6 +66,11 @@ func fromTarGzStream(r io.Reader, binName string, w io.Writer) error {
 			return err
 		}
 		if h.Typeflag == tar.TypeReg && memberIs(filepath.Base(h.Name), binName) {
+			if a, ok := w.(sizeAnnouncer); ok {
+				if err := a.announce(h.Size); err != nil {
+					return err
+				}
+			}
 			_, err = io.Copy(w, io.LimitReader(tr, maxBin))
 			return err
 		}
@@ -80,6 +85,11 @@ func fromZipStream(ra io.ReaderAt, size int64, binName string, w io.Writer) erro
 	}
 	for _, f := range zr.File {
 		if memberIs(filepath.Base(f.Name), binName) {
+			if a, ok := w.(sizeAnnouncer); ok && f.UncompressedSize64 <= maxBin {
+				if err := a.announce(int64(f.UncompressedSize64)); err != nil {
+					return err
+				}
+			}
 			rc, err := f.Open()
 			if err != nil {
 				return err
@@ -214,6 +224,18 @@ func (u *Updater) streamAssetVerbatim(ctx context.Context, asset Asset, dstPath 
 }
 
 func (u *Updater) streamAsset(ctx context.Context, asset Asset, binName, dstPath string, requireDigest, verbatim bool) error {
+	_, err := u.streamAssetVia(ctx, asset, binName, func(int64) (string, error) { return dstPath, nil }, requireDigest, verbatim)
+	return err
+}
+
+// streamAssetPlaced is streamAssetToFile with the destination chosen once the binary's size is known
+// (see placeFunc): the install stages in RAM or beside the target by the exact number. It returns the
+// path written. A refusal from place ends the download on every path at once: it is about this router.
+func (u *Updater) streamAssetPlaced(ctx context.Context, asset Asset, binName string, place placeFunc, requireDigest bool) (string, error) {
+	return u.streamAssetVia(ctx, asset, binName, place, requireDigest, false)
+}
+
+func (u *Updater) streamAssetVia(ctx context.Context, asset Asset, binName string, place placeFunc, requireDigest, verbatim bool) (string, error) {
 	var lastErr error
 	var attempts []string
 	note := func(m string, err error) {
@@ -232,35 +254,43 @@ func (u *Updater) streamAsset(ctx context.Context, asset Asset, binName, dstPath
 		if m != "" {
 			url = strings.TrimRight(m, "/") + "/" + asset.URL
 		}
-		if err := u.streamOne(ctx, url, asset, binName, dstPath, requireDigest, verbatim); err == nil {
-			return nil
-		} else {
-			note(m, err)
-			_ = os.Remove(dstPath) // discard any partial write before trying the next mirror
+		path, err := u.streamOne(ctx, url, asset, binName, place, requireDigest, verbatim)
+		if err == nil {
+			return path, nil
 		}
+		var pr *placeRefusal
+		if errors.Is(err, errSizeRead) {
+			return "", err
+		}
+		if errors.As(err, &pr) {
+			return "", pr.err
+		}
+		note(m, err)
 	}
 	if lastErr == nil {
-		return errors.New("no mirrors configured")
+		return "", errors.New("no mirrors configured")
 	}
 	if len(attempts) > 1 {
-		return fmt.Errorf("all %d download paths failed — %s", len(attempts), strings.Join(attempts, "; "))
+		return "", fmt.Errorf("all %d download paths failed — %s", len(attempts), strings.Join(attempts, "; "))
 	}
-	return lastErr
+	return "", lastErr
 }
 
-func (u *Updater) streamOne(ctx context.Context, url string, asset Asset, binName, dstPath string, requireDigest, verbatim bool) error {
+// streamOne downloads url once and writes the asset (or the binary extracted from it) where place
+// says. On any failure the file it wrote is removed.
+func (u *Updater) streamOne(ctx context.Context, url string, asset Asset, binName string, place placeFunc, requireDigest, verbatim bool) (path string, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return err
+		return "", err
 	}
 	req.Header.Set("User-Agent", "wayhop-updater")
 	resp, err := u.hc.Do(req)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("%s: status %d", url, resp.StatusCode)
+		return "", fmt.Errorf("%s: status %d", url, resp.StatusCode)
 	}
 
 	// Hash the COMPRESSED bytes as they stream so the digest covers exactly what the release
@@ -273,53 +303,77 @@ func (u *Updater) streamOne(ctx context.Context, url string, asset Asset, binNam
 	// extractor below still sees the full stream.
 	head, _ := br.Peek(512)
 	if looksLikeHTML(resp.Header.Get("Content-Type"), head) {
-		return fmt.Errorf("%s: response looks like an HTML/error page, not a binary asset", url)
+		return "", fmt.Errorf("%s: response looks like an HTML/error page, not a binary asset", url)
 	}
 
-	out, err := os.OpenFile(dstPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
-	if err != nil {
-		return err
-	}
-	defer out.Close() // safety net for the error paths; success closes explicitly before the digest check
-
-	if verbatim {
-		if _, err := io.Copy(out, br); err != nil {
-			return err
+	out := &placedFile{place: place}
+	defer func() {
+		if err != nil {
+			out.discard()
 		}
-	} else if strings.HasSuffix(strings.ToLower(asset.Name), ".zip") {
-		// zip needs random access → stage the (size-capped, hashed) archive to a temp file on the
-		// SAME filesystem as the target, then extract. Still no whole-archive RAM buffer.
-		tmp := dstPath + ".zip"
+	}()
+
+	isZip := strings.HasSuffix(strings.ToLower(asset.Name), ".zip")
+	switch {
+	case verbatim:
+		if err := out.announce(asset.Size); err != nil {
+			return "", err
+		}
+		if _, err := io.Copy(out, br); err != nil {
+			return "", err
+		}
+	case isZip:
+		// zip needs random access → stage the (size-capped, hashed) archive beside the binary's
+		// destination, then extract. Still no whole-archive RAM buffer. The destination is chosen
+		// before the archive is read, so on the estimate.
+		if err := out.announce(-1); err != nil {
+			return "", err
+		}
+		tmp := out.path + ".zip"
 		zf, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_RDWR, 0o600)
 		if err != nil {
-			return err
+			return "", err
 		}
 		defer os.Remove(tmp)
 		defer zf.Close()
 		size, err := io.Copy(zf, br) // br tees into h, so the whole zip is hashed here
 		if err != nil {
-			return err
+			return "", err
 		}
-		if err := fromZipStream(zf, size, binName, out); err != nil {
-			return err
+		if err := fromZipStream(zf, size, binName, out.f); err != nil {
+			return "", err
 		}
-	} else {
+	default:
+		if isBareBinaryAsset(asset.Name) && asset.Size > 0 {
+			if err := out.announce(asset.Size); err != nil {
+				return "", err
+			}
+		}
 		if err := extractStreamTo(asset.Name, br, nil, 0, binName, out); err != nil {
-			return err
+			return "", err
 		}
 		// Drain any trailing archive bytes through the hash: tar stops at the target entry, so the
 		// tail (other files, padding) would otherwise go unread and the digest would be incomplete.
 		_, _ = io.Copy(io.Discard, br)
 	}
-
-	if err := out.Sync(); err != nil {
-		return err
-	}
-	if err := out.Close(); err != nil {
-		return err
+	if out.f == nil { // an empty member never wrote a byte
+		if err := out.announce(0); err != nil {
+			return "", err
+		}
 	}
 
-	return verifyDigestSum("sha256:"+hex.EncodeToString(h.Sum(nil)), asset.Digest, requireDigest)
+	if err := out.f.Sync(); err != nil {
+		return "", err
+	}
+	if err := out.f.Close(); err != nil {
+		return "", err
+	}
+	if err := verifyDigestSum("sha256:"+hex.EncodeToString(h.Sum(nil)), asset.Digest, requireDigest); err != nil {
+		_ = os.Remove(out.path)
+		out.f = nil
+		return "", err
+	}
+	return out.path, nil
 }
 
 // LatestStable returns the newest non-prerelease tag from rels (GitHub returns them newest-first),

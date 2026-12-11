@@ -1,9 +1,11 @@
 package server
 
 import (
+	"net/netip"
 	"sort"
 	"strings"
 
+	"wayhop/internal/keenetic"
 	"wayhop/internal/model"
 	"wayhop/internal/platform"
 )
@@ -26,6 +28,12 @@ import (
 // display order. Empty means nothing in this profile uses it — the answer that makes "not installed"
 // normal and makes removal safe.
 func coreDependents(prof model.Profile, caps platform.Capabilities) []string {
+	return coreDependentsWith(prof, caps, false)
+}
+
+// coreDependentsWith is coreDependents where nativeResolver says WayHop's own forwarder carries DoH
+// and DoT (keenetic.NativeResolverSpeaks): resolvers it can carry are then no reason for the core.
+func coreDependentsWith(prof model.Profile, caps platform.Capabilities, nativeResolver bool) []string {
 	needs := make(map[string]bool, len(caps.SingboxRequired))
 	for _, p := range caps.SingboxRequired {
 		needs[strings.ToLower(p)] = true
@@ -52,7 +60,7 @@ func coreDependents(prof model.Profile, caps platform.Capabilities) []string {
 	// Encrypted DNS is the other core-only feature, and it is easy to forget precisely because it is
 	// not a connection: the DNS page offers DoH/DoT/DoQ, the capability probe marks them
 	// MISSING_BINARY without the core, and nothing on the components page connected the two.
-	if enc := encryptedDNSTags(prof); len(enc) > 0 {
+	if enc := encryptedDNSTags(prof, nativeResolver); len(enc) > 0 {
 		out = append(out, "encrypted DNS ("+strings.Join(enc, ", ")+")")
 	}
 	return out
@@ -61,7 +69,7 @@ func coreDependents(prof model.Profile, caps platform.Capabilities) []string {
 // encryptedDNSTags lists the enabled DNS servers that speak an encrypted transport. Tags, not
 // addresses: the tag is what the DNS page shows, and a resolver address is not something to repeat
 // on an unrelated page.
-func encryptedDNSTags(prof model.Profile) []string {
+func encryptedDNSTags(prof model.Profile, nativeResolver bool) []string {
 	if prof.DNS == nil || !prof.DNS.Enabled {
 		return nil
 	}
@@ -75,6 +83,9 @@ func encryptedDNSTags(prof model.Profile) []string {
 		if !model.IsEncryptedDNSType(sv.Type) {
 			continue
 		}
+		if nativeResolver && keenetic.NativeResolverSpeaks(sv.Type) && isIPLiteral(sv.Server) {
+			continue
+		}
 		tag := sv.Tag
 		if tag == "" {
 			tag = sv.Type
@@ -83,6 +94,12 @@ func encryptedDNSTags(prof model.Profile) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// isIPLiteral reports an address without a name to resolve first.
+func isIPLiteral(s string) bool {
+	_, err := netip.ParseAddr(strings.TrimSpace(s))
+	return err == nil
 }
 
 // routesThroughCore is whether the core carries this profile's routing itself, with no connection or

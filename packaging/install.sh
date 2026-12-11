@@ -754,17 +754,16 @@ SB="/opt/sbin/sing-box"
 if [ -x "$SB" ]; then ok "sing-box: $SB"
 elif command -v sing-box >/dev/null 2>&1; then SB="$(command -v sing-box)"; ok "sing-box: $SB"
 else
-  # sing-box carries every protocol the router itself cannot (VLESS, Hysteria2, Trojan, ...), so on
-  # anything but a purely native WireGuard datapath an install without it produces a panel that
-  # cannot Apply. Entware lives on USB storage, so the space that argues against this on a small
-  # OpenWrt flash does not apply here. Non-fatal either way: a router with a native-only setup is
-  # perfectly usable without it.
-  if command -v opkg >/dev/null 2>&1 && ask "Install sing-box via opkg (needed to Apply proxy configs) ?" y; then
+  # sing-box carries the protocols the router itself cannot (VLESS, Hysteria2, Trojan, ...). WireGuard
+  # and AmneziaWG tunnels, routing lists, failover groups and encrypted DNS run without it in routing
+  # mode "fast", and the Components page installs it the day a connection needs it. So the default
+  # is no: about 60 MB of Entware storage and 50 MB of RAM stay free until then. -y still installs it.
+  if command -v opkg >/dev/null 2>&1 && ask "Install sing-box via opkg now (only needed for VLESS, Hysteria2, Trojan and other proxy protocols) ?" n; then
     run sh -c "opkg update && opkg install sing-box" || warn "opkg install sing-box failed -- install it later"
     if [ -x "$SB" ]; then ok "sing-box: $SB"
     elif command -v sing-box >/dev/null 2>&1; then SB="$(command -v sing-box)"; ok "sing-box: $SB"; fi
   fi
-  [ -x "$SB" ] || warn "sing-box not found -- the UI will start, but you cannot Apply a proxy config until it exists at $SB (opkg install sing-box, or drop the $ARCH build from github.com/SagerNet/sing-box/releases)"
+  [ -x "$SB" ] || info "sing-box: not installed -- not needed for WireGuard/AmneziaWG tunnels in routing mode fast; the Components page installs it when a proxy connection needs it"
 fi
 # Version compatibility: WayHop supports sing-box 1.12.x-1.14.x (CI validates every protocol on
 # each). Older than 1.12 lacks features WayHop generates; 1.15+ is untested and may change the schema.

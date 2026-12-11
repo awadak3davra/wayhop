@@ -118,3 +118,24 @@ func TestReviewWarnsWhenTheCoreHoldsALargeFeed(t *testing.T) {
 		t.Errorf("feed at a kernel egress in hybrid: findings = %+v, want none", got)
 	}
 }
+
+// YouTube and Telegram are the two lists people come for. On KeeneticOS the resolver plane carries
+// their domain feeds, so the catalogue must not fold them under "needs sing-box" (UI review cycle 2).
+func TestPopularDomainPresetsAreCorelessOnKeenetic(t *testing.T) {
+	want := map[string]bool{"svc-youtube": false, "svc-telegram": false}
+	for _, p := range routingPresetsFor(platform.Keenetic) {
+		if _, ok := want[p.ID]; !ok {
+			continue
+		}
+		want[p.ID] = true
+		if p.RequiresCore || p.DomainSource == "" || p.Source != "" {
+			t.Errorf("%s: requires_core=%v domain_source=%q source=%q, want a coreless resolver feed",
+				p.ID, p.RequiresCore, p.DomainSource, p.Source)
+		}
+	}
+	for id, seen := range want {
+		if !seen {
+			t.Errorf("%s missing from the catalogue", id)
+		}
+	}
+}

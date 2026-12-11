@@ -32,7 +32,15 @@ const (
 type queued struct {
 	a    Alert
 	done map[int64]bool
+	// floods counts, per chat, the rounds in which Telegram's flood control refused this alert.
+	floods map[int64]int
 }
+
+// floodRounds is how many rounds an alert is offered to a chat that Telegram's flood control keeps
+// refusing: the first, and one more after the wait Telegram asked for. Then the alert is given up
+// for that chat, because it stays at the head of the queue until every chat has it, and every
+// later alert waits behind it.
+const floodRounds = 2
 
 // outbox holds alerts until they are delivered, what each chat has open, and who is muted.
 type outbox struct {
@@ -42,13 +50,16 @@ type outbox struct {
 	open  map[int64]map[string]int64 // chat -> incident -> message id of its opening alert
 	muted map[int64]time.Time
 	held  map[int64][]Alert
+	// flooded is until when Telegram's flood control refuses each chat (its retry_after): what can
+	// wait is held for such a chat instead of sent.
+	flooded map[int64]time.Time
 	// unreach holds the chats that refuse the bot's messages (see reach.go).
 	unreach map[int64]bool
 }
 
 func newOutbox() *outbox {
 	return &outbox{wake: make(chan struct{}, 1), open: map[int64]map[string]int64{},
-		muted: map[int64]time.Time{}, held: map[int64][]Alert{}, unreach: map[int64]bool{}}
+		muted: map[int64]time.Time{}, held: map[int64][]Alert{}, unreach: map[int64]bool{}, flooded: map[int64]time.Time{}}
 }
 
 func (o *outbox) push(a Alert) {
@@ -196,6 +207,31 @@ func (o *outbox) mutedUntil(chat int64, now time.Time) time.Time {
 		return u
 	}
 	return time.Time{}
+}
+
+// flood records that Telegram refuses chat until until.
+func (o *outbox) flood(chat int64, until time.Time) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.flooded == nil {
+		o.flooded = map[int64]time.Time{}
+	}
+	o.flooded[chat] = until
+}
+
+// floodedUntil is until when chat is in flood control, or the zero time when it is not.
+func (o *outbox) floodedUntil(chat int64, now time.Time) time.Time {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	u, ok := o.flooded[chat]
+	if !ok {
+		return time.Time{}
+	}
+	if !now.Before(u) {
+		delete(o.flooded, chat)
+		return time.Time{}
+	}
+	return u
 }
 
 func (o *outbox) hold(chat int64, a Alert) {
@@ -351,6 +387,11 @@ func (b *Bot) deliver(ctx context.Context, q *queued) error {
 	now := b.now()
 	// An outage whose end is queued behind it is told with its end, to the chats that have neither.
 	end := b.out.follower(q)
+	// held is the first chat's flood-control refusal: that chat is tried once more in a later round
+	// (floodRounds), and this round goes on to the others. Returned at once it ended the round, and
+	// one paired group kept in flood control by a member sending commands stopped the alerts of
+	// every chat listed after it, the operator's Keep or Roll back prompt among them.
+	var held error
 	for _, rec := range t.Chats {
 		a := q.a
 		if q.done[rec.ID] || !wants(t, rec, a.Kind) || (a.Owners && rec.Role != roleOwner) {
@@ -368,9 +409,32 @@ func (b *Bot) deliver(ctx context.Context, q *queued) error {
 		}
 		if err != nil {
 			if retryable(err) {
-				return err
+				if retryAfter(err) <= 0 {
+					return err // the network or Telegram itself: no other chat would fare better
+				}
+				if q.floods == nil {
+					q.floods = map[int64]int{}
+				}
+				if q.floods[rec.ID]++; q.floods[rec.ID] < floodRounds {
+					if held == nil {
+						held = err
+					}
+					continue
+				}
+				// Given up as an alert, not forgotten: it joins the chat's summary, and an incident
+				// it closes is closed for this chat. Left open, the incident's message stayed the
+				// one the next test Apply edited, so that window's countdown and its Keep and Roll
+				// back went to a message of the window before.
+				b.logf("telegram: chat %d is still in Telegram's flood control; an alert goes into its summary instead", rec.ID)
+				b.out.hold(rec.ID, a)
+				if a.Resolves {
+					for _, inc := range a.incidents() {
+						b.out.closeOpen(rec.ID, inc)
+					}
+				}
+			} else {
+				b.refused(rec, err)
 			}
-			b.refused(rec, err)
 		}
 		q.done[rec.ID] = true
 		if merged {
@@ -380,7 +444,7 @@ func (b *Bot) deliver(ctx context.Context, q *queued) error {
 			return ctx.Err()
 		}
 	}
-	return nil
+	return held
 }
 
 func (b *Bot) deliverTo(ctx context.Context, t config.Telegram, rec config.TelegramChat, lang string, a Alert, now time.Time) error {
@@ -419,7 +483,9 @@ func (b *Bot) deliverTo(ctx context.Context, t config.Telegram, rec config.Teleg
 	// chat: it follows the way the outage went. An outage loud enough to come through at night was
 	// followed by silence until the morning's summary, its all-clear held as mere information.
 	canWait := !a.Scheduled && !a.prompt && (a.Sev == SevInfo || a.Sev == SevWarning) && !(a.Resolves && hasOpen)
-	if canWait && (inQuietHours(t, now) || !b.out.mutedUntil(rec.ID, now).IsZero()) {
+	// A chat in Telegram's flood control is held for the same way: the alert joins the summary the
+	// chat gets when the refusal ends, and the queue does not wait for it.
+	if canWait && (inQuietHours(t, now) || !b.out.mutedUntil(rec.ID, now).IsZero() || !b.out.floodedUntil(rec.ID, now).IsZero()) {
 		b.out.hold(rec.ID, a)
 		if a.Resolves {
 			closeAll()
@@ -439,12 +505,19 @@ func (b *Bot) deliverTo(ctx context.Context, t config.Telegram, rec config.Teleg
 	if hasOpen && (a.Resolves || len(a.Incidents) == 0) {
 		opts.ReplyTo = openID
 	}
+	// A flood-control refusal is not waited out here. What can wait is held for the chat's summary,
+	// so nothing is lost and no later alert waits behind it; what cannot (a prompt, a critical alert)
+	// goes back to deliver, which goes on to the other chats and offers it once more (floodRounds).
 	m, err := b.api.SendMessage(cctx, rec.ID, text, opts)
-	if d := retryAfter(err); d > 0 && d <= maxDeliverWait {
-		if !sleep(ctx, d) {
-			return ctx.Err()
+	if d := retryAfter(err); d > 0 {
+		b.out.flood(rec.ID, now.Add(d))
+		if canWait {
+			b.out.hold(rec.ID, a)
+			if a.Resolves {
+				closeAll()
+			}
+			return nil
 		}
-		m, err = b.api.SendMessage(cctx, rec.ID, text, opts)
 	}
 	if err != nil {
 		return err
@@ -477,7 +550,7 @@ func (b *Bot) flushHeld(ctx context.Context) {
 		return
 	}
 	for _, chat := range b.out.heldChats() {
-		if !b.out.mutedUntil(chat, now).IsZero() {
+		if !b.out.mutedUntil(chat, now).IsZero() || !b.out.floodedUntil(chat, now).IsZero() {
 			continue
 		}
 		rec, ok := b.chatRecord(chat)
@@ -517,6 +590,11 @@ func (b *Bot) flushHeld(ctx context.Context) {
 			b.logf("telegram: held-alert summary to %d: %v", chat, err)
 			for _, a := range held {
 				b.out.hold(chat, a)
+			}
+			if d := retryAfter(err); d > 0 {
+				// This chat's flood control, not the network: the other chats' summaries still go out.
+				b.out.flood(chat, now.Add(d))
+				continue
 			}
 			return
 		}

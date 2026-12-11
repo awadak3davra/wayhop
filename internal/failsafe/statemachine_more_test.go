@@ -375,9 +375,10 @@ func TestFailsafe_RebootInvokedWhenEnabled(t *testing.T) {
 	}
 }
 
-// --- Healthy router left live-unsaved after the keep window -----------------
+// --- Healthy but unconfirmed at the end of the keep window: rolled back once ------
+// (It used to be left live-unsaved; wave 5 decided commit-confirmed semantics.)
 
-func TestFailsafe_HealthyGoesLiveUnsavedExactlyOnce(t *testing.T) {
+func TestFailsafe_HealthyUnconfirmedRollsBackExactlyOnce(t *testing.T) {
 	m := failsafe_newMgr()
 	failsafe_armForTick(m, 2000, nil) // deadline at now=2000
 
@@ -387,11 +388,14 @@ func TestFailsafe_HealthyGoesLiveUnsavedExactlyOnce(t *testing.T) {
 	if a := m.tick(1999, true); a != ActNone {
 		t.Fatalf("t=1999 healthy pre-deadline -> %v, want ActNone", a)
 	}
-	if a := m.tick(2000, true); a != ActDone {
-		t.Fatalf("t=2000 healthy at deadline -> %v, want ActDone", a)
+	if a := m.tick(2000, true); a != ActRollback {
+		t.Fatalf("t=2000 healthy at deadline -> %v, want ActRollback", a)
 	}
-	if m.Status().Phase != "live_unsaved" {
-		t.Fatalf("phase -> %q, want live_unsaved", m.Status().Phase)
+	if st := m.Status(); st.Phase != "rolled_back" || st.Reason != ReasonTimeout {
+		t.Fatalf("status -> %+v, want rolled_back by timeout", st)
+	}
+	if a := m.tick(2001, true); a != ActDone {
+		t.Fatalf("healthy after the rollback -> %v, want ActDone (once, no second rollback)", a)
 	}
 	// Window is closed now; further ticks are no-ops.
 	if a := m.tick(2500, true); a != ActNone {
@@ -456,14 +460,14 @@ func TestArm_KeepWindowIsAppliedAndHonoured(t *testing.T) {
 	}
 
 	// And the consequence, which is what actually matters: healthy INSIDE the window keeps watching,
-	// healthy at the end of it concludes. Driven on a manager armed by hand, so nothing else ticks.
+	// the end of it without Keep rolls back. Driven on a manager armed by hand, so nothing else ticks.
 	q := failsafe_newMgr()
 	failsafe_armForTick(q, 30000, func() error { return nil })
 	if a := q.tick(1, true); a != ActNone {
 		t.Errorf("a healthy check one millisecond in returned %v; the window had 30s left and the "+
 			"fail-safe should still be watching", a)
 	}
-	if a := q.tick(30000, true); a != ActDone {
-		t.Errorf("a healthy check at the end of the keep window returned %v, want ActDone", a)
+	if a := q.tick(30000, true); a != ActRollback {
+		t.Errorf("a healthy check at the end of the keep window returned %v, want ActRollback", a)
 	}
 }

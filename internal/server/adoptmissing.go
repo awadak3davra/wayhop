@@ -85,6 +85,18 @@ func missingAdoptedTunnels(endpoints []model.Endpoint, d netvpn.Discovery, ignor
 	return out
 }
 
+// notRunningIDs is the missing list as the health monitor takes it: endpoint id -> deleted. A
+// switched-off connection is left out: it carries nothing, so it is not reported as a problem.
+func notRunningIDs(missing []MissingTunnel) map[string]bool {
+	out := make(map[string]bool, len(missing))
+	for _, m := range missing {
+		if m.Enabled {
+			out[m.EndpointID] = m.Deleted
+		}
+	}
+	return out
+}
+
 // presentTunnel reports whether any discovered tunnel is the adopted endpoint.
 func presentTunnel(e model.Endpoint, discovered []netvpn.DiscoveredVPN) bool {
 	for _, d := range discovered {

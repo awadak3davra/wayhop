@@ -10,6 +10,7 @@ import (
 
 	"wayhop/internal/model"
 	"wayhop/internal/netdiag"
+	"wayhop/internal/platform"
 )
 
 // handleNetDiag runs a single network test against a target. For WAN egress
@@ -251,6 +252,33 @@ func egressIfaceIn(prof *model.Profile, tag string, depth int) string {
 	return ""
 }
 
+// derivedEgressIface is egressIfaceIn for managed kernel tunnels: an enabled endpoint's derived
+// device, or a group's first member that has one.
+func derivedEgressIface(prof *model.Profile, tag string, depth int) string {
+	if depth > 8 {
+		return ""
+	}
+	for i := range prof.Endpoints {
+		if e := prof.Endpoints[i]; e.ID == tag {
+			if dev := tunnelLink(e, nil, false); e.Enabled && dev != "" && netdiag.ValidIface(dev) {
+				return dev
+			}
+			return ""
+		}
+	}
+	for i := range prof.Groups {
+		if prof.Groups[i].ID == tag {
+			for _, m := range prof.Groups[i].Members {
+				if dev := derivedEgressIface(prof, m, depth+1); dev != "" {
+					return dev
+				}
+			}
+			return ""
+		}
+	}
+	return ""
+}
+
 // probeExit tests target's reachability through one exit, choosing the probe by
 // exit TYPE: an interface-backed exit (WAN, a kernel tunnel, or a group routed over
 // tunnels) gets an iface-bound HTTP(S) probe (curl --interface), because the Clash
@@ -261,6 +289,15 @@ func (s *Server) probeExit(ctx context.Context, target, tag string) netdiag.Reac
 	iface := s.egressProbeIface(tag)
 	if iface != "" || tag == "" || tag == model.OutboundDirect {
 		return netdiag.ReachViaIface(ctx, iface, target, 7000) // iface=="" → WAN, no binding
+	}
+	// A managed kernel tunnel names no interface; its device is derived. With no core to ask (an
+	// OpenWrt fast plane without sing-box) that device is the only way through it. KeeneticOS maps
+	// its tunnels through NDM's binding instead, so it is left out here.
+	if s.detectedPlatform() != platform.Keenetic && !s.coreUp() {
+		prof := s.store.Profile()
+		if dev := derivedEgressIface(&prof, tag, 0); dev != "" {
+			return netdiag.ReachViaIface(ctx, dev, target, 7000)
+		}
 	}
 	if s.clash != nil {
 		return netdiag.ReachVia(ctx, s.clash, target, tag, 7000)

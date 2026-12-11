@@ -146,7 +146,10 @@ func (u *Updater) installCompressed(ctx context.Context, e Engine, rel Release, 
 		_ = os.Remove(tmp)
 		return "", err
 	}
-	if err := os.MkdirAll(u.RunDir, 0o755); err != nil {
+	// The probe is unpacked into the run directory and executed, as root on a router. EnsureRunDir is
+	// what every other writer there asks first: under a world-writable /tmp a plain MkdirAll accepts a
+	// directory, or a symlink, that another local process put there before us.
+	if err := binstore.EnsureRunDir(u.RunDir); err != nil {
 		return fail(err)
 	}
 	probe := filepath.Join(u.RunDir, e.BinName+".probe")

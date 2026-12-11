@@ -60,6 +60,15 @@ type DesiredInputsV1 struct {
 
 	FailSafeTarget     string `json:"failsafe_target"`
 	FailSafeAutoReboot bool   `json:"failsafe_auto_reboot"`
+
+	// NativeResolverOff is native_resolver=false: it changes what Apply materializes (the core comes
+	// back for the DNS plane), so it must move the revision, or turning it off read as nothing to
+	// apply. Only the non-default value is spelled, so revisions saved before it existed stay equal.
+	NativeResolverOff bool `json:"native_resolver_off,omitempty"`
+
+	// BlockQUIC changes the core's route rules, so it must move the revision. omitempty like
+	// NativeResolverOff: revisions saved before it existed stay equal.
+	BlockQUIC bool `json:"block_quic,omitempty"`
 }
 
 // DesiredSnapshot is one immutable point-in-time view of the saved Apply inputs. Config and Profile
@@ -188,6 +197,9 @@ func desiredInputsV1(cfg config.Config, profile model.Profile) DesiredInputsV1 {
 
 		FailSafeTarget:     cfg.FailSafe.Target,
 		FailSafeAutoReboot: cfg.FailSafe.AutoReboot,
+
+		NativeResolverOff: !cfg.NativeResolverOn(),
+		BlockQUIC:         cfg.BlockQUIC,
 	}
 }
 
@@ -234,12 +246,13 @@ func desiredProfileInputsV1(profile model.Profile) model.Profile {
 		profile.RoutingLists = []model.RoutingList{}
 	}
 	// Endpoint.Import is a parse's format on its way to a save and is never stored; it says nothing
-	// about what runs, so it stays outside the revision. Copied first: the slice is the store's.
+	// about what runs, so it stays outside the revision. So does Endpoint.Origin, the subscription
+	// that brought the endpoint, which only a refresh reads. Copied first: the slice is the store's.
 	for i := range profile.Endpoints {
-		if profile.Endpoints[i].Import != "" {
+		if profile.Endpoints[i].Import != "" || profile.Endpoints[i].Origin != "" {
 			profile.Endpoints = append([]model.Endpoint(nil), profile.Endpoints...)
 			for j := range profile.Endpoints {
-				profile.Endpoints[j].Import = ""
+				profile.Endpoints[j].Import, profile.Endpoints[j].Origin = "", ""
 			}
 			break
 		}
@@ -251,6 +264,9 @@ func desiredProfileInputsV1(profile model.Profile) model.Profile {
 	for i := range profile.RoutingLists {
 		profile.RoutingLists[i].CIDRRefreshed = 0
 		profile.RoutingLists[i].DomainRefreshed = 0
+		// Whether feed updates go into service by themselves is the daemon's preference, not routing:
+		// switching it must not read as a change waiting for Apply.
+		profile.RoutingLists[i].AutoApply = nil
 	}
 	return profile
 }

@@ -5,7 +5,7 @@
 **A router web panel for modern VPN and proxy protocols, with failover, selective routing and an Apply that undoes itself.**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-22a06b?style=flat-square)](LICENSE)
-[![Release](https://img.shields.io/badge/release-v0.5.12-0097dc?style=flat-square)](../../releases/latest)
+[![Release](https://img.shields.io/badge/release-v0.6.0-0097dc?style=flat-square)](../../releases/latest)
 [![Go](https://img.shields.io/badge/go-1.22+-00ADD8?style=flat-square&logo=go&logoColor=white)](go.mod)
 [![Platforms](https://img.shields.io/badge/router-OpenWrt%20%C2%B7%20Keenetic%20%C2%B7%20Entware-151c28?style=flat-square)](#supported-platforms-and-cpus)
 [![Arches](https://img.shields.io/badge/arch-mipsle%20%C2%B7%20mips%20%C2%B7%20arm%20%C2%B7%20arm64%20%C2%B7%20amd64-555?style=flat-square)](#supported-platforms-and-cpus)
@@ -47,7 +47,7 @@ installer takes a backup before it swaps the binary.
 <details align="center">
 <summary><b>More screenshots</b></summary>
 
-| Connections | Failover |
+| Connections | Exit groups |
 |:---:|:---:|
 | <img src=".github/assets/connections.png" width="400"> | <img src=".github/assets/failover.png" width="400"> |
 | **Routing** | **Diagnostics** |
@@ -79,7 +79,13 @@ installer takes a backup before it swaps the binary.
 
 - **No dependencies until you Apply.** The binary has no runtime dependencies; the UI, diagnostics,
   import and configuration all work before sing-box is installed. sing-box is needed to actually run
-  a proxy config (a purely kernel-native WireGuard/AmneziaWG datapath does not need it).
+  a proxy config. A purely kernel-native WireGuard/AmneziaWG datapath does not need it, and on
+  KeeneticOS in `fast` mode neither does encrypted DNS: WayHop's own forwarder serves DoH, DoT and
+  plain resolvers, so the core starts only when a list or a connection actually needs it.
+
+- **FakeIP for a list where shared addresses get in the way** (KeeneticOS `fast` mode). Each name of
+  the list gets an address of its own from `198.18.0.0/15`, resolved through the list's own tunnel, so
+  a site that shares a CDN address with a listed name does not follow it into the tunnel.
 
 ## Protocols
 
@@ -242,15 +248,16 @@ The exit code reflects the real outcome: a UI that did not come up exits non-zer
 
 3. **Add a connection**: paste a link, a subscription URL, a `.conf` or a Clash config.
 
-4. **Create a failover group and press Apply.** Groups come in three kinds: `urltest` (automatically
-   selects the lowest-latency working member), `selector` (you choose), and `fallback`. In this
-   build `fallback` is generated as a `urltest` too — it picks the lowest-latency working member and
-   uses your order only as a tiebreak; strict-order preference is not wired yet, and the panel says
-   so on the group's card rather than implying an order it does not keep. A group can carry a
-   kill-switch that drops its traffic when every member is down.
+4. **Create an exit group and press Apply.** Groups come in three kinds: *fastest* (the
+   lowest-latency working member), *in order* (the first working member in your order, back to the
+   first one after it has worked for 5 minutes) and *manual* (you choose). A member is left only
+   after a set number of failed checks (default 3), or at once when its link is down, and the choice
+   survives an Apply and a restart. A group can carry a kill-switch that drops its traffic when every
+   member is down.
 
 5. Apply is live until reboot. **Save** commits it. If connectivity drops in between, the previous
-   config comes back on its own.
+   config comes back on its own. **Safe Test** goes one step further: unless you press Keep & Save
+   before its window ends (you can extend it), the router rolls back even when everything looks fine.
 
 The panel is in English plus ten translations (Russian, Ukrainian, Belarusian, Persian, Turkish,
 Spanish, French, German, Portuguese, Simplified Chinese); only the selected language is sent to the
@@ -384,12 +391,14 @@ whether it is encrypted, and it states the limit plainly: a client running its o
 resolver bypasses every row above it, and nothing here blocks that. Encrypted DNS and fake-IP need
 the proxy core.
 
-## Failover, health and diagnostics
+## Exit groups, health and diagnostics
 
-Failover groups are built on sing-box `urltest` and watched by a supervisor that starts the core and
-restarts it after a crash with exponential backoff. Health tracking records latency, success rate and
-switch history per exit, and the failover view reads top to bottom as *expected → falls to → then →
-if all fail*. A core that keeps running but degrades can also be restarted on a schedule (Settings →
+Exit groups are elected by the daemon, whether the kernel or sing-box carries them, and a supervisor
+starts the core and restarts it after a crash with exponential backoff. Health tracking records
+latency, success rate and switch history per exit, and a group's card says which member is in use
+and why. On KeeneticOS a native WireGuard or AmneziaWG connection can also reach its own server over
+other tunnels (*Path to server* on its card): when that path fails WayHop moves it to the next one,
+and uses the direct path only when none works and no kill switch forbids it. A core that keeps running but degrades can also be restarted on a schedule (Settings →
 Reliability: a daily time or every N hours; off by default, since a restart drops live connections).
 
 Diagnostics runs a battery on the router itself: ping, traceroute, DNS resolution and leak checks,
@@ -510,7 +519,7 @@ One arch by hand:
 
 ```sh
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath \
-  -ldflags "-s -w -X wayhop/internal/version.Version=0.5.12" \
+  -ldflags "-s -w -X wayhop/internal/version.Version=0.6.0" \
   -o wayhop-arm64 ./cmd/wayhop
 ```
 

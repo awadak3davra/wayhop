@@ -31,6 +31,11 @@ func (s *Server) handleChangeSetUndo(w http.ResponseWriter, r *http.Request) {
 	// Serialize with Apply, and do the staleness check + baseline read INSIDE the lock: checking
 	// outside would let an Apply land between the check and the write, so the undo would revert
 	// against a baseline that is no longer current — the exact race the check exists to stop.
+	// The WayHop update row is not an edit: there is nothing saved to put back.
+	if body.ObjectType == "engine" || body.Subsystem == changeset.SubEngine {
+		writeErrNoStore(w, http.StatusConflict, "the WayHop update is not an edit and cannot be undone: apply it to start using the new version's configuration, or leave it pending")
+		return
+	}
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 
@@ -109,7 +114,7 @@ func (s *Server) handleChangeSetUndo(w http.ResponseWriter, r *http.Request) {
 // touched the profile does not rewrite config.json needlessly.
 func changesetSettingsEqual(a, b config.Config) bool {
 	return a.RoutingMode == b.RoutingMode && a.Offload == b.Offload && a.RuleSetDetour == b.RuleSetDetour &&
-		a.CoreOverride == b.CoreOverride
+		a.CoreOverride == b.CoreOverride && a.BlockQUIC == b.BlockQUIC
 }
 
 // setUndoneSettings writes the reviewable settings an undo changed (from -> to) onto the LIVE config,
@@ -120,6 +125,7 @@ func changesetSettingsEqual(a, b config.Config) bool {
 func (s *Server) setUndoneSettings(from, to config.Config) error {
 	s.cfgMu.Lock()
 	defer s.cfgMu.Unlock()
+	defer s.noteSingBoxPath()
 	snap := cloneConfig(s.cfg)
 	if from.RoutingMode != to.RoutingMode {
 		s.cfg.RoutingMode = to.RoutingMode
@@ -132,6 +138,9 @@ func (s *Server) setUndoneSettings(from, to config.Config) error {
 	}
 	if from.CoreOverride != to.CoreOverride {
 		s.cfg.CoreOverride = to.CoreOverride
+	}
+	if from.BlockQUIC != to.BlockQUIC {
+		s.cfg.BlockQUIC = to.BlockQUIC
 	}
 	if err := s.cfg.Save(); err != nil {
 		*s.cfg = snap
@@ -156,8 +165,17 @@ func (s *Server) handleChangeSet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	base := s.appliedBaseline()
+	// ?against=committed diffs the saved state against the last COMMITTED revision instead: while a
+	// Safe Test runs, the live revision already equals what is saved, and this is the list of what the
+	// Test is trying out (review cycle 3, C3B-A4: the banner names and shows it).
+	against := "applied"
+	if r.URL.Query().Get("against") == "committed" {
+		against = "committed"
+		base = s.committedBaseline()
+	}
 	changes := s.planChanges(desired, base)
 	resp := map[string]any{
+		"against":            against,
 		"baseline_available": changes.BaselineAvailable,
 		"baseline_rev":       changes.BaselineRev,
 		"desired_rev":        desired.DesiredRev,
@@ -173,5 +191,18 @@ func (s *Server) handleChangeSet(w http.ResponseWriter, r *http.Request) {
 	resp["requires_apply"] = changes.RequiresApply
 	resp["may_interrupt"] = changes.MayInterrupt
 	resp["by_subsystem"] = changes.BySubsystem
+	resp["feed_count"] = changes.FeedCount
+	resp["feed_updates"] = s.feedUpdates(desired.Profile, base)
+	if changes.EngineUpdate != nil {
+		resp["engine_update"] = changes.EngineUpdate
+	}
 	writeJSONNoStore(w, http.StatusOK, resp)
+}
+
+// committedBaseline is the last revision kept with Keep & Save or Apply & Save: what a rollback of an
+// open Test returns to. Nil before anything was committed.
+func (s *Server) committedBaseline() *appliedRevision {
+	s.applyState.mu.Lock()
+	defer s.applyState.mu.Unlock()
+	return s.stateLocked().Committed
 }

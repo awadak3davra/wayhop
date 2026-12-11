@@ -69,9 +69,9 @@ func TestRunApply_ChecksAndWritesTheOverriddenCore(t *testing.T) {
 	s.cfg.CoreOverride = coreOverrideText
 	var checked, written []byte
 	check, write := s.execOps.checkCore, s.execOps.core
-	s.execOps.checkCore = func(ctx context.Context, b []byte) error {
-		checked = append([]byte(nil), b...)
-		return check(ctx, b)
+	s.execOps.checkCore = func(ctx context.Context, a executionCoreArtifactV1) error {
+		checked = append([]byte(nil), a.Config...)
+		return check(ctx, a)
 	}
 	s.execOps.core = func(ctx context.Context, a executionCoreArtifactV1) error {
 		written = append([]byte(nil), a.Config...)

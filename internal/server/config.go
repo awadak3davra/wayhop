@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,10 +9,14 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 
+	"wayhop/internal/binstore"
 	"wayhop/internal/config"
 )
 
@@ -217,6 +222,25 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, code, msg)
 		return
 	}
+	// A body that leaves a path out (a script's partial save, an older page) keeps the stored one:
+	// an empty core path is no setting, and it used to be stored as one.
+	if in.SingBox.Bin == "" {
+		in.SingBox.Bin = old.SingBox.Bin
+	}
+	if in.SingBox.Config == "" {
+		in.SingBox.Config = old.SingBox.Config
+	}
+	if in.DataDir == "" {
+		in.DataDir = old.DataDir
+	}
+	if why := changedPathProblem(old, *in); why != "" {
+		writeErr(w, http.StatusBadRequest, why)
+		return
+	}
+	if why := changedListenProblem(old, *in); why != "" {
+		writeErr(w, http.StatusBadRequest, why)
+		return
+	}
 	rev, err := s.persistConfigAt(in, want, nil)
 	if err != nil {
 		if errors.Is(err, errStaleConfig) {
@@ -228,6 +252,104 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	// rev is what the page's next save sends: its own save moved the revision on.
 	writeJSON(w, http.StatusOK, map[string]any{"saved": true, "restart_needed": restartNeeded(old, *in), "rev": rev})
+}
+
+// changedPathProblem says why a path a Settings save CHANGES cannot be taken, or "". The daemon
+// runs as root and uses these paths as given: the next Apply writes the generated core config over
+// singbox.config, creating its directory, and nothing looked at the value. "/etc/passwd" was
+// stored, and so was "/etc/board.json"; where the operator runs the panel without a password that
+// was anyone on the LAN writing a file of their choice as root. Only a change is examined, so a
+// path already stored (a demo's relative one, an odd but working one) never blocks other saves.
+func changedPathProblem(old, in config.Config) string {
+	abs := func(p string) bool { return strings.HasPrefix(p, "/") || filepath.IsAbs(p) }
+	// Where the daemon's own files already are. A path is not checked for what it names alone: a
+	// new .json file in a directory the system runs scripts from (OpenWrt sources every file in
+	// /etc/uci-defaults and /etc/hotplug.d) is a script the daemon would write there as root, and
+	// its text holds whatever the profile holds.
+	roots := []string{old.DataDir, filepath.Dir(old.SingBox.Config), filepath.Dir(old.Path()), binstore.DefaultRunDir}
+	own := func(p string) bool {
+		c := filepath.Clean(p)
+		for _, r := range roots {
+			if r == "" || r == "." {
+				continue
+			}
+			if r = filepath.Clean(r); c == r || strings.HasPrefix(c, strings.TrimRight(r, `/\`)+string(filepath.Separator)) ||
+				strings.HasPrefix(c, strings.TrimRight(r, `/\`)+"/") {
+				return true
+			}
+		}
+		return false
+	}
+	const where = " inside WayHop's own directory (the data directory, or beside the present config)"
+	if p := in.SingBox.Config; p != old.SingBox.Config {
+		switch {
+		case !abs(p):
+			return "the sing-box config path must be a full path"
+		case !strings.HasSuffix(strings.ToLower(p), ".json"):
+			return "the sing-box config path must name a .json file: WayHop writes the generated config there at every Apply"
+		case !own(p):
+			return "the sing-box config must stay" + where + ": WayHop writes it as root at every Apply"
+		}
+		// A file already there must be a core config, or the Apply would overwrite something else.
+		if b, err := os.ReadFile(p); err == nil && len(bytes.TrimSpace(b)) > 0 {
+			var doc map[string]json.RawMessage
+			isCore := false
+			if json.Unmarshal(b, &doc) == nil {
+				_, hasOut := doc["outbounds"]
+				_, hasIn := doc["inbounds"]
+				isCore = hasOut || hasIn
+			}
+			if !isCore {
+				return "a file that is not a sing-box config is already at " + p + "; the next Apply would overwrite it"
+			}
+		}
+	}
+	if p := in.SingBox.Bin; p != old.SingBox.Bin {
+		if !abs(p) {
+			return "the sing-box binary path must be a full path"
+		}
+		if fi, err := os.Stat(p); err == nil && fi.IsDir() {
+			return p + " is a directory, not the sing-box binary"
+		}
+		// The daemon runs this file as root. The name is all a save can be held to, and it keeps a
+		// shell or another program from being chosen in its place.
+		if !strings.HasPrefix(strings.ToLower(filepath.Base(strings.ReplaceAll(p, `\`, "/"))), "sing-box") {
+			return "the sing-box binary path must name a sing-box executable"
+		}
+	}
+	if in.DataDir != old.DataDir {
+		return "the data directory is set in config.json and by the installer, not from the panel"
+	}
+	if p := in.Backup.Dir; p != old.Backup.Dir && p != "" && (!abs(p) || !own(p)) {
+		return "the backup directory must be a full path" + where
+	}
+	return ""
+}
+
+// changedListenProblem says why the address a Settings save moves the panel to cannot be taken, or
+// "". An address that is not on this router was stored, the daemon could not bind it at the next
+// start and exited, and the panel was gone until someone edited config.json over SSH. Every
+// interface, loopback and an address the router holds now are accepted; a host name is not, since
+// nothing says what it will resolve to at start. Only a change is examined.
+func changedListenProblem(old, in config.Config) string {
+	if in.Listen == old.Listen {
+		return ""
+	}
+	host, _, err := net.SplitHostPort(in.Listen)
+	if err != nil || host == "" {
+		return "" // every interface; a malformed value is reconcileListen's to refuse
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return "the panel address must be an IP address of this router (or empty for all of them), not a name"
+	}
+	if ip.IsUnspecified() || ip.IsLoopback() {
+		return ""
+	}
+	if _, ok := localAddrs()[normalizeHost(ip.String())]; !ok {
+		return host + " is not an address of this router: the panel could not start on it"
+	}
+	return ""
 }
 
 // gateRoutingMode refuses a SWITCH to a routing mode this host cannot run. The mode decides which
@@ -318,6 +440,7 @@ func (s *Server) persistConfigThen(in *config.Config, then func(live *config.Con
 func (s *Server) persistConfigAt(in *config.Config, rev string, then func(live *config.Config)) (string, error) {
 	s.cfgMu.Lock()
 	defer s.cfgMu.Unlock()
+	defer s.noteSingBoxPath() // runs before the unlock, after any write or rollback below
 	if rev != "" && configRev(s.cfg) != rev {
 		return "", errStaleConfig
 	}
@@ -396,9 +519,14 @@ func applyConfigFields(dst, in *config.Config) {
 		v := *in.FastDNSEnforce
 		dst.FastDNSEnforce = &v
 	}
+	if in.NativeResolver != nil {
+		v := *in.NativeResolver
+		dst.NativeResolver = &v
+	}
 	dst.KillSwitchBackstopMax = in.KillSwitchBackstopMax
 	dst.KillSwitchBootHoldLift = in.KillSwitchBootHoldLift
 	dst.RuleSetDetour = in.RuleSetDetour
+	dst.BlockQUIC = in.BlockQUIC
 	dst.CoreRestart = in.CoreRestart
 	dst.CoreOverride = in.CoreOverride
 	dst.NativeFirewallZone = in.NativeFirewallZone
@@ -510,6 +638,7 @@ func (s *Server) handleConfigImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	keepSavedBridge(&in, old)
+	kept := keepThisRouters(&in, old)
 	if err := reconcileListen(&in); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -528,7 +657,44 @@ func (s *Server) handleConfigImport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "save failed: "+err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"saved": true, "restart_needed": restartNeeded(old, in)})
+	out := map[string]any{"saved": true, "restart_needed": restartNeeded(old, in)}
+	if len(kept) > 0 {
+		out["kept"] = kept
+		out["kept_note"] = "The file's " + strings.Join(kept, ", ") + " differ from this router's and were not imported: they say where this router's panel listens and where its files are."
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// keepThisRouters puts into an imported config the settings that describe THIS router and not the
+// setup: where the panel listens and who may reach it, where the data, the core and its config are,
+// where backups go, and whether this is a demo. It returns the names of those the file had
+// differently.
+//
+// An exported config is carried between routers, and these came along. A listen address of the
+// other router was stored, the daemon could not bind it at the next start and exited, and the way
+// back was SSH and a hand edit; a core path of the other platform pointed at a file that is not
+// there. The reset and the backup restore leave the panel's address alone for the same reason. They
+// stay settings: the Settings page still changes them here.
+func keepThisRouters(in *config.Config, old config.Config) []string {
+	var kept []string
+	note := func(name string, differs bool) {
+		if differs {
+			kept = append(kept, name)
+		}
+	}
+	note("listen", in.Listen != old.Listen || in.Ports.UI != old.Ports.UI)
+	in.Listen, in.Ports.UI = old.Listen, old.Ports.UI
+	note("allowed_hosts", !slices.Equal(in.AllowedHosts, old.AllowedHosts) || in.AllowAnyHost != old.AllowAnyHost)
+	in.AllowedHosts, in.AllowAnyHost = cloneStrings(old.AllowedHosts), old.AllowAnyHost
+	note("data_dir", in.DataDir != old.DataDir)
+	in.DataDir = old.DataDir
+	note("singbox", in.SingBox != old.SingBox)
+	in.SingBox = old.SingBox
+	note("backup.dir", in.Backup.Dir != old.Backup.Dir)
+	in.Backup.Dir = old.Backup.Dir
+	note("demo", in.Demo != old.Demo)
+	in.Demo = old.Demo
+	return kept
 }
 
 // handleConfigReset restores default settings while PRESERVING the fields that

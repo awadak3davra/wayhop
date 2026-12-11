@@ -46,6 +46,9 @@ type InstallFit struct {
 	// unpacked into RAM at each start: Need is then the gzip's, and the running binary costs its
 	// unpacked size in RAM. Empty for an ordinary install.
 	Mode string `json:"mode,omitempty"`
+	// Space is the engine install's own plan: the binary's size (exact or estimated), where it is
+	// staged, and whether the binary it replaces counts as room. Nil for a companion or WayHop itself.
+	Space *EngineSpace `json:"space,omitempty"`
 }
 
 // Fit reports what installing `tag` of `e` would need on this router.
@@ -58,6 +61,7 @@ func (u *Updater) Fit(ctx context.Context, e Engine, tag string) (InstallFit, er
 	if e.SourceOnly {
 		return f, fmt.Errorf("%s has no prebuilt releases: %s", e.ID, e.Note)
 	}
+	e = EngineForTag(e, tag) // a fork tag is measured where the fork publishes it
 	rel, err := u.releaseDirect(ctx, e, tag)
 	if err != nil {
 		return f, fmt.Errorf("lookup %s %s: %w", e.ID, tag, err)
@@ -68,6 +72,20 @@ func (u *Updater) Fit(ctx context.Context, e Engine, tag string) (InstallFit, er
 	}
 	f.Version = rel.Tag
 	f.Asset, f.Download = asset.Name, asset.Size
+	if e.Companion == "" {
+		// The plan Install makes, on the binary's exact size where the archive's first kilobytes name
+		// it (the download stops there), else on the estimate Install itself would use.
+		dst := filepath.Join(u.BinDir, e.BinName)
+		size, perr := u.probeMemberSize(ctx, *asset, e.member())
+		if perr != nil {
+			size = -1
+		}
+		sp := planEngineSpace(withBinary(u.spaceInputs(dst, *asset), size, *asset))
+		f.Need, f.Avail, f.AvailKnown, f.Fits = sp.Need, sp.FlashFree, sp.FlashKnown, sp.Fits
+		f.ShortfallMiB = sp.Shortfall()
+		f.Space = &sp
+		return f, nil
+	}
 	f.Need = peakInstallDisk(asset.Size, asset.Name, false)
 	f.Avail, f.AvailKnown = u.availAt(u.BinDir) // the reading Install takes, seam included
 	f.Fits = enoughFlashFor(f.Avail, f.AvailKnown, asset.Size, asset.Name, false)

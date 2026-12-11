@@ -53,6 +53,10 @@ type appliedRevision struct {
 	// from a reboot. On Keenetic only a native revision can survive that reboot in startup-config;
 	// liveNeedsRollbackOnBoot rolls it back rather than relying on the boot-id comparison alone.
 	BootID string `json:"boot_id,omitempty"`
+	// Build is the WayHop build that materialized this revision (engineBuildID), empty for a record of
+	// a build from before the field. A record of another build may be generated differently by this
+	// one: engineupdate.go compares once and offers one Apply. omitempty: older records read the same.
+	Build string `json:"build,omitempty"`
 }
 
 // applyInFlight marks an Apply that started mutating the router and has not recorded its result.
@@ -171,10 +175,29 @@ func (s *Server) stateDir() string {
 	if s.applyStateDir != "" {
 		return s.applyStateDir
 	}
+	// Not s.cfg directly: a settings save rewrites it under cfgMu, which this path may already hold.
+	if p := s.sbConfigPath.Load(); p != nil {
+		if *p != "" {
+			return filepath.Dir(*p)
+		}
+		return ""
+	}
+	// A Server built without New (tests) never noted the path: read it directly.
 	if s.cfg != nil && s.cfg.SingBox.Config != "" {
 		return filepath.Dir(s.cfg.SingBox.Config)
 	}
 	return ""
+}
+
+// noteSingBoxPath refreshes sbConfigPath from s.cfg. Call it with cfgMu held (or before the server
+// is shared) after anything that writes s.cfg.
+func (s *Server) noteSingBoxPath() {
+	if s.cfg == nil {
+		s.sbConfigPath.Store(nil)
+		return
+	}
+	p := s.cfg.SingBox.Config
+	s.sbConfigPath.Store(&p)
 }
 
 // statePathTest is nil in production. The package's tests set it so that no test reads or writes
@@ -324,6 +347,13 @@ func (s *Server) noteRollbackFailed(live *appliedRevision, plane string, err err
 	if live == nil {
 		return
 	}
+	// A rollback that failed past its kernel step moved the plane the router runs (supervisedBaseline):
+	// the loops serving from it resync now, as after any recorded plane change.
+	defer s.kickNativeResolver()
+	defer s.kickFakeIP()
+	// A carried tunnel this Apply created dials directly until its controller moves it: now, not at
+	// the controller's next probe.
+	defer s.kickUnderlay()
 	s.applyState.mu.Lock()
 	defer s.applyState.mu.Unlock()
 	rec := s.stateLocked()
@@ -401,6 +431,15 @@ func (s *Server) applyStateSnapshot() (rec applyStateRecord, saveErr string) {
 // recordApplied advances the record after a successful execution: a saving Apply becomes the
 // committed state (and closes any window), a Test becomes the live state.
 func (s *Server) recordApplied(save bool, rev *appliedRevision) {
+	// The forwarder follows the applied revision; tell its loop now rather than at its next tick.
+	defer s.kickNativeResolver()
+	defer s.kickFakeIP()
+	// A carried tunnel this Apply created dials directly until its controller moves it: now, not at
+	// the controller's next probe.
+	defer s.kickUnderlay()
+	// This build materialized rev: it is what this build generates, so no WayHop update is pending
+	// over it (engineupdate.go). rev is not published yet.
+	rev.Build = s.engineBuild()
 	s.applyState.mu.Lock()
 	defer s.applyState.mu.Unlock()
 	rec := s.stateLocked()
@@ -436,6 +475,7 @@ func (s *Server) flushListCachesOnCommit() {
 
 // recordCommit keeps the live state: it becomes committed and the window closes.
 func (s *Server) recordCommit() {
+	defer s.kickEngineCheck()
 	s.applyState.mu.Lock()
 	defer s.applyState.mu.Unlock()
 	rec := s.stateLocked()
@@ -450,6 +490,12 @@ func (s *Server) recordCommit() {
 
 // recordRollback drops the live state: the router runs the committed state again.
 func (s *Server) recordRollback() {
+	// The reverted configuration may have other FakeIP lists than the tested one, and may run no core
+	// where the Test ran one: the FakeIP runtime and the native resolver resync now, as after an Apply.
+	// The rollback stopped the core already; waiting for the resolver's tick left clients without DNS.
+	defer s.kickFakeIP()
+	defer s.kickNativeResolver()
+	defer s.kickEngineCheck() // the committed revision runs again: a WayHop update over it shows again
 	s.applyState.mu.Lock()
 	defer s.applyState.mu.Unlock()
 	rec := s.stateLocked()
@@ -752,6 +798,10 @@ type applyPendingView struct {
 	Pending           bool
 	NothingConfigured bool
 	WindowOpen        bool
+	// EditsPending is the saved configuration differing from the applied one; Pending is that or a
+	// WayHop update (Engine) waiting for one Apply.
+	EditsPending bool
+	Engine       *engineUpdateView
 }
 
 // pendingView computes the saved/applied relation from one desired snapshot and the baseline.
@@ -764,10 +814,13 @@ func (s *Server) pendingView(desired DesiredSnapshot) applyPendingView {
 		// change, so a fresh install is not greeted with "unapplied changes" over an empty config.
 		view.NothingConfigured = desiredProfileRequestsNoDatapath(desired.Profile)
 		view.Pending = !view.NothingConfigured
+		view.EditsPending = view.Pending
 		return view
 	}
 	view.AppliedRev, view.AppliedAt = base.Rev, base.At
-	view.Pending = base.Rev != desired.DesiredRev
+	view.EditsPending = base.Rev != desired.DesiredRev
+	view.Engine = s.engineUpdate()
+	view.Pending = view.EditsPending || view.Engine != nil
 	return view
 }
 
@@ -883,25 +936,35 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	// §1.1 lifecycle: which of the five distinct states this configuration is in, with the label,
 	// plain-language detail and the actions valid HERE — so the UI never shows an ambiguous
 	// "Saved"/"Applied" that could mean stored-but-inactive, running-but-revertible, or verified.
-	pendingCount := 0
-	if view.Pending {
-		pendingCount = 1 // at least one; the exact count comes from the plan's change set
+	// The same change set the Review & Apply panel lists (planChanges), so the header button's count
+	// ("Review & Apply · 11") and the dialog cannot disagree. Pure diff, no I/O: cheap on every poll.
+	changes := s.planChanges(desired, base)
+	pendingCount := changes.Count
+	if view.Pending && pendingCount == 0 {
+		pendingCount = 1 // pending with no baseline to diff against: at least one, count unknown
 	}
-	failsafeArmed := view.WindowOpen
-	if s.failsafe != nil && s.failsafe.Status().Pending {
-		failsafeArmed = true
-	}
+	// A live (Test) revision is live-not-committed whether or not a fail-safe window still watches it,
+	// but only an armed window rolls it back on its own. Since wave 5 a window that ends without Keep
+	// rolls back, so a Test running with no window is left only by a daemon restart during the Test
+	// (the new process starts with no window); reporting that as armed told the user it "will roll
+	// back automatically" when nothing would (issue #1).
+	failsafeArmed := s.failsafe != nil && s.failsafe.Status().Pending
 	life := changeset.Describe(changeset.LifecycleInputs{
 		PendingChanges: pendingCount, FailSafeArmed: failsafeArmed,
-		Effective: verdict, EffectiveReason: reason,
+		LiveUnsaved: view.WindowOpen && !failsafeArmed,
+		Effective:   verdict, EffectiveReason: reason,
 		NothingConfigured: view.NothingConfigured,
 	})
 	_, saveErr := s.applyStateSnapshot()
 	resp := map[string]any{
-		"saved_hash":         view.SavedRev,
-		"applied_hash":       view.AppliedRev,
-		"applied_at":         view.AppliedAt,
-		"pending":            view.Pending,
+		"saved_hash":   view.SavedRev,
+		"applied_hash": view.AppliedRev,
+		"applied_at":   view.AppliedAt,
+		"pending":      view.Pending,
+		// pending_count is the number of rows in the review (0 when there is no baseline to diff).
+		"pending_count": changes.Count,
+		// feed_count is how many of those rows are feed updates rather than the user's own edits.
+		"feed_count":         changes.FeedCount,
 		"nothing_configured": view.NothingConfigured,
 		"lifecycle":          life,
 		// effective answers "is the applied revision REALLY in force?" — applied | drift | unknown.
@@ -916,6 +979,11 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	// when set, so a healthy state stays byte-identical.
 	if saveErr != "" {
 		resp["state_persistence_error"] = saveErr
+	}
+	// A new WayHop build generates another configuration for the applied state (engineupdate.go): the
+	// review lists it as one row, counted in pending_count. Present only when there is one.
+	if changes.EngineUpdate != nil {
+		resp["engine_update"] = changes.EngineUpdate
 	}
 	resp["routing"] = s.routingSwitchView()
 	w.Header().Set("Cache-Control", "no-store")

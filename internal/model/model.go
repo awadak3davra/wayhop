@@ -102,11 +102,17 @@ type TLS struct {
 
 // Transport is the stream transport when not raw TCP (ws/grpc/http/httpupgrade).
 type Transport struct {
-	Type        string            `json:"type,omitempty"` // "" (tcp) | ws | grpc | http | httpupgrade
+	Type        string            `json:"type,omitempty"` // "" (tcp) | ws | grpc | http | httpupgrade | xhttp
 	Path        string            `json:"path,omitempty"`
 	Host        string            `json:"host,omitempty"`
 	ServiceName string            `json:"service_name,omitempty"` // grpc
 	Headers     map[string]string `json:"headers,omitempty"`
+	// Mode and Extra are Xray's XHTTP (Type "xhttp", see xhttp.go): the mode (auto, packet-up,
+	// stream-up, stream-one) and the link's extra=, Xray's XHTTP settings as JSON, kept as they came.
+	// Only the sing-box-extended fork has an XHTTP client. Both omitempty: every other transport,
+	// and every profile saved before them, stays byte-identical.
+	Mode  string `json:"mode,omitempty"`
+	Extra string `json:"extra,omitempty"`
 }
 
 // Multiplex carries many connections over a few proxy connections (sing-box's outbound "multiplex",
@@ -143,6 +149,31 @@ type Health struct {
 	URL       string `json:"url,omitempty"`       // default http://cp.cloudflare.com/generate_204
 	Interval  int    `json:"interval,omitempty"`  // seconds
 	Tolerance int    `json:"tolerance,omitempty"` // ms
+	// FailCycles is how many consecutive probe cycles without a success make the group's elected
+	// member dead on the kernel plane (a link that is down is dead at once). 0 = the default (3);
+	// valid 1..MaxFailCycles.
+	FailCycles int `json:"fail_cycles,omitempty"`
+	// FailbackMin is how many minutes an "in order" group's first member must work again before the
+	// group returns to it (the elector's failback hold), so a member that comes back and flaps does
+	// not pull the traffic back and forth. 0 = the default (DefaultFailbackMin); valid 0..MaxFailbackMin.
+	FailbackMin int `json:"failback_min,omitempty"`
+}
+
+// MaxFailCycles bounds Health.FailCycles: more cycles than this leaves a dead exit elected too long.
+const MaxFailCycles = 10
+
+// DefaultFailbackMin and MaxFailbackMin bound Health.FailbackMin (minutes).
+const (
+	DefaultFailbackMin = 5
+	MaxFailbackMin     = 120
+)
+
+// FailbackMinutes is the failback hold of a group, in minutes: FailbackMin, else the default.
+func (h *Health) FailbackMinutes() int {
+	if h == nil || h.FailbackMin <= 0 {
+		return DefaultFailbackMin
+	}
+	return h.FailbackMin
 }
 
 // Endpoint is one server traffic can be routed out through.
@@ -261,12 +292,22 @@ type Endpoint struct {
 	// can, amneziawg-go when the settings need a newer generation than it has. Only an AmneziaWG
 	// endpoint may set it (Validate); an adopted tunnel is the router's and has no such choice.
 	AWGUserspace bool `json:"awg_userspace,omitempty"`
+	// Carrier makes this tunnel ride over other tunnels with failover between them (carrier.go). nil is
+	// no carrier and leaves an existing profile byte-identical.
+	Carrier *Carrier `json:"carrier,omitempty"`
 	// Import names the format an importer read this endpoint from ("link:vless", "clash", "singbox",
 	// "conf", "ovpn", "surge"; importer.Format*). It travels from a parse to the save that follows -
 	// the panel posts a parsed subscription back - so that importing a link again takes from it
 	// exactly what its format can express (importer.Reimport). It is never stored: the store clears
 	// it on every write, so a stored endpoint, a backup and a revision never carry it.
 	Import string `json:"import,omitempty"`
+	// Origin names the subscription that created this endpoint or last refreshed it ("sub:" and a
+	// short digest of its URL; SubscriptionOrigin in server). A refresh removes an endpoint of its own
+	// origin that the provider dropped, when nothing uses it. "" is the operator's own endpoint, which
+	// no refresh ever removes: endpoints stored before this field existed carry no origin and there is
+	// no honest way to tell afterwards which of them came from a subscription. omitempty, so an
+	// existing profile stays byte-identical.
+	Origin string `json:"origin,omitempty"`
 }
 
 // ElectionMode selects the measurements an automatic election optimizes for.
@@ -420,6 +461,11 @@ type RoutingList struct {
 	// tls_record_fragment / tls_fragment. Only a list whose outbound is direct uses it, and only for
 	// flows the core carries.
 	TLSFragment string `json:"tls_fragment,omitempty"`
+	// FakeIP answers this list's names with synthetic addresses (KeeneticOS, routing mode fast): the
+	// router maps each name to its own address, so two sites on one CDN address are routed apart. The
+	// kernel rewrites the synthetic address back to the real one. Its addresses (CIDR entries) route as
+	// before.
+	FakeIP bool `json:"fake_ip,omitempty"`
 	// Candidates are the tunnels (endpoint or group ids) this list may leave by, in the operator's
 	// order. Empty = Outbound alone, exactly as before. When set, Outbound holds the first candidate,
 	// so an older client and a platform without the runtime choice still route the list somewhere.
@@ -427,6 +473,22 @@ type RoutingList struct {
 	// Fastest makes the list choose, at runtime, the fastest WORKING candidate by measurements to its
 	// own destinations (see fastest.go). nil = off, byte-identical to a profile without it.
 	Fastest *FastestPolicy `json:"fastest,omitempty"`
+	// AutoApply says whether a feed update of this list goes into service by itself (a narrow swap of
+	// the list's kernel set, guarded and checked; see server/feedauto.go) or waits in Review & Apply.
+	// nil = the default (FeedAutoApply): on for a list fed by the ready-made catalogue, off for a feed
+	// the user typed in. A pointer so a profile written before the setting existed keeps that default
+	// and is not rewritten until the user saves the list. It is a daemon preference, not routing: it
+	// stays outside the desired revision and the change review.
+	AutoApply *bool `json:"auto_apply,omitempty"`
+}
+
+// FeedAutoApply is the effective "Apply updates automatically" of a list: its own setting when it has
+// one, else on for a catalogue feed and off for anything else.
+func (rl RoutingList) FeedAutoApply() bool {
+	if rl.AutoApply != nil {
+		return *rl.AutoApply
+	}
+	return IsCatalogFeed(rl)
 }
 
 // TLSFragment modes for RoutingList.TLSFragment.

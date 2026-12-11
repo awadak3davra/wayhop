@@ -827,5 +827,6 @@ func (pl *Plan) RenderKeeneticScript(opt Options, io IpsetOptions) string {
 	b.WriteString(pl.RenderIPScript(opt))
 	pl.renderHandoffIP(&b, opt, io)
 	pl.renderMangleAndNat(&b, io)
+	pl.renderFakeIPNat(&b, io)
 	return b.String()
 }

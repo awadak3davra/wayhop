@@ -81,7 +81,13 @@ type Result struct {
 	Deleted int // entries removed
 	Gone    int // entries that vanished between the dump and the delete
 	Capped  bool
+	// Sample names the first few flows FlushUnrouted judged leaked ("src > dst mark 0x.."), so the
+	// log can say which device and destination a recurring leak is.
+	Sample []string
 }
+
+// leakSampleSize bounds Result.Sample.
+const leakSampleSize = 3
 
 // tri is a three-valued match: the plan may not be able to tell.
 type tri int8
@@ -107,13 +113,14 @@ type zoneView struct {
 // view is what one plan says about where a new flow goes.
 type view struct {
 	tags   map[uint32]string // owned egress mark -> tag
+	dev    map[uint32]string // owned egress mark -> the device its table is seeded with (Egress.Iface)
 	wan    map[uint32]bool   // marks that route like no mark (the WAN egress: main table)
 	zones  []zoneView        // plan order: the kernel emits them so, and the last match wins
 	bypass []netip.Prefix
 }
 
 func newView(p *pbr.Plan, mask uint32) view {
-	v := view{tags: map[uint32]string{}, wan: map[uint32]bool{}}
+	v := view{tags: map[uint32]string{}, dev: map[uint32]string{}, wan: map[uint32]bool{}}
 	if p == nil {
 		return v
 	}
@@ -123,6 +130,7 @@ func newView(p *pbr.Plan, mask uint32) view {
 			continue
 		}
 		v.tags[m] = e.Tag
+		v.dev[m] = e.Iface
 		if e.Kind == pbr.EgressWAN {
 			v.wan[m] = true
 		}
@@ -138,7 +146,9 @@ func newView(p *pbr.Plan, mask uint32) view {
 	}
 	for _, z := range p.Zones {
 		zv := zoneView{
-			mark: z.Mark & mask, v4: parsePrefixes(z.V4), v6: parsePrefixes(z.V6), domains: len(z.Domains) > 0,
+			// A remote list's members live in its own set, outside the plan (render.go's @rlist_ sets):
+			// like a domain zone it can be judged only by its live members, so without them it is unknown.
+			mark: z.Mark & mask, v4: parsePrefixes(z.V4), v6: parsePrefixes(z.V6), domains: len(z.Domains) > 0 || z.RemoteList != "",
 			scoped:    z.SrcScoped || len(z.SrcV4)+len(z.SrcV6)+len(z.SrcMAC)+len(z.SrcIface)+len(z.SrcPort) > 0,
 			srcHidden: len(z.SrcMAC)+len(z.SrcIface)+len(z.SrcPort) > 0,
 			src4:      parsePrefixes(z.SrcV4), src6: parsePrefixes(z.SrcV6), negate: z.SrcNegate,
@@ -307,17 +317,42 @@ func (d decider) stale(e Entry) bool {
 	}
 	if d.opt.Plane == PlaneIpset {
 		if matched {
-			return false // the zone re-marks the next packet after the restore
+			// The zone re-marks the next packet, but the flow's NAT binding (and the fast NAT path) stays
+			// with the exit its first packet took: a flow whose exit changes must start again.
+			// Exits are compared by tag, as the old plan named the flow's mark: a renumbered mark of the
+			// same exit keeps its flows.
+			return d.exitOf(d.old, m) != d.exitOf(d.cur, nm)
 		}
 		// No zone: the restored mark stays and routes the flow.
 		return d.cur.owns(m) && d.cur.route(m) != 0
 	}
 	if m != 0 && d.cur.owns(m) {
-		return d.cur.route(nm) != d.cur.route(m) // restored and accepted: pinned to m's exit
+		// Restored and accepted: pinned to m's exit, which may have moved to another device under the
+		// same mark (its NAT binding stays on the old one).
+		movedDevice := d.old.owns(m) && d.old.dev[m] != "" && d.cur.dev[m] != "" && d.old.dev[m] != d.cur.dev[m]
+		return d.cur.route(nm) != d.cur.route(m) || movedDevice
 	}
 	// No mark, or one the plan no longer has: the zones re-mark the next packet. Only a flow the TUN
 	// redirected cannot follow a destination that now goes to a kernel exit.
 	return m == 0 && d.opt.Hybrid && d.cur.route(nm) != 0
+}
+
+// exitOf names the exit mark m routes by in v: "" for no mark or the WAN's, the egress tag otherwise,
+// and for a mark v does not know (no old plan, or a retired egress) a name of its own.
+func (d decider) exitOf(v view, m uint32) string {
+	if m == 0 || v.wan[m] {
+		return ""
+	}
+	if tag, ok := v.tags[m]; ok {
+		// Tag and device: an exit that keeps its tag but moves to another device (NDM re-creating
+		// WireguardN as another nwgN, an adopted tunnel re-captured elsewhere) is another exit for a
+		// flow whose NAT binding was made on the old one.
+		return tag + "@" + v.dev[m]
+	}
+	if tag, ok := d.cur.tags[m]; ok && len(d.old.tags) == 0 {
+		return tag + "@" + d.cur.dev[m] // no old plan to read it by: the current one's meaning, spelled alike
+	}
+	return fmt.Sprintf("mark:%#x", m)
 }
 
 // Changed reports whether moving from old to cur can leave a flow on the wrong exit at all: the mask,
@@ -447,10 +482,12 @@ func FlushUnrouted(t Table, p *pbr.Plan, opt Options) (Result, error) {
 		mask = 0x00ff0000
 	}
 	v := newView(p, mask)
+	unpinned := p.UnpinnedPrivate() // private ranges a zone routes by mark: judged like public ones
 	local := func(a netip.Addr) bool { return opt.Local != nil && opt.Local(a) }
 	leaked := func(e Entry) bool {
 		e.Src, e.Dst = e.Src.Unmap(), e.Dst.Unmap()
-		if !e.Dst.IsValid() || e.Dst.IsLoopback() || containsAny(v.bypass, e.Dst) || containsAny(privateDst, e.Dst) ||
+		if !e.Dst.IsValid() || e.Dst.IsLoopback() || containsAny(v.bypass, e.Dst) ||
+			(containsAny(privateDst, e.Dst) && !containsAny(unpinned, e.Dst)) ||
 			local(e.Dst) || (e.Src.IsValid() && local(e.Src)) {
 			return false
 		}
@@ -470,6 +507,9 @@ func FlushUnrouted(t Table, p *pbr.Plan, opt Options) (Result, error) {
 			res.Seen++
 			if (opt.Limit <= 0 || len(doomed) <= opt.Limit) && leaked(e) {
 				doomed = append(doomed, e.detach())
+				if len(res.Sample) < leakSampleSize {
+					res.Sample = append(res.Sample, fmt.Sprintf("%s > %s mark %#x", e.Src.Unmap(), e.Dst.Unmap(), e.Mark))
+				}
 			}
 		})
 		if err != nil {

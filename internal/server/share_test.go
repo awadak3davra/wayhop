@@ -31,6 +31,7 @@ func sharehandlers_server(t *testing.T) (*Server, string) {
 		t.Fatalf("store.Open: %v", err)
 	}
 	s := &Server{cfg: cfg, store: st}
+	s.noteSingBoxPath() // as New does: concurrent config tests read the path without cfgMu
 	items := map[string]platform.Capability{
 		platform.CapEngineSingbox: {ID: platform.CapEngineSingbox, State: platform.CapSupported},
 	}

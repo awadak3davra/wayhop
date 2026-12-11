@@ -10,6 +10,7 @@ package importer
 // the dispatch in subscription.go only fires for a genuine clash doc.
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"regexp"
@@ -113,6 +114,19 @@ var clashFields = sourceFields{params: []string{"uuid", "alter_id", "security", 
 	tls:  []string{"enabled", "type", "sni", "alpn", "insecure", "fingerprint", "public_key", "short_id", "ech"},
 	pins: true, transport: true, multiplex: true}
 
+// clashLabel names a proxy in an error: its name, or its place in the list. The name is cut short,
+// since an entry with an unclosed quote reads the rest of the line, secrets included, as its name.
+func clashLabel(p proxyMap, i int) string {
+	label := p["name"]
+	if label == "" {
+		return "#" + strconv.Itoa(i+1)
+	}
+	if r := []rune(label); len(r) > 40 {
+		label = string(r[:40]) + "..."
+	}
+	return label
+}
+
 // parseClash is ParseClash with its notes: what a proxy carried that the endpoint keeps differently
 // or not at all (a multiplex setting sing-box has no field for), one line per proxy and setting.
 func parseClash(text string) (eps []model.Endpoint, errs, notes []string) {
@@ -128,22 +142,18 @@ func parseClash(text string) (eps []model.Endpoint, errs, notes []string) {
 	}
 	seen := map[string]bool{}
 	for i, p := range proxies {
-		e, err := proxyToEndpoint(p)
+		if why := p[clashBadEntry]; why != "" {
+			errs = append(errs, fmt.Sprintf("clash proxy #%d: %s", i+1, why))
+			continue
+		}
+		e, err := checkedImport(proxyToEndpoint(p))
 		if err != nil {
-			label := p["name"]
-			if label == "" {
-				label = "#" + strconv.Itoa(i+1)
-			}
-			errs = append(errs, fmt.Sprintf("clash proxy %q: %v", label, err))
+			errs = append(errs, fmt.Sprintf("clash proxy %q: %v", clashLabel(p, i), err))
 			continue
 		}
 		// `fingerprint` (a certificate pin) applies to every TLS proxy type, so it is read here once too.
 		if err := clashPins(p, e); err != nil {
-			label := p["name"]
-			if label == "" {
-				label = "#" + strconv.Itoa(i+1)
-			}
-			errs = append(errs, fmt.Sprintf("clash proxy %q: %v", label, err))
+			errs = append(errs, fmt.Sprintf("clash proxy %q: %v", clashLabel(p, i), err))
 			continue
 		}
 		// smux is a mapping any proxy type may carry, so it is read here once rather than per type.
@@ -200,6 +210,13 @@ func clashMultiplex(p proxyMap, proto model.Protocol) (*model.Multiplex, []strin
 // ws-opts.headers.Host, grpc-opts.grpc-service-name, reality-opts.public-key,
 // reality-opts.short-id.
 type proxyMap map[string]string
+
+// clashBadEntry is the key of a proxyMap that stands for an entry that could not be read, holding
+// the reason. One such entry is one error in the import, and the other proxies of the document are
+// imported: returned as the document's error it discarded all of them, and a subscription whose
+// provider mistyped one line refreshed to nothing on every attempt. The reason never quotes the
+// entry, which holds its password.
+const clashBadEntry = "\x00bad"
 
 // extractProxies locates the top-level `proxies:` sequence and returns each entry
 // as a flat proxyMap. It walks line by line: once inside the proxies block, every
@@ -292,7 +309,7 @@ func extractProxies(text string) ([]proxyMap, error) {
 				// Flow-style on the dash line.
 				pm, err := parseFlowMapping(item)
 				if err != nil {
-					return nil, err
+					pm = proxyMap{clashBadEntry: err.Error()}
 				}
 				out = append(out, pm)
 				continue
@@ -332,7 +349,7 @@ func parseInlineSeq(s string) ([]proxyMap, error) {
 		}
 		pm, err := parseFlowMapping(frag)
 		if err != nil {
-			return nil, err
+			pm = proxyMap{clashBadEntry: err.Error()}
 		}
 		out = append(out, pm)
 	}
@@ -424,7 +441,7 @@ func parseBlockProxy(lines []string) (proxyMap, error) {
 func parseFlowMapping(s string) (proxyMap, error) {
 	s = strings.TrimSpace(s)
 	if !strings.HasPrefix(s, "{") || !strings.HasSuffix(s, "}") {
-		return nil, fmt.Errorf("malformed flow mapping %q", s)
+		return nil, errors.New("malformed flow mapping (an unclosed brace or quote)")
 	}
 	pm := proxyMap{}
 	if err := foldFlowMapping(s, "", pm, 0); err != nil {
@@ -450,7 +467,7 @@ func foldFlowMapping(s, prefix string, pm proxyMap, depth int) error {
 	}
 	s = strings.TrimSpace(s)
 	if !strings.HasPrefix(s, "{") || !strings.HasSuffix(s, "}") {
-		return fmt.Errorf("malformed flow mapping %q", s)
+		return errors.New("malformed flow mapping (an unclosed brace or quote)")
 	}
 	inner := s[1 : len(s)-1]
 	for _, pair := range splitTopLevel(inner, ',') {

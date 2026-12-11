@@ -63,7 +63,11 @@ func (s *Server) handleNativeCapabilities(w http.ResponseWriter, r *http.Request
 		Preflight     []platform.Unsupported       `json:"preflight"`
 		EnginePlugin  map[string]enginePluginOffer `json:"engine_plugin,omitempty"`
 		Demo          bool                         `json:"demo,omitempty"`
-	}{caps, capabilitySet, off.State, off.Probe, s.preflight(caps, off.State), s.enginePluginOffers(capabilitySet), s.config().Demo})
+		// CoreFree is an applied plan that runs no proxy core: settings that are core rules (Block
+		// QUIC) do nothing there, and Settings says so.
+		CoreFree bool `json:"core_free,omitempty"`
+	}{caps, capabilitySet, off.State, off.Probe, s.preflight(caps, off.State), s.enginePluginOffers(capabilitySet), s.config().Demo,
+		s.coreFreeDatapath()})
 }
 
 type offloadProbeV1 struct {

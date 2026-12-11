@@ -535,9 +535,10 @@ func probeConfiguredCore(ctx context.Context, configured string) (CoreRunnableId
 		return id, nil
 	}
 
-	probeCtx, cancelProbe := context.WithTimeout(ctx, coreIdentityProbeTimeout)
-	defer cancelProbe()
-	digest, err := sha256FileContext(probeCtx, resolved)
+	// Hashing has its own budget and is cached per file identity: a 44 MB core on a 256 MB router
+	// with little page cache left takes ~8 s to read once, so hash + version + hash inside one 8 s
+	// window always timed out there and blocked every Apply.
+	digest, err := cachedCoreDigest(ctx, resolved, before)
 	if err != nil {
 		id.State = coreStateProbeFailed
 		id.ProbeError = "configured sing-box binary could not be fingerprinted"
@@ -545,6 +546,8 @@ func probeConfiguredCore(ctx context.Context, configured string) (CoreRunnableId
 	}
 	id.ContentSHA256 = digest
 
+	probeCtx, cancelProbe := context.WithTimeout(ctx, coreIdentityProbeTimeout)
+	defer cancelProbe()
 	var stdout, stderr cappedHostOutput
 	cmd := exec.CommandContext(probeCtx, resolved, "version")
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
@@ -571,9 +574,13 @@ func probeConfiguredCore(ctx context.Context, configured string) (CoreRunnableId
 	}
 	// Hash again after executing `version`. Inode/size/mtime catches ordinary atomic replacement,
 	// while the second digest also catches an in-place same-size rewrite whose timestamp was restored.
-	// Without both checks a digest from H1 could be paired with a version emitted by H2.
-	digestAfter, digestErr := sha256FileContext(probeCtx, resolved)
+	// Without both checks a digest from H1 could be paired with a version emitted by H2. The cache
+	// keys on ctime as well, which no write can preserve, so an in-place rewrite is hashed afresh.
 	final, finalStatErr := os.Stat(resolved)
+	digestAfter, digestErr := "", finalStatErr
+	if finalStatErr == nil {
+		digestAfter, digestErr = cachedCoreDigest(ctx, resolved, final)
+	}
 	if digestErr != nil || finalStatErr != nil || !sameHostFile(afterRun, final) || digestAfter != digest {
 		id.State = coreStateProbeFailed
 		id.ProbeError = "configured sing-box binary changed during the identity probe"

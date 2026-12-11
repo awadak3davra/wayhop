@@ -281,6 +281,9 @@ func (s *Server) runApply(ctx context.Context, req applyRequest) (*applyResult, 
 	if mode := desiredRoutingMode(desired.Config); mode == "hybrid" || mode == "fast" {
 		options := s.pbrCompileOptions(desired.Config)
 		options.NDMPolicies = ndmPolicies
+		// A urltest group's table is seeded with the member the elector holds it on, not the first
+		// one: a table this Apply re-seeds keeps its exit instead of flipping there and back.
+		options.ElectedMembers = s.electedPins(&desired.Profile)
 		options, offloadWarning = kernelOffloadForHost(options, host.Host)
 		kernelOptions = &options
 	}
@@ -318,7 +321,7 @@ func (s *Server) runApply(ctx context.Context, req applyRequest) (*applyResult, 
 	ops := s.productionExecOps()
 	if m.Core.Action == ExecutionEnsurePresent && ops.checkCore != nil {
 		s.setStage("check")
-		if err := ops.checkCore(ctx, m.Core.Config); err != nil {
+		if err := ops.checkCore(ctx, m.Core); err != nil {
 			return nil, &applyError{Status: http.StatusBadRequest, Code: applyCodeInvalidConfig, Stage: "check",
 				Message: "sing-box rejected the generated config", Detail: outputTail(err.Error(), 2048),
 				Remedy: "Fix the connection or rule named in the output; the running configuration was not touched."}
@@ -460,7 +463,10 @@ func (s *Server) runApply(ctx context.Context, req applyRequest) (*applyResult, 
 	// exit - or none - until it ended (competitor gap 5). Before recordApplied: the baseline is still
 	// the previous plan here.
 	var prev *pbr.Plan
-	if base := s.appliedBaseline(); base != nil {
+	// The plan the live flows' marks came from: the plane the router ran, which after a failed rollback
+	// is the committed one while the record's Live is still the tested plan (diffing that against itself
+	// flushed nothing).
+	if base := s.runningBaseline(); base != nil {
 		prev = base.Materialization.kernelPlan()
 	}
 	s.flushStaleFlows(prev, m.kernelPlan())
@@ -838,9 +844,15 @@ func (s *Server) handleApplyStatus(w http.ResponseWriter, _ *http.Request) {
 		"last_check_ok":   st.LastCheckOk,
 		"last_check_at":   st.LastCheckAt,
 		"last_error":      st.LastError,
-		"in_progress":     s.applyInProgress.Load(),
-		"stage":           s.currentStage(),
-		"window_open":     live != nil,
+		// Why the last window rolled back (failsafe.Reason*: "timeout" when its keep window ended
+		// without Keep), the window's identity for announcing that once, and the Extend step.
+		"reason":         st.Reason,
+		"armed_at":       st.ArmedAt,
+		"window_seconds": st.WindowSeconds,
+		"extendable":     st.Extendable,
+		"in_progress":    s.applyInProgress.Load(),
+		"stage":          s.currentStage(),
+		"window_open":    live != nil,
 		// The test Apply this window is about, to name in Keep and Roll back ({"window": ...}).
 		"window": applyWindow(live),
 	})
@@ -931,6 +943,43 @@ func (s *Server) applyConfirm(ctx context.Context, window string) (int, map[stri
 		resp["failsafe"] = s.failsafe.Status()
 	}
 	return http.StatusOK, resp
+}
+
+// handleApplyExtend (POST /api/apply/extend) pushes the end of the running Test's keep window out by
+// one window (failsafe.Extend: from now once the end has passed, at most MaxWindowFactor windows
+// ahead). {"window": ...} names the Test the caller was shown, as for Keep and Roll back. Without a
+// window to extend, or once its rollback has begun, it answers 409 and changes nothing: the rollback
+// a timeout decided is not undone by a late press.
+func (s *Server) handleApplyExtend(w http.ResponseWriter, r *http.Request) {
+	window, err := applyDecisionWindow(r)
+	if err != nil {
+		writeJSONNoStore(w, http.StatusBadRequest, map[string]any{"code": applyCodeInvalidRequest, "error": "invalid JSON body"})
+		return
+	}
+	code, resp := s.applyExtend(window)
+	writeJSONNoStore(w, code, resp)
+}
+
+func (s *Server) applyExtend(window string) (int, map[string]any) {
+	if s.failsafe == nil {
+		return http.StatusConflict, map[string]any{"code": "NO_WINDOW", "error": "there is no test window to extend"}
+	}
+	// Read under applyMu, which a Test Apply holds while it records its revision and arms its window,
+	// so the epoch extended is the window the caller checked.
+	s.applyMu.Lock()
+	cur, epoch := applyWindow(s.liveRevision()), s.failsafe.Epoch()
+	s.applyMu.Unlock()
+	if window != "" && cur != window {
+		return windowChanged()
+	}
+	left, err := s.failsafe.Extend(epoch)
+	if errors.Is(err, failsafe.ErrSuperseded) {
+		return windowChanged()
+	}
+	if err != nil {
+		return http.StatusConflict, map[string]any{"code": "NO_WINDOW", "error": err.Error(), "failsafe": s.failsafe.Status()}
+	}
+	return http.StatusOK, map[string]any{"extended": true, "seconds_left": left, "failsafe": s.failsafe.Status()}
 }
 
 // handleApplyRollback (POST /api/apply/rollback) restores the committed configuration. It works

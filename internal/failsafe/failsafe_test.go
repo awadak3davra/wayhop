@@ -14,17 +14,27 @@ func mgr() *Manager {
 	})
 }
 
-func TestHealthyKeepsLive(t *testing.T) {
+// Wave 5 (decided 04.12): a keep window that ends without Keep rolls back even when healthy, as
+// Junos "commit confirmed" does. It used to close as live_unsaved and leave the Test running
+// unattended until the next reboot (review cycle 2, B-A7).
+func TestHealthyUnconfirmedRollsBackAtDeadline(t *testing.T) {
 	m := mgr()
 	m.pending, m.phase, m.deadline = true, "armed", 2000
 	if a := m.tick(500, true); a != ActNone {
 		t.Fatalf("t=500 ok -> %v, want None", a)
 	}
-	if a := m.tick(2001, true); a != ActDone {
-		t.Fatalf("t=2001 ok past deadline -> %v, want Done", a)
+	if a := m.tick(2001, true); a != ActRollback {
+		t.Fatalf("t=2001 ok past deadline -> %v, want Rollback", a)
 	}
-	if m.Status().Phase != "live_unsaved" {
-		t.Fatalf("phase=%s, want live_unsaved", m.Status().Phase)
+	if st := m.Status(); st.Phase != "rolled_back" || st.Reason != ReasonTimeout {
+		t.Fatalf("status=%+v, want rolled_back by timeout", st)
+	}
+	// Rolled back and healthy: the window closes on the rollback verdict.
+	if a := m.tick(2002, true); a != ActDone {
+		t.Fatalf("healthy after the timeout rollback -> %v, want Done", a)
+	}
+	if st := m.Status(); st.Pending || st.Phase != "rolled_back" || st.Reason != ReasonTimeout {
+		t.Fatalf("closed status=%+v, want rolled_back by timeout", st)
 	}
 }
 

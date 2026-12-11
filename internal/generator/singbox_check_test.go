@@ -112,6 +112,8 @@ func allProtocolProfile() *model.Profile {
 			{ID: "g", Name: "G", Type: model.GroupURLTest, Members: []string{"p-vless", "p-hy2"}, InterruptOnSwitch: true},
 			// a selector group covers the selector outbound (and interrupt_exist_connections on it too).
 			{ID: "sel", Name: "S", Type: model.GroupSelector, Members: []string{"p-trojan", "p-vmess"}, InterruptOnSwitch: true},
+			// an "in order" group is a daemon-driven selector with its first member as `default`.
+			{ID: "ord", Name: "O", Type: model.GroupFallback, Members: []string{"p-ss", "p-vless"}},
 		},
 		Rules: []model.Rule{
 			{ID: "r1", DomainSuffix: []string{"example.com"}, Outbound: "g"},

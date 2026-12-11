@@ -6,6 +6,9 @@
 //   2. Navigating back after the block clears actually retries. loadChunk deletes the cached promise
 //      on failure specifically so a transient drop is not fatal for the rest of the session; if that
 //      delete is wrong, the page stays broken until a full reload.
+//   3. A page's dictionary (i18n/<lang>/page-<name>.js, loaded with its chunk) that fails to arrive
+//      costs that page its translation, never the page: in Russian, with only the dictionary blocked,
+//      #dns still renders its controls with no error, and the initial dictionary is still in place.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -58,7 +61,7 @@ try {
   })()`);
 
   // 1. block the chunk, open the page
-  await send('Network.setBlockedURLs', { urls: ['*page-dns.js'] });
+  await send('Network.setBlockedURLs', { urls: ['*page-dns.js*'] }); // the chunk URL carries ?v=<build> (loadChunk)
   await ev(`location.hash = '#dns'`);
   await sleep(6000);
   const blocked = await state();
@@ -78,6 +81,29 @@ try {
   if (!ok2) failures++;
   console.log(`  after recovery: ${ok2 ? 'ok  ' : 'FAIL'} skeleton=${recovered.skeleton} still-erroring=${recovered.err} controls=${recovered.controls}`);
   if (!ok2) console.log(`                  screen: ${recovered.txt}`);
+
+  // A fresh page in Russian, so neither the chunk nor its dictionary is cached in this document.
+  await ev(`localStorage.setItem('wr-lang', 'ru')`);
+  await send('Network.setBlockedURLs', { urls: ['*i18n/ru/page-dns.js*'] });
+  // about:blank first: the same URL with another hash would be a same-document navigation.
+  await send('Page.navigate', { url: 'about:blank' });
+  await sleep(300);
+  await send('Page.navigate', { url: URL_ARG.replace(/#.*$/, '') + '#dashboard' });
+  await sleep(1500);
+  for (let i = 0; i < 160; i++) {
+    if (await ev('typeof route === "function"').catch(() => false)) break;
+    await sleep(250);
+  }
+  await ev(`location.hash = '#dns'`);
+  await sleep(7000);
+  const noDict = await state();
+  const ruLoaded = await ev(`!!(window.WR_DICTS && window.WR_DICTS.ru && Object.keys(window.WR_DICTS.ru).length > 100)`);
+  const ok3 = !noDict.skeleton && !noDict.err && noDict.controls > 3 && ruLoaded;
+  if (!ok3) failures++;
+  console.log(`  blocked page dictionary: ${ok3 ? 'ok  ' : 'FAIL'} skeleton=${noDict.skeleton} erroring=${noDict.err} controls=${noDict.controls} initial-ru=${ruLoaded}`);
+  if (!ok3) console.log(`                  screen: ${noDict.txt}`);
+  await send('Network.setBlockedURLs', { urls: [] });
+  await ev(`localStorage.removeItem('wr-lang')`);
   ws.close();
 } finally {
   chrome.kill();

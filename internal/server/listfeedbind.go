@@ -66,7 +66,9 @@ func (s *Server) feedIface(via string) (string, error) {
 	}
 	profile := s.store.Profile()
 	if e := profile.EndpointByID(via); e != nil {
-		iface := pbr.KernelIface(e)
+		// The device the router carries it on: an AmneziaWG or WireGuard NDM creates lives on nwgN,
+		// not on the derived wr_* name, which does not exist on KeeneticOS.
+		iface := pbr.KernelDevice(e, s.appliedKernelDevices())
 		switch {
 		case !e.Enabled:
 			return "", fmt.Errorf("%w (%q is switched off)", errFeedPathDown, via)
@@ -90,12 +92,12 @@ func (s *Server) groupFeedIface(p *model.Profile, g *model.Group) (string, error
 			alive[h.ID] = h.Alive
 		}
 	}
-	return groupFeedPath(p, g, alive)
+	return groupFeedPath(p, g, alive, s.appliedKernelDevices())
 }
 
 // groupFeedPath walks a group's members in order, kept apart from the monitor as electMember is. It also
 // answers for direct members and for proxy-only groups, which the routing-list election has no need to.
-func groupFeedPath(p *model.Profile, g *model.Group, alive map[string]bool) (string, error) {
+func groupFeedPath(p *model.Profile, g *model.Group, alive map[string]bool, devices map[string]string) (string, error) {
 	links := false
 	for _, id := range g.Members {
 		if id == model.OutboundDirect {
@@ -105,7 +107,7 @@ func groupFeedPath(p *model.Profile, g *model.Group, alive map[string]bool) (str
 		if e == nil || !e.Enabled {
 			continue
 		}
-		iface := pbr.KernelIface(e)
+		iface := pbr.KernelDevice(e, devices)
 		if iface == "" {
 			continue
 		}

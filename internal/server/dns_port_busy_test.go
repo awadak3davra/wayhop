@@ -18,6 +18,7 @@ func TestDNSPortHolder(t *testing.T) {
 		{"over TCP", "tcp 0 0 127.0.0.1:5353 0.0.0.0:* LISTEN 77/coredns\n", "coredns"},
 		{"IPv6 wildcard", "udp 0 0 :::5353 :::* 9/avahi-daemon\n", "avahi-daemon"},
 		{"our own core", "udp 0 0 127.0.0.1:5353 0.0.0.0:* 6290/sing-box\n", ""},
+		{"our own resolver", "udp 0 0 127.0.0.1:5353 0.0.0.0:* 17570/wayhop\n", ""},
 		{"another address does not collide", "udp 0 0 192.0.2.1:5353 0.0.0.0:* 1234/dnsmasq\n", ""},
 		{"another port that ends the same", "udp 0 0 127.0.0.1:15353 0.0.0.0:* 1234/dnsmasq\n", ""},
 		{"no process name to report", "udp 0 0 127.0.0.1:5353 0.0.0.0:* -\n", ""},

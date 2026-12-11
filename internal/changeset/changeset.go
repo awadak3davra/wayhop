@@ -52,6 +52,9 @@ const (
 	SubOffload     Subsystem = "offload"
 	SubGeneral     Subsystem = "general"
 	SubExternal    Subsystem = "external"
+	// SubEngine holds the one row a new WayHop binary adds when it generates another configuration for
+	// the same saved state (server/engineupdate.go).
+	SubEngine Subsystem = "engine"
 )
 
 // Redaction placeholders. A secret's VALUE never appears in a change entry — only its transition.
@@ -83,7 +86,21 @@ type Change struct {
 	Rollbackable           bool     `json:"rollbackable"`       // covered by the fail-safe window
 	Secret                 bool     `json:"secret,omitempty"`   // value redacted (never rendered)
 	Warnings               []string `json:"warnings,omitempty"` // validation problems / conflicts
+	// Restarts names what an Apply of this row restarts, so the review can say it once at the top
+	// instead of a tag per row: "core" (the proxy core), "tunnel" (a router-native VPN interface),
+	// "datapath" (the capture/routing plane). Empty when RequiresServiceRestart is false.
+	Restarts string `json:"restarts,omitempty"`
+	// UndoBlocked is set when this row cannot be undone on its own (an UndoBlocked* code); the panel
+	// shows the reason in place of the row's Undo.
+	UndoBlocked string `json:"undo_blocked,omitempty"`
 }
+
+// What a row's Apply restarts (Change.Restarts).
+const (
+	RestartsCore     = "core"
+	RestartsTunnel   = "tunnel"
+	RestartsDatapath = "datapath"
+)
 
 // ChangeSet is the full reviewable diff, pinned to the baseline it was computed against. Apply MUST
 // verify BaselineRev is still current — applying a change set computed against a stale baseline is
@@ -186,9 +203,31 @@ func Diff(baseRev, desiredRev string, base, desired model.Profile, baseCfg, desi
 	cs.Changes = append(cs.Changes, diffRules(base.Rules, desired.Rules)...)
 	cs.Changes = append(cs.Changes, diffDeviceGroups(base.DeviceGroups, desired.DeviceGroups)...)
 	cs.Changes = append(cs.Changes, diffDNSPlane(base.DNS, desired.DNS)...)
-	cs.Changes = append(cs.Changes, diffSettings(baseCfg, desiredCfg)...)
+	cs.Changes = append(cs.Changes, diffSettings(baseCfg, desiredCfg, servesDNS(base), servesDNS(desired))...)
+	for i := range cs.Changes {
+		cs.Changes[i].Restarts = restartsOf(cs.Changes[i])
+	}
+	annotateUndoBlocked(base, desired, cs.Changes)
 	return cs
 }
+
+// restartsOf names what applying c restarts, by the plane its subsystem lives in.
+func restartsOf(c Change) string {
+	if !c.RequiresServiceRestart {
+		return ""
+	}
+	switch c.Subsystem {
+	case SubNativeVPN:
+		return RestartsTunnel
+	case SubFirewallPBR, SubOffload:
+		return RestartsDatapath
+	}
+	return RestartsCore
+}
+
+// servesDNS mirrors the revision's rule for the DNS port (server servedDNSPort): only a plane that
+// answers clients puts the port into the generated configuration.
+func servesDNS(p model.Profile) bool { return p.DNS != nil && p.DNS.Enabled && p.DNS.ServeClients }
 
 // diffRules covers Profile.Rules (per-device / source routing). Without this the review could report
 // "no changes" while an Apply genuinely rewrote the routing plane.
@@ -292,11 +331,21 @@ func diffDNSPlane(base, desired *model.DNSSettings) []Change {
 	case base == nil && desired == nil:
 		return nil
 	case base == nil:
-		return []Change{{
-			ID: "dns", ObjectType: "dns", ObjectName: "DNS plane", Action: ActionAdded, Subsystem: SubDNS,
-			Source: "user", Impact: "WayHop starts managing DNS resolution",
-			RequiresApply: true, RequiresServiceRestart: true, Rollbackable: true,
-		}}
+		// A plane saved for the first time is diffed setting by setting against the empty plane, which
+		// is what an absent one does (generator: nothing is emitted unless Enabled). One "DNS plane
+		// added" row hid every later DNS edit behind it: the FakeIP switch said "takes effect after
+		// Apply" and the review neither listed nor counted it (review cycle 2, B-D1), and its only
+		// Undo threw away the whole plane. Only a plane that differs from the empty one in nothing
+		// the review shows keeps the single row, so its Undo can still drop it.
+		rows := diffDNSPlane(&model.DNSSettings{}, desired)
+		if len(rows) == 0 {
+			return []Change{{
+				ID: "dns", ObjectType: "dns", ObjectName: "DNS plane", Action: ActionAdded, Subsystem: SubDNS,
+				Source: "user", Impact: "WayHop starts managing DNS resolution",
+				RequiresApply: true, RequiresServiceRestart: true, Rollbackable: true,
+			}}
+		}
+		return rows
 	case desired == nil:
 		return []Change{{
 			ID: "dns", ObjectType: "dns", ObjectName: "DNS plane", Action: ActionRemoved, Subsystem: SubDNS,
@@ -348,7 +397,15 @@ func diffDNSPlane(base, desired *model.DNSSettings) []Change {
 		out = append(out, mk("DNS cache", boolWord(!base.DisableCache), boolWord(!desired.DisableCache)))
 	}
 	if base.IndependentCache != desired.IndependentCache {
-		out = append(out, mk("Independent cache", boolWord(base.IndependentCache), boolWord(desired.IndependentCache)))
+		c := mk("Independent cache", boolWord(base.IndependentCache), boolWord(desired.IndependentCache))
+		// The page has no control of its own for this: it is FakeIP's implied change, and the row says
+		// so, next to its cause (review cycle 3, C3B-D1).
+		if desired.FakeIP && desired.IndependentCache {
+			c.Impact = "turned on with FakeIP, which needs it; it goes back when FakeIP is undone"
+		} else if !desired.FakeIP && desired.IndependentCache {
+			c.Impact = "left on by FakeIP, which is off now; undo this row to put it back"
+		}
+		out = append(out, c)
 	}
 	if base.ClientSubnet != desired.ClientSubnet {
 		out = append(out, mk("Client subnet", nameOr(base.ClientSubnet, "none"), nameOr(desired.ClientSubnet, "none")))
@@ -375,6 +432,12 @@ func describeHealth(h *model.Health) string {
 	}
 	if h.Tolerance > 0 {
 		parts = append(parts, "tolerance "+strconv.Itoa(h.Tolerance)+"ms")
+	}
+	if h.FailCycles > 0 {
+		parts = append(parts, strconv.Itoa(h.FailCycles)+" failed checks")
+	}
+	if h.FailbackMin > 0 {
+		parts = append(parts, "back to the first after "+strconv.Itoa(h.FailbackMin)+" min")
 	}
 	if len(parts) == 0 {
 		return "default"
@@ -439,6 +502,30 @@ func describeTransport(tr *model.Transport) string {
 		return tr.Type + " (host " + tr.Host + ")"
 	}
 	return tr.Type
+}
+
+// describeCarrier renders a carrier as the row reads it: off, or the paths in order, the direct
+// switch and the timers that differ from their defaults.
+func describeCarrier(c *model.Carrier) string {
+	if c == nil {
+		return "off"
+	}
+	parts := []string{"via " + strings.Join(c.Paths, " > ")}
+	if c.Direct {
+		parts = append(parts, "direct last")
+	} else {
+		parts = append(parts, "never direct")
+	}
+	if c.Probe != "" {
+		parts = append(parts, "probe "+c.Probe)
+	}
+	if c.Retry != 0 {
+		parts = append(parts, fmt.Sprintf("retry %d s", c.Retry))
+	}
+	if c.Quarantine != 0 {
+		parts = append(parts, fmt.Sprintf("quarantine %d s", c.Quarantine))
+	}
+	return strings.Join(parts, ", ")
 }
 
 // describeMultiplex renders sing-mux as the row reads it: off, or the protocol and what shapes it.
@@ -632,6 +719,11 @@ func diffEndpointFields(b, d model.Endpoint) []Change {
 	if !sameJSON(b.Multiplex, d.Multiplex) {
 		out = append(out, mk("Multiplex", describeMultiplex(b.Multiplex), describeMultiplex(d.Multiplex), false))
 	}
+	// The carrier decides which tunnel a carried tunnel rides over (underlay failover): a routing
+	// change the daemon makes at once, compared whole.
+	if !sameJSON(b.Carrier, d.Carrier) {
+		out = append(out, mk("Carrier", describeCarrier(b.Carrier), describeCarrier(d.Carrier), false))
+	}
 	// Health decides failover. A group can start electing a different member purely because the probe
 	// URL, its interval or its latency tolerance moved, so this is a routing change in everything but
 	// name. It moved the revision and rendered nothing, which is the banner-over-empty-review defect.
@@ -702,7 +794,12 @@ func diffGroups(base, desired []model.Group) []Change {
 			}
 		}
 		if b.Name != d.Name {
-			out = append(out, mk("Name", b.Name, d.Name))
+			// The display name reaches no generated config: the sing-box outbound, the kernel tables
+			// and sets and the elector all key a group by its id. A rename restarts and drops nothing.
+			c := mk("Name", b.Name, d.Name)
+			c.Impact = "display name only"
+			c.RequiresServiceRestart, c.MayInterrupt = false, false
+			out = append(out, c)
 		}
 		if b.Type != d.Type {
 			out = append(out, mk("Type", string(b.Type), string(d.Type)))
@@ -797,8 +894,9 @@ func diffRoutingLists(base, desired []model.RoutingList) []Change {
 			out = append(out, mk("Entries", countWord(len(b.Manual), "entry", "entries"), countWord(len(d.Manual), "entry", "entries")))
 		}
 		// The downloaded feed. Nothing compared it, and it is the ONE thing the background refresher
-		// stages: it fetches, writes the cache and logs "staged for strict reviewed Apply" — on purpose,
-		// so remote prefixes never enter the datapath unreviewed. Without this row the operator would be told
+		// stages: it fetches and writes the cache, and the update waits here, unless the list applies its
+		// updates automatically, which then happens only through the guarded, checked swap of
+		// server/feedauto.go (so remote prefixes never enter the datapath unreviewed by accident). Without this row the operator would be told
 		// "you have unapplied changes, review them" and shown an empty review (pending true with
 		// count 0) after a feed grows by a few prefixes.
 		//
@@ -856,6 +954,12 @@ func diffRoutingLists(base, desired []model.RoutingList) []Change {
 			c.Impact = "changes how this list's direct TLS connections start"
 			out = append(out, c)
 		}
+		if b.FakeIP != d.FakeIP {
+			c := mk("FakeIP", boolWord(b.FakeIP), boolWord(d.FakeIP))
+			c.Impact = "the list's names get addresses of their own; open connections to them keep their old route"
+			c.MayInterrupt = true
+			out = append(out, c)
+		}
 		// The tunnels a list may leave by, and the runtime choice among them ("fastest"). A pin or an
 		// exclusion is a staged setting like any other, so it shows here before Apply runs it.
 		if !sameStrings(b.Candidates, d.Candidates) {
@@ -906,38 +1010,164 @@ func diffRoutingLists(base, desired []model.RoutingList) []Change {
 
 // ---- settings --------------------------------------------------------------------------------
 
-func diffSettings(b, d config.Config) []Change {
+// settingSpec is one reviewable daemon setting. Every config field the desired revision hashes
+// (server DesiredInputsV1) needs a row here: a field that changes the revision without a row made the
+// review say "pending" over a list that did not name the change, and the header count disagree with
+// it. diffSettings, settingsEqual, restoreSettings and the field undo all read this one table, so a
+// row can never be shown without an Undo that reverts it (the native resolver row had none).
+type settingSpec struct {
+	label     string
+	sub       Subsystem
+	impact    string
+	interrupt bool
+	restart   bool // the generated core configuration changes, so the core restarts
+	secret    bool
+	value     func(config.Config) string                      // comparable value
+	render    func(b, d config.Config) (before, after string) // optional; default: value with word()
+	word      func(string) string                             // optional display of value
+	revert    func(out *config.Config, b config.Config)
+	// dnsPort marks the DNS port, which only reaches the configuration while the plane answers
+	// clients (the revision's servedDNSPort), so its row is shown only when both sides serve.
+	dnsPort bool
+}
+
+func onOff(on bool) string {
+	if on {
+		return "on"
+	}
+	return "off"
+}
+
+func intWord(zero string) func(string) string {
+	return func(v string) string {
+		if v == "0" || v == "" {
+			return zero
+		}
+		return v
+	}
+}
+
+func orWord(fallback string) func(string) string {
+	return func(v string) string { return nameOr(v, fallback) }
+}
+
+var settingSpecs = []settingSpec{
+	{label: "Routing mode", sub: SubFirewallPBR, impact: "changes how ALL traffic is captured and routed", interrupt: true, restart: true,
+		value: func(c config.Config) string { return c.RoutingMode }, word: orWord("default"),
+		revert: func(o *config.Config, b config.Config) { o.RoutingMode = b.RoutingMode }},
+	{label: "Flow offload", sub: SubOffload, impact: "changes whether flows are accelerated in software/hardware", restart: true,
+		value: func(c config.Config) string { return c.Offload }, word: orWord("off"),
+		revert: func(o *config.Config, b config.Config) { o.Offload = b.Offload }},
+	{label: "Offload devices", sub: SubOffload, impact: "changes which network interfaces flow offload attaches to", restart: true,
+		value: func(c config.Config) string { return strings.Join(c.OffloadDevices, ", ") }, word: orWord("automatic"),
+		revert: func(o *config.Config, b config.Config) { o.OffloadDevices = append([]string(nil), b.OffloadDevices...) }},
+	{label: "Rule-set download route", sub: SubRouting, impact: "changes which path routing-list downloads use (direct downloads fail on a censored network)", restart: true,
+		value: func(c config.Config) string { return c.RuleSetDetour }, word: orWord("direct"),
+		revert: func(o *config.Config, b config.Config) { o.RuleSetDetour = b.RuleSetDetour }},
+	{label: "Block QUIC through tunnels", sub: SubRouting, impact: "changes whether QUIC (UDP 443) sent through a tunnel is rejected so apps fall back to TCP", restart: true,
+		value:  func(c config.Config) string { return onOff(c.BlockQUIC) },
+		revert: func(o *config.Config, b config.Config) { o.BlockQUIC = b.BlockQUIC }},
+	{label: "Native DNS resolver", sub: SubGeneral, impact: "changes whether WayHop's own forwarder or the core answers the DNS plane (the core may start or stop)", interrupt: true, restart: true,
+		value: func(c config.Config) string { return onOff(c.NativeResolverOn()) },
+		revert: func(o *config.Config, b config.Config) {
+			if b.NativeResolver == nil {
+				o.NativeResolver = nil
+				return
+			}
+			v := *b.NativeResolver
+			o.NativeResolver = &v
+		}},
+	// May interrupt: the override can rewrite any part of the core, routing and inbounds included.
+	{label: "Core override", sub: SubGeneral, impact: "changes the sing-box config WayHop generates, after it is generated", interrupt: true, restart: true,
+		value: func(c config.Config) string { return c.CoreOverride },
+		render: func(b, d config.Config) (string, string) {
+			before, after := overrideWord(b.CoreOverride), overrideWord(d.CoreOverride)
+			if before == after {
+				after += " (edited)"
+			}
+			return before, after
+		},
+		revert: func(o *config.Config, b config.Config) { o.CoreOverride = b.CoreOverride }},
+	{label: "Gateway MTU", sub: SubFirewallPBR, impact: "changes the packet size of the capture interface", interrupt: true, restart: true,
+		value: func(c config.Config) string { return strconv.Itoa(c.GatewayMTU) }, word: intWord("default"),
+		revert: func(o *config.Config, b config.Config) { o.GatewayMTU = b.GatewayMTU }},
+	{label: "Gateway address", sub: SubFirewallPBR, impact: "changes the address of the capture interface", interrupt: true, restart: true,
+		value: func(c config.Config) string { return c.GatewayAddr }, word: orWord("default"),
+		revert: func(o *config.Config, b config.Config) { o.GatewayAddr = b.GatewayAddr }},
+	{label: "Firewall zone", sub: SubFirewallPBR, impact: "changes the router firewall zone WayHop's own interfaces join", interrupt: true, restart: true,
+		value: func(c config.Config) string { return c.NativeFirewallZone }, word: orWord("default"),
+		revert: func(o *config.Config, b config.Config) { o.NativeFirewallZone = b.NativeFirewallZone }},
+	{label: "Proxy port", sub: SubGeneral, impact: "changes the port devices use for the local proxy", restart: true,
+		value: func(c config.Config) string { return strconv.Itoa(c.Ports.Mixed) }, word: intWord("off"),
+		revert: func(o *config.Config, b config.Config) { o.Ports.Mixed = b.Ports.Mixed }},
+	{label: "DNS port", sub: SubDNS, impact: "changes the port devices send DNS lookups to", interrupt: true, restart: true, dnsPort: true,
+		value: func(c config.Config) string { return strconv.Itoa(c.Ports.DNS) }, word: intWord("off"),
+		revert: func(o *config.Config, b config.Config) { o.Ports.DNS = b.Ports.DNS }},
+	{label: "Core API port", sub: SubGeneral, impact: "changes the private port the panel reads the core's state from", restart: true,
+		value: func(c config.Config) string { return strconv.Itoa(c.Ports.Clash) }, word: intWord("off"),
+		revert: func(o *config.Config, b config.Config) { o.Ports.Clash = b.Ports.Clash }},
+	{label: "Core API secret", sub: SubGeneral, impact: "changes the secret the panel reads the core's state with", restart: true, secret: true,
+		value:  func(c config.Config) string { return c.Clash.Secret },
+		revert: func(o *config.Config, b config.Config) { o.Clash.Secret = b.Clash.Secret }},
+	{label: "sing-box binary", sub: SubGeneral, impact: "changes which sing-box program runs", interrupt: true, restart: true,
+		value: func(c config.Config) string { return c.SingBox.Bin }, word: orWord("default"),
+		revert: func(o *config.Config, b config.Config) { o.SingBox.Bin = b.SingBox.Bin }},
+	{label: "sing-box config file", sub: SubGeneral, impact: "changes where the generated configuration is written", restart: true,
+		value: func(c config.Config) string { return c.SingBox.Config }, word: orWord("default"),
+		revert: func(o *config.Config, b config.Config) { o.SingBox.Config = b.SingBox.Config }},
+	{label: "Data folder", sub: SubGeneral, impact: "changes where WayHop keeps its applied state and downloads", restart: true,
+		value: func(c config.Config) string { return c.DataDir }, word: orWord("default"),
+		revert: func(o *config.Config, b config.Config) { o.DataDir = b.DataDir }},
+	// The fail-safe settings change no running service: they shape the next Test's window.
+	{label: "Fail-safe check target", sub: SubGeneral, impact: "changes the address a Safe Test checks connectivity with",
+		value: func(c config.Config) string { return c.FailSafe.Target }, word: orWord("1.1.1.1"),
+		revert: func(o *config.Config, b config.Config) { o.FailSafe.Target = b.FailSafe.Target }},
+	{label: "Fail-safe reboot", sub: SubGeneral, impact: "changes whether a failed Safe Test may reboot the router as a last resort",
+		value:  func(c config.Config) string { return onOff(c.FailSafe.AutoReboot) },
+		revert: func(o *config.Config, b config.Config) { o.FailSafe.AutoReboot = b.FailSafe.AutoReboot }},
+}
+
+func settingSpecFor(label string) *settingSpec {
+	for i := range settingSpecs {
+		if settingSpecs[i].label == label {
+			return &settingSpecs[i]
+		}
+	}
+	return nil
+}
+
+// diffSettings reports the reviewable settings. serveB/serveD say whether each side's DNS plane
+// answers clients, which is when the DNS port is part of the configuration.
+func diffSettings(b, d config.Config, serveB, serveD bool) []Change {
 	var out []Change
-	mk := func(field, before, after string, sub Subsystem, impact string, interrupt bool) Change {
-		return Change{
-			ID: "settings", ObjectType: "setting", ObjectName: field, Action: ActionModified,
-			Field: field, Before: before, After: after, Subsystem: sub, Source: "user",
-			Impact: impact, RequiresApply: true, RequiresServiceRestart: true,
-			MayInterrupt: interrupt, Rollbackable: true,
+	for i := range settingSpecs {
+		sp := &settingSpecs[i]
+		if sp.dnsPort && !(serveB && serveD) {
+			continue
 		}
-	}
-	if b.RoutingMode != d.RoutingMode {
-		c := mk("Routing mode", nameOr(b.RoutingMode, "default"), nameOr(d.RoutingMode, "default"), SubFirewallPBR,
-			"changes how ALL traffic is captured and routed", true)
-		c.Warnings = append(c.Warnings, "switching routing mode rebuilds the datapath; verify connectivity inside the fail-safe window")
+		bv, dv := sp.value(b), sp.value(d)
+		if bv == dv {
+			continue
+		}
+		before, after := bv, dv
+		switch {
+		case sp.secret:
+			before, after = secretTransition(bv, dv)
+		case sp.render != nil:
+			before, after = sp.render(b, d)
+		case sp.word != nil:
+			before, after = sp.word(bv), sp.word(dv)
+		}
+		c := Change{
+			ID: "settings", ObjectType: "setting", ObjectName: sp.label, Action: ActionModified,
+			Field: sp.label, Before: before, After: after, Subsystem: sp.sub, Source: "user",
+			Impact: sp.impact, RequiresApply: true, RequiresServiceRestart: sp.restart,
+			MayInterrupt: sp.interrupt, Rollbackable: true, Secret: sp.secret,
+		}
+		if sp.label == "Routing mode" {
+			c.Warnings = append(c.Warnings, "switching routing mode rebuilds the datapath; verify connectivity inside the fail-safe window")
+		}
 		out = append(out, c)
-	}
-	if b.Offload != d.Offload {
-		out = append(out, mk("Flow offload", nameOr(b.Offload, "off"), nameOr(d.Offload, "off"), SubOffload,
-			"changes whether flows are accelerated in software/hardware", false))
-	}
-	if b.RuleSetDetour != d.RuleSetDetour {
-		out = append(out, mk("Rule-set download route", nameOr(b.RuleSetDetour, "direct"), nameOr(d.RuleSetDetour, "direct"), SubRouting,
-			"changes which path routing-list downloads use (direct downloads fail on a censored network)", false))
-	}
-	if b.CoreOverride != d.CoreOverride {
-		before, after := overrideWord(b.CoreOverride), overrideWord(d.CoreOverride)
-		if before == after {
-			after += " (edited)"
-		}
-		// May interrupt: the override can rewrite any part of the core, routing and inbounds included.
-		out = append(out, mk("Core override", before, after, SubGeneral,
-			"changes the sing-box config WayHop generates, after it is generated", true))
 	}
 	return out
 }

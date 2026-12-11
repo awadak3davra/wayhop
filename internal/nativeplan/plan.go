@@ -62,6 +62,8 @@ type HostFacts struct {
 	// DomainsViaDNSMasq is captured, not assumed: it says this router has both the kernel plane and a
 	// resolver able to populate its sets, which is what lets a domain list skip the compatibility core.
 	DomainsViaDNSMasq bool
+	// NativeResolver says WayHop's own forwarder carries the DNS plane (keenetic.CompileOptions).
+	NativeResolver bool
 	// OwnedInterfaces comes only from the authenticated previous native plan. A live UCI section
 	// or deterministic wr_* name is not ownership evidence and must never authorize an update.
 	OwnedInterfaces    map[string]string
@@ -98,6 +100,9 @@ type HostFacts struct {
 	ClashSecret string
 	// CoreVersion is the detected sing-box, for the fallback core's version-gated options.
 	CoreVersion string
+	// BlockQUIC is the setting (config.BlockQUIC): the fallback core rejects QUIC from the TUNs NDM
+	// routes into it, all of which lead to a tunnel.
+	BlockQUIC bool
 }
 
 // Plan is credential-bearing. It must never be exposed through the public review DTO.
@@ -348,6 +353,7 @@ func compileKeenetic(profile *model.Profile, facts HostFacts) (*Plan, error) {
 		AdoptNDMNames:      cloneMap(facts.AdoptNDMNames),
 		Foreign:            cloneMap(facts.AdoptForeign),
 		DomainsViaDNSMasq:  facts.DomainsViaDNSMasq,
+		NativeResolver:     facts.NativeResolver,
 		GlobalPriorityNow:  cloneIntMap(facts.GlobalPriorities),
 		ListsViaIpset:      facts.ListsViaIpset,
 		OccupiedInterfaces: cloneBoolMap(facts.OccupiedInterfaces),
@@ -355,7 +361,7 @@ func compileKeenetic(profile *model.Profile, facts HostFacts) (*Plan, error) {
 		Userspace:          userspace,
 		AWGGeneration:      KeeneticAWGGeneration(facts.Capabilities),
 		Fallback: keenetic.FallbackOptions{ProbePort: facts.ProbePort, ClashSecret: facts.ClashSecret,
-			CoreVersion: facts.CoreVersion},
+			CoreVersion: facts.CoreVersion, BlockQUIC: facts.BlockQUIC},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("native plan: keenetic: %w", err)

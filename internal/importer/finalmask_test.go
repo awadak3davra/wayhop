@@ -84,7 +84,15 @@ func TestLinkFinalMask_RefusedWhenTheServerNeedsIt(t *testing.T) {
 		{`{"udp":[{"type":"fragment","settings":{"password":"invented-obfs-secret"}}]}`, `unknown udp mask "fragment"`},
 	} {
 		for proto, link := range fmLinks(c.fm) {
-			_, err := Parse(link)
+			e, err := Parse(link)
+			// On a Hysteria2 link the salamander mask is the link's own obfs, which sing-box has
+			// (TestHysteria2FinalMaskSalamanderIsObfs).
+			if c.fm == fmSalam && (proto == "hysteria2" || proto == "realm") {
+				if err != nil || e.Params["obfs"] != "salamander" {
+					t.Errorf("%s with %s: %v %v", proto, c.fm, err, e)
+				}
+				continue
+			}
 			if err == nil || !strings.Contains(err.Error(), c.want) || !strings.Contains(err.Error(), "fm= (Xray finalmask)") {
 				t.Errorf("%s with %s: err = %v, want %q", proto, c.fm, err, c.want)
 				continue
@@ -119,6 +127,13 @@ func TestLinkFinalMask_ReadAsV2rayNReadsIt(t *testing.T) {
 				continue
 			}
 			link = strings.Replace(link, "fm=", c.query+"&x=", 1)
+			if c.want == "salamander" && (proto == "hysteria2" || proto == "realm") {
+				// Hysteria2's own obfs now, its password read as v2rayN reads it.
+				if e, err := Parse(link); err != nil || e.Params["obfs_password"] != "a%zzb" {
+					t.Errorf("%s, %s: %v %v", c.name, proto, err, e)
+				}
+				continue
+			}
 			if _, err := Parse(link); err == nil || !strings.Contains(err.Error(), "the "+c.want+" mask") {
 				t.Errorf("%s, %s: err = %v, want the %s mask refused", c.name, proto, err, c.want)
 			}

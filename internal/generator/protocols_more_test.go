@@ -1739,10 +1739,10 @@ func TestRouteNoDefaultFallsBackToDirect(t *testing.T) {
 
 // --- selector default group type (groupOutbound default branch) -------------
 
-// TestFallbackGroupIsUrltest confirms a GroupFallback group is realized as a
-// urltest outbound (shares the urltest case), with default Health knobs when
-// Test is nil.
-func TestFallbackGroupIsUrltest(t *testing.T) {
+// TestFallbackGroupIsSelector confirms a GroupFallback group is realized as a selector the daemon
+// drives in order (failover.CoreElector): members in the operator's order, the first as default, and
+// none of urltest's prober knobs (sing-box would otherwise elect the fastest itself).
+func TestFallbackGroupIsSelector(t *testing.T) {
 	a := generator_singBoxEndpoint("fb-a", model.ProtoVLESS, map[string]any{"uuid": "a"})
 	b := generator_singBoxEndpoint("fb-b", model.ProtoTrojan, map[string]any{"password": "b"})
 	p := &model.Profile{
@@ -1759,16 +1759,18 @@ func TestFallbackGroupIsUrltest(t *testing.T) {
 	}
 	byTag := generator_outboundsByTag(t, res)
 	fb := byTag["fb"]
-	if fb == nil || fb["type"] != "urltest" {
-		t.Fatalf("fallback group type = %v, want urltest", fb["type"])
+	if fb == nil || fb["type"] != "selector" {
+		t.Fatalf("fallback group type = %v, want selector", fb["type"])
 	}
-	if fb["url"] != defaultHealthURL {
-		t.Fatalf("default url = %v, want %q", fb["url"], defaultHealthURL)
+	if fb["default"] != a.ID {
+		t.Fatalf("default = %v, want the first member %q", fb["default"], a.ID)
 	}
-	if fb["interval"] != "1m" {
-		t.Fatalf("default interval = %v, want 1m", fb["interval"])
+	if gs, ok := fb["outbounds"].([]string); !ok || len(gs) != 2 || gs[0] != a.ID || gs[1] != b.ID {
+		t.Fatalf("outbounds = %v, want [%s %s] in order", fb["outbounds"], a.ID, b.ID)
 	}
-	if fb["tolerance"] != 50 {
-		t.Fatalf("default tolerance = %v, want 50", fb["tolerance"])
+	for _, k := range []string{"url", "interval", "tolerance", "idle_timeout"} {
+		if _, ok := fb[k]; ok {
+			t.Fatalf("a selector carries no %q (urltest prober knob): %v", k, fb[k])
+		}
 	}
 }

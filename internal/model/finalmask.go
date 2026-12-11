@@ -123,6 +123,129 @@ func ParseFinalMask(raw string) (FinalMask, error) {
 	return out, nil
 }
 
+// FinalMaskSalamander is a finalmask's salamander mask, which is Hysteria2's own QUIC obfuscation
+// (Xray-core infra/conf/transport_finalmask.go, Salamander.Build): {"password", "packetSize"}, where
+// a packetSize range with an upper bound makes it the gecko form (GeckoConfig, min and max packet
+// size) and none makes it plain salamander. sing-box carries both on its hysteria2 outbound (obfs
+// type "salamander", and "gecko" from 1.14), so on a Hysteria2 link the mask is not one the server
+// undoes and sing-box lacks: it is the link's obfs.
+type FinalMaskSalamander struct {
+	Password      string
+	MinPacketSize int // gecko only; 0 is plain salamander
+	MaxPacketSize int
+}
+
+// Gecko reports the gecko form.
+func (s FinalMaskSalamander) Gecko() bool { return s.MaxPacketSize > 0 }
+
+// TakeFinalMaskSalamander takes a finalmask's salamander mask out of raw. It returns the mask, the
+// finalmask without it ("" when nothing else is left), and whether there was one. A finalmask with
+// no salamander mask comes back unchanged. Chained salamander masks, a mask without a password, a
+// packetSize Xray refuses ("gecko: invalid min/max packet size": from at least 1, to at most 2048)
+// and settings Xray cannot decode are errors, none of which quotes the value. JSON that is no
+// finalmask at all is left to ParseFinalMask.
+func TakeFinalMaskSalamander(raw string) (FinalMaskSalamander, string, bool, error) {
+	var none FinalMaskSalamander
+	var fm map[string]json.RawMessage
+	if json.Unmarshal([]byte(raw), &fm) != nil {
+		return none, raw, false, nil
+	}
+	var udp []json.RawMessage
+	if json.Unmarshal(fm["udp"], &udp) != nil {
+		return none, raw, false, nil
+	}
+	var keep []json.RawMessage
+	var out FinalMaskSalamander
+	found := 0
+	for _, m := range udp {
+		var mask struct {
+			Type     string          `json:"type"`
+			Settings json.RawMessage `json:"settings"`
+		}
+		if json.Unmarshal(m, &mask) != nil || !strings.EqualFold(mask.Type, "salamander") {
+			keep = append(keep, m)
+			continue
+		}
+		found++
+		if found > 1 {
+			return none, raw, true, errors.New("chains more than one salamander mask, and Hysteria2 obfuscates once")
+		}
+		var st struct {
+			Password   string          `json:"password"`
+			PacketSize json.RawMessage `json:"packetSize"`
+		}
+		if len(mask.Settings) > 0 && json.Unmarshal(mask.Settings, &st) != nil {
+			return none, raw, true, errors.New("the salamander mask's settings are not what Xray reads")
+		}
+		if st.Password == "" {
+			return none, raw, true, errors.New("the salamander mask has no password")
+		}
+		out.Password = st.Password
+		from, to, ok := finalMaskRangeValue(st.PacketSize)
+		if !ok {
+			return none, raw, true, errors.New("the salamander mask's packetSize is not what Xray reads")
+		}
+		if to > 0 {
+			if from <= 0 || to > 2048 {
+				return none, raw, true, errors.New("the salamander mask's packetSize is outside 1-2048")
+			}
+			out.MinPacketSize, out.MaxPacketSize = from, to
+		}
+	}
+	if found == 0 {
+		return none, raw, false, nil
+	}
+	if len(keep) == 0 {
+		delete(fm, "udp")
+	} else {
+		b, err := json.Marshal(keep)
+		if err != nil {
+			return none, raw, true, err
+		}
+		fm["udp"] = b
+	}
+	if len(fm) == 0 {
+		return out, "", true, nil
+	}
+	b, err := json.Marshal(fm)
+	if err != nil {
+		return none, raw, true, err
+	}
+	return out, string(b), true, nil
+}
+
+// finalMaskRangeValue reads an Int32Range (finalMaskRange) as from and to: absent or "" is 0-0, a
+// number or "n" is n-n, "a-b" is a-b (a leading '-' belongs to the first number).
+func finalMaskRangeValue(b json.RawMessage) (from, to int, ok bool) {
+	if len(bytes.TrimSpace(b)) == 0 || string(bytes.TrimSpace(b)) == "null" {
+		return 0, 0, true
+	}
+	var s string
+	if json.Unmarshal(b, &s) != nil {
+		var n int32
+		if json.Unmarshal(b, &n) != nil {
+			return 0, 0, false
+		}
+		return int(n), int(n), true
+	}
+	if s == "" {
+		return 0, 0, true
+	}
+	if n, err := strconv.ParseInt(s, 10, 32); err == nil {
+		return int(n), int(n), true
+	}
+	if !finalMaskRangeString(s) {
+		return 0, 0, false
+	}
+	cut := strings.Index(s[1:], "-") + 1
+	a, e1 := strconv.ParseInt(s[:cut], 10, 32)
+	z, e2 := strconv.ParseInt(s[cut+1:], 10, 32)
+	if e1 != nil || e2 != nil {
+		return 0, 0, false
+	}
+	return int(a), int(z), true
+}
+
 // finalMaskSettings are the settings of the masks a client may carry without the server (Filter,
 // FragmentMask, NoiseMask and UDPHop in transport_finalmask.go) as JSON shapes: decoding into one
 // fails where Xray's loader fails. A mask the server undoes is refused by its type alone.

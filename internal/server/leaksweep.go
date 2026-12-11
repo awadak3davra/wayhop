@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/netip"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -93,7 +94,7 @@ func livePlanRead(ctx context.Context, p *pbr.Plan, read ksMembers) (*pbr.Plan, 
 	io := pbr.IpsetOptions{}
 	unread := false
 	for i, z := range out.Zones {
-		if len(z.Domains) == 0 || read == nil {
+		if len(z.Domains) == 0 && z.RemoteList == "" || read == nil {
 			continue
 		}
 		v4, err4 := read(ctx, io.ZoneSetName(z.Name, "4"))
@@ -110,7 +111,7 @@ func livePlanRead(ctx context.Context, p *pbr.Plan, read ksMembers) (*pbr.Plan, 
 				z.V6 = append(z.V6, m.String())
 			}
 		}
-		z.Domains = nil
+		z.Domains, z.RemoteList = nil, "" // judged by the live members now
 		out.Zones[i] = z
 	}
 	return &out, unread
@@ -135,10 +136,17 @@ func (l *leakSweeper) sweep(ctx context.Context, p *pbr.Plan, read ksMembers, lo
 	if open == nil {
 		open = ctflushOpen
 	}
+	// A sweep that could not finish is owed again: the hook's stamp that asked for it is consumed.
+	owe := func() {
+		l.mu.Lock()
+		l.pending = true
+		l.mu.Unlock()
+	}
 	t, err := open()
 	if err != nil {
 		if !errors.Is(err, ctflush.ErrUnsupported) {
 			log.Printf("kill switch: flows that left by the provider during %s were not checked: %v", why, err)
+			owe()
 		}
 		return
 	}
@@ -164,11 +172,18 @@ func (l *leakSweeper) sweep(ctx context.Context, p *pbr.Plan, read ksMembers, lo
 		l.flushed += res.Deleted
 		l.lastFound = l.clock()
 		l.mu.Unlock()
-		log.Printf("kill switch: %d flow(s) to listed destinations had left by the provider during %s; %d reset so they restart through their tunnel",
-			found, why, res.Deleted)
+		// "kill switch" only when a list is kill-switched: otherwise these flows leaving by the provider in
+		// NDM's rebuild window is the configured behaviour, and the sweep only moves them to the tunnel.
+		who := "routing"
+		if p.KillSwitchBackstop(pbr.IpsetOptions{}).Active() {
+			who = "kill switch"
+		}
+		log.Printf("%s: %d flow(s) to listed destinations had left by the provider during %s; %d reset so they restart through their tunnel (%s)",
+			who, found, why, res.Deleted, strings.Join(res.Sample, ", "))
 	}
 	if err != nil && !errors.Is(err, ctflush.ErrNoModule) {
 		log.Printf("kill switch: leaked flow reset stopped: %v", err)
+		owe()
 	}
 }
 

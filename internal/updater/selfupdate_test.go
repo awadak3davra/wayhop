@@ -46,6 +46,20 @@ func TestNewer(t *testing.T) {
 		{"0.5.5-r2", "v0.5.5-r2", false},
 		{"0.5.5-r2", "v0.5.5", false},
 		{"0.5.5-r2", "v0.5.5-r3", true},
+		// A pre-release is older than its release and newer than the release before it.
+		{"0.6.0-rc1", "v0.6.0", true},
+		{"0.6.0", "v0.6.0-rc1", false},
+		{"0.6.0-rc1", "v0.6.0-rc2", true},
+		{"0.6.0-rc2", "v0.6.0-rc1", false},
+		{"0.6.0-rc1", "v0.6.0-rc1", false},
+		{"0.6.0-rc1", "v0.5.12", false},
+		{"0.5.12", "v0.6.0-rc1", true},
+		{"1.13.0-beta.5", "v1.13.0-rc.1", true},
+		{"1.13.0-alpha.9", "v1.13.0-beta.1", true},
+		{"0.6.0-rc", "v0.6.0", true},
+		{"0.6.0-rc1", "v0.6.0-r2", true},
+		// A suffix that is not a pre-release keeps reading as the plain version.
+		{"0.6.0-rcfoo", "v0.6.0", false},
 	}
 	for _, c := range cases {
 		if got := Newer(c.cur, c.latest); got != c.want {

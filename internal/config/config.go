@@ -101,6 +101,54 @@ type Updater struct {
 	// Enforced by binding the download socket to that outbound's interface, so it holds for the
 	// release metadata and the asset bytes alike, without touching the routing plane.
 	DownloadVia string `json:"download_via,omitempty"`
+	// Components are the per-component update preferences (C4B-U7), by component id: "self" for
+	// WayHop, otherwise an engine id ("sing-box", "amneziawg-go", "tg-ws-proxy"). A component with no
+	// entry, or a field left out, takes the default (ComponentCheck, ComponentAuto).
+	Components map[string]ComponentUpdate `json:"components,omitempty"`
+	// AutoWindow is when a component may install by itself, "HH:MM-HH:MM" in the router's local
+	// time (it may wrap past midnight). Empty = DefaultAutoWindow.
+	AutoWindow string `json:"auto_window,omitempty"`
+}
+
+// DefaultAutoWindow is when components install by themselves unless Updater.AutoWindow says otherwise.
+const DefaultAutoWindow = "04:00-05:00"
+
+// ComponentUpdate is one component's update preferences. nil = the default.
+type ComponentUpdate struct {
+	// Check: check daily and tell me when an update is available. Default on.
+	Check *bool `json:"check,omitempty"`
+	// Auto: install an update by itself inside AutoWindow, check it and put the previous build back if
+	// the check fails. Default on only for the Telegram bridge (ComponentAutoDefault); WayHop follows AutoUpdate.
+	Auto *bool `json:"auto,omitempty"`
+}
+
+// ComponentAutoDefault reports whether a component installs by itself when nobody chose: only the
+// components whose install does not restart the routing core.
+func ComponentAutoDefault(id string) bool { return id == "tg-ws-proxy" }
+
+// ComponentCheck reports whether component id is checked daily.
+func (u Updater) ComponentCheck(id string) bool {
+	if c, ok := u.Components[id]; ok && c.Check != nil {
+		return *c.Check
+	}
+	return true
+}
+
+// ComponentAuto reports whether component id installs updates by itself. sing-box never does: its
+// install restarts the routing core, so it is only ever offered for review.
+func (u Updater) ComponentAuto(id string) bool {
+	if id == "sing-box" {
+		return false
+	}
+	if c, ok := u.Components[id]; ok && c.Auto != nil {
+		return *c.Auto
+	}
+	if id == "self" {
+		// WayHop replacing itself stays the operator's opt-in (the older toggle): turning it on by
+		// default would swap a hand-installed build for the release overnight on every upgrade.
+		return u.AutoUpdate
+	}
+	return ComponentAutoDefault(id)
 }
 
 // FailSafe configures Apply rollback behaviour (see internal/failsafe).
@@ -156,6 +204,39 @@ type Subscription struct {
 	// back to "generate" presents the same device, where a new ID would take another device slot.
 	// Masked and restored like HWID.
 	GeneratedHWID string `json:"generated_hwid,omitempty"`
+	// Include and Exclude filter the subscription's entries by name (and by server address when
+	// MatchServer is set), on import and on every refresh: comma-separated case-insensitive
+	// substrings, or one regular expression written between slashes (/^(de|nl)/). An empty Include
+	// keeps everything; Exclude wins over Include.
+	Include     string `json:"include,omitempty"`
+	Exclude     string `json:"exclude,omitempty"`
+	MatchServer bool   `json:"match_server,omitempty"`
+	// Prune removes, on refresh, the endpoints this subscription created that are no longer in it
+	// (an endpoint something still uses is kept and reported instead). nil is OFF: a subscription
+	// imported before this setting existed keeps its additive refresh, so an upgrade deletes nothing.
+	// An import of a new URL turns it on unless the operator already chose.
+	Prune *bool `json:"prune,omitempty"`
+	// TargetGroup is the exit group the operator added this subscription's servers to at import.
+	// A refresh adds the new servers it brings to that group too, when they can run and the group
+	// chooses by itself (fastest or in order); never to a manual group, whose member the operator
+	// picks. "" = off.
+	TargetGroup string `json:"target_group,omitempty"`
+}
+
+// PruneOn reports whether a refresh removes endpoints the subscription dropped.
+func (s Subscription) PruneOn() bool { return s.Prune != nil && *s.Prune }
+
+// DNSAutoFastest is the opt-in daily switch of the DNS plane's default resolver to the fastest one of
+// the encrypted quick list. Last* describe the last switch it staged: written once per switch (flash),
+// never per measurement; the RAM-only decisions in between ("kept") are not persisted.
+type DNSAutoFastest struct {
+	Enabled      bool      `json:"enabled"`
+	LastSwitchAt time.Time `json:"last_switch_at,omitzero"`
+	LastFrom     string    `json:"last_from,omitempty"` // resolver names, as the card says them
+	LastTo       string    `json:"last_to,omitempty"`
+	LastToID     string    `json:"last_to_id,omitempty"` // quick-list id of LastTo
+	LastFromMs   int       `json:"last_from_ms,omitempty"`
+	LastToMs     int       `json:"last_to_ms,omitempty"`
 }
 
 // Backup configures the scheduled LOCAL auto-backup — a safety net so the whole setup
@@ -329,6 +410,11 @@ type Config struct {
 	// cannot be closed by port; the resolver's canary blocks (use-application-dns.net, iCloud
 	// Private Relay) remain the answer to it.
 	FastDNSEnforce *bool `json:"fast_dns_enforce,omitempty"`
+	// NativeResolver lets WayHop's own forwarder carry the profile's DNS plane (DoH, DoT, plain, each
+	// bound to its detour's interface) so the DNS plane alone no longer keeps sing-box running on
+	// KeeneticOS in routing mode "fast". It answers on the port the core's DNS inbound would
+	// (ports.dns) when the plane serves clients. nil (absent) = on; false keeps the previous behaviour.
+	NativeResolver *bool `json:"native_resolver,omitempty"`
 	// KillSwitchBackstopMax caps the kill switch backstop's blackhole routes on KeeneticOS (static
 	// CIDRs of kill-switched lists after aggregation, plus the addresses mirrored from their domain
 	// sets). 0 = the default, 60000 (about 8 MB of kernel memory by estimate). Review refuses a plan
@@ -358,6 +444,13 @@ type Config struct {
 	// rule-set aborts the whole core at startup, that silently prevents sing-box from EVER running.
 	// Not circular: the chosen outbound works independently of any rule-set.
 	RuleSetDetour string `json:"rule_set_detour,omitempty"`
+	// BlockQUIC rejects QUIC (UDP to port 443) on the connections the core sends through a tunnel, so
+	// browsers and apps fall back to TCP (public issue #1: a router whose TCP goes through the redirect
+	// and UDP through the TUN, where QUIC through the tunnel is slower or breaks). Traffic the core
+	// routes direct keeps its QUIC. It is a core route rule (generator.Options.BlockQUIC): a plan that
+	// runs no core has nothing to apply it to, and Review says so. false (absent) leaves the generated
+	// config byte-identical.
+	BlockQUIC bool `json:"block_quic,omitempty"`
 	// CoreRestart restarts the proxy core on a schedule (competitor gap 12: Passwall2 and nikki offer
 	// it): "HH:MM" daily in the router's local time, or "<N>h" every N hours (1-24); empty = never.
 	// Opt-in, because a restart drops every connection the core carries; the watchdog already
@@ -400,6 +493,11 @@ type Config struct {
 	// TelegramBridge is the Telegram-over-WebSocket bridge (tgbridge.go). HOT and written only by
 	// PUT /api/telegram-bridge, so - like Telegram - it is NOT copied by applyConfigFields.
 	TelegramBridge TelegramBridge `json:"telegram_bridge,omitempty"`
+	// DNSAutoFastest is the Encrypted DNS card's opt-in "switch the default resolver to the fastest one
+	// once a day" (server/dnsauto.go). HOT and written only by PUT /api/dns/fast/auto and by a switch
+	// it stages, so it is NOT copied by applyConfigFields. nil (absent) = off; the config stays
+	// byte-identical until it is first used.
+	DNSAutoFastest *DNSAutoFastest `json:"dns_auto_fastest,omitempty"`
 	// AllowedHosts lists EXTRA Host header values the panel will serve, on top of the ones this
 	// router answers to by itself (its interface IPs, loopback, its OS hostname) — a DNS-rebinding
 	// defense; see docs/SECURITY.md (development repository). Additive, so a wrong entry cannot lock the UI out: the LAN IP
@@ -420,6 +518,9 @@ type Config struct {
 
 // FastDNSEnforceOn reports the effective fast_dns_enforce: on unless set to false.
 func (c Config) FastDNSEnforceOn() bool { return c.FastDNSEnforce == nil || *c.FastDNSEnforce }
+
+// NativeResolverOn reports the effective native_resolver: on unless set to false.
+func (c Config) NativeResolverOn() bool { return c.NativeResolver == nil || *c.NativeResolver }
 
 // Path is the file this config was loaded from ("" for one built in memory). The update supervisor
 // keeps its records beside it, on the same flash that survives a reboot.
@@ -528,6 +629,16 @@ func (c *Config) Validate() error {
 	}
 	if c.Clash.Controller != "" && !validHostPort(c.Clash.Controller) {
 		return fmt.Errorf("clash controller %q must be host:port", c.Clash.Controller)
+	}
+	// The controller is where WayHop talks to the core's Clash API. On the panel's own port it would
+	// point at the panel (or the core could not bind it): the Settings page refuses that port for the
+	// panel too, and this is the authority it mirrors.
+	if c.Clash.Controller != "" {
+		if _, port, err := net.SplitHostPort(c.Clash.Controller); err == nil {
+			if p, err := strconv.Atoi(port); err == nil && p == c.Ports.UI {
+				return fmt.Errorf("ports.ui %d is already used by the clash controller (%s)", p, c.Clash.Controller)
+			}
+		}
 	}
 	if _, _, _, err := ParseCoreRestart(c.CoreRestart); err != nil {
 		return err

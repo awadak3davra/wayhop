@@ -90,7 +90,7 @@ func TestExpandChainRows(t *testing.T) {
 		{"the same line twice is one line", []chainRowReq{{Address: "1.1.1.1", Via: "fin"}, {Address: "1.1.1.1", Via: "main"}},
 			[]nativedns.ChainRow{{Address: "1.1.1.1", Iface: "nwg1"}, {Address: "1.1.1.1", Iface: "nwg0"}}},
 	} {
-		got, err := expandChainRows(&p, tc.in)
+		got, err := expandChainRows(&p, tc.in, nil)
 		if err != nil || !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("%s: %+v, %v; want %+v", tc.name, got, err, tc.want)
 		}
@@ -101,7 +101,7 @@ func TestExpandChainRows(t *testing.T) {
 		"switched off": {Address: "1.1.1.1", Via: "off"},
 		"gone":         {Address: "1.1.1.1", Via: "gone"},
 	} {
-		if got, err := expandChainRows(&p, []chainRowReq{in}); err == nil {
+		if got, err := expandChainRows(&p, []chainRowReq{in}, nil); err == nil {
 			t.Errorf("%s: accepted as %+v", name, got)
 		}
 	}

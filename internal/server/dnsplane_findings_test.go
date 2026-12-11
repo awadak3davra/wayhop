@@ -43,8 +43,11 @@ func TestDNSPlaneFindingsNameWhatTheRouterDoesNotCarry(t *testing.T) {
 		"dns.intercept.not_installed dns.serve_clients.not_wired" {
 		t.Fatalf("OpenWrt fast: %q", got)
 	}
-	if got := dnsPlaneIDs(t, platform.Keenetic, "fast", ""); len(got) != 0 {
-		t.Fatalf("KeeneticOS fast installs the redirect: %q", got)
+	// KeeneticOS fast renders the redirect into its kernel plane, which a profile without lists does not
+	// build: this fixture has none, so interception is not installed (OPUS-D19; the with-zones case is
+	// what the plane's own tests cover).
+	if got := strings.Join(dnsPlaneIDs(t, platform.Keenetic, "fast", ""), " "); got != "dns.intercept.not_installed" {
+		t.Fatalf("KeeneticOS fast without lists: %q", got)
 	}
 	if got := strings.Join(dnsPlaneIDs(t, platform.Keenetic, "tun", ""), " "); got != "dns.intercept.not_installed" {
 		t.Fatalf("KeeneticOS tun: %q", got)

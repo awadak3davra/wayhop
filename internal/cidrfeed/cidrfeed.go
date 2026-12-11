@@ -6,6 +6,7 @@
 package cidrfeed
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -185,7 +186,27 @@ func get(ctx context.Context, client *http.Client, url string) ([]byte, error) {
 	if int64(len(body)) > maxFeedBytes {
 		return nil, fmt.Errorf("%s: feed exceeds %d bytes — refusing a truncated read", url, int64(maxFeedBytes))
 	}
+	// A captive portal or a mirror's error page answers 200 with HTML. Parsed as a list it yields the
+	// odd address or name it happens to contain, and that one-entry "feed" replaced the last-good set.
+	if looksLikeHTML(resp.Header.Get("Content-Type"), body) {
+		return nil, fmt.Errorf("%s: answered with an HTML page, not a list — keeping the last good one", url)
+	}
 	return body, nil
+}
+
+// looksLikeHTML reports an HTML answer: by its declared type, or by a body that opens with a tag.
+func looksLikeHTML(contentType string, body []byte) bool {
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(contentType)), "text/html") {
+		return true
+	}
+	head := bytes.TrimLeft(bytes.TrimPrefix(body, []byte("\xef\xbb\xbf")), " \t\r\n")
+	if len(head) > 0 && head[0] == '<' {
+		lower := bytes.ToLower(head[:min(len(head), 64)])
+		return bytes.HasPrefix(lower, []byte("<!doctype html")) || bytes.HasPrefix(lower, []byte("<html")) ||
+			bytes.HasPrefix(lower, []byte("<head")) || bytes.HasPrefix(lower, []byte("<body")) ||
+			bytes.HasPrefix(lower, []byte("<!--")) || bytes.HasPrefix(lower, []byte("<?xml"))
+	}
+	return false
 }
 
 func isDigits(s string) bool {

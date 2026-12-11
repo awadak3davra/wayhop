@@ -39,7 +39,13 @@ import (
 // Server wires the HTTP handlers to the daemon's components.
 type Server struct {
 	cfg *config.Config
-	hub *traffic.Hub
+	// nativeResolver is WayHop's own DNS forwarder for a plan that runs no proxy core (nativeresolver.go).
+	nativeResolver nativeResolverRuntime
+	// fakeIP answers FakeIP lists' names and keeps their kernel mappings (fakeipruntime.go).
+	fakeIP fakeIPRuntime
+	// routingUndo keeps what recent routing-list deletes removed, for the panel's Undo (routingundo.go).
+	routingUndo routingUndoBox
+	hub         *traffic.Hub
 	// ifaceHist is a RAM-only ring of per-interface counter snapshots (last few minutes) so a fresh
 	// dashboard seeds its per-interface graph from history instead of an empty plot. See ifacehistory.go.
 	ifaceHist *ifaceRing
@@ -50,9 +56,15 @@ type Server struct {
 	outbound *obSampler
 	clash    *clash.Client
 	singbox  *core.SingBox
-	store    *store.Store
-	updater  *updater.Updater
-	monitor  *health.Monitor
+	// coreProbe* is the last answer of the core's API as /api/health asked it (see coreAnswers).
+	// engineInstallMu serialises engine installs end to end (see handleUpdaterInstall).
+	engineInstallMu sync.Mutex
+	coreProbeMu     sync.Mutex
+	coreProbeAt     time.Time
+	coreProbeOK     bool
+	store           *store.Store
+	updater         *updater.Updater
+	monitor         *health.Monitor
 	// cidrChecks records when each routing list was last FETCHED, which is not when it last
 	// changed — see cidrchecked.go.
 	cidrChecks *cidrCheckState
@@ -67,6 +79,14 @@ type Server struct {
 	startedAt time.Time
 	// feedFails records the routing lists whose feed refreshes keep failing; see feedfailures.go.
 	feedFails feedFailures
+	// feedAuto is what the feed auto-apply knows per routing list (last outcome, schedule, guards) and
+	// its test hooks; see feedauto.go.
+	feedAuto feedAutoBox
+	// engineUpd is the cached "this build generates another configuration" verdict; see engineupdate.go.
+	engineUpd engineUpdateBox
+	// compAuto is the component updater's state (checks, automatic installs, the unapplied-changes
+	// reminder) and its test hooks; see compupdate.go.
+	compAuto compAutoBox
 	// keeneticLeft records the WayHop-created KeeneticOS tunnels last found changed outside WayHop;
 	// see keeneticleft.go.
 	keeneticLeft keeneticLeftAsIs
@@ -77,8 +97,14 @@ type Server struct {
 	routingProbeMu sync.Mutex
 	routingProbes  map[string]routingProbe
 
-	cfgMu   sync.Mutex // serializes all s.cfg field writes + Save() + reads
-	applyMu sync.Mutex // serializes Apply, confirm, rollback, boot converge and the reconcile loop
+	cfgMu sync.Mutex // serializes all s.cfg field writes + Save() + reads
+	// sbConfigPath mirrors s.cfg.SingBox.Config for readers that cannot take cfgMu (stateDir runs on
+	// paths that may already hold it). Written under cfgMu by noteSingBoxPath after every s.cfg write.
+	sbConfigPath atomic.Pointer[string]
+	// coreRuleSets is the set of rule-set files last installed for the core (coreruleset.go): what
+	// the supervisor's pre-start hook puts back before any start. nil until the first is known.
+	coreRuleSets atomic.Pointer[[]executionRuleSetFileV1]
+	applyMu      sync.Mutex // serializes Apply, confirm, rollback, boot converge and the reconcile loop
 	// speedMu lets one throughput test run at a time, the panel's and the Telegram bot's alike: two
 	// at once share the line, and each would report about half of it.
 	speedMu sync.Mutex
@@ -175,6 +201,8 @@ type Server struct {
 	dnsFastNetOf        func() dnscheck.FastNet
 	dnsFastMeasureOf    dnsFastMeasureFunc
 	dnsFastGroupIfaceOf func(*model.Profile, *model.Group) (string, error)
+	// dnsAuto is the Encrypted DNS card's opt-in daily switch to the fastest resolver (dnsauto.go).
+	dnsAuto dnsAutoBox
 	// binaryPresentOf is nil in production (the real engine-binary lookup); tests inject one because
 	// the lookup ends in exec.LookPath, so a developer who happens to have `awg` installed would turn
 	// every test about a missing-engine finding into a silent skip.
@@ -196,6 +224,9 @@ type Server struct {
 	// keeneticPolicyReader reads `show ip policy`; nil means the real bounded ndmc read. Tests inject
 	// the measured shape.
 	keeneticPolicyReader keeneticConfigReadFunc
+	// discoverOf is nil in production (netvpn.DiscoverAll); tests give the native-tunnel discovery a
+	// router. See vpndiscover.go.
+	discoverOf func(context.Context) netvpn.Discovery
 	// offloadObserver is nil in production (the bounded/cancellable strict observer). Tests inject a
 	// captured fixture so API truth can be checked without reading the development host's /proc.
 	offloadObserver func(context.Context, string, string) (platform.OffloadState, []string)
@@ -232,6 +263,15 @@ type Server struct {
 	// holds per-table decision state and the log the Failover page reads.
 	unitElectorOnce sync.Once
 	unitElector     *failover.TableElector
+	// coreOrder drives the core's "in order" groups (selectors) in order (coreorder.go), created on
+	// first use.
+	coreOrderOnce sync.Once
+	coreOrder     *failover.CoreElector
+	// coreOrderSel replaces the Clash API for coreOrderTick in tests; nil = s.clash.
+	coreOrderSel coreOrderProxies
+	// electedMemPath overrides the RAM file the elector remembers its members in (electedsticky.go);
+	// tests point it into their temp dir. "" = /tmp/wayhop/elected.json on Linux, none elsewhere.
+	electedMemPath string
 	// fastest is the per-list "fastest tunnel" scheduler, probe cache and journal writer
 	// (listfastest.go).
 	fastest fastestState
@@ -326,6 +366,10 @@ type Server struct {
 	updZone    func() *time.Location
 	// selfSwap is the release-asset swap (updater.SelfUpdateWith), as a seam for the same reason.
 	selfSwap func(ctx context.Context, repo, tag, exe string, before func(string) error) (string, error)
+
+	// underlay is the carrier failover of carried tunnels (underlay.go): one controller per tunnel on
+	// KeeneticOS, or the demo's in-memory tunnels.
+	underlay underlayRuntime
 }
 
 // New builds a Server.
@@ -348,6 +392,7 @@ func New(cfg *config.Config, hub *traffic.Hub, cl *clash.Client, sb *core.SingBo
 		failsafe: failsafe.New(failsafe.DefaultDurations()), plugins: plugin.New(pdir, filepath.Dir(cfg.SingBox.Bin)),
 		servers: ss, jobs: initserver.NewJobManager(), ui: ui, pbrRunner: pbr.ExecRunner{}, updErrs: map[string]string{},
 		startedAt: time.Now(), keeneticConfigReader: readKeeneticRunningConfig}
+	s.noteSingBoxPath()
 	s.ksb.ready = ksBackstopReadyStamp // set once, before any goroutine reads it
 	s.auth = newAuthManager(s)
 	// NDM owns KeeneticOS's AmneziaWG kernel module: the plugin must not add links on it behind NDM's
@@ -358,6 +403,11 @@ func New(cfg *config.Config, hub *traffic.Hub, cl *clash.Client, sb *core.SingBo
 	// Component downloads consult the chosen path per connection, so a saved choice applies from the
 	// first fetch and a group follows its healthy member without waiting for a config write.
 	up.BindVia(s.updaterDownloadIface)
+	// Every start of the core (the watchdog's included) first puts the routing lists' rule-set files in
+	// place; the config cannot start without them.
+	if sb != nil {
+		sb.SetPreStart(s.ensureCoreRuleSets)
+	}
 	// Crash-restart supervision for sing-box (and best-effort the engine plugins).
 	wd := watchdog.New("sing-box", sb)
 	wd.SetPluginSupervisor(s.plugins.Supervise)
@@ -414,6 +464,12 @@ func (s *Server) Handler() http.Handler {
 	s.route(mux, authRouteProtected, "POST /api/lists/{id}/fastest/unpin", s.handleFastestUnpin)
 	s.route(mux, authRouteProtected, "POST /api/lists/{id}/fastest/exclude", s.handleFastestExclude)
 	s.route(mux, authRouteProtected, "GET /api/failover/events", s.handleFailoverEvents)
+	// Carried tunnels' carrier failover (underlay.go): state, a carrier chosen by hand, a try of the first path.
+	s.route(mux, authRouteProtected, "GET /api/underlay", s.handleUnderlay)
+	s.route(mux, authRouteProtected, "POST /api/underlay/{id}/select", s.handleUnderlaySelect)
+	s.route(mux, authRouteProtected, "POST /api/underlay/{id}/retry", s.handleUnderlayRetry)
+	s.route(mux, authRouteProtected, "GET /api/underlay/observe", s.handleUnderlayObserve) // any WG-family tunnel, carried or not
+	s.route(mux, authRouteProtected, "POST /api/underlay/{id}/diag", s.handleUnderlayDiag) // on-demand tunnel test, one at a time
 	s.route(mux, authRouteProtected, "GET /api/health/history", s.handleHealthHistory)
 	s.route(mux, authRouteProtected, "POST /api/health/test/{id}", s.handleHealthTest)
 	s.route(mux, authRouteProtected, "/api/traffic/recent", s.handleTrafficRecent)
@@ -432,6 +488,7 @@ func (s *Server) Handler() http.Handler {
 	s.route(mux, authRouteProtected, "PATCH /api/endpoints/{id}", s.handlePatchEndpoint)
 	s.route(mux, authRouteProtected, "POST /api/groups", s.handleUpsertGroup)
 	s.route(mux, authRouteProtected, "DELETE /api/groups/{id}", s.handleDeleteGroup)
+	s.route(mux, authRouteProtected, "POST /api/groups/{id}/return", s.handleGroupReturn) // manual group: back to its pick
 	s.route(mux, authRouteProtected, "POST /api/rules", s.handleUpsertRule)
 	s.route(mux, authRouteProtected, "DELETE /api/rules/{id}", s.handleDeleteRule)
 	// Routing lists (the "Routing" page): list CRUD + the preset catalog.
@@ -444,7 +501,12 @@ func (s *Server) Handler() http.Handler {
 	s.route(mux, authRouteProtected, "GET /api/routing/status", s.handleRoutingStatus)
 	s.route(mux, authRouteProtected, "GET /api/routing/traffic", s.handleRoutingTraffic)
 	s.route(mux, authRouteProtected, "POST /api/routing/refresh", s.handleRoutingRefresh)
+	// Feed status per list and "Apply source updates only" (feedauto.go).
+	s.route(mux, authRouteProtected, "GET /api/routing/feeds", s.handleRoutingFeeds)
+	s.route(mux, authRouteProtected, "POST /api/routing/feeds/apply", s.handleRoutingFeedsApply)
 	s.route(mux, authRouteProtected, "POST /api/routing/reorder", s.handleRoutingReorder)
+	// Undo of a routing-list delete: the tokens DELETE /api/routing/{id} answered (routingundo.go).
+	s.route(mux, authRouteProtected, "POST /api/routing/restore", s.handleRoutingRestore)
 	// Read-only previews of lists kept elsewhere (routingimport.go); the panel adds one via POST /api/routing.
 	s.route(mux, authRouteProtected, "GET /api/routing/import/keenetic", s.handleRoutingImportKeenetic)
 	// KeeneticOS's access policies a routing list can be sent to ("ndm-policy:<name>"); read-only.
@@ -466,6 +528,8 @@ func (s *Server) Handler() http.Handler {
 	s.route(mux, authRouteProtected, "POST /api/dns/check", s.handleDNSCheckStart)
 	s.route(mux, authRouteProtected, "GET /api/dns/fast", s.handleDNSFastState)
 	s.route(mux, authRouteProtected, "POST /api/dns/fast", s.handleDNSFastStart)
+	s.route(mux, authRouteProtected, "GET /api/dns/fast/auto", s.handleDNSAutoState)
+	s.route(mux, authRouteProtected, "PUT /api/dns/fast/auto", s.handleDNSAutoSet)
 
 	s.route(mux, authRouteProtected, "POST /api/generate", s.handleGenerate)
 	s.route(mux, authRouteProtected, "POST /api/endpoints/{id}/check", s.handleEndpointCheck) // per-connection config validation
@@ -475,8 +539,11 @@ func (s *Server) Handler() http.Handler {
 	s.route(mux, authRouteProtected, "GET /api/subscription/info", s.handleSubInfo)
 	s.route(mux, authRouteProtected, "POST /api/subscription/autorefresh", s.handleSubAutoRefresh)
 	s.route(mux, authRouteProtected, "POST /api/subscription/refresh", s.handleSubRefreshNow)
+	s.route(mux, authRouteProtected, "POST /api/subscription/options", s.handleSubOptions)
+	s.route(mux, authRouteProtected, "POST /api/subscription/target", s.handleSubTarget) // the group new servers join
 	s.route(mux, authRouteProtected, "POST /api/apply/confirm", s.handleApplyConfirm)
 	s.route(mux, authRouteProtected, "POST /api/apply/rollback", s.handleApplyRollback)
+	s.route(mux, authRouteProtected, "POST /api/apply/extend", s.handleApplyExtend)
 	s.route(mux, authRouteProtected, "GET /api/apply/status", s.handleApplyStatus)
 	s.route(mux, authRouteProtected, "GET /api/apply/plan", s.handleApplyPlan)
 	s.route(mux, authRouteProtected, "POST /api/apply/ack", s.handleApplyAck)
@@ -579,6 +646,8 @@ func (s *Server) Handler() http.Handler {
 	s.route(mux, authRouteProtected, "GET /api/updater/storage", s.handleUpdaterStorage)
 	s.route(mux, authRouteProtected, "POST /api/updater/self/install", s.handleSelfUpdate)
 	s.route(mux, authRouteProtected, "PUT /api/updater/self/auto", s.handleSelfAuto)
+	s.route(mux, authRouteProtected, "GET /api/updater/auto", s.handleComponentUpdates)
+	s.route(mux, authRouteProtected, "PUT /api/updater/auto", s.handleComponentUpdatesPut)
 	s.route(mux, authRouteProtected, "GET /api/updater/{id}/versions", s.handleUpdaterVersions)
 	s.route(mux, authRouteProtected, "GET /api/updater/{id}/fit", s.handleUpdaterFit)
 	s.route(mux, authRouteProtected, "GET /api/updater/pm/refresh/plan", s.handleUpdaterPMRefreshPlan)

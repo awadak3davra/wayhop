@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 
 	"wayhop/internal/config"
@@ -114,6 +115,16 @@ func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid config in backup: "+err.Error())
 		return
 	}
+	// What the profile was, to put back if a later step fails: the restore is all of it or none.
+	// The registry of saved servers is additive and stays as far as it got.
+	before := s.store.Profile()
+	undo := func(step string, err error) {
+		note := "the profile was put back as it was"
+		if rerr := s.store.Replace(before); rerr != nil {
+			note = "and the profile could not be put back: " + rerr.Error()
+		}
+		writeErr(w, http.StatusInternalServerError, step+" failed: "+err.Error()+"; "+note)
+	}
 	// Replace the whole profile (validates + persists atomically).
 	if err := s.store.Replace(bundle.Profile); err != nil {
 		writeErr(w, http.StatusInternalServerError, "restore profile failed: "+err.Error())
@@ -130,7 +141,7 @@ func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 			continue // serverstore.Upsert would reject it; skip rather than fail the whole restore
 		}
 		if err := s.servers.Upsert(sv); err != nil {
-			writeErr(w, http.StatusInternalServerError, "restore server "+sv.ID+" failed: "+err.Error())
+			undo("restore server "+sv.ID, err)
 			return
 		}
 		servers++
@@ -160,8 +171,15 @@ func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 			s.routingMode(cand), s.routingMode(cur), why)
 	}
 	if err := s.restoreConfig(mode, bundle.Gateway, bundle.SubscriptionHWID, bundle.SubscriptionGeneratedHWID); err != nil {
-		writeErr(w, http.StatusBadRequest, "restore config failed: "+err.Error())
+		undo("restore config", err)
 		return
+	}
+	// The lists' cached contents came with the profile, and only the profile is on flash yet: the
+	// caches are written behind, by the next Apply, a clean shutdown or the daily flush. A router
+	// that lost power before that came back with the restored lists empty, which blocks Apply until
+	// they are downloaded again. A restore is one deliberate act, so it is one write more.
+	if err := s.store.FlushListCaches(); err != nil {
+		log.Printf("backup restore: the restored lists' contents could not be written yet: %v", err)
 	}
 	out := map[string]any{
 		"restored":     true,

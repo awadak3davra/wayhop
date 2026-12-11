@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/http"
@@ -38,7 +39,7 @@ func (s *Server) handleVPNDiscover(w http.ResponseWriter, r *http.Request) {
 		NeedsRepair bool          `json:"needs_repair,omitempty"`
 	}
 	now := time.Now().Unix()
-	disc := netvpn.DiscoverAll(r.Context())
+	disc := s.discoverNative(r.Context())
 	ignored := s.config().IgnoredDrift
 	resp := map[string]any{}
 
@@ -53,9 +54,19 @@ func (s *Server) handleVPNDiscover(w http.ResponseWriter, r *http.Request) {
 		missing, removed = missingAdoptedTunnels(s.store.Profile().Endpoints, disc, ignored), nil
 	}
 
+	// The router's answer becomes the health answer for these connections (health/notrunning.go),
+	// so no page shows a tunnel as both "not running" and "ready". An incomplete look concludes
+	// nothing, as missingAdoptedTunnels already treats it.
+	if s.monitor != nil && disc.Err == nil {
+		s.monitor.SetNotRunning(notRunningIDs(missing))
+	}
+
+	// The sync above sees every tunnel the router has, WayHop's own included, so it never calls one of
+	// them deleted. The listing does not offer them: they are not the router's connections.
 	profile := s.store.Profile()
-	out := make([]vpnRow, 0, len(disc.VPNs))
-	for _, v := range disc.VPNs {
+	listed := withoutWayHopNDM(disc.VPNs, s.wayhopNDMInterfaces())
+	out := make([]vpnRow, 0, len(listed))
+	for _, v := range listed {
 		id, needsRepair := nativeAdoptionAmong(profile.Endpoints, v, disc.VPNs)
 		out = append(out, vpnRow{
 			Iface: v.Iface, NDMName: v.NDMName, Type: v.Type, Name: v.Name, Source: v.Source,
@@ -79,6 +90,72 @@ func (s *Server) handleVPNDiscover(w http.ResponseWriter, r *http.Request) {
 		resp["discover_error"] = disc.Err.Error()
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// discoverNative is one full look at the router's native tunnels (netvpn.DiscoverAll).
+func (s *Server) discoverNative(ctx context.Context) netvpn.Discovery {
+	if s.discoverOf != nil {
+		return s.discoverOf(ctx)
+	}
+	return netvpn.DiscoverAll(ctx)
+}
+
+// wayhopNDMInterfaces names the NDM interfaces ("Wireguard10") WayHop's own Keenetic backend created
+// for its endpoints, read from the apply record: the committed state, the Test state and the Test
+// state left over by switching routing off, since any of them may have interfaces on the router.
+//
+// Discovery lists every NDM WireGuard interface, so without this the tunnels WayHop made were offered
+// back to it as the router's: adopting one would route an exit through WayHop's own copy of it. The
+// awg-quick and OpenWrt devices need nothing here; their wr_ prefix keeps them out of discovery.
+func (s *Server) wayhopNDMInterfaces() map[string]bool {
+	s.applyState.mu.Lock()
+	defer s.applyState.mu.Unlock()
+	rec := s.stateLocked()
+	revs := []*appliedRevision{rec.Committed, rec.Live}
+	if rec.RoutingOff != nil {
+		revs = append(revs, rec.RoutingOff.Leftover)
+	}
+	owned := map[string]bool{}
+	for _, rev := range revs {
+		if rev == nil {
+			continue
+		}
+		if target := rev.Materialization.nativeTarget(); target != nil {
+			for _, name := range keenetic.CreatedInterfaces(target.Keenetic) {
+				owned[name] = true
+			}
+		}
+	}
+	return owned
+}
+
+// wayhopNDMTunnel reports whether a discovered tunnel is one of the NDM interfaces in owned. The NDM
+// name decides whenever discovery read it; a tunnel seen only in a wg/awg dump (the NDM listing could
+// not be read) is matched by the kernel name NDM gives the interface ("Wireguard10" runs as "nwg10").
+func wayhopNDMTunnel(v netvpn.DiscoveredVPN, owned map[string]bool) bool {
+	if v.NDMName != "" {
+		return owned[v.NDMName]
+	}
+	for name := range owned {
+		if netvpn.NDMKernelIface(name) == v.Iface {
+			return true
+		}
+	}
+	return false
+}
+
+// withoutWayHopNDM drops the tunnels WayHop created itself (see wayhopNDMInterfaces). Pure.
+func withoutWayHopNDM(vpns []netvpn.DiscoveredVPN, owned map[string]bool) []netvpn.DiscoveredVPN {
+	if len(owned) == 0 {
+		return vpns
+	}
+	out := make([]netvpn.DiscoveredVPN, 0, len(vpns))
+	for _, v := range vpns {
+		if !wayhopNDMTunnel(v, owned) {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 // nativeAdoption names the endpoint that adopted a discovered tunnel ("" if none), and whether that
@@ -182,6 +259,9 @@ func refreshAdoptedEndpoint(existing, discovered model.Endpoint) model.Endpoint 
 	discovered.Health = existing.Health
 	discovered.MTU = existing.MTU
 	discovered.PersistentKeepalive = existing.PersistentKeepalive
+	// The carrier is the operator's routing choice for this tunnel, like Enabled: discovery knows
+	// nothing of it. Dropped here, every rediscovery silently erased a saved cascade.
+	discovered.Carrier = existing.Carrier
 	if strings.TrimSpace(existing.Name) != "" && !autoNamed(existing) {
 		discovered.Name = existing.Name
 	}
@@ -217,7 +297,8 @@ func autoNamed(e model.Endpoint) bool {
 // handleVPNAdopt turns an already-discovered native tunnel into an
 // EngineExternal endpoint (switched on when the tunnel is up) the user can route through. It re-runs the SAME discovery
 // handleVPNDiscover uses and adopts ONLY a tunnel that is currently present — never a
-// phantom iface. It does NOT touch the OS tunnel or auto-apply.
+// phantom iface, and never one WayHop created for its own endpoint (wayhopNDMInterfaces). It does
+// NOT touch the OS tunnel or auto-apply.
 func (s *Server) handleVPNAdopt(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Iface string `json:"iface"`
@@ -231,9 +312,15 @@ func (s *Server) handleVPNAdopt(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "iface is required")
 		return
 	}
-	vpns, derr := netvpn.Discover(r.Context())
+	disc := s.discoverNative(r.Context())
+	vpns, derr := disc.VPNs, disc.Err
+	owned := s.wayhopNDMInterfaces()
 	for _, v := range vpns {
 		if v.Iface == iface {
+			if wayhopNDMTunnel(v, owned) {
+				writeErr(w, http.StatusConflict, "this tunnel is the one WayHop runs for its own connection; it cannot be adopted")
+				return
+			}
 			ep := endpointFromDiscovered(v)
 			// Re-adopting a RENAMED tunnel must update the record that already exists rather than
 			// minting a second one beside it (see resolveAdoptedID): the interface name changed, the
@@ -272,6 +359,7 @@ func replacedTunnelEndpoint(existing model.Endpoint, d netvpn.DiscoveredVPN, now
 	fresh.Health = existing.Health
 	fresh.MTU = existing.MTU
 	fresh.PersistentKeepalive = existing.PersistentKeepalive
+	fresh.Carrier = existing.Carrier // the cascade is routing, which a replaced tunnel keeps
 	// The operator's own name stays; a name WayHop made follows the new tunnel's label.
 	if strings.TrimSpace(existing.Name) != "" && !autoNamed(existing) {
 		fresh.Name = existing.Name

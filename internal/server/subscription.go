@@ -139,6 +139,7 @@ func redactSubscriptionError(raw string) string {
 func (s *Server) handleSubInfo(w http.ResponseWriter, _ *http.Request) {
 	c := s.config()
 	last, added, errStr := s.subStatus.snapshot()
+	skipped, skippedWhy := s.subStatus.skippedSnapshot()
 	var lastUnix int64
 	if !last.IsZero() {
 		lastUnix = last.Unix()
@@ -151,5 +152,17 @@ func (s *Server) handleSubInfo(w http.ResponseWriter, _ *http.Request) {
 		"last_refresh_unix": lastUnix, // 0 = never refreshed
 		"last_added":        added,
 		"last_error":        redactSubscriptionError(errStr), // "" = last attempt OK
+		// Entries the last attempt did not import or stored disabled, and the first one's reason.
+		"last_skipped":        skipped,
+		"last_skipped_reason": skippedWhy,
+		// The rest of the last attempt (removed, kept in use, filtered, the provider's info lines)
+		// and the filter / removal settings the subscription card edits.
+		"last_result":  s.subStatus.resultSnapshot(),
+		"include":      c.Subscription.Include,
+		"exclude":      c.Subscription.Exclude,
+		"match_server": c.Subscription.MatchServer,
+		"prune":        c.Subscription.PruneOn(),
+		// The group new servers of a refresh join by themselves ("" = off).
+		"target_group": c.Subscription.TargetGroup,
 	})
 }

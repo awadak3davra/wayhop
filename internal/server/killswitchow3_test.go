@@ -82,7 +82,7 @@ func TestNamesAreLearnedOnlyFromTheListsOwnRoute(t *testing.T) {
 	if !slices.Equal(office.Outbounds, []string{"grp-office"}) || office.Direct || office.Shared {
 		t.Errorf("office: %+v", office)
 	}
-	if !slices.Equal(mix.Outbounds, []string{"fi"}) || !mix.Direct || !mix.Shared || !slices.Equal(mix.RuleSets, []string{"rs-mix", "rsm-mix"}) {
+	if !slices.Equal(mix.Outbounds, []string{"fi"}) || !mix.Direct || !mix.Shared || !slices.Equal(mix.RuleSets, []string{"rs-mix", "rsm-mix", "rsf-mix"}) {
 		t.Errorf("mix (fi is also the plain list's tunnel): %+v", mix)
 	}
 	if !slices.Equal(blk.Outbounds, []string{"se"}) || !blk.Direct || blk.Shared {

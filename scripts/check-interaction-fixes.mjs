@@ -718,10 +718,11 @@ function languageContext({ dirty = false, confirmLeave = true, stored = 'auto' }
 {
   // foOrderNote now reads failoverState to tell a group the kernel routes from one only the core
   // carries, so the sandbox has to carry it too. Empty by default: that is the core-only case.
-  const context = vm.createContext({ failoverState: { kernel_members: {} }, t: (s2, ...a) => s2.replace(/\{(\d)\}/g, (_, i) => a[i]) });
+  const context = vm.createContext({ failoverState: { kernel_members: {}, self_switching: [] }, t: (s2, ...a) => s2.replace(/\{(\d)\}/g, (_, i) => a[i]) });
   const findEndpointStub = 'globalThis.findEndpoint = (id) => ({ id, engine: /^native-/.test(id) ? "external" : "singbox" });';
   vm.runInContext([
     functionSource(app, 'foGroupNeedsCore'),
+    functionSource(app, 'foDaemonOrdered'),
     functionSource(app, 'foOrderNote'),
     findEndpointStub,
     'globalThis.note = foOrderNote;',
@@ -748,16 +749,27 @@ function languageContext({ dirty = false, confirmLeave = true, stored = 'auto' }
     'and says in the same sentence that the core half does not');
   context.failoverState.kernel_members = {};
 
+  // Since the daemon moves an in-order group the core carries (server/coreorder.go), a group it
+  // reports in self_switching follows the order strictly, proxies and all.
+  context.failoverState.self_switching = ['ordered'];
+  const daemonOrdered = context.note({ id: 'ordered', type: 'fallback', members: ['vless-a', 'native-b'] });
+  check(/strictly, top to bottom/.test(daemonOrdered),
+    'an in-order group the daemon moves on the core says the order is followed', daemonOrdered);
+  context.failoverState.self_switching = [];
+
   const managedFallback = context.note({ type: 'fallback', members: ['vless-a'], managed: true });
   check(/strictly, top to bottom/.test(managedFallback),
     'a managed group gets its strict order from the daemon and says so', managedFallback);
 
-  // And the dialog footer must stop making a blanket claim that contradicts the card.
-  const hint = (failover.match(/const MEMBER_ORDER_HINT = "([^"]*)"/) || [])[1] || '';
-  check(!/urltest\/fallback auto-pick the fastest/.test(hint),
-    'the dialog no longer tells every fallback group the fastest wins', hint.slice(0, 90));
-  check(/strictly on router tunnels/.test(hint) && /tiebreak/.test(hint),
-    'it names both answers and points at the card for which applies', hint.slice(0, 120));
+  // And the dialog must stop making a blanket claim that contradicts the card. Wave 4: no standing
+  // footnote at all (it told an "in order" group that proxies ignore its order); the hint follows the
+  // chosen type, and only an "in order" group with proxy members is told those cannot keep the order.
+  const dialog = functionSource(failover, 'groupDialog');
+  check(!/MEMBER_ORDER_HINT/.test(failover), 'the dialog has no blanket order footnote any more');
+  check(/order only breaks a tie/.test(dialog) && /decide which one/.test(dialog) && /top of the list/.test(dialog),
+    'the order hint is per type: fastest = tie-break, in order = decides, manual = the top one');
+  check(!/cannot keep a strict order/.test(dialog),
+    'the dialog no longer tells an in-order group that proxy members break its order (the daemon keeps it)');
 }
 
 // A form that draws "✗ not a valid x25519 key" must not then save the value.
@@ -827,6 +839,7 @@ globalThis.run = invalidFieldError;`, context);
   const context = vm.createContext({
     el,
     t: (s2) => s2,
+    hcText: (s2) => s2,
     api: { get: () => Promise.resolve({ checks: rows }) },
     Promise,
   });
@@ -859,6 +872,7 @@ globalThis.run = runDNSLeak;`, context);
   const rowCtx = vm.createContext({
     el: rowEl,
     t: (s2) => s2,
+    hcText: (s2) => s2,
     hcLabel: (id) => id,
     recheckOne: () => {},
     copyText: () => {},
@@ -1167,51 +1181,70 @@ globalThis.row = healthRowEl;`, rowCtx);
     'the sentence shown is the daemon\'s own', branch.slice(0, 160));
 }
 
-// Making a DEAD group the default route asks first; making a live one does not.
+// Making a group the default route always asks, and says how bad it is.
 //
-// The control took effect silently, and the card afterwards stated only the general rule ("if it
-// fails, traffic through this group stops") — never that the thing just chosen is down right now.
-// Measured while testing group actions: a group whose two members both read "unusable / down" became
-// the default route with no warning at any point.
-//
-// The question is asked only when the answer is KNOWN and bad. A member whose health has not been
-// measured is not evidence of anything, and a confirmation on every click would be ceremony rather
-// than information — which is how a panel teaches people to click through warnings.
+// Wave 2 (04.12.2026) replaced the old rule "ask only when every member is down". The review clicked
+// "Make default route" on a group whose card said "Not working" (a member needs the missing proxy
+// core) in two clicks with no warning, and the dashboard then said PROTECTED. Sending EVERYTHING
+// unmatched through one group is the riskiest single click on the page, so it is confirmed every
+// time; what the question says depends on what is known, and a group that cannot run or whose every
+// measured member is down gets the loud (danger) version. Unmeasured members still accuse nothing.
+// The way back exists too: unsetDefault returns the route or removes it.
 {
-  const run = async (health, members) => {
+  const run = async (health, members, opts = {}) => {
     const asked = [];
     const posted = [];
     const context = vm.createContext({
       t: (s2, ...a) => s2.replace(/\{(\d)\}/g, (_, i) => a[i]),
       healthMap: health,
-      modalConfirm: (q) => { asked.push(q); return Promise.resolve(false); },
+      state: { profile: { rules: opts.rules || [] } },
+      foRunNote: (g) => (opts.coreMissing ? { cls: 'err', text: 'Not running: the proxy core (sing-box) is not installed.' } : null),
+      modalConfirm: (q, o) => { asked.push({ q, o: o || {} }); return Promise.resolve(!!opts.accept); },
       api: { post: (u, b) => { posted.push({ u, b }); return Promise.resolve({}); } },
       loadProfile: () => Promise.resolve(),
       route: () => {},
       toast: () => {},
       Promise,
     });
-    vm.runInContext(`${functionSource(app, 'setDefault')}\nglobalThis.run = setDefault;`, context);
+    vm.runInContext(`let prevDefaultRoute = null;
+${functionSource(app, 'defaultRouteRisk')}
+${functionSource(app, 'setDefault')}
+globalThis.run = setDefault;`, context);
     await context.run({ id: 'g', name: 'Main', members });
     return { asked, posted };
   };
 
   const allDown = await run({ a: { state: 'down' }, b: { state: 'down' } }, ['a', 'b']);
-  check(allDown.asked.length === 1 && /down right now/.test(allDown.asked[0]),
-    'a group with every member down asks before becoming the default route', JSON.stringify(allDown.asked));
-  check(/ALL unmatched traffic/.test(allDown.asked[0] || ''),
-    'and the question says what that costs', (allDown.asked[0] || '').slice(0, 90));
+  check(allDown.asked.length === 1 && /down right now/.test(allDown.asked[0].q) && allDown.asked[0].o.danger === true,
+    'a group with every member down asks, loudly, before becoming the default route', JSON.stringify(allDown.asked));
+  check(/ALL unmatched traffic/.test((allDown.asked[0] || {}).q || ''),
+    'and the question says what that costs', ((allDown.asked[0] || {}).q || '').slice(0, 90));
   check(allDown.posted.length === 0,
     'declining writes nothing', JSON.stringify(allDown.posted));
 
-  const oneAlive = await run({ a: { state: 'down' }, b: { state: 'alive' } }, ['a', 'b']);
-  check(oneAlive.asked.length === 0 && oneAlive.posted.length === 1,
-    'one healthy member is enough to proceed without a question', JSON.stringify(oneAlive));
+  const coreMissing = await run({ a: { state: 'alive' } }, ['a'], { coreMissing: true });
+  check(coreMissing.asked.length === 1 && /not installed/.test(coreMissing.asked[0].q) && coreMissing.asked[0].o.danger === true,
+    'a group that cannot run (missing core) is named as such even when a member probes alive', JSON.stringify(coreMissing.asked));
+
+  const oneAlive = await run({ a: { state: 'down' }, b: { state: 'alive' } }, ['a', 'b'], { accept: true });
+  check(oneAlive.asked.length === 1 && !oneAlive.asked[0].o.danger && /ALL unmatched traffic/.test(oneAlive.asked[0].q),
+    'a working group is still confirmed, plainly, with the cost named', JSON.stringify(oneAlive.asked));
+  check(oneAlive.posted.length === 1 && oneAlive.posted[0].b.outbound === 'g',
+    'and accepting writes the route', JSON.stringify(oneAlive.posted));
 
   // Unmeasured health is not evidence of failure: a fresh page must not accuse a working group.
   const unmeasured = await run({}, ['a', 'b']);
-  check(unmeasured.asked.length === 0 && unmeasured.posted.length === 1,
+  check(unmeasured.asked.length === 1 && !/down right now/.test(unmeasured.asked[0].q) && !unmeasured.asked[0].o.danger,
     'unmeasured members do not trigger the warning', JSON.stringify(unmeasured));
+
+  // An existing catch-all is edited in place, never doubled.
+  const inPlace = await run({}, ['a'], { accept: true, rules: [{ id: 'catchall', default: true, outbound: 'old' }] });
+  check(inPlace.posted.length === 1 && inPlace.posted[0].b.id === 'catchall' && inPlace.posted[0].b.outbound === 'g',
+    'the existing default rule is repointed, not joined by a second one', JSON.stringify(inPlace.posted));
+
+  const back = functionSource(app, 'unsetDefault');
+  check(/modalConfirm\(/.test(back) && /api\.del\(/.test(back) && /back\.outbound/.test(back),
+    'and there is a confirmed way back: return to the previous target or remove the route');
 }
 
 // Nothing submitted is not the same answer as nothing found.
@@ -1805,13 +1838,16 @@ globalThis.row = healthRowEl;`, rowCtx);
   const sv = functionSource(app, 'renderSettings');
   check(sv.includes('const portDrift = boundPort && uiPort && boundPort !== uiPort'),
     'the settings page compares the port the daemon bound against the one it is about to bind');
-  check(sv.includes('answering on port {0} right now'),
+  // Wave 5 (UI review cycle 2, B-S2): the notice became a hint that follows the typed value, built
+  // from servingPort (boundPort || uiPort), so the wording and the element moved; the facts checked
+  // are the same — the port it answers on now is named, beside the port the save will bind.
+  check(sv.includes('const servingPort = boundPort || uiPort') && sv.includes('answers on :{0} now. Saving binds it to :{1}'),
     'and says so where the operator can still act on it');
   // The notice has to sit INSIDE the .field: settingsIndex re-renders each field as one row and
   // drops leftover card content that carries no control, so a sibling hint is never seen. This is
   // not a style preference - the first cut put it on the card and it rendered nowhere.
   const ports = sv.slice(sv.indexOf('field(t("Web UI")'), sv.indexOf('field(t("Clash API")'));
-  check(ports.includes('answering on port'),
+  check(ports.includes('uiPortHint'),
     'and it travels inside the Web UI field, which is the only part the settings index keeps', ports.slice(0, 160));
 }
 
@@ -2126,13 +2162,17 @@ globalThis.row = healthRowEl;`, rowCtx);
     'the reachability dialog has somewhere to keep its answer');
   check(server.includes('checkOut, ') || server.includes(', checkOut)'),
     'and that element is actually mounted in the dialog');
-  const fn = server.slice(server.indexOf('checkBtn.addEventListener'), server.indexOf('checkBtn.addEventListener') + 1600);
+  const fn = server.slice(server.indexOf('checkBtn.addEventListener'), server.indexOf('previewBtn.addEventListener'));
   check(fn.includes('checkOut.textContent = verdict'),
     'the verdict is written to it, not only toasted');
-  check(fn.includes('checkOut.textContent = e.message'),
+  check(fn.includes('checkOut.textContent = e.message') || fn.includes('checkOut.replaceChildren(errNode(e.message))'),
     'and so is a failure, which is the case most worth not losing');
-  check((fn.match(/const verdict =/g) || []).length === 1 && fn.includes('toast(verdict,'),
-    'the toast and the dialog say the same sentence, composed once');
+  // Wave 4 (S-02, S-06): the wait counts up and has a deadline with its own verdict, and the answer
+  // has ONE channel — the line in the dialog; the toast that repeated it is gone.
+  check((fn.match(/const verdict =/g) || []).length === 1 && !fn.includes('toast(verdict,'),
+    'the verdict is composed once and shown in the dialog only');
+  check(/CHECK_DEADLINE_MS/.test(fn) && /setInterval\(tick, 1000\)/.test(fn) && /clearInterval\(timer\)/.test(fn),
+    'the wait shows its seconds and ends at a deadline with a verdict');
 }
 
 
@@ -2295,6 +2335,7 @@ globalThis.row = healthRowEl;`, rowCtx);
       refreshBehindReview: () => Promise.resolve(),
       load: (v) => { reloaded.push(v); return Promise.resolve(); },
       findingStatus: () => ['err', 'blocked'],
+      hcText: (s) => String(s), // the daemon-text translator (app.js); identity here
       ackedFindings: new Set(),
       updateActions: () => {},
       encodeURIComponent,
@@ -2378,8 +2419,10 @@ globalThis.run = findingRow;`, context);
     vm.runInContext(`const LANG_RESOLVED = new Map();
 ${functionSource(app, 'detectLang')}
 globalThis.detected = detectLang(localStorage.getItem('wr-lang'));`, ctx);
-    const file = (written.join('').match(/i18n\/([^"]+)\.js/) || [])[1] || 'en';
-    return { file: decodeURIComponent(file), lang: ctx.detected };
+    const writtenSrc = written.join('');
+    const file = (writtenSrc.match(/i18n\/([^"]+)\.js/) || [])[1] || 'en';
+    return { file: decodeURIComponent(file), lang: ctx.detected,
+      url: (writtenSrc.match(/src="([^"]+)"/) || [])[1] || '', version: win.WR_I18N_VERSION || '' };
   };
   const cases = [
     [null, 'zh', 'zh-CN'], [null, 'zh-CN', 'zh-CN'], [null, 'zh-cn', 'zh-CN'], [null, 'zh-Hans', 'zh-CN'],
@@ -2395,6 +2438,10 @@ globalThis.detected = detectLang(localStorage.getItem('wr-lang'));`, ctx);
     check(got.file === want && got.lang === want,
       `stored ${stored} + browser ${navLang} loads and reads ${want}`, JSON.stringify(got));
   }
+  const versioned = load(null, 'ru-RU');
+  check(/^[0-9a-f]{64}$/.test(versioned.version)
+      && versioned.url === `i18n/ru.js?v=${versioned.version}`,
+    'the dictionary URL carries the generated content hash', JSON.stringify(versioned));
 }
 
 // A counter's wording follows its COUNT, in every language the panel ships.
@@ -2653,7 +2700,7 @@ globalThis.pi = pluralIndex; globalThis.tn = tn;`, context);
   // and the app.js half was a no-op nobody could reach; the dead copy is gone, so asserting on it
   // would pin a file that no longer has the row.
   for (const [name, src] of [['page-dns.js', dns]]) {
-    const at = src.indexOf('"DNS rule " + match');
+    const at = src.indexOf('t("DNS rule {0}", match)');
     check(at > 0, `${name}: the DNS rule row still carries an order control`);
     if (at < 0) continue;
     const handler = src.slice(at, at + 700);
@@ -2726,8 +2773,9 @@ globalThis.pi = pluralIndex; globalThis.tn = tn;`, context);
   const deps = (lists, who = "cy") => {
     const st = { profile: { groups: [{ id: "grp", name: "Primary group", members: ["cy", "by"] }],
       routing_lists: lists, dns: {} } };
-    const fn = new Function("state", "t", "tn", "nameOf",
-      functionSource(app, "dependentsOf") + "; return dependentsOf;")(st, t2, tn2, nameOf2);
+    // exitState: every other member working, so "can fall back" holds (wave 8A counts working ones).
+    const fn = new Function("state", "t", "tn", "nameOf", "exitState",
+      functionSource(app, "dependentsOf") + "; return dependentsOf;")(st, t2, tn2, nameOf2, () => ({ kind: "ok" }));
     return fn(who).filter((r) => r.icon !== "⇄");
   };
 
@@ -2910,7 +2958,10 @@ globalThis.pi = pluralIndex; globalThis.tn = tn;`, context);
 // that did not exist; the test-message button beside it was already gated.
 {
   const tg = fs.readFileSync('web/dist/page-telegram.js', 'utf8');
-  check(/pairBtn\.disabled = !model\.has_token;/.test(tg) && /finally \{ pairBtn\.disabled = !model\.has_token; \}/.test(tg),
+  // Since UI review cycle 2 the gating goes through offWhy, which also shows the reason beside it.
+  check(/const pairReason = \(\) => model\.has_token \? "" :/.test(tg)
+    && (tg.match(/offWhy\(pairBtn, pairWhy, pairReason\(\)\)/g) || []).length === 2
+    && /finally \{ offWhy\(pairBtn, pairWhy, pairReason\(\)\); \}/.test(tg),
     'a pairing code is offered only once a bot token is saved');
 }
 
@@ -2927,7 +2978,7 @@ globalThis.pi = pluralIndex; globalThis.tn = tn;`, context);
 // QA-028: bulk import stores an entry the host cannot carry, or that cannot load, disabled and lists it
 // in stored_disabled; the dialog read only saved/duplicates/errors, so the flip went unreported.
 {
-  const bulkSrc = conns.slice(conns.indexOf('api.post("/api/endpoints/bulk"'), conns.indexOf('"Import selected")'));
+  const bulkSrc = conns.slice(conns.indexOf('api.post("/api/endpoints/bulk"'), conns.indexOf('"Add selected")'));
   check(/r\.stored_disabled/.test(bulkSrc) && /toast\(t\("disabled"\) \+ ": " \+ redactSecrets\(off\.join/.test(bulkSrc),
     'an import that arrives disabled is reported, with the reasons, redacted');
 }
@@ -2949,7 +3000,8 @@ globalThis.pi = pluralIndex; globalThis.tn = tn;`, context);
   const fn = functionSource(src, 'addKeeneticPolicies');
   check(/if \(have\) have\.textContent = label; else sel\.appendChild/.test(fn),
     "a saved access policy is relabelled, not listed twice");
-  check((src.match(/addKeeneticPolicies\(routingOutboundSelect\(/g) || []).length === 4,
+  // Five since the ready-list catalogue asks the route while adding; rlMarkExits only relabels options.
+  check((src.match(/addKeeneticPolicies\((?:rlMarkExits\(|placeholder\()?routingOutboundSelect\(/g) || []).length === 5,
     'every list-exit select offers the access policies');
 }
 // QA-050: Routing -> Import showed a pasted HydraRoute file's groups under "This Keenetic's own lists":
@@ -2982,8 +3034,8 @@ globalThis.pi = pluralIndex; globalThis.tn = tn;`, context);
   check(ids.join() === 'core,internet,dns,services',
     "batteryIds lists the fixed rows, the server rows, then the chunk's own checks before they report", ids.join());
   const paint = functionSource(src, 'paintBattery');
-  check(/batteryIds\(res\)\.forEach\(id => wrap\.appendChild\(healthRowEl/.test(paint),
-    'the rows come from batteryIds, so a running chunk check shows as checking');
+  check(/const ids = batteryIds\(res\);\s*if \(!h\.running\) ids\.sort\(\(a, b\) => hcRank\(res\[a\]\) - hcRank\(res\[b\]\)\);[^\n]*\n\s*ids\.forEach\(id => wrap\.appendChild\(healthRowEl/.test(paint),
+    'the rows come from batteryIds, so a running chunk check shows as checking; a finished run lists problems first');
   check(/const ids = batteryIds\(res\);[^\n]*t\("Checking… \{0\}\/\{1\}", ids\.filter\(id => res\[id\]\)\.length, ids\.length\)/.test(paint),
     "the progress counts every row, not only app.js's fixed list");
   check(/HC_LABEL\.services = L\("Services through each exit"\)/.test(src),
@@ -3059,7 +3111,7 @@ globalThis.pi = pluralIndex; globalThis.tn = tn;`, context);
     'a package-managed bridge is not named a second time in the package-manager sentence under its own row');
   check(/el\("img", \{ src: "data:image\/svg\+xml;charset=utf-8," \+ encodeURIComponent\(v\.qr_svg\)/.test(mgr),
     'the QR code is an <img> of the daemon\'s SVG, never markup parsed into the page');
-  check(/if \(!await modalConfirm\(t\("Make a new secret\?[^"]*"\)\)\) return;\s*put\(regen, \{ enabled: !!v\.enabled, port: v\.port \|\| 0, cf_domain: v\.cf_domain \|\| "",\s*cf_worker_domain: v\.cf_worker_domain \|\| "", regenerate_secret: true \}\);/.test(mgr),
+  check(/if \(!await modalConfirm\(t\("Make a new secret\?[^"]*"\),\s*\{ danger: true, title: t\("[^"]*"\), okLabel: t\("[^"]*"\) \}\)\) return;\s*put\(regen, \{ enabled: !!v\.enabled, port: v\.port \|\| 0, cf_domain: v\.cf_domain \|\| "",\s*cf_worker_domain: v\.cf_worker_domain \|\| "", regenerate_secret: true \}\);/.test(mgr),
     'a new secret asks first, then sends the saved settings back unchanged with regenerate_secret');
   check(/view\.appendChild\(telegramCard\(\)\);\s*view\.appendChild\(telegramCard\(true\)\);/.test(app)
     && /\(bridge \? tgBridgeCardFill : telegramCardFill\)\(slot\)/.test(functionSource(app, 'telegramCard')),
@@ -3258,9 +3310,9 @@ globalThis.pi = pluralIndex; globalThis.tn = tn;`, context);
     'a QUIC connection that asked for the DNS lookup opens on the pasted config, not on off');
   const form = functionSource(src, 'manualForm');
   check(/const realityECH = T\.type === "reality" && T\.ech && T\.ech\.config \? el\("div", \{ class: "hint" \}, t\("This link's ECH config is not used: sing-box cannot combine ECH with Reality\."\)\) : null;/.test(form) &&
-    /add\(echBox, realityECH\);/.test(form) && /if \(realityECH\) realityECH\.style\.display = on \? "" : "none";/.test(form),
+    /add\((A\()?echBox\)?, (A\()?realityECH\)?\);/.test(form) && /if \(realityECH\) realityECH\.style\.display = on \? "" : "none";/.test(form),
     "the form says, under Reality only, that the link's ECH config is not used");
-  const bulkSrc = src.slice(src.indexOf('api.post("/api/endpoints/bulk"'), src.indexOf('"Import selected")'));
+  const bulkSrc = src.slice(src.indexOf('api.post("/api/endpoints/bulk"'), src.indexOf('"Add selected")'));
   check(/if \(r\.notes && r\.notes\.length\) toast\(redactSecrets\(r\.notes\.join\("; "\)\), "info"\);/.test(bulkSrc),
     "the bulk import shows the daemon's notes (an ECH config on a Reality link), redacted");
 }
@@ -3274,7 +3326,7 @@ globalThis.pi = pluralIndex; globalThis.tn = tn;`, context);
   const src = fs.readFileSync('web/dist/page-connections.js', 'utf8');
   const mux = functionSource(src, 'fMux');
   const form = functionSource(src, 'manualForm');
-  check(/if \(\["vless", "vmess", "trojan", "shadowsocks"\]\.includes\(proto\)\) add\(fMux\(ep\.multiplex, dyn\.querySelector\("#f-flow"\)\)\);/.test(form),
+  check(/if \(\["vless", "vmess", "trojan", "shadowsocks"\]\.includes\(proto\)\) add\((A\()?fMux\(ep\.multiplex, dyn\.querySelector\("#f-flow"\)\)\)?\);/.test(form),
     'the Multiplex section is rendered for vless, vmess, trojan and shadowsocks only');
   check(/const muxBox = document\.getElementById\("f-mux-box"\);\s*const mux = muxBox && muxBox\.value\(\);\s*if \(mux\) out\.multiplex = mux;/.test(form),
     'collect() sets the multiplex from its section, so a save keeps it and another protocol drops it');
@@ -3343,7 +3395,7 @@ globalThis.pi = pluralIndex; globalThis.tn = tn;`, context);
     'the multiplex switch and protocol carry "Multiplex" in their accessible names',
     JSON.stringify([stored.querySelector('#f-mux').attrs, stored.querySelector('#f-mux-proto').attrs]));
   const subSrc = src.slice(src.indexOf('api.post("/api/subscription"'), src.indexOf('"Fetch / Parse")'));
-  check(/if \(r\.notes && r\.notes\.length\) list\.appendChild\(skippedLines\(r\.notes, r\.notes\.length \+ " note\(s\)"\)\);/.test(subSrc),
+  check(/if \(r\.notes && r\.notes\.length\) list\.appendChild\(skippedLines\(r\.notes, tn\("\{0\} note\|\{0\} notes", r\.notes\.length\)\)\);/.test(subSrc),
     "the subscription preview shows the importer's notes, through skippedLines (redacted)");
 }
 
@@ -3428,7 +3480,7 @@ globalThis.note = nativeSupportNote;`, context);
   // refused with nothing in the panel to see or clear. Every plain-TLS form shows it (only when there is
   // one, read-only: no link carries one to paste), Remove empties the box, and the save writes what the
   // box holds, so an emptied box drops the pin. Hidden under Reality with the certificate pins.
-  check((form.match(/fKeyPins\(T\)/g) || []).length === 4 && /T\.type !== "reality" && fKeyPins\(T\)/.test(form) &&
+  check((form.match(/fKeyPins\(T\)/g) || []).length === 4 && /T\.type !== "reality" && (A\()?fKeyPins\(T\)/.test(form) &&
     /if \(keyPinsBox\) keyPinsBox\.style\.display = pinsBox\.style\.display;/.test(form),
     'every plain-TLS connection form shows the public-key pins, hidden under Reality');
   check(/const keyPinsEl = document\.getElementById\("f-pinkeys"\);\s+if \(keyPinsEl\) \{ const k = splitPins\(keyPinsEl\.value\); if \(k\.length\) out\.tls\.pin_pubkey_sha256 = k; \}/.test(form),
@@ -3473,7 +3525,7 @@ return out.tls; };`, context);
       legacy.pin_cert_may_be_ca === undefined, 'a legacy Hysteria pin keeps Hysteria\'s condition, for itself', JSON.stringify(legacy));
   } catch (e) { check(false, 'the pin provenance step could not be run', e.message); }
   check(/pinsBox\.style\.display = on \? "none" : "";/.test(form), 'the pin field is hidden under Reality, which uses no pin');
-  check(/T\.type !== "reality" && fPins\(T, P\)/.test(form), 'the AnyTLS form shows no pin field under Reality either');
+  check(/T\.type !== "reality" && (A\()?fPins\(T, P\)/.test(form), 'the AnyTLS form shows no pin field under Reality either');
   for (const proto of ['vless', 'vmess', 'trojan', 'anytls', 'hysteria2', 'tuic']) {
     const at = form.indexOf(`      ${proto}: [`, form.indexOf('const keep = {'));
     const keep = at >= 0 ? form.slice(at, form.indexOf(']', at)) : '';
@@ -3624,7 +3676,7 @@ const oneLine = (src, name) => (src.match(new RegExp(`^const ${name} = .*;$`, 'm
       el: formEl, t: (s) => s, toast: () => {}, state: { profile },
       findEndpoint: (id) => profile.endpoints.find((e) => e.id === id), findGroup: (id) => profile.groups.find((g) => g.id === id),
       nameOf: (id) => ((profile.groups.find((g) => g.id === id) || {}).name || id),
-      memberPicker: (r) => { rows = r; return formEl('div'); },
+      memberPicker: (r) => { rows = r; return formEl('div'); }, healthMap: {},
       $$: () => rows.filter((r) => r.checked).map((r) => ({ value: r.e.id })),
       testTuningFields: () => ({ node: formEl('div'), read: () => undefined }),
       dialogNotes: () => ({ wire: (x) => x, footer: (...b) => b }), MEMBER_ORDER_HINT: '',
@@ -3632,9 +3684,12 @@ const oneLine = (src, name) => (src.match(new RegExp(`^const ${name} = .*;$`, 'm
       api: { post: async (url, body, h) => { sent.push({ url, body, h }); return {}; } },
       loadProfile: async () => {}, route: () => {},
     });
-    vm.runInContext(`${functionSource(failover, 'wanFallbackRow')}
+    vm.runInContext(`${functionSource(failover, 'allDownField')}
+  ${functionSource(failover, 'interruptField')}
+  ${functionSource(failover, 'failbackField')}
   ${functionSource(failover, 'electionField')}
   ${functionSource(failover, 'openEditGroup')}
+  ${functionSource(failover, 'groupDialog')}
   ${oneLine(app, 'ifMatch')}
   globalThis.run = openEditGroup;`, context);
     const g = { id: 'grp-tiers', name: 'Tiers', type: 'fallback', members: ['vless-de', 'auto', 'direct'] };
@@ -3648,6 +3703,7 @@ const oneLine = (src, name) => (src.match(new RegExp(`^const ${name} = .*;$`, 'm
     check(sent.length === 1 && JSON.stringify(sent[0].body.members) === '["vless-de","auto","direct"]',
       'saving without a change keeps every member, in order', JSON.stringify(sent[0] && sent[0].body.members));
     check(sent.length === 1 && sent[0].h['If-Match'] === 'g12', 'and the save carries the group\'s revision', JSON.stringify(sent[0] && sent[0].h));
+    check(sent.length === 1 && sent[0].body.kill_switch === false, 'the "if every member fails" choice saves as it was (provider)', JSON.stringify(sent[0] && sent[0].body.kill_switch));
     const picker = functionSource(failover, 'memberPicker');
     check(/if \(e\.member\) \{ note = t\(e\.member\); \}/.test(picker), 'the member list names a member that is not a connection');
   } catch (e) { check(false, 'the group dialog step could not be run', e.message); }
@@ -3664,6 +3720,7 @@ const oneLine = (src, name) => (src.match(new RegExp(`^const ${name} = .*;$`, 'm
       const context = vm.createContext({
         el: formEl, t: (s) => s, toast: () => {}, asList: (v) => (Array.isArray(v) ? v : v ? [v] : []),
         addKeeneticPolicies: (s) => s, routingOutboundSelect: (v) => formEl('select', { value: v }), rlFirstTunnel: () => 'direct',
+        rlDefaultExit: () => 'direct', rlMarkExits: (s) => s,
         rlCached: () => 0, deviceGroups: () => [], openDeviceGroup: () => {}, rlUniqueId: (x) => x, rlSlug: (x) => x, $$: () => [],
         modal: (o) => { footer = o.footer; body = o.body; return { remove() {} }; },
         api: { post: async (url, b, h) => { sent.push({ url, b, h }); return {}; } }, loadProfile: async () => {}, route: () => {},
@@ -3781,7 +3838,7 @@ const oneLine = (src, name) => (src.match(new RegExp(`^const ${name} = .*;$`, 'm
   check(/\["rule_sets", "domain_suffix", "domain", "geosite", "query_type"\]\.some\(k => asList\(o\[k\]\)\.some\(v => String\(v\)\.trim\(\)\)\)/.test(dns),
     'the DNS rule form counts every match condition the daemon counts');
   check(/if \(r\.routing_mode_note\) toast\(r\.routing_mode_note, "err"\);/.test(app), 'a full restore that kept the routing mode says so');
-  const bulkSrc = conns.slice(conns.indexOf('api.post("/api/endpoints/bulk"'), conns.indexOf('"Import selected")'));
+  const bulkSrc = conns.slice(conns.indexOf('api.post("/api/endpoints/bulk"'), conns.indexOf('"Add selected")'));
   check(/r\.added \?\? r\.saved/.test(bulkSrc) && /tn\(", \{0\} updated\|, \{0\} updated", r\.updated\)/.test(bulkSrc) &&
     /tn\(", \{0\} unchanged\|, \{0\} unchanged", r\.unchanged\)/.test(bulkSrc),
     'a subscription import says how many were added, updated and unchanged');
@@ -4126,7 +4183,8 @@ globalThis.filterRaw = dnsCheckText(DNS_FAST_FILTER_TEXT, "future_filter");`, ra
       loadThroughput: async () => state.throughput,
       tpRepaint: () => {},
     });
-    vm.runInContext(['tpReasonWord', 'tpMbps', 'tpNow', 'tpWhen', 'tpNote', 'tpBlocked', 'tpMine', 'tpButton', 'tpMediaList', 'tpPlanText']
+    // tpVerdict: the run started by a press says how it ended (wave 4); a short deadline here.
+    vm.runInContext('const TP_VERDICT_MS = 2000; let tpWatching = true; const nameOf = (x) => x;\n' + ['tpReasonWord', 'tpMbps', 'tpNow', 'tpWhen', 'tpNote', 'tpBlocked', 'tpMine', 'tpButton', 'tpVerdict', 'tpMediaList', 'tpPlanText']
       .map((n) => functionSource(app, n)).join('\n') + '\nglobalThis.tp = { tpReasonWord, tpWhen, tpNote, tpButton, tpMediaList, tpPlanText };', context);
     const tp = context.tp;
     const hour = 3600000;
@@ -4226,6 +4284,42 @@ globalThis.filterRaw = dnsCheckText(DNS_FAST_FILTER_TEXT, "future_filter");`, ra
     }
     if (!['de', 'fr'].includes(lang)) check(dict.Tunnel !== 'Tunnel', `TP-9: "Tunnel" is translated in ${lang}`);
   }
+}
+
+// Wave 8A, chip count: the chips under the Connections search add up to All. Live KeeneticOS showed
+// "All 8" over chips adding to 6: two router tunnels WayHop had not adopted fell through a chip map
+// with no key for them. A discover answer with one adopted=false tunnel must count it under "Not an
+// exit yet", every chip must start at 0, and a state with no chip must be reported, not dropped.
+{
+  try {
+    const statesSrc = conns.slice(conns.indexOf('const CONN_STATES = ['), conns.indexOf('const CONN_STATES_OPTIONAL'));
+    const errors = [];
+    const ctx = vm.createContext({
+      L: (s) => s, console: { error: (...a) => errors.push(a.join(' ')) },
+      nativeGone: {}, discoveredVpns: null, toast: () => {}, t: (s) => s,
+      exitState: (id) => ({ a: { kind: 'ok' }, b: { kind: 'down' }, c: { kind: 'off' }, d: { kind: 'checking' } }[id]),
+      api: { get: async () => ({ vpns: [{ iface: 'nwg0', name: 'Home', adopted: false }, { iface: 'nwg1', name: 'B', adopted: true }] }) },
+    });
+    vm.runInContext(`${statesSrc}; ${functionSource(conns, 'connChipCounts')}; ${functionSource(conns, 'connStateOf')}; ${functionSource(conns, 'discoverTunnels')};
+      globalThis.CS = CONN_STATES; globalThis.count = connChipCounts; globalThis.stateOf = connStateOf; globalThis.discover = discoverTunnels;`, ctx);
+    const found = await ctx.discover();
+    // The rows exactly as renderConnections builds them (pinned below).
+    const items = [...['a', 'b', 'c', 'd'].map(id => ({ kind: 'exit', id, ep: { id } })),
+      ...found.tunnels.map(tn => ({ kind: 'native', id: 'native:' + tn.iface, tn }))];
+    const c = ctx.count(items, ctx.stateOf);
+    const parts = ctx.CS.map(([k]) => k).filter(k => k !== 'all');
+    check(ctx.CS.every(([k]) => typeof c[k] === 'number'), 'chips: every chip starts from a number (0), none is missing');
+    check(c.native === 1, 'chips: an unadopted router tunnel is counted under "Not an exit yet"', JSON.stringify(c));
+    check(c.all === 5 && parts.reduce((n, k) => n + c[k], 0) === c.all, 'chips: the chips add up to All', JSON.stringify(c));
+    check(errors.length === 0, 'chips: no row is without a chip', errors.join('; '));
+    ctx.count([{ kind: 'exit', id: 'x' }], () => 'mystery');
+    check(errors.length === 1 && /no chip/.test(errors[0]), 'chips: a row whose state has no chip is reported on the console');
+  } catch (e) { check(false, 'chips: connChipCounts could not be run', e.message); }
+  check(/\.\.\.tunnels\s*\.map\(tn => \(\{ kind: "native"/.test(app), 'chips: unadopted tunnels become "native" rows in renderConnections');
+  check(/const c = connChipCounts\(items, connStateOf\);/.test(conns), 'chips: the live chips count with connChipCounts');
+  // Cache-busting: a chunk and its stylesheet are requested with the build in the URL.
+  check(/s\.src = chunkURL\(name \+ "\.js"\);/.test(app) && /uiBuild\(\)\.then\(/.test(app), 'chunks: loadChunk asks for the build and puts it in the chunk URL');
+  check(/href: chunkURL\("page-telegram\.css"\)/.test(fs.readFileSync('web/dist/page-telegram.js', 'utf8')), 'chunks: the Telegram chunk stylesheet carries the build');
 }
 
 if (failures.length) {

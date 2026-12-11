@@ -306,3 +306,62 @@ func ProfileNativeOnly(p *model.Profile) bool {
 	}
 	return enabled > 0
 }
+
+// FastPlaneCoreFree is the profile half of "no core" for an OpenWrt fast plan that pins nothing to the
+// core (pbr Plan.FastDNS && !Plan.CorePin; the caller checks those). There the core gets no TUN: the
+// kernel carries every list, names included (dnsmasq nftset), and the core sees no LAN traffic at all.
+// What remains for it is what this rules out: a proxy endpoint, a default routed out a tunnel, the DNS
+// listener for clients (dns.serve_clients) and IPv6 carve-outs beside an External egress.
+func FastPlaneCoreFree(p *model.Profile) bool {
+	if !ProfileNativeOnly(p) {
+		return false
+	}
+	if p.DNS != nil && p.DNS.Enabled && p.DNS.ServeClients {
+		return false
+	}
+	// A remote list keeps the core whether or not its content is loaded yet: loaded, the plan pins it
+	// (CorePin); not yet, the core is what fetches and decompiles a binary rule-set, and calling the plane
+	// core-free invited the operator to remove the binary the list cannot load without (OPUS-D32).
+	for i := range p.RoutingLists {
+		if rl := &p.RoutingLists[i]; rl.Enabled && rl.Source != "" {
+			return false
+		}
+	}
+	for i := range p.Rules {
+		if r := &p.Rules[i]; r.Default {
+			switch canonicalOutbound(r.Outbound) {
+			case model.OutboundDirect, "":
+			default:
+				return false
+			}
+		}
+	}
+	return !externalWithV6(p)
+}
+
+// externalWithV6 reports an enabled External endpoint beside an enabled IPv6 carve-out (see
+// DatapathNativeOnly, condition 6).
+func externalWithV6(p *model.Profile) bool {
+	hasExternal := false
+	for i := range p.Endpoints {
+		if e := &p.Endpoints[i]; e.Enabled && e.Engine == model.EngineExternal {
+			hasExternal = true
+			break
+		}
+	}
+	if !hasExternal {
+		return false
+	}
+	for i := range p.Rules {
+		if anyV6CIDR(p.Rules[i].IPCIDR) {
+			return true
+		}
+	}
+	for i := range p.RoutingLists {
+		rl := &p.RoutingLists[i]
+		if rl.Enabled && (anyV6CIDR(rl.Manual) || anyV6CIDR(rl.CIDRCache)) {
+			return true
+		}
+	}
+	return false
+}

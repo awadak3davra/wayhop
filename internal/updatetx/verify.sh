@@ -41,7 +41,10 @@ FROM="$(val from)"; TO="$(val to)"; BY="$(val by)"; WINDOW="$(val window)"; BOOT
 case "$WINDOW" in ''|*[!0-9]*) WINDOW=90 ;; esac
 case "$BOOTS" in ''|*[!0-9]*) BOOTS=0 ;; esac
 if [ -z "$BIN" ] || [ -z "$SVC" ]; then log "the pending marker names no binary or init; dropping it"; rm -f "$M"; exit 1; fi
-echo "$$" > "$PIDF" 2>/dev/null
+# /tmp is world-writable and this runs as root: whatever is at the name is removed first, and the
+# write refuses to go through anything put there in between (noclobber opens with O_EXCL).
+rm -f "$PIDF" 2>/dev/null
+( set -C; echo "$$" > "$PIDF" ) 2>/dev/null
 trap 'rm -f "$PIDF"' EXIT
 
 # Where the daemon answers: the config's listen address, a wildcard probed on loopback.

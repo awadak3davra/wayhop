@@ -121,6 +121,12 @@ type CompileOptions struct {
 	// cannot populate must still pull in the core rather than silently routing nothing.
 	DomainsViaDNSMasq bool
 
+	// NativeResolver says WayHop's own forwarder (internal/dnsfwd) carries the DNS plane when no core
+	// runs: it speaks DoH and DoT as well as plain DNS and binds each resolver to the interface of a
+	// natively routable detour. An encrypted resolver, or one with such a detour, then stops forcing
+	// the core. FakeIP, per-name rules, DoQ/DoH3 and the VPN-pushed resolvers still need it.
+	NativeResolver bool
+
 	// OccupiedInterfaces is captured from the same reviewed NDM running-config observation.
 	// Managed endpoints are allocated only into slots that are not already owned by firmware,
 	// another service, or an adopted tunnel.
@@ -179,6 +185,7 @@ type CompileOptions struct {
 type RoutePlanes struct {
 	DomainsViaDNSMasq bool              // see CompileOptions.DomainsViaDNSMasq
 	ListsViaIpset     bool              // see CompileOptions.ListsViaIpset
+	NativeResolver    bool              // see CompileOptions.NativeResolver
 	Userspace         map[string]string // see CompileOptions.Userspace
 	Foreign           map[string]string // see CompileOptions.Foreign
 }
@@ -186,7 +193,7 @@ type RoutePlanes struct {
 // planes is the classification view of these options.
 func (o CompileOptions) planes() RoutePlanes {
 	return RoutePlanes{DomainsViaDNSMasq: o.DomainsViaDNSMasq, ListsViaIpset: o.ListsViaIpset,
-		Userspace: o.Userspace, Foreign: o.Foreign}
+		NativeResolver: o.NativeResolver, Userspace: o.Userspace, Foreign: o.Foreign}
 }
 
 // deviceOnly reports whether endpoint id routes through a device NDM cannot name.
@@ -302,6 +309,12 @@ func Compile(p *model.Profile, opt CompileOptions) (*Plan, error) {
 	// route. An EMPTY server stays silent - an adopted external tunnel may have its peer
 	// managed entirely by NDM, where reachability is the router's own concern.
 	kernelBypassOrWarn := func(e *model.Endpoint) {
+		// A carried tunnel's server is reached through its carrier: the underlay controller owns that
+		// host route (`ip route <server> … <carrier> auto`, carrier.go), and an ISP route to the same
+		// address beside it would be the direct path the carrier exists to avoid.
+		if e.Carrier != nil {
+			return
+		}
 		server := e.ServerAddress() // "" for a connection that dials no server of its own
 		if ip, err := netip.ParseAddr(server); err == nil {
 			bypass = append(bypass, ip.String())
@@ -613,7 +626,7 @@ func compatibilityReasons(p *model.Profile, planes RoutePlanes) []string {
 			reasons = append(reasons, fmt.Sprintf("group %q holds a member this router cannot route to natively", p.Groups[gi].ID))
 		}
 	}
-	reasons = append(reasons, dnsPlaneCoreReasons(p)...)
+	reasons = append(reasons, dnsPlaneCoreReasons(p, planes)...)
 	for i := range p.RoutingLists {
 		list := &p.RoutingLists[i]
 		if !list.Enabled {
@@ -798,20 +811,86 @@ func defaultRouteLadder(p *model.Profile, plan *Plan, opt CompileOptions, groupI
 // detour is a statement about which exit its own traffic takes), and FakeIP, which is synthetic
 // addressing that only the core can hand out and then match on.
 func dnsPlaneNeedsCore(p *model.Profile) bool {
-	return len(dnsPlaneCoreReasons(p)) > 0
+	return len(dnsPlaneCoreReasons(p, RoutePlanes{})) > 0
+}
+
+// nativeResolverTypes are the resolver types internal/dnsfwd speaks. "local" is the router's own
+// resolver and needs no forwarder; DoQ and DoH3 are not implemented.
+var nativeResolverTypes = map[string]bool{"https": true, "tls": true, "udp": true, "tcp": true}
+
+// NativeResolverSpeaks reports whether WayHop's forwarder can carry a resolver of this type.
+func NativeResolverSpeaks(t string) bool {
+	return nativeResolverTypes[strings.ToLower(strings.TrimSpace(t))]
+}
+
+// NativeResolverCarriesDefault reports whether WayHop's forwarder can answer the DNS plane's clients:
+// clients' queries go to the plane's default server (model.DNSSettings.DefaultServer, the one the core
+// sent every unmatched query to), so that server must be one the forwarder speaks, named by address,
+// direct or through a natively routable detour. why says what is missing when it cannot.
+func NativeResolverCarriesDefault(p *model.Profile, planes RoutePlanes) (ok bool, why string) {
+	if p == nil || p.DNS == nil {
+		return false, "there is no DNS plane"
+	}
+	s := p.DNS.DefaultServer(false)
+	if s == nil {
+		return false, "the DNS plane has no enabled server"
+	}
+	tag := s.Tag
+	if tag == "" {
+		tag = s.Type
+	}
+	if !NativeResolverSpeaks(s.Type) {
+		return false, fmt.Sprintf("its default server %q is of type %s", tag, s.Type)
+	}
+	if _, err := netip.ParseAddr(strings.TrimSpace(s.Server)); err != nil {
+		return false, fmt.Sprintf("its default server %q is named by hostname", tag)
+	}
+	switch d := strings.TrimSpace(s.Detour); {
+	case d == "" || d == model.OutboundDirect:
+	case detourNativelyRoutable(p, d, planes):
+	default:
+		return false, fmt.Sprintf("its default server %q resolves through %q", tag, d)
+	}
+	return true, ""
+}
+
+// detourNativelyRoutable reports whether a resolver's detour names something whose interface this
+// backend knows without a core: an enabled kernel-native or external endpoint, or a group of those.
+func detourNativelyRoutable(p *model.Profile, detour string, planes RoutePlanes) bool {
+	if e := p.EndpointByID(detour); e != nil {
+		return e.Enabled && (e.IsExternal() || nativeIface(e))
+	}
+	if g := p.GroupByID(detour); g != nil {
+		return groupIsNativelyRoutable(p, g, planes)
+	}
+	return false
 }
 
 // dnsPlaneCoreReasons names WHICH part of the DNS block asks for the core. A bare yes would leave the
 // panel reciting the four things that might have caused it; where the DNS plane is the single reason
 // sing-box runs at all, "an encrypted resolver, a fakeip plane, a detour, or a per-name rule" is a
 // list to work through rather than an answer. Same walk as the decision, so the two cannot disagree.
-func dnsPlaneCoreReasons(p *model.Profile) []string {
+func dnsPlaneCoreReasons(p *model.Profile, planes RoutePlanes) []string {
 	if p.DNS == nil || !p.DNS.Enabled {
 		return nil
 	}
 	var reasons []string
 	if p.DNS.FakeIP {
 		reasons = append(reasons, "the DNS plane uses fakeip, which only the core can synthesise")
+	}
+	// Serving clients means a loopback resolver dnsmasq forwards to: the core's DNS inbound, or
+	// WayHop's own forwarder. Without either nothing would answer there.
+	if p.DNS.ServeClients {
+		if !planes.NativeResolver {
+			reasons = append(reasons, "the DNS plane serves clients, and without WayHop's own resolver only the core can answer them")
+		} else if ok, why := NativeResolverCarriesDefault(p, planes); !ok {
+			reasons = append(reasons, "the DNS plane serves clients and WayHop's own resolver cannot answer them: "+why)
+		} else if p.DNS.Strategy != "" || p.DNS.ClientSubnet != "" {
+			// WayHop's forwarder neither filters by address family nor sends a client subnet: with it,
+			// an ipv4_only plane answered AAAA again and names in IPv4-only lists left over IPv6 by the
+			// WAN (OPUS-D33). The core applies both.
+			reasons = append(reasons, "the DNS plane sets an address-family strategy or a client subnet, which only the core applies")
+		}
 	}
 	for i := range p.DNS.Servers {
 		s := &p.DNS.Servers[i]
@@ -826,7 +905,19 @@ func dnsPlaneCoreReasons(p *model.Profile) []string {
 		if tag == "" {
 			tag = s.Type
 		}
-		if model.IsEncryptedDNSType(s.Type) {
+		detour := strings.TrimSpace(s.Detour)
+		direct := detour == "" || detour == model.OutboundDirect
+		native := planes.NativeResolver && NativeResolverSpeaks(s.Type)
+		if native && (model.IsEncryptedDNSType(s.Type) || !direct) {
+			// Only WayHop's forwarder can carry this one, and it dials an address: a resolver named
+			// by hostname would need the core's bootstrap resolver.
+			if _, err := netip.ParseAddr(strings.TrimSpace(s.Server)); err != nil {
+				reasons = append(reasons, fmt.Sprintf(
+					"resolver %q names its server by hostname, and WayHop's own resolver needs an IP address", tag))
+				continue
+			}
+		}
+		if model.IsEncryptedDNSType(s.Type) && !native {
 			reasons = append(reasons, fmt.Sprintf(
 				"resolver %q is encrypted (%s) and dnsmasq speaks only plain UDP/TCP", tag, s.Type))
 			continue
@@ -838,8 +929,9 @@ func dnsPlaneCoreReasons(p *model.Profile) []string {
 				"resolver %q asks the resolvers connection %q pushes, which only the core can reach", tag, strings.TrimSpace(s.Endpoint)))
 			continue
 		}
-		switch strings.TrimSpace(s.Detour) {
-		case "", model.OutboundDirect:
+		switch {
+		case direct:
+		case native && detourNativelyRoutable(p, detour, planes):
 		default:
 			reasons = append(reasons, fmt.Sprintf(
 				"resolver %q resolves through %q rather than direct", tag, strings.TrimSpace(s.Detour)))

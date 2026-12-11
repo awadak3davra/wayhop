@@ -36,6 +36,9 @@ type healthRow struct {
 	Summary string `json:"summary"`
 	Detail  string `json:"detail,omitempty"`
 	Fix     string `json:"fix,omitempty"`
+	// Cascade is set on the rows of carried tunnels ("cascade:<id>"): what the router does with the
+	// tunnel now and the tunnel test's result (underlay_diag.go).
+	Cascade *cascadeCheck `json:"cascade,omitempty"`
 }
 
 // handleHealthCheck runs the diagnostic probes the BROWSER cannot do itself — it is
@@ -85,14 +88,18 @@ func (s *Server) healthBattery(parent context.Context) []healthRow {
 		func(ctx context.Context) healthRow { return s.singboxBuildCheck(ctx) },
 		func(ctx context.Context) healthRow { return s.diskSpaceCheck(ctx) },
 		func(ctx context.Context) healthRow { return s.subscriptionCheck(ctx) }}
+	// The cascade rows run their tunnel tests on their own budget (a 30-ping test can outlast the 15 s
+	// the rest share), beside the other checks.
+	cascade := make(chan []healthRow, 1)
+	go func() { cascade <- s.cascadeRows(parent) }()
 	rows := make([]healthRow, len(checks))
 	var wg sync.WaitGroup
 	for i, fn := range checks {
 		wg.Add(1)
-		go func(i int, fn func(context.Context) healthRow) { defer wg.Done(); rows[i] = fn(ctx) }(i, fn)
+		go func(i int, fn func(context.Context) healthRow) { defer wg.Done(); rows[i] = titleFromResult(fn(ctx)) }(i, fn)
 	}
 	wg.Wait()
-	return rows
+	return append(rows, <-cascade...)
 }
 
 // clockSkewCheck compares the router clock to a remote server's Date header.
@@ -692,6 +699,19 @@ func (s *Server) nativeOnlyCheck(ctx context.Context) healthRow {
 		row.Status = "pass"
 		row.Summary = "sing-box not needed (native-only mode)"
 		row.Detail = "All endpoints are kernel-native and traffic is routed by the kernel plane (PBR) in fast mode, so the sing-box core is intentionally absent — its absence is NOT a fault."
+		return row
+	}
+	// Needed and absent is not a pass. The row said "sing-box core is part of the datapath", in green,
+	// on a router where sing-box was not installed at all (UI review cycle 2, B-G2): true about the
+	// profile, and the opposite of what the operator has to do next.
+	if s.singbox != nil && !s.singbox.Available() {
+		row.Status = "warn"
+		row.Summary = "sing-box is needed but not installed"
+		row.Detail = "Part of this profile runs in the sing-box core, and the core is not installed on this router, so that part carries nothing."
+		if why := s.datapathCoreReasons(s.config(), p); len(why) > 0 {
+			row.Detail = "sing-box is required by: " + strings.Join(why, "; ") + ". It is not installed on this router, so those carry nothing."
+		}
+		row.Fix = "Install sing-box in Components, or move what needs it to connections the router carries natively."
 		return row
 	}
 	row.Status = "pass"

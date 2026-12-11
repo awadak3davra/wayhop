@@ -258,13 +258,18 @@ func (b tgBackend) groups(ctx context.Context) []tgbot.Group {
 		cancel()
 	}
 	ifaceOf := kernelIfaceByEndpoint(&profile, s.appliedKernelDevices())
+	// A group the kernel elector steers is named by its table, as the Failover page has it (health.go):
+	// the core's own pick of the same id (sing-box kept for DNS) or a guess is not the exit in use.
+	kernelElected, kernelOwned, _ := s.kernelElected()
 	var out []tgbot.Group
 	for _, g := range profile.Groups {
 		tg := tgbot.Group{ID: g.ID, Name: g.Name, Members: append([]string(nil), g.Members...)}
 		if tg.Name == "" {
 			tg.Name = g.ID
 		}
-		if now := proxies[g.ID]; now != "" {
+		if kernelOwned[g.ID] {
+			tg.Elected = kernelElected[g.ID] // unread yet: unknown, not the core's answer
+		} else if now := proxies[g.ID]; now != "" {
 			tg.Elected = now
 		} else if s.monitor != nil {
 			if iface, ok := s.electHealthyMember(g, ifaceOf); ok {
@@ -274,6 +279,33 @@ func (b tgBackend) groups(ctx context.Context) []tgbot.Group {
 		out = append(out, tg)
 	}
 	return out
+}
+
+// groupMemberInUse is the member a group's traffic leaves through when the kernel carries it: the
+// elector's table for a group it steers; with no core running, the healthy member the plane would elect.
+// "" when unknown, or when the core carries the group (it routes by its own pick).
+func (s *Server) groupMemberInUse(g model.Group, prof *model.Profile, coreRunning bool) string {
+	elected, owned, _ := s.kernelElected()
+	if owned[g.ID] {
+		return elected[g.ID]
+	}
+	if coreRunning {
+		return ""
+	}
+	ifaceOf := kernelIfaceByEndpoint(prof, s.appliedKernelDevices())
+	if s.monitor != nil {
+		if iface, ok := s.electHealthyMember(g, ifaceOf); ok {
+			return memberOnLink(g, ifaceOf, iface)
+		}
+		return ""
+	}
+	// No health to elect by: the plane's first member with a link, as it routes before any reading.
+	for _, id := range g.Members {
+		if ifaceOf[id] != "" {
+			return id
+		}
+	}
+	return ""
 }
 
 // memberOnLink is the group member the kernel plane routes through. The plane elects by link
@@ -383,10 +415,13 @@ func (b tgBackend) Events(limit int) tgbot.EventLog {
 	out := tgbot.EventLog{Known: true, Since: time.UnixMilli(since), Total: s.monitor.EventCount()}
 	for _, e := range s.monitor.Events(limit) {
 		if e.Quiet {
-			continue // in the panel's log, not the bot's news
+			// In the panel's log, not the bot's news; nor in the count the bot compares its page with,
+			// or /events reported quiet entries as older history it had dropped.
+			out.Total--
+			continue
 		}
 		out.Events = append(out.Events, tgbot.Event{At: time.UnixMilli(e.At), Kind: e.Kind, ID: e.ID, Name: e.Name,
-			From: e.From, To: e.To, LatencyMs: e.LatencyMS})
+			From: e.From, To: e.To, LatencyMs: e.LatencyMS, Underlay: e.Underlay, TookS: e.TookS, Detail: e.Detail})
 	}
 	return out
 }
@@ -848,7 +883,7 @@ func (b tgBackend) Pulse(ctx context.Context) tgbot.Pulse {
 	p.Core = tgbot.CorePulse{Supervised: wd.Supervised, Alive: wd.Alive, Restarts: wd.Restarts, Failed: wd.Failed, LastError: wd.LastError}
 	if s.failsafe != nil {
 		fs := s.failsafe.Status()
-		p.FailSafe = tgbot.FailSafePulse{Pending: fs.Pending, Phase: fs.Phase, SecondsLeft: fs.SecondsLeft, LastError: fs.LastError,
+		p.FailSafe = tgbot.FailSafePulse{Pending: fs.Pending, Phase: fs.Phase, Reason: fs.Reason, SecondsLeft: fs.SecondsLeft, LastError: fs.LastError,
 			Checked: fs.LastCheckAt > 0, CheckOK: fs.LastCheckOk}
 	}
 	live := s.liveRevision()

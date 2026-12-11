@@ -359,6 +359,7 @@ func captureExecutionNativeFrom(
 			AdoptForeign:       foreign,
 			DomainsViaDNSMasq:  keeneticKernelPlaneCarriesLists(desiredRoutingMode(desired.Config)) && keeneticDomainsViaDNSMasq(),
 			ListsViaIpset:      keeneticKernelPlaneCarriesLists(desiredRoutingMode(desired.Config)),
+			NativeResolver:     keeneticNativeResolver(desired.Config),
 			OccupiedInterfaces: occupied,
 			GlobalPriorities:   keenetic.GlobalPriorities(runningConfig),
 			KeeneticConfigRev:  keeneticRunningConfigRevision(runningConfig),

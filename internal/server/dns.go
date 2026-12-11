@@ -17,6 +17,7 @@ import (
 	"wayhop/internal/config"
 	"wayhop/internal/model"
 	"wayhop/internal/nativedns"
+	"wayhop/internal/pbr"
 	"wayhop/internal/platform"
 	"wayhop/internal/store"
 )
@@ -59,6 +60,11 @@ func dnsPlaneTUN(mode string, plat platform.Platform) bool {
 // runningDNSPlaneTUN is dnsPlaneTUN for the running daemon: its effective routing mode on the
 // platform it runs on (the demo stands in for an OpenWrt router, as planCapabilities does).
 func (s *Server) runningDNSPlaneTUN() bool {
+	// A plan applied without a core has no TUN on any platform: the page must not name a fakeip server
+	// as the one answering.
+	if s.coreFreeDatapath() {
+		return false
+	}
 	c := s.config()
 	plat := s.detectedPlatform()
 	if c.Demo {
@@ -190,7 +196,8 @@ func (s *Server) serveClientsFact(ctx context.Context, probe func(context.Contex
 				if hasPort && proc != "" {
 					// Ours and listening, even if its resolver cannot be reached this moment: a probe
 					// would call that "not running" and tell the person to Apply again.
-					fact.Listening = strings.HasPrefix(proc, "sing-box")
+					// The core's DNS inbound, or WayHop's own forwarder on a plan without a core.
+					fact.Listening = strings.HasPrefix(proc, "sing-box") || strings.HasPrefix(proc, "wayhop")
 					if !fact.Listening {
 						fact.HeldBy = proc
 					}
@@ -238,7 +245,8 @@ func dnsPortHolder(run nativedns.Runner, port int) string {
 		}
 		for _, tok := range f[4:] {
 			if i := strings.Index(tok, "/"); i > 0 {
-				if proc := tok[i+1:]; !strings.HasPrefix(proc, "sing-box") {
+				// The core and WayHop's own resolver (native resolver) are what Apply puts there itself.
+				if proc := tok[i+1:]; !strings.HasPrefix(proc, "sing-box") && !strings.HasPrefix(proc, "wayhop") {
 					return proc
 				}
 				break
@@ -271,12 +279,24 @@ func (s *Server) dnsPortFindings(cfg config.Config, prof model.Profile) []PlanFi
 // (hybrid and fast, see interceptEnforced), and on OpenWrt WayHop does not touch dnsmasq, so its resolver
 // listens on loopback where no device asks.
 func (s *Server) dnsPlaneFindings(cfg config.Config, prof model.Profile) []PlanFinding {
-	if cfg.Demo || prof.DNS == nil || !prof.DNS.Enabled {
+	if cfg.Demo {
 		return nil
 	}
 	var out []PlanFinding
 	plat := s.detectedPlatform()
-	if mode := s.routingMode(cfg); prof.DNS.Intercept && !(plat == platform.Keenetic && (mode == "hybrid" || mode == "fast")) {
+	// Answering devices going off (the plane switched off counts) while dnsmasq was pointed at WayHop's
+	// port, the not_wired remedy below: the core was the only listener there, so every lookup in the
+	// house would fail after a "successful" Apply; nothing else checks DNS through that forward
+	// (OPUS-D32).
+	if plat == platform.OpenWrt && servedDNSPort(cfg, prof) == 0 && cfg.Ports.DNS > 0 && dnsmasqForwardsTo(s.dnsRunner(), cfg.Ports.DNS) {
+		out = append(out, PlanFinding{ID: "dns.serve_clients.still_forwarded", Setting: "dns.serve_clients",
+			Item: "127.0.0.1#" + strconv.Itoa(cfg.Ports.DNS), Requested: "off", Effective: "dnsmasq still forwards here",
+			Severity: platform.SeverityBlocked, Reason: platform.ReasonSavedValueIncompat, Blocks: platform.BlocksApply})
+	}
+	if prof.DNS == nil || !prof.DNS.Enabled {
+		return out
+	}
+	if mode := s.routingMode(cfg); prof.DNS.Intercept && !(plat == platform.Keenetic && (mode == "hybrid" || mode == "fast") && s.keeneticPlaneHasZones(cfg, prof)) {
 		out = append(out, PlanFinding{ID: "dns.intercept.not_installed", Setting: "dns.intercept",
 			Item: "Intercept clients' DNS", Requested: "on", Effective: "not installed",
 			Severity: platform.SeverityDegraded, Reason: platform.ReasonBackendNotWired, Blocks: platform.BlocksNothing})
@@ -287,6 +307,83 @@ func (s *Server) dnsPlaneFindings(cfg config.Config, prof model.Profile) []PlanF
 			Severity: platform.SeverityDegraded, Reason: platform.ReasonBackendNotWired, Blocks: platform.BlocksNothing})
 	}
 	return out
+}
+
+// fakeIPListsOf names the routing lists this profile's KeeneticOS plan answers with FakeIP, as the
+// compiler decides it (one zone per list, ListZoneName): their names never reach the DNS plane's servers.
+//
+// The conditions are the compiler's (pbr.go: fake_ip, names, every device, a kernel-interface exit, not an
+// NDM access policy) read from the profile: Review runs before the tunnels NDM creates have devices, so a
+// compile here would take a WireGuard about to become one for a proxy.
+func (s *Server) fakeIPListsOf(cfg config.Config, prof model.Profile) map[string]bool {
+	if s.routingMode(cfg) != "fast" {
+		return nil
+	}
+	var kernelExit func(id string, depth int) bool
+	kernelExit = func(id string, depth int) bool {
+		if id == "" || depth > 8 {
+			return false
+		}
+		if _, ok := model.NDMPolicyName(id); ok {
+			return false
+		}
+		if e := prof.EndpointByID(id); e != nil {
+			return e.Enabled && (e.Engine == model.EngineExternal || e.Protocol == model.ProtoWireGuard || e.Protocol == model.ProtoAmneziaWG)
+		}
+		if g := prof.GroupByID(id); g != nil && len(g.Members) > 0 {
+			for _, m := range g.Members {
+				if !kernelExit(m, depth+1) {
+					return false
+				}
+			}
+			return true
+		}
+		return false
+	}
+	out := map[string]bool{}
+	for _, rl := range prof.RoutingLists {
+		if rl.Enabled && rl.FakeIP && len(rl.ScopeGroups) == 0 && len(rl.Manual)+len(rl.DomainCache) > 0 && kernelExit(rl.Outbound, 0) {
+			out[rl.ID] = true
+		}
+	}
+	return out
+}
+
+// reviewKeeneticDevices is the device map Review compiles with on KeeneticOS: the devices NDM gives the
+// tunnels it already runs, plus, for a plain WireGuard endpoint it will create on this Apply, a stand-in
+// name. Review needs only to know such an endpoint is kernel-routed; the real nwgN comes with the Apply.
+func (s *Server) reviewKeeneticDevices(prof *model.Profile) map[string]string {
+	out := map[string]string{}
+	for id, dev := range s.appliedKernelDevices() {
+		out[id] = dev
+	}
+	for i := range prof.Endpoints {
+		e := &prof.Endpoints[i]
+		if e.Enabled && e.Engine == model.EngineSingBox && e.Protocol == model.ProtoWireGuard && out[e.ID] == "" {
+			out[e.ID] = "nwg-new"
+		}
+	}
+	return out
+}
+
+// keeneticPlaneHasZones is whether this profile compiles to a KeeneticOS kernel plane at all: the DNS
+// redirect lives in that plane's program, and a plan without zones builds none (applymaterialize.go), so
+// "hybrid or fast" alone let Review call interception installed on a router with no lists.
+func (s *Server) keeneticPlaneHasZones(cfg config.Config, prof model.Profile) bool {
+	// Compiled as Apply compiles it on KeeneticOS: names collected, and lists sent to an access policy
+	// compiled with that policy's mark (a plane of only policy lists still carries the redirect).
+	// A list sent to an access policy compiles to a zone with that policy's mark, which Apply reads from
+	// NDM; Review counts such a list as a zone without asking (a policy that does not exist is refused
+	// by its own finding).
+	for _, rl := range prof.RoutingLists {
+		if _, ok := model.NDMPolicyName(rl.Outbound); ok && rl.Enabled {
+			return true
+		}
+	}
+	opts := s.pbrCompileOptions(cfg)
+	opts.CollectDomainZones = true
+	plan, _, err := pbr.Compile(&prof, opts)
+	return err == nil && plan != nil && len(plan.Zones) > 0
 }
 
 // dnsmasqForwardsTo is whether OpenWrt's dnsmasq already names WayHop's loopback resolver, as the
@@ -346,6 +443,10 @@ func (s *Server) handleGetDNSNative(w http.ResponseWriter, r *http.Request) {
 	}
 	if platform == "keenetic" {
 		resp["chain"] = s.chainViewOf(nd, &prof)
+		// WayHop's own forwarder: running or not, where it listens, and what it left out. The chain
+		// can name its address like any other upstream.
+		resp["wayhop_resolver"] = s.nativeResolverStatus()
+		resp["fakeip"] = s.fakeIPStatus()
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

@@ -13,6 +13,7 @@
 //
 // Usage: node scripts/check-i18n.mjs   (exit 1 on any problem)
 import fs from 'node:fs';
+import { harvest, splitPlan } from './i18n-harvest.mjs';
 
 // MIN_LANGS is the floor, and it is a fact about what the panel PROMISES, not a target to grow.
 //
@@ -100,51 +101,24 @@ function loadSource() {
   for (const lang of langs) checkDict('i18n.js', lang, D[lang], Object.keys(D[lang]));
 
   // COMPLETENESS: every static t("literal") key rendered by the UI code must exist in every language.
-  const interpret = (b) => b.replace(/\\(u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|.)/g, (_w, e) => {
-    switch (e[0]) {
-      case 'n': return '\n'; case 't': return '\t'; case 'r': return '\r';
-      case '\\': return '\\'; case '"': return '"'; case "'": return "'"; case '`': return '`'; case '/': return '/';
-      case 'u': case 'x': return String.fromCharCode(parseInt(e.slice(1), 16));
-      default: return e;
-    }
-  });
-  const used = new Set();
-  // (?<![\w.$]) so a method/identifier call like `obj.t(` or `dt(` isn't harvested as a
-  // translator key (which would wrong-FAIL CI). A bare t("…") in a comment is a rare residual.
-  const reT = /(?<![\w.$])t\(\s*(["'`])((?:\\.|(?!\1).)*)\1/g;
-  // A string is not always translated where it is written. A table of labels is built at module load,
-  // before the language is known, so it holds English and goes through t() at render instead — and
-  // matching only `t("…")` made every one of those literals invisible here. The consequence was not a
-  // missing translation but a WRONG VERDICT: a label plainly on screen was reported as "no longer
-  // used", i.e. as a translation to delete in fifteen languages (AUD-199).
   //
-  // L() is the identity function web/dist/app.js uses to mark exactly that case. Same lookbehind as
-  // above, so an identifier ending in L — `URL(`, `htmlL(` — is not harvested.
-  const reL = /(?<![\w.$])L\(\s*(["'`])((?:\\.|(?!\1).)*)\1/g;
-  // tn() is t() for a phrase that carries a count: its key holds the plural forms separated by
-  // "|" and the count picks one. The key stays the FIRST argument, deliberately, so it is
-  // harvested exactly like a t() key — a helper whose key sat in second place would be invisible
-  // to this scan, and an untranslated counter would ship in English in nine languages with
-  // nothing going red.
-  const reTn = /(?<![\w.$])tn\(\s*(["'`])((?:\\.|(?!\1).)*)\1/g;
-  // Route-scoped chunks (web/dist/page-*.js) are discovered rather than listed. They hold real UI
-  // strings, and a hard-coded file list stops seeing them the moment a page is split out: the first
-  // split moved 13 strings into page-diagnostics.js and this check immediately called them "no longer
-  // used", which is the instruction to DELETE their translations in 15 languages.
-  const chunks = fs.existsSync('web/dist')
-    ? fs.readdirSync('web/dist').filter((f) => /^page-.*\.js$/.test(f)).map((f) => 'web/dist/' + f)
-    : [];
-  for (const f of ['web/dist/app.js', 'web/dist/nav.js', ...chunks]) {
-    if (!fs.existsSync(f)) continue;
-    const s = fs.readFileSync(f, 'utf8');
-    reT.lastIndex = 0; // shared regex objects, and /g keeps lastIndex between files
-    reL.lastIndex = 0;
-    let m;
-    while ((m = reT.exec(s)) !== null) used.add(interpret(m[2]));
-    while ((m = reL.exec(s)) !== null) used.add(interpret(m[2]));
-    reTn.lastIndex = 0;
-    while ((m = reTn.exec(s)) !== null) used.add(interpret(m[2]));
-  }
+  // The harvest itself lives in i18n-harvest.mjs, shared with i18n-generate.mjs, which uses the same
+  // sets to decide which keys load with their page. What each form is for:
+  //   • t("…") with a (?<![\w.$]) lookbehind, so `obj.t(` or `dt(` isn't harvested as a key.
+  //   • L("…"): a string is not always translated where it is written. A table of labels is built at
+  //     module load, before the language is known, so it holds English and goes through t() at render
+  //     instead — and matching only `t("…")` made every one of those literals invisible here. The
+  //     consequence was not a missing translation but a WRONG VERDICT: a label plainly on screen was
+  //     reported as "no longer used", i.e. as a translation to delete in fifteen languages (AUD-199).
+  //     L() is the identity function web/dist/app.js uses to mark exactly that case.
+  //   • tn("…"): t() for a phrase that carries a count. Its key stays the FIRST argument, deliberately,
+  //     so it is harvested exactly like a t() key.
+  //   • Route-scoped chunks (web/dist/page-*.js) are discovered rather than listed. A hard-coded list
+  //     stops seeing a page the moment it is split out: the first split moved 13 strings into
+  //     page-diagnostics.js and this check immediately called them "no longer used", which is the
+  //     instruction to DELETE their translations in 15 languages.
+  const harvested = harvest();
+  const used = harvested.used;
   // Making the thirteen current labels visible is not the same as making the NEXT one visible. L() is
   // a convention, and a convention that only a comment enforces is one rebuild away from being broken
   // silently: an unmarked label is invisible here, so an untranslated one ships in English in fifteen
@@ -217,26 +191,107 @@ function loadSource() {
 //
 // So the generated files are compared against the SOURCE, key for key and value for value. Their
 // absence is a FAILURE rather than a skip: if generation is ever dropped, this must go red.
+//
+// A language is now SPLIT: i18n/<lang>.js loads up front and i18n/<lang>/<chunk>.js loads with each
+// chunk listed in window.WR_I18N_PAGES (i18n-meta.js). So "what the browser loads" is the initial file
+// plus every page file, merged in the same object the way the browser merges them, and that union is
+// what must equal the source. Equal is not enough: a key in the wrong file is translated in the union
+// and English on screen. So, beyond the union:
+//   • every key app.js or nav.js names is in the initial file (they render before any page file);
+//   • every key a chunk names is in the initial file or in THAT chunk's page file;
+//   • a page file holds only keys splitPlan() allows to wait (no server text, nothing the eager code
+//     or index.html holds) and none the initial file also holds;
+//   • no file sits under i18n/<lang>/ that the panel never asks for.
 {
   const D = loadSource();
   const dir = 'web/dist/i18n';
+  const run = (win, file) => { new Function('window', fs.readFileSync(file, 'utf8'))(win); };
+  let pages = null;
+  if (!fs.existsSync('web/dist/i18n-meta.js')) {
+    problems.push('web/dist/i18n-meta.js is missing — without it no language loads at all.');
+  } else {
+    const win = {};
+    run(win, 'web/dist/i18n-meta.js');
+    pages = win.WR_I18N_PAGES;
+    if (!Array.isArray(pages)) {
+      problems.push('web/dist/i18n-meta.js does not define WR_I18N_PAGES — the panel would load no page '
+        + 'dictionary and every key that waits for its page would show in English.');
+      pages = null;
+    }
+  }
+  const harvested = harvest();
+  const chunkNames = [...harvested.chunks.keys()];
+  if (pages) {
+    for (const p of pages) {
+      if (!chunkNames.includes(p)) problems.push(`WR_I18N_PAGES lists ${p}, but web/dist/${p}.js does not exist`);
+    }
+  }
+  const plan = pages ? splitPlan(new Set(Object.values(D).flatMap((d) => Object.keys(d)))) : null;
   if (!fs.existsSync(dir)) {
     problems.push(`${dir} is missing — the panel loads i18n/<lang>.js, so with this directory gone `
       + 'there is nothing to serve and nothing here would have noticed.');
-  } else {
+  } else if (pages) {
+    let split = 0;
     for (const lang of Object.keys(D)) {
       const f = `${dir}/${lang}.js`;
       if (!fs.existsSync(f)) { problems.push(`${f} is missing — ${lang} would fall back to English in the browser`); continue; }
-      const shipped = load(f)[lang];
-      if (!shipped) { problems.push(`${f} does not define WR_DICTS.${lang}`); continue; }
+      const win = { WR_DICTS: {} };
+      run(win, f);
+      const initial = win.WR_DICTS[lang];
+      if (!initial) { problems.push(`${f} does not define WR_DICTS.${lang}`); continue; }
+      const initialKeys = new Set(Object.keys(initial));
+      const pageKeys = new Map();
+      for (const p of pages) {
+        const pf = `${dir}/${lang}/${p}.js`;
+        if (!fs.existsSync(pf)) { problems.push(`${pf} is missing — ${p} would show in English in ${lang}`); continue; }
+        const pw = { WR_DICTS: {} };
+        run(pw, pf);
+        pageKeys.set(p, new Set(Object.keys(pw.WR_DICTS[lang] || {})));
+        run(win, pf); // merged in place, as the browser does
+      }
+      const stray = fs.existsSync(`${dir}/${lang}`)
+        ? fs.readdirSync(`${dir}/${lang}`).filter((x) => !pages.includes(x.replace(/\.js$/, '')))
+        : [];
+      for (const x of stray) problems.push(`${dir}/${lang}/${x} is not a page the panel loads (WR_I18N_PAGES) — its keys never reach the browser`);
+      const shipped = win.WR_DICTS[lang];
       const src = D[lang];
       const missing = Object.keys(src).filter((k) => !(k in shipped));
       const differ = Object.keys(src).filter((k) => k in shipped && shipped[k] !== src[k]);
-      if (missing.length || differ.length) {
-        problems.push(`${f} is STALE against web/i18n/${lang}.json: ${missing.length} key(s) absent, `
-          + `${differ.length} value(s) different (e.g. ${JSON.stringify((missing[0] || differ[0] || '').slice(0, 50))}). `
+      const extra = Object.keys(shipped).filter((k) => !(k in src));
+      if (missing.length || differ.length || extra.length) {
+        problems.push(`${f} + ${dir}/${lang}/ are STALE against web/i18n/${lang}.json: ${missing.length} key(s) absent, `
+          + `${differ.length} value(s) different, ${extra.length} key(s) not in the source `
+          + `(e.g. ${JSON.stringify((missing[0] || differ[0] || extra[0] || '').slice(0, 50))}). `
           + 'Run `node scripts/i18n-generate.mjs` and commit the result.');
       }
+      const late = [...harvested.core].filter((k) => k in src && !initialKeys.has(k));
+      if (late.length) {
+        problems.push(`${f}: ${late.length} key(s) app.js or nav.js use are only in a page file, so they show in `
+          + `English until that page is opened: ${late.slice(0, 5).map((k) => JSON.stringify(k)).join(', ')}`);
+      }
+      for (const [c, ks] of harvested.chunks) {
+        const own = pageKeys.get(c) || new Set();
+        const lost = [...ks].filter((k) => k in src && !initialKeys.has(k) && !own.has(k));
+        if (lost.length) {
+          problems.push(`${c}.js uses ${lost.length} key(s) that are neither in ${f} nor in ${dir}/${lang}/${c}.js, so `
+            + `they show in English there: ${lost.slice(0, 5).map((k) => JSON.stringify(k)).join(', ')}`);
+        }
+      }
+      for (const [p, ks] of pageKeys) {
+        const allowed = plan.pages.get(p) || new Set();
+        const wrong = [...ks].filter((k) => !allowed.has(k));
+        const twice = [...ks].filter((k) => initialKeys.has(k));
+        if (wrong.length) {
+          problems.push(`${dir}/${lang}/${p}.js holds ${wrong.length} key(s) that must be in the initial file `
+            + `(${wrong.slice(0, 3).map((k) => `${JSON.stringify(k)}: ${plan.kept.get(k) || 'not named by this chunk'}`).join('; ')})`);
+        }
+        if (twice.length) problems.push(`${dir}/${lang}/${p}.js repeats ${twice.length} key(s) of ${f}, e.g. ${JSON.stringify(twice[0])}`);
+        split += ks.size;
+      }
+    }
+    if (!split) {
+      problems.push('no language has a page dictionary with any key — the split is gone; if that is meant, '
+        + 'drop WR_I18N_PAGES rather than let this check pass by having nothing to compare.');
     }
   }
 }
@@ -249,5 +304,6 @@ if (problems.length) {
 // dictionary was complete even in a tree that does not contain it — a verdict wider than its
 // measurement, which is the fault this whole check exists to catch elsewhere.
 console.log(`i18n OK: ${deferredChecked ? 'deferred IPTV dictionary + ' : ''}active core dictionaries `
-  + 'are complete and placeholder-safe, and the per-language files the browser actually loads match '
+  + 'are complete and placeholder-safe, and the per-language files the browser actually loads (initial '
+  + 'plus page dictionaries, each key where its first use can find it) match '
   + `them.${deferredChecked ? '' : ' The deferred IPTV dictionary is not in this tree and was not checked.'}`);

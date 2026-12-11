@@ -98,7 +98,11 @@ try {
       // Every card the page builds must have been consumed into the index. One left behind means a
       // setting that exists twice, or one the search can never find.
       leftoverCards: document.querySelectorAll('.card[data-section]').length,
-      strayCards: [...host.children].filter(n => n.classList.contains('card')).length,
+      // The danger zone (Reset all settings, Restart WayHop; 6b2d7322) sits after the index on
+      // purpose: it holds the two actions that undo or interrupt, and no setting. It is exempt only
+      // while that stays true: a field inside it would be a setting the search cannot find.
+      strayCards: [...host.children].filter(n => n.classList.contains('card')
+        && !(n.classList.contains('danger-zone') && !n.querySelector('input, select, textarea'))).length,
       search: !!document.querySelector('.sx-search'),
       facets: document.querySelectorAll('.sx-facet').length,
       unnamed: rows.filter(r => {
@@ -181,7 +185,9 @@ try {
     s.dispatchEvent(new Event('input', { bubbles: true }));
     await new Promise(r => setTimeout(r, 250));
     const hiddenAtSave = row.style.display === 'none';
-    const btn = [...document.querySelectorAll('#view button')].find(b => /save settings/i.test(b.textContent));
+    // The save bar's primary (6b2d7322 / B-S4): "Save", or "Save and restart" when a changed field
+    // needs the daemon restarted. It replaced the "Save settings" button.
+    const btn = document.querySelector('#view [data-settings-save]');
     if (!btn) return { edited: true, savedClicked: false, hiddenAtSave };
     btn.click();
     await new Promise(r => setTimeout(r, 2500));
@@ -212,18 +218,29 @@ try {
   // requirement is that every card lands in a group and the acting ones come first.
   await ev(`location.hash = '#diagnostics'`);
   await sleep(2600);
+  //
+  // Since 6b2d7322 ("each page answers its main question on the first screen") the page opens with
+  // its verdict and the one "Ask the router" input, ABOVE the groups and deliberately outside them.
+  // Exactly those two, and only in front of the first group, are the page's head; any other
+  // ungrouped card, or either of these turning up among the groups, still fails.
   const diag = await ev(`(() => {
     const host = document.querySelector('.route-view') || document.querySelector('#view');
-    const seq = [...host.children]
+    const kids = [...host.children];
+    const firstGroup = kids.findIndex(n => n.classList.contains('page-group'));
+    const isHead = (n, i) => (firstGroup < 0 || i < firstGroup)
+      && (n.classList.contains('diag-verdict') || n.classList.contains('ask'));
+    const seq = kids.filter((n, i) => !isHead(n, i))
       .filter(n => n.classList.contains('page-group') || n.classList.contains('card'))
       .map(n => n.classList.contains('page-group')
         ? 'G:' + n.querySelector('.page-group-title').textContent.trim()
         : 'c:' + (n.getAttribute('data-group') || '-'));
     return { seq, groups: host.querySelectorAll('.page-group').length,
-             ungrouped: [...host.children].filter(n => n.classList.contains('card') && !n.hasAttribute('data-group')).length };
+             head: kids.filter(isHead).length,
+             ungrouped: kids.filter((n, i) => n.classList.contains('card') && !n.hasAttribute('data-group') && !isHead(n, i)).length };
   })()`);
   check('diagnostics is split into groups', diag.groups >= 2, `groups=${diag.groups}`);
-  check('every diagnostics card belongs to a group', diag.ungrouped === 0, `ungrouped=${diag.ungrouped}`);
+  check('every diagnostics card belongs to a group', diag.ungrouped === 0 && diag.head <= 2,
+    `ungrouped=${diag.ungrouped} head=${diag.head}`);
   // The tools group must come first: it is what the page is for.
   check('the acting tools come before the reporting cards',
     diag.seq[0] === 'G:Checks and tools' && diag.seq.indexOf('c:reports') > diag.seq.lastIndexOf('c:tools'),

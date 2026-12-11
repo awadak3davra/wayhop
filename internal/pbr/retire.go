@@ -20,7 +20,9 @@ import (
 var (
 	reRetireJump     = regexp.MustCompile(`^while (ip6?tables) -t mangle -D PREROUTING -j (\S+) 2>/dev/null; do :; done$`)
 	reRetireChain    = regexp.MustCompile(`^(ip6?tables) -t mangle -[FX] (\S+) 2>/dev/null \|\| true$`)
+	reRetireNatChain = regexp.MustCompile(`^(ip6?tables) -t nat -[FX] (\S+) 2>/dev/null \|\| true$`)
 	reRetireIptDel   = regexp.MustCompile(`^(ip6?tables)( -t \S+)? -D (\S+) (.+) 2>/dev/null \|\| true$`)
+	reRetireIptLoop  = regexp.MustCompile(`^while (ip6?tables)( -t \S+)? -D (\S+) (.+) 2>/dev/null; do :; done$`)
 	reRetireRuleDel  = regexp.MustCompile(`^(ip(?: -6)?) rule del (.+?) 2>/dev/null \|\| true$`)
 	reRetireRuleLoop = regexp.MustCompile(`^while (ip(?: -6)?) rule del (.+?) 2>/dev/null; do :; done$`)
 	reRetireFlush    = regexp.MustCompile(`^(ip(?: -6)?) route flush table (\d+) 2>/dev/null \|\| true$`)
@@ -91,7 +93,17 @@ func retireSpares(line, next string, keepSet map[string]bool) bool {
 		return installs(next, m[1]+" -t mangle -A PREROUTING -j "+live) ||
 			strings.Contains(next, "\n"+m[1]+" -t mangle -C OUTPUT ") && strings.Contains(next, " -t mangle -A OUTPUT "+handoffOutputJump(live)+"\n")
 	}
+	if m := reRetireNatChain.FindStringSubmatch(line); m != nil {
+		// A nat chain the next program creates (FakeIP's DNAT chain) holds what it just restored.
+		return installs(next, m[1]+" -t nat -N "+m[2])
+	}
 	if m := reRetireIptDel.FindStringSubmatch(line); m != nil {
+		return installs(next, m[1]+m[2]+" -A "+m[3]+" "+m[4]) || installs(next, m[1]+m[2]+" -I "+m[3]+" "+m[4])
+	}
+	// The loop form of the same delete (every copy): FakeIP's nat jump, its FORWARD refusals and the
+	// RETURNs ahead of the jump. Unspared, the retirement after every Apply removed the jump the new
+	// program had just put in, and FakeIP names were refused until NDM's next rebuild re-ran the hook.
+	if m := reRetireIptLoop.FindStringSubmatch(line); m != nil {
 		return installs(next, m[1]+m[2]+" -A "+m[3]+" "+m[4]) || installs(next, m[1]+m[2]+" -I "+m[3]+" "+m[4])
 	}
 	if m := reRetireRuleDel.FindStringSubmatch(line); m != nil {
@@ -113,11 +125,23 @@ func retireSpares(line, next string, keepSet map[string]bool) bool {
 // routes: they are flushed before the new program runs so its seed routes are not refused as already
 // present and the old ones do not linger. A table whose route lines are the same keeps its routes,
 // including the one the elector chose since. Returns "ip route flush table N" lines (ip -6 for v6).
-func ReflushTables(previous, next string) []string {
+func ReflushTables(previous, next string) []string { return ReflushTablesHeld(previous, next, nil) }
+
+// reSeedLine is the add-not-replace seed of an interface egress's table (RenderIPScript).
+var reSeedLine = regexp.MustCompile(`^(ip(?: -6)? route add default dev )\S+( table \d+ 2>/dev/null \|\| true)$`)
+
+// ReflushTablesHeld is ReflushTables for tables the runtime elector holds on one of their candidates
+// (held, by table number): there a change of the seed's device alone is no reason to flush. The seed
+// is add-not-replace, so it never moves a table that has a route, and the flush would only open a
+// gap and hand the table to the new seed, which an Apply now points at the elected member anyway.
+func ReflushTablesHeld(previous, next string, held map[int]bool) []string {
 	routes := func(script string) map[string][]string {
 		out := map[string][]string{}
 		for _, line := range strings.Split(script, "\n") {
 			if m := reRouteLine.FindStringSubmatch(line); m != nil {
+				if n, err := strconv.Atoi(m[2]); err == nil && held[n] {
+					line = reSeedLine.ReplaceAllString(line, "${1}*${2}")
+				}
 				k := m[1] + "|" + m[2]
 				out[k] = append(out[k], line)
 			}

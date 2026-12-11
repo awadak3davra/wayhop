@@ -35,8 +35,9 @@ type applyExecOps struct {
 	// core installs (ensure_present: write, reload/start, settle) or stops (ensure_absent) the core.
 	core        func(context.Context, executionCoreArtifactV1) error
 	coreRunning func() bool
-	// checkCore validates config bytes with `sing-box check` on a staged file, touching nothing live.
-	checkCore func(context.Context, []byte) error
+	// checkCore validates the core artifact (config bytes and the rule-set files they read) with
+	// `sing-box check` on staged copies, touching nothing live.
+	checkCore func(context.Context, executionCoreArtifactV1) error
 	// kernel installs the target plane and retires what the previous one left behind.
 	kernel          func(ctx context.Context, target executionKernelArtifactV1, previous *executionKernelArtifactV1) error
 	kernelTeardown  func(context.Context, executionKernelArtifactV1) error
@@ -426,6 +427,16 @@ func (s *Server) coreStep(ctx context.Context, artifact executionCoreArtifactV1)
 	if !s.singbox.Available() {
 		return fmt.Errorf("sing-box binary not found (%s) — the config was not written because nothing would run it", artifact.BinaryPath)
 	}
+	// The rule-set files first: the config names them, and a core started without one aborts. A core
+	// running on this very config reloads the ones that changed by itself.
+	if err := s.installCoreRuleSets(artifact.RuleSets); err != nil {
+		return fmt.Errorf("write the routing lists' rule-set files: %w", err)
+	}
+	if s.singbox.Running() && coreConfigLoaded(artifact.ConfigPath, artifact.Config, s.singbox.StartedAt()) {
+		// The core runs this exact config already: what changed, if anything, is in the rule-set files
+		// it has just reloaded, so it is not restarted for nothing.
+		return nil
+	}
 	// Temp and rename, never the live file truncated in place: a kill or power cut before the fsync left
 	// a zero-length or torn config, and an ENOSPC partway destroyed the only on-disk copy while the old
 	// core ran on from memory, so the next scheduled restart read the broken file. The temp's name
@@ -436,6 +447,9 @@ func (s *Server) coreStep(ctx context.Context, artifact executionCoreArtifactV1)
 	if err := context.Cause(ctx); err != nil {
 		return err
 	}
+	// A plan with a core answers clients' DNS from the core's own inbound, on the port WayHop's
+	// forwarder holds while a core-free plan runs: let it go first, or the core cannot bind it.
+	s.stopNativeResolver()
 	if s.singbox.Running() {
 		if err := s.singbox.Reload(); err != nil {
 			return fmt.Errorf("reload sing-box: %w", err)
@@ -451,7 +465,12 @@ func (s *Server) coreStep(ctx context.Context, artifact executionCoreArtifactV1)
 
 // checkCoreConfig runs `sing-box check` on the candidate staged next to the live config. It never
 // touches the live file or process.
-func (s *Server) checkCoreConfig(ctx context.Context, config []byte) error {
+func (s *Server) checkCoreConfig(ctx context.Context, artifact executionCoreArtifactV1) error {
+	config, cleanupSets, err := stageCheckRuleSets(artifact.Config, artifact.RuleSets)
+	if err != nil {
+		return fmt.Errorf("stage the routing lists' rule-set files for check: %w", err)
+	}
+	defer cleanupSets()
 	if s.singbox == nil {
 		return errors.New("core manager unavailable")
 	}
@@ -550,7 +569,7 @@ func (s *Server) kernelStep(ctx context.Context, target executionKernelArtifactV
 		// chain is one commit, its rules del-then-add), then only what it does not install is retired.
 		replaced := previous != nil && previous.Ipset != nil && string(previous.Ipset.Script) != string(target.Ipset.Script)
 		if replaced {
-			if flush := pbr.ReflushTables(string(previous.Ipset.Script), string(target.Ipset.Script)); len(flush) > 0 {
+			if flush := pbr.ReflushTablesHeld(string(previous.Ipset.Script), string(target.Ipset.Script), s.electedHeldTables(target.Plan)); len(flush) > 0 {
 				if err := adapter.runProgram(ctx, *target.Ipset, strings.Join(flush, "\n")+"\n"); err != nil {
 					log.Printf("apply: reflush the tables the new Keenetic plane re-seeds: %v", err)
 				}

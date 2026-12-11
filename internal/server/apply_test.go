@@ -686,8 +686,8 @@ func TestRunApply_ARequestCancelledBeforeAnyChangeTouchesNothing(t *testing.T) {
 	defer cancel()
 	ops := *s.execOps
 	check := ops.checkCore
-	ops.checkCore = func(c context.Context, config []byte) error {
-		err := check(c, config)
+	ops.checkCore = func(c context.Context, a executionCoreArtifactV1) error {
+		err := check(c, a)
 		cancel()
 		return err
 	}

@@ -80,14 +80,19 @@ func (s *Server) exitIPNow(ctx context.Context) (ip string, geo exitGeo, cached,
 	}
 	s.exitIP.mu.Unlock()
 
-	// Refresh requires a live proxy core: the daemon's own sing-box OR an external one.
+	// Refresh asks through a live proxy core (the daemon's own sing-box or an external one), or, when
+	// the applied plan runs none, directly: the router's own request then takes the same default
+	// route its clients do.
+	mixed := s.config().Ports.Mixed
 	if !s.coreUp() {
-		return "", exitGeo{}, false, false
+		if !s.coreFreeDatapath() {
+			return "", exitGeo{}, false, false
+		}
+		mixed = 0
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	mixed := s.config().Ports.Mixed
 	ip = lookupExitIP(ctx, mixed)
 	if ip == "" {
 		// Monitor mode (no local mixed proxy): probe DIRECTLY — the daemon's request

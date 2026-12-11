@@ -42,6 +42,10 @@ type TableUnit struct {
 	Targets []string
 	Pick    string // selector only: the operator's pick (see DecideInput.Pick)
 	Cfg     Config
+	// LinkDown names the candidates whose kernel link is known to be down (missing or not UP). Such an
+	// incumbent is dead at once; any other incumbent gets the fall hysteresis (Cfg.FailCycles). nil = no
+	// link state known.
+	LinkDown map[string]bool
 	// List makes this a routing list's own unit ("fastest" mode): pin, exclusions, what to do when
 	// every candidate is down, and decisions only on the list's own measurement cycle. nil = a
 	// group's unit, decided every tick exactly as before.
@@ -121,6 +125,9 @@ type Measurement struct {
 	At             int64  `json:"at"`
 	ThroughputKbps int64  `json:"throughput_kbps,omitempty"`
 	ThroughputAt   int64  `json:"throughput_at,omitempty"`
+	// Grace is set on the incumbent's dead measurement while the fall hysteresis still keeps it
+	// elected (one cycle without a success is not a death yet).
+	Grace bool `json:"grace,omitempty"`
 }
 
 // lossPenaltyMs is what one percent of lost attempts adds to a candidate's score.
@@ -243,12 +250,202 @@ type TableElector struct {
 	// a tick that holds mu across `ip` calls on a wedged router (review F14). Guarded by smu.
 	smu  sync.Mutex
 	snap []UnitState
+	// memory is, per group unit's owner, the member the elector last committed. It outlives a unit
+	// that an Apply renumbered or a tick did not hand in, and (through memSave, a RAM file) a daemon
+	// restart, so the next first sight of the table adopts that member instead of re-electing.
+	memory   map[string]string
+	memSave  func(map[string]string)
+	memDirty bool
+	// falls counts the incumbent's consecutive dead probe cycles per unit (fall hysteresis).
+	falls map[UnitKey]fallStreak
+	// returns holds, per group owner, when the operator asked a manual group to go back to its pick
+	// (RequestReturn). Kept until the unit is on the pick or returnWindowMS passed.
+	returns map[string]int64
+}
+
+// returnWindowMS bounds how long a "switch back" request waits for the pick to be electable.
+const returnWindowMS = 2 * 60 * 1000
+
+// RequestReturn asks the manual group unit of owner to go back to its pick now, past
+// Config.KeepAfterRecovery and the failback hold. A pick that is not alive is not forced: the request
+// lapses after returnWindowMS.
+func (e *TableElector) RequestReturn(owner string, now int64) {
+	if e == nil || owner == "" {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.returns == nil {
+		e.returns = map[string]int64{}
+	}
+	e.returns[owner] = now
+}
+
+// returnCfgLocked is the unit's decision config with a pending switch-back request applied. Caller holds e.mu.
+func (e *TableElector) returnCfgLocked(u TableUnit, current string, now int64) Config {
+	cfg := u.Cfg
+	at, ok := e.returns[u.Key.Owner]
+	if !ok {
+		return cfg
+	}
+	if now-at > returnWindowMS || (current != "" && current == u.Pick) || u.Policy != PolicySelector {
+		delete(e.returns, u.Key.Owner)
+		return cfg
+	}
+	cfg.KeepAfterRecovery = false
+	cfg.FailbackHoldMS = 1 // the operator asked: no hold
+	return cfg
+}
+
+// The fall hysteresis (Config.FailCycles, default 3): how many consecutive probe cycles without a
+// single success make an alive incumbent dead. One lost cycle (a burst of loss, a probe target
+// hiccup) used to cut every flow of the group over to another member and back.
+
+// fallStreak is the incumbent's run of dead probe cycles.
+type fallStreak struct {
+	member string
+	n      int
+	score  int  // the incumbent's last alive score, held while it is in grace
+	scored bool // score is set
 }
 
 // NewTableElector returns an elector that has chosen nothing yet.
 func NewTableElector() *TableElector {
 	return &TableElector{runners: map[UnitKey]*Runner{}, committed: map[UnitKey]string{}, state: map[UnitKey]*UnitState{},
-		seeded: map[string][]UnitEvent{}}
+		seeded: map[string][]UnitEvent{}, memory: map[string]string{}, falls: map[UnitKey]fallStreak{}}
+}
+
+// SetMemory seeds the remembered elected member per owner (read back from RAM after a restart) and
+// sets save, called with a copy of the whole memory at the end of a Tick that changed it, never
+// otherwise. save may be nil.
+func (e *TableElector) SetMemory(seed map[string]string, save func(map[string]string)) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for owner, member := range seed {
+		if owner != "" && member != "" {
+			e.memory[owner] = member
+		}
+	}
+	e.memSave = save
+}
+
+// Remembered is the member the elector last committed for owner, "" if none.
+func (e *TableElector) Remembered(owner string) string {
+	if e == nil {
+		return ""
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.memory[owner]
+}
+
+func (e *TableElector) rememberLocked(owner, member string) {
+	if member == "" || e.memory[owner] == member {
+		return
+	}
+	e.memory[owner] = member
+	e.memDirty = true
+}
+
+func (e *TableElector) flushMemoryLocked() {
+	if !e.memDirty || e.memSave == nil {
+		return
+	}
+	e.memDirty = false
+	cp := make(map[string]string, len(e.memory))
+	for k, v := range e.memory {
+		cp[k] = v
+	}
+	e.memSave(cp)
+}
+
+// latencyFamily is the policies that elect by measurement, where the order of the members says
+// nothing about which one should hold the table.
+func latencyFamily(p Policy) bool {
+	return p == PolicyLatency || p == PolicyThroughput || p == PolicyMixed
+}
+
+// adoptableLocked is the candidate a table already holds that the elector takes as its incumbent when
+// it has none of its own (first sight after a restart, a renumbering Apply, a reseed): the member it
+// remembers electing, when alive (latency-type policies only: for an ordered or manual group the order
+// or the pick is the rule), or any alive member the policy would keep if it were the incumbent (inside
+// the latency tolerance, the throughput deadband, the first alive in order, the pick). The normal
+// tolerance and failback-hold rules then decide whether it moves. "" = elect now.
+func (e *TableElector) adoptableLocked(u TableUnit, current string, health []MemberHealth, now int64) string {
+	c := u.CandidateFor(current)
+	if c == "" {
+		return ""
+	}
+	alive := false
+	for _, h := range health {
+		if h.ID == c {
+			alive = h.Alive
+		}
+	}
+	if !alive {
+		return ""
+	}
+	if latencyFamily(u.Policy) && e.memory[u.Key.Owner] == c {
+		return c
+	}
+	if want, _ := ideal(DecideInput{Policy: u.Policy, Members: health, Current: c, Now: now, Cfg: u.Cfg, Pick: u.Pick}); want == c {
+		return c
+	}
+	return ""
+}
+
+// graceLocked applies the fall hysteresis to the incumbent: a member that held the table alive becomes
+// dead only after u.Cfg.FailCycles (default 3) consecutive fresh probe cycles without a success. Until then it stays
+// alive in health with its last good score, and its measurement is marked Grace. A dead verdict not
+// from this unit's probes (the monitor, no kernel link) and a link known to be down are immediate.
+func (e *TableElector) graceLocked(u TableUnit, incumbent string, health []MemberHealth, ms, prev map[string]Measurement, now int64) {
+	if incumbent == "" {
+		delete(e.falls, u.Key)
+		return
+	}
+	s := e.falls[u.Key]
+	if s.member != incumbent {
+		s = fallStreak{member: incumbent}
+	}
+	i := -1
+	for j := range health {
+		if health[j].ID == incumbent {
+			i = j
+		}
+	}
+	if i < 0 {
+		delete(e.falls, u.Key)
+		return
+	}
+	m := ms[incumbent]
+	if p, ok := prev[incumbent]; ok && p.Alive && s.n == 0 && !s.scored {
+		s.score, s.scored = p.ScoreMs, true // adopted or committed before this streak's state existed
+	}
+	switch {
+	case health[i].Alive:
+		s.n, s.score, s.scored = 0, health[i].LatencyMs, true
+	case m.Source != "probe" || u.LinkDown[incumbent] || u.Iface[incumbent] == "":
+		s.n = u.Cfg.failCycles()
+	case m.At == now:
+		s.n++ // a fresh cycle without a success
+	}
+	// A verdict carried from an earlier pass (carryUnmeasured) counts no new cycle.
+	e.falls[u.Key] = s
+	if health[i].Alive || s.n < 1 || s.n >= u.Cfg.failCycles() {
+		return
+	}
+	// The last good score holds for the whole grace: a worse one would let a "faster" member take the
+	// table by the optimisation path before the hysteresis ran out.
+	score := unmeasuredScoreMs
+	if s.scored {
+		score = s.score
+	}
+	health[i].Alive, health[i].LatencyMs = true, score
+	m.Grace = true
+	ms[incumbent] = m
 }
 
 // Committed is the candidate the elector last put into key's table, "" if none.
@@ -352,6 +549,36 @@ func HealthFor(u TableUnit, probes map[ProbeKey]ProbeResult, fallback HealthSour
 	return out, ms
 }
 
+// carryUnmeasured keeps dead a candidate this pass did not measure, while it measured others, when
+// its own last measurement found it dead, whatever the monitor says of it. The probe cycle has a time budget, and with
+// many dead links some keys get no attempt in a pass. The monitor judges an endpoint by its own ping
+// target, so it called alive a member the group's probe had found dead one pass earlier, and an
+// ordered or manual group, which do not compare scores, moved to it over a member measured alive.
+// A candidate never measured still defers to the monitor.
+func carryUnmeasured(health []MemberHealth, ms, prev map[string]Measurement) {
+	probed := false
+	for _, m := range ms {
+		probed = probed || m.Source == "probe"
+	}
+	if !probed {
+		return
+	}
+	for i := range health {
+		id := health[i].ID
+		cur := ms[id]
+		p, ok := prev[id]
+		// Only a dead verdict is carried. A member last measured alive keeps the monitor's word and
+		// the unmeasured score: carried as alive it would hide a death the monitor has seen since,
+		// and its old score would let a latency group prefer a member nothing measured this pass.
+		if cur.Source != "monitor" || !ok || p.Source != "probe" || p.Alive {
+			continue
+		}
+		p.ThroughputKbps, p.ThroughputAt = cur.ThroughputKbps, cur.ThroughputAt
+		ms[id] = p
+		health[i].Alive, health[i].LatencyMs = p.Alive, p.ScoreMs
+	}
+}
+
 // unmeasuredScoreMs is the score of a candidate this cycle did not measure while others were: worse
 // than any measured one (a 3 s timeout plus the full loss penalty stays below it), so it is kept as a
 // working fallback and never chosen over a measured tunnel.
@@ -394,23 +621,45 @@ func (e *TableElector) Tick(units []TableUnit, probes map[ProbeKey]ProbeResult, 
 			continue
 		}
 		health, measurements := HealthFor(u, probes, fallback, now)
+		carryUnmeasured(health, measurements, st.Measurements)
+		prev := st.Measurements
 		st.Measurements = measurements
 		r := e.runners[u.Key]
 		if r == nil {
 			r = NewRunner()
 			e.runners[u.Key] = r
 		}
-		// The elector defers to an incumbent only if it put it there itself. A table holding anything
+		// The elector's incumbent is the member it put into the table itself. A table holding anything
 		// else — the member Apply pinned, a route left from before a restart, a link that is not a
-		// candidate — has no incumbent to protect, so the policy's choice commits now instead of
-		// after a failback hold spent on the compile-time pin. That pin is the operator's FIRST
-		// member, which for a latency group is exactly the choice this elector exists to replace.
+		// candidate — is adopted only when that member is the one this elector remembers electing, or
+		// one the policy would keep anyway (adoptableLocked); otherwise the policy's choice commits now
+		// instead of after a failback hold spent on a compile-time pin. Re-electing from scratch with
+		// no tolerance made every restart and Apply a coin flip between two members a few ms apart, and
+		// each flip broke every flow of the group.
 		incumbent := ""
 		if c := e.committed[u.Key]; c != "" && u.Iface[c] == current {
 			incumbent = c
 		}
+		if incumbent == "" {
+			if c := e.adoptableLocked(u, current, health, now); c != "" {
+				incumbent = c
+				e.committed[u.Key] = c
+				ev := UnitEvent{
+					Key: u.Key, At: now, From: c, To: c, FromIface: current, ToIface: current,
+					Reason: ReasonElected, Detail: "adopted the member the table holds",
+					RTTFrom: measurements[c].MedianMs, RTTTo: measurements[c].MedianMs,
+				}
+				st.Since, st.Reason = now, ev.Reason
+				st.Events = trimEvents(append(st.Events, ev), unitEventCap)
+				out = append(out, ev)
+			}
+		}
+		if incumbent != "" {
+			e.rememberLocked(u.Key.Owner, incumbent)
+		}
+		e.graceLocked(u, incumbent, health, measurements, prev, now)
 		sel := &tableSelector{key: u.Key, unit: u, current: current, incumbent: incumbent, routes: routes}
-		spec := GroupSpec{ID: u.Key.String(), Policy: u.Policy, Members: u.Candidates, Cfg: u.Cfg, Pick: u.Pick}
+		spec := GroupSpec{ID: u.Key.String(), Policy: u.Policy, Members: u.Candidates, Cfg: e.returnCfgLocked(u, u.CandidateFor(current), now), Pick: u.Pick}
 		for _, sw := range r.Tick([]GroupSpec{spec}, staticHealth(health), sel, now) {
 			from := u.CandidateFor(current)
 			ev := UnitEvent{
@@ -420,6 +669,7 @@ func (e *TableElector) Tick(units []TableUnit, probes map[ProbeKey]ProbeResult, 
 				Wrote: sel.wrote,
 			}
 			e.committed[u.Key] = sw.To
+			e.rememberLocked(u.Key.Owner, sw.To)
 			st.Since, st.Reason = now, ev.Reason
 			st.Events = trimEvents(append(st.Events, ev), unitEventCap)
 			out = append(out, ev)
@@ -432,8 +682,12 @@ func (e *TableElector) Tick(units []TableUnit, probes map[ProbeKey]ProbeResult, 
 			delete(e.runners, k)
 			delete(e.committed, k)
 			delete(e.state, k)
+			delete(e.falls, k)
 		}
 	}
+	// The memory is kept for owners not handed in this tick: that is exactly the unit an Apply
+	// renumbered or a tick briefly lost, which must find it again.
+	e.flushMemoryLocked()
 	return out
 }
 

@@ -144,10 +144,13 @@ const DETECTORS = [
     id: 'secret-hex',
     what: 'a long hex secret',
     re: /\b(?:0x)?[0-9a-fA-F]{32,}\b/g,
-    keep: (m) => {
+    keep: (m, line) => {
       const hex = m[0].replace(/^0x/i, '').toLowerCase();
       if (/^(.)\1*$/.test(hex)) return false;                           // 1111…, the scrubbed placeholder
       if (/^(0123456789abcdef)+$/.test(hex)) return false;              // an obvious fixture
+      // The dictionary build's content hash (scripts/i18n-generate.mjs), regenerated on every string
+      // change and pinned by the "i18n reproducible" gate: a digest of public text, not a secret.
+      if (/^window\.WR_I18N_VERSION = "[0-9a-f]{64}";$/.test(line)) return false;
       return true;
     },
   },

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -566,6 +567,20 @@ type authCredentialRequest struct {
 	Skip bool `json:"skip,omitempty"`
 }
 
+// bufferAuthBody reads the request's body into memory, up to the size a credential may have, before
+// a handler takes loginMu. The handlers decoded the body while holding that lock, and a body may
+// take two minutes to arrive (limitBody): a client that sent half a login and stopped kept every
+// other login, the setup and the password change waiting for as long as it held the connection,
+// which shut the operator out without a single guess at the password. A body that broke off is
+// decoded as far as it came and fails as it did before.
+func bufferAuthBody(r *http.Request) {
+	if r == nil || r.Body == nil {
+		return
+	}
+	b, _ := io.ReadAll(io.LimitReader(r.Body, authCredentialMaxBytes+1))
+	r.Body = io.NopCloser(bytes.NewReader(b))
+}
+
 func decodeAuthCredential(r *http.Request) (authCredentialRequest, error) {
 	if r == nil || r.Body == nil {
 		return authCredentialRequest{}, errors.New("missing body")
@@ -632,6 +647,7 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 		writeAuthError(w, http.StatusServiceUnavailable, AuthCodeUnavailable, "authentication is unavailable")
 		return
 	}
+	bufferAuthBody(r)
 	s.auth.loginMu.Lock()
 	defer s.auth.loginMu.Unlock()
 	if s.auth.configured() {
@@ -713,6 +729,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		writeAuthError(w, http.StatusUnauthorized, AuthCodeInvalidCredential, "invalid credentials")
 		return
 	}
+	bufferAuthBody(r)
 	s.auth.loginMu.Lock()
 	defer s.auth.loginMu.Unlock()
 	ip := authClientIP(r)
@@ -774,6 +791,7 @@ func (s *Server) handleAuthPassword(w http.ResponseWriter, r *http.Request) {
 		writeAuthError(w, http.StatusServiceUnavailable, AuthCodeUnavailable, "authentication is unavailable")
 		return
 	}
+	bufferAuthBody(r)
 	s.auth.loginMu.Lock()
 	defer s.auth.loginMu.Unlock()
 	if !s.auth.configured() {

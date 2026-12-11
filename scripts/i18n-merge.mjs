@@ -16,19 +16,24 @@ const BATCH = process.argv[2];
 const DRY = process.argv.includes('--dry');
 if (!BATCH) { console.error('usage: node scripts/i18n-merge.mjs <batch.json> [--dry]'); process.exit(2); }
 
-const DICT_DIR = path.join('.claude', 'i18n', 'dicts');
+const DICT_DIR = path.join('web', 'i18n'); // the source dictionaries (i18n-generate builds web/dist from them)
 const PENDING = JSON.parse(fs.readFileSync(path.join('scripts', 'i18n-pending.json'), 'utf8')).pending;
 const pendingSet = new Set(PENDING);
 
 // Strings that are legitimately identical in every language: bare parameter names the UI shows verbatim.
 const IDENTICAL_OK = new Set(['Jc', 'Jmin', 'Jmax', 'S1', 'S2', 'S3', 'S4',
-  'H1', 'H2', 'H3', 'H4', 'I1', 'I2', 'I3', 'I4', 'I5']);
+  'H1', 'H2', 'H3', 'H4', 'I1', 'I2', 'I3', 'I4', 'I5', 'FakeIP']);
 // A string with no letters at all — "{0} — {1}" and its kind — is a format, not prose. There is nothing in
 // it to translate, so an identical "translation" is the correct answer rather than a missed one. Found by
 // the check refusing a batch over exactly that string.
 const nothingToTranslate = (s) => !/\p{L}/u.test(s);
 
-const placeholders = (s) => (s.match(/\{\d+\}/g) || []).sort().join(',');
+// Counted per form, not per string. A plural key ("{0} item|{0} items") keeps the same set of
+// placeholders in every form, and Russian writes three forms where English has two: counting across the
+// whole string refused every correct Russian plural. Each form must carry the same placeholders, each
+// the same number of times, as the source's forms do.
+const formPlaceholders = (f) => (f.match(/\{\d+\}/g) || []).sort().join(',');
+const placeholders = (s) => [...new Set(s.split('|').map(formPlaceholders))].sort().join(' | ');
 
 const batch = JSON.parse(fs.readFileSync(BATCH, 'utf8'));
 const problems = [];
@@ -68,7 +73,10 @@ for (const [lang, pairs] of Object.entries(batch)) {
   const dict = JSON.parse(fs.readFileSync(file, 'utf8'));
   let added = 0;
   for (const [src, tr] of Object.entries(pairs)) { if (dict[src] === undefined) added++; dict[src] = tr; }
-  if (!DRY) fs.writeFileSync(file, JSON.stringify(dict, null, 1) + '\n');
+  // Keep the file's own indent (web/i18n uses 2 spaces): rewriting with another one turned every line
+  // of the dictionary into a diff.
+  const indent = ((fs.readFileSync(file, 'utf8').split('\n')[1] || '').match(/^ */)[0].length) || 2;
+  if (!DRY) fs.writeFileSync(file, JSON.stringify(dict, null, indent) + '\n');
   written += added;
   console.log(`  ${lang}: +${added} (${Object.keys(dict).length} keys total)${DRY ? '  [dry run]' : ''}`);
 }

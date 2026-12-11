@@ -117,7 +117,7 @@ func (b *Bot) askInstall(ctx context.Context, v view, m *Message) {
 // written before the restart can take the bot down; the boot alert names the new version.
 func (b *Bot) install(ctx context.Context, v view, m *Message, version string) {
 	b.show(ctx, m, v.t("up.installing", esc(version)), nil)
-	cctx, cancel := context.WithTimeout(ctx, installWait)
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), installWait) // see detachedAction
 	res, err := b.be.UpdateInstall(cctx, version)
 	cancel()
 	switch {

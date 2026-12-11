@@ -76,6 +76,10 @@ func (b *Bot) toggleAlert(ctx context.Context, v view, q *CallbackQuery, rec con
 		b.show(ctx, q.Message, text, kb)
 		return
 	}
+	if !b.prefAllowed(rec.ID) {
+		b.answer(ctx, q, v.t("err.save"), true)
+		return
+	}
 	off := false
 	err := b.st.UpdateTelegram(func(t *config.Telegram) error {
 		for i := range t.Chats {

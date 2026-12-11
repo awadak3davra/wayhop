@@ -29,10 +29,10 @@ func (s *Server) handleFailoverState(w http.ResponseWriter, r *http.Request) {
 	if s.monitor != nil {
 		localFault = s.monitor.LocalFault()
 	}
-	if s.clash != nil {
+	if api := s.coreOrderAPI(); api != nil {
 		ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
 		defer cancel()
-		if proxies, err := s.clash.Proxies(ctx); err == nil {
+		if proxies, err := api.Proxies(ctx); err == nil {
 			for _, g := range s.store.Profile().Groups {
 				if p, ok := proxies[g.ID]; ok && p.Now != "" {
 					elected[g.ID] = p.Now
@@ -70,8 +70,9 @@ func (s *Server) handleFailoverState(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// selfSwitchingGroups names the groups whose routing-list tables this daemon owns and re-points on
-// health changes. Empty where that owner does not run — it is the answer for THIS platform, not a
+// selfSwitchingGroups names the groups this daemon moves on health changes: those whose routing-list
+// tables it owns and re-points, and the in-order groups whose core selector it drives (coreorder.go).
+// Empty where neither owner runs — it is the answer for THIS platform, not a
 // claim about what the feature could do elsewhere.
 //
 // A capability, not a health reading: the tables the list failover loop can re-point
@@ -79,6 +80,25 @@ func (s *Server) handleFailoverState(w http.ResponseWriter, r *http.Request) {
 // members were all down dropped out exactly during the outage, and the Failover card said it does
 // not switch by itself while the loop stood ready to re-point it when a member came back.
 func (s *Server) selfSwitchingGroups() []string {
+	out := s.kernelSwitchingGroups()
+	// The core's in-order groups switch by themselves too, moved by the core-side elector
+	// (coreorder.go): until it, a fallback group on the core was a urltest and switched by sing-box's
+	// own measure, fastest first.
+	for _, g := range s.coreSwitchingGroups() {
+		dup := false
+		for _, k := range out {
+			dup = dup || k == g
+		}
+		if !dup {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
+// kernelSwitchingGroups is the kernel plane's half of selfSwitchingGroups: the groups whose
+// routing-list tables the list failover owner re-points.
+func (s *Server) kernelSwitchingGroups() []string {
 	// Same precondition as the loop itself — this must report what that loop will actually do, on any
 	// platform where it runs. Routing switched off, it re-points nothing.
 	if s == nil || s.store == nil || s.monitor == nil || s.config().Demo || s.routingIsOff() {

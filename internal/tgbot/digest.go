@@ -77,6 +77,12 @@ type digest struct {
 	Traffic     []traffic
 	TrafficFrom time.Time
 	Restarts    int
+	// ListUpdates are the routing-list feed updates that went into service by themselves in From..At
+	// ("Antifilter +399 -0"); held and reverted ones were told when they happened.
+	ListUpdates []string
+	// Components are the component updates found or installed by themselves in From..At ("sing-box
+	// 1.12.17 → 1.12.18 available"); held and rolled back ones were told when they happened.
+	Components []compLine
 }
 
 type outage struct {
@@ -101,6 +107,7 @@ type traffic struct {
 // from..to. An exit whose first entry is a recovery was already down when the log began, so that
 // outage counts from the window's start. Worst first: the longest total downtime leads.
 func outages(log EventLog, from, to time.Time, groups map[string]bool) []outage {
+	log = byTimeNewestFirst(log)
 	type track struct {
 		o     outage
 		down  bool
@@ -163,8 +170,64 @@ func outages(log EventLog, from, to time.Time, groups map[string]bool) []outage 
 	return out
 }
 
+// byTimeNewestFirst orders the log by time, newest first, as both folds assume. Append order is not time
+// order: a probe round can append an event stamped before one an immediate probe appended, and folded
+// as it came that invented a second, still-open outage and named the wrong final member.
+// listUpdates names the feed updates that went into service by themselves in from..to, oldest first.
+func listUpdates(log EventLog, from, to time.Time) []string {
+	var out []string
+	for i := len(log.Events) - 1; i >= 0; i-- {
+		e := log.Events[i]
+		if e.Kind != "list_update" || e.From != "applied" || !e.At.After(from) || e.At.After(to) {
+			continue
+		}
+		name := e.Name
+		if name == "" {
+			name = e.ID
+		}
+		out = append(out, name+" "+e.To)
+	}
+	return out
+}
+
+// compLine is one component update for the summary.
+type compLine struct {
+	Name, Outcome, Versions string // Outcome: available | installed
+}
+
+// componentUpdates is the component updates found or installed by themselves in from..to, oldest
+// first; of several words about one component and version, the newest stands in the first's place.
+func componentUpdates(log EventLog, from, to time.Time) []compLine {
+	var out []compLine
+	seen := map[string]int{}
+	for i := len(log.Events) - 1; i >= 0; i-- {
+		e := log.Events[i]
+		if e.Kind != "component_update" || (e.From != "available" && e.From != "installed") ||
+			!e.At.After(from) || e.At.After(to) {
+			continue
+		}
+		line := compLine{Name: eventName(e), Outcome: e.From, Versions: e.To}
+		id := e.ID + "|" + e.To
+		if j, ok := seen[id]; ok {
+			out[j] = line
+			continue
+		}
+		seen[id] = len(out)
+		out = append(out, line)
+	}
+	return out
+}
+
+func byTimeNewestFirst(log EventLog) EventLog {
+	evs := append([]Event(nil), log.Events...)
+	sort.SliceStable(evs, func(i, j int) bool { return evs[i].At.After(evs[j].At) })
+	log.Events = evs
+	return log
+}
+
 // switches counts each group's elections in from..to and names the member it ended on.
 func switches(log EventLog, from, to time.Time) []switched {
+	log = byTimeNewestFirst(log)
 	byID := map[string]*switched{}
 	var order []string
 	for i := len(log.Events) - 1; i >= 0; i-- {
@@ -304,6 +367,8 @@ func (b *Bot) gatherDigest(ctx context.Context, now time.Time, base counters) (d
 		}
 		d.Outages = outages(log, d.From, now, groups)
 		d.Switches = switches(log, d.From, now)
+		d.ListUpdates = listUpdates(log, d.From, now)
+		d.Components = componentUpdates(log, d.From, now)
 	}
 	if !base.at.IsZero() { // before the first reading there is nothing to measure from
 		d.Traffic, d.TrafficFrom = trafficSince(s, base), base.at
@@ -417,6 +482,16 @@ func (v view) Digest(d digest) (string, *Keyboard) {
 	}
 	if feeds := d.Status.FailingFeeds(); len(feeds) > 0 {
 		tail = append(tail, v.feedsLine(feeds))
+	}
+	if len(d.ListUpdates) > 0 {
+		tail = append(tail, v.t("digest.lists", esc(strings.Join(d.ListUpdates, ", "))))
+	}
+	for _, c := range d.Components {
+		key := "digest.comp.available"
+		if c.Outcome == "installed" {
+			key = "digest.comp.installed"
+		}
+		tail = append(tail, v.t(key, esc(c.Name), esc(c.Versions)))
 	}
 	if d.Status.Update.Available {
 		tail = append(tail, v.t("st.update", esc(d.Status.Update.Latest)))

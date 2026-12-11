@@ -144,6 +144,7 @@ func (s *Server) publishRoutingOff(off *routingOffRecord, dropLive bool) string 
 
 // publishRoutingOn clears the switch. Returns the persistence failure, "" when it reached the disk.
 func (s *Server) publishRoutingOn() string {
+	defer s.kickEngineCheck() // skipped while routing was off
 	s.applyState.mu.Lock()
 	defer s.applyState.mu.Unlock()
 	s.stateLocked().RoutingOff = nil

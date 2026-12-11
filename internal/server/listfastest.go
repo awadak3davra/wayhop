@@ -824,9 +824,11 @@ func (s *Server) fastestNamesNote() string {
 // kernelLinkedCandidates splits a list's candidates the way the compiler does (pbr.Compile,
 // ListEgresses): the enabled tunnels with an interface of their own, which the list's table can be
 // pointed at, and the rest, which live inside the proxy core and are never chosen between.
-func kernelLinkedCandidates(p *model.Profile, rl model.RoutingList) (linked, unlinked []string) {
+func kernelLinkedCandidates(p *model.Profile, rl model.RoutingList, devices map[string]string) (linked, unlinked []string) {
 	for _, id := range model.ListCandidates(p, rl) {
-		if e := p.EndpointByID(id); e != nil && e.Enabled && pbr.KernelIface(e) != "" {
+		// devices: the router's own (KeeneticOS), so a plain WireGuard NDM creates counts as the
+		// kernel link Apply routes through (pbr.KernelDevice); nil elsewhere.
+		if e := p.EndpointByID(id); e != nil && e.Enabled && pbr.KernelDevice(e, devices) != "" {
 			linked = append(linked, id)
 		} else {
 			unlinked = append(unlinked, id)
@@ -837,10 +839,10 @@ func kernelLinkedCandidates(p *model.Profile, rl model.RoutingList) (linked, unl
 
 // kernelLinkedEndpoints lists every enabled endpoint the kernel can route a table through. all is the
 // demo, which routes nothing and shows every control.
-func kernelLinkedEndpoints(p *model.Profile, all bool) []string {
+func kernelLinkedEndpoints(p *model.Profile, all bool, devices map[string]string) []string {
 	out := []string{}
 	for i := range p.Endpoints {
-		if e := &p.Endpoints[i]; e.Enabled && (all || pbr.KernelIface(e) != "") {
+		if e := &p.Endpoints[i]; e.Enabled && (all || pbr.KernelDevice(e, devices) != "") {
 			out = append(out, e.ID)
 		}
 	}
@@ -944,7 +946,7 @@ func (s *Server) fastestPinnable(p *model.Profile, id string) bool {
 		return true
 	}
 	e := p.EndpointByID(id)
-	return e != nil && pbr.KernelIface(e) != ""
+	return e != nil && pbr.KernelDevice(e, s.appliedKernelDevices()) != ""
 }
 
 // fastestRuns reports whether the router runs the list's choice now: the applied kernel plan gave the
@@ -1054,7 +1056,7 @@ func (s *Server) handleFastestLists(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"supported": supported, "reason": why, "max": model.MaxFastestLists, "lists": lists,
 		// note: what the choice covers on a plane that does not carry names; linked: the tunnels a
 		// list's table can be pointed at (the editor needs two of them among a list's tunnels).
-		"note": s.fastestNamesNote(), "linked": kernelLinkedEndpoints(&p, s.config().Demo)})
+		"note": s.fastestNamesNote(), "linked": kernelLinkedEndpoints(&p, s.config().Demo, s.appliedKernelDevices())})
 }
 
 // fastestDetail is GET /api/lists/{id}/fastest.
@@ -1282,7 +1284,11 @@ func (s *Server) fastestFindings(prof *model.Profile) []PlanFinding {
 				Detail: why,
 			})
 		}
-		linked, unlinked := kernelLinkedCandidates(prof, rl)
+		var devices map[string]string
+		if s.detectedPlatform() == platform.Keenetic {
+			devices = s.reviewKeeneticDevices(prof)
+		}
+		linked, unlinked := kernelLinkedCandidates(prof, rl, devices)
 		switch {
 		case !supported:
 		case len(linked) < 2:

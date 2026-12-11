@@ -209,6 +209,23 @@ func checkRealWorld(t *testing.T, e *model.Endpoint, w rwWant) {
 	}
 }
 
+// TestRealWorldXHTTPLinksImported: XHTTP used to be refused here as a transport sing-box lacks. The
+// sing-box-extended fork has it, so these import as XHTTP endpoints (never as raw TCP); the server keeps
+// them disabled on any other core.
+func TestRealWorldXHTTPLinksImported(t *testing.T) {
+	for _, link := range []string{
+		"vless://" + rwUUID + "@203.0.113.100:443?encryption=none&security=reality&sni=www.example.com&pbk=" + rwPBK + "&type=xhttp&path=%2Fx&mode=auto#x",
+		"vless://" + rwUUID + "@203.0.113.101:443?security=tls&sni=example.com&type=splithttp&path=%2Fs#s",
+		"trojan://pw@203.0.113.103:443?security=tls&sni=example.com&type=xhttp#t",
+		rwVMess(map[string]any{"v": "2", "add": "203.0.113.104", "port": "443", "id": rwUUID, "net": "xhttp", "path": "/x", "tls": "tls"}),
+	} {
+		e, err := Parse(link)
+		if err != nil || !e.UsesXHTTP() {
+			t.Errorf("%s: %v %+v", link, err, e)
+		}
+	}
+}
+
 // TestRealWorldShareLinksRefused: shapes a sing-box core cannot dial. Each used to import "fine" as
 // something else (raw TCP, plain VLESS) - an endpoint that passes `sing-box check` and fails every
 // connection. They must fail the import, saying why, without echoing the credential.
@@ -217,11 +234,8 @@ func TestRealWorldShareLinksRefused(t *testing.T) {
 	for _, tc := range []struct {
 		name, link, wantErr string
 	}{
-		{"vless xhttp", "vless://" + rwUUID + "@203.0.113.100:443?encryption=none&security=reality&sni=www.example.com&pbk=" + rwPBK + "&type=xhttp&path=%2Fx&mode=auto#x", "XHTTP"},
-		{"vless splithttp (old XHTTP name)", "vless://" + rwUUID + "@203.0.113.101:443?security=tls&sni=example.com&type=splithttp&path=%2Fs#s", "XHTTP"},
+		// XHTTP is imported now (sing-box-extended carries it; TestRealWorldXHTTPLinksImported).
 		{"vless mkcp", "vless://" + rwUUID + "@203.0.113.102:443?type=kcp&headerType=none&seed=x#k", "mKCP"},
-		{"trojan xhttp", "trojan://pw@203.0.113.103:443?security=tls&sni=example.com&type=xhttp#t", "XHTTP"},
-		{"vmess xhttp", rwVMess(map[string]any{"v": "2", "add": "203.0.113.104", "port": "443", "id": rwUUID, "net": "xhttp", "path": "/x", "tls": "tls"}), "XHTTP"},
 		{"vmess kcp", rwVMess(map[string]any{"v": "2", "add": "203.0.113.105", "port": "443", "id": rwUUID, "net": "kcp", "type": "wechat-video"}), "mKCP"},
 		{"vless Xray encryption", "vless://" + rwUUID + "@203.0.113.106:443?encryption=" + secretish + "&security=tls&sni=example.com&type=tcp#e", "VLESS encryption"},
 	} {

@@ -32,6 +32,7 @@ func OutboundForCore(e *model.Endpoint, coreVersion string) (map[string]any, err
 	if e.Protocol == model.ProtoSSH {
 		sshCoreExtras(e, ob, coreVersion)
 	}
+	xhttpTransport(e, ob, coreVersion)
 	echCoreExtras(e, ob, coreVersion)
 	quicTuning(e, ob, coreVersion)
 	pinCoreExtras(e, ob, coreVersion)

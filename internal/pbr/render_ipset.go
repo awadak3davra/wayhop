@@ -67,6 +67,13 @@ type IpsetOptions struct {
 	// names of a kill-switched domain list are pinned to it with `server=/name/...`, so dnsmasq asks
 	// that server alone for them and fails with it instead of moving on to a direct row of its chain.
 	KillSwitchDNS string
+	// FakeIPDNS is WayHop's FakeIP resolver as dnsmasq names a server ("127.0.0.1#5359"). A FakeIP
+	// zone's names are sent to it instead of filling the zone's set from dnsmasq; "" renders FakeIP
+	// zones like any other.
+	FakeIPDNS string
+	// FakeIPState is the program the FakeIP runtime keeps current (its chain, DNATs and set members).
+	// The hook sources it after a firewall rebuild, which drops the chain with the rest of nat.
+	FakeIPState string
 	// HandoffIface is the sing-box hand-off TUN (handoff.go); "" when no core runs, and then an
 	// overlap stays with the stronger list.
 	HandoffIface string
@@ -382,6 +389,75 @@ func staticSizing(n int) (hashsize, maxelem int) {
 // hasDomains reports whether the zone is DNS-populated (dnsmasq fills its ipset at query-time).
 func zoneHasDomains(z Zone) bool { return len(z.Domains) > 0 || z.RemoteList != "" }
 
+// fakeSuffixOf returns the FakeIP name that d is or falls under ("" for none).
+func fakeSuffixOf(d string, fake map[string]bool) string {
+	for s := d; ; {
+		if fake[s] {
+			return s
+		}
+		i := strings.IndexByte(s, '.')
+		if i < 0 {
+			return ""
+		}
+		s = s[i+1:]
+	}
+}
+
+// FakeIPOverlap is a name of another list that a FakeIP list's names cover.
+type FakeIPOverlap struct {
+	Name, FakeZone, Zone string
+	// Same: the FakeIP list holds this very name, and only it routes it.
+	Same bool
+	// Covered: Name is the FakeIP list's and falls under a shorter name of Zone's list.
+	Covered bool
+}
+
+// FakeIPOverlaps lists the names of other lists that a FakeIP zone's names cover, for Review. A name
+// of a FakeIP list under another list's shorter name is reported too (Zone holds the shorter name's
+// list, Name the FakeIP name): that list's set receives the FakeIP address as well.
+func (pl *Plan) FakeIPOverlaps() []FakeIPOverlap {
+	owner := map[string]string{}
+	for _, z := range pl.Zones {
+		if z.FakeIP {
+			for _, d := range z.Domains {
+				owner[d] = z.Name
+			}
+		}
+	}
+	if len(owner) == 0 {
+		return nil
+	}
+	fakeName := map[string]bool{}
+	for d := range owner {
+		fakeName[d] = true
+	}
+	var out []FakeIPOverlap
+	for _, z := range pl.Zones {
+		if z.FakeIP {
+			continue
+		}
+		mine := map[string]bool{}
+		for _, d := range z.Domains {
+			mine[d] = true
+			if s := fakeSuffixOf(d, fakeName); s != "" {
+				out = append(out, FakeIPOverlap{Name: d, FakeZone: owner[s], Zone: z.Name, Same: s == d})
+			}
+		}
+		for d, fz := range owner {
+			if s := fakeSuffixOf(d, mine); s != "" && s != d {
+				out = append(out, FakeIPOverlap{Name: d, FakeZone: fz, Zone: z.Name, Covered: true})
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Zone != out[j].Zone {
+			return out[i].Zone < out[j].Zone
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out
+}
+
 // IpsetNames returns every kernel set name this plan owns (for teardown `ipset destroy`).
 func (pl *Plan) IpsetNames(io IpsetOptions) []string {
 	io.withDefaults()
@@ -520,7 +596,18 @@ func (pl *Plan) RenderIptablesScript(io IpsetOptions) string {
 	var b strings.Builder
 	pl.renderFilterSection(&b, io)
 	pl.renderMangleAndNat(&b, io)
+	pl.renderFakeIPNat(&b, io)
 	return b.String()
+}
+
+// HasFakeIPZone reports a zone whose names are answered with FakeIP addresses.
+func (pl *Plan) HasFakeIPZone() bool {
+	for _, z := range pl.Zones {
+		if z.FakeIP && len(z.Domains) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // renderFilterSection writes the encrypted-DNS refusals. They are the plane's only filter-table rules,
@@ -529,8 +616,13 @@ func (pl *Plan) renderFilterSection(b *strings.Builder, io IpsetOptions) {
 	legacy := io.DNSIntercept && io.DNSInterceptLAN != "" && io.DNSRejectEncrypted
 	fastLANs := io.fastDNSLANs()
 	if !legacy && len(fastLANs) == 0 {
+		if pl.FakeIPOn(io) {
+			pl.renderFakeIPFilter(b, io)
+			b.WriteString(FilterSectionEnd)
+		}
 		return
 	}
+	pl.renderFakeIPFilter(b, io)
 	if legacy {
 		b.WriteString("# filter: refuse DoT and the well-known DoH addresses. A filter rebuild re-runs only this part.\n")
 		for _, r := range dnsRejectRules(io.DNSInterceptLAN) {
@@ -563,6 +655,26 @@ func (pl *Plan) renderFilterSection(b *strings.Builder, io IpsetOptions) {
 
 // MangleStageSuffix names the staging chain of the restore fallback (see writeMangleChain).
 const MangleStageSuffix = "_S"
+
+// StageCleanup returns the fallback's own staging cleanup lines found in script, once each: run by
+// the daemon before an Apply, they remove a stage a fallback stopped half way left jumped to with the
+// previous rules (behind the live chain, where the last match wins).
+func StageCleanup(script string) string {
+	var b strings.Builder
+	seen := map[string]bool{}
+	for _, line := range strings.Split(script, "\n") {
+		stage := strings.HasPrefix(line, "while ") && strings.Contains(line, " -t mangle -D ") &&
+			strings.HasSuffix(line, MangleStageSuffix+" 2>/dev/null; do :; done") ||
+			(strings.HasPrefix(line, "iptables -t mangle -") || strings.HasPrefix(line, "ip6tables -t mangle -")) &&
+				(strings.Contains(line, " -F ") || strings.Contains(line, " -X ")) &&
+				strings.HasSuffix(line, MangleStageSuffix+" 2>/dev/null || true")
+		if stage && !seen[line] {
+			seen[line] = true
+			b.WriteString(line + "\n")
+		}
+	}
+	return b.String()
+}
 
 // iptablesRestoreDefault gives a script that has no pinned restore (the OpenWrt fw3 include) the
 // PATH one. The Keenetic preamble always defines its own first, so this line never replaces it there.
@@ -613,6 +725,10 @@ func writeMangleChain(b *strings.Builder, ipt, hook, match, ch string, specs []s
 	for _, s := range specs {
 		fmt.Fprintf(b, "%s -t mangle -A %s %s\n", ipt, ch, s)
 	}
+	// The staging cleanup stays inside the fallback: the fallback runs only when another writer changed
+	// the table, and a successful run removing the stage could pull it from under that writer while
+	// its live chain is flushed. A stage left by a fallback stopped half way is removed by the daemon
+	// before an Apply (StageCleanup), never by the hook.
 	fmt.Fprintf(b, "while %s -t mangle -D %s %s 2>/dev/null; do :; done\n", ipt, hook, jump(stage))
 	fmt.Fprintf(b, "%s -t mangle -F %s 2>/dev/null || true\n", ipt, stage)
 	fmt.Fprintf(b, "%s -t mangle -X %s 2>/dev/null || true\n", ipt, stage)
@@ -1009,6 +1125,8 @@ func (pl *Plan) RenderTeardownScript(opt Options, io IpsetOptions) string {
 	io.withDefaults()
 	mask := hexMark(pl.Mask)
 	var b strings.Builder
+	// FakeIP first: its DNAT matches the marks removed below.
+	pl.renderFakeIPTeardown(&b, io)
 	// Reverse of the install order: everything that sets a mark goes first, the jumps
 	// from OUTPUT and PREROUTING and the chains, then the ip rules and tables that route the marks.
 	pl.renderHandoffChainTeardown(&b, io)
@@ -1113,6 +1231,7 @@ func (pl *Plan) DnsmasqIpsetConfig(io IpsetOptions, maxLine int) string {
 		sets       string // comma-separated set names — v4,v6 so dnsmasq adds A→inet, AAAA→inet6
 		domains    []string
 		failClosed bool
+		fakeIP     bool
 	}
 	failClosed := map[string]bool{}
 	for _, e := range pl.Egresses {
@@ -1121,6 +1240,10 @@ func (pl *Plan) DnsmasqIpsetConfig(io IpsetOptions, maxLine int) string {
 		}
 	}
 	var zones []dz
+	// The same test as the plane's DNAT half: names sent to the FakeIP resolver with no DNAT and no
+	// refusal behind them (no LAN interface, no state path) would all be refused while Apply succeeds.
+	// Without it a FakeIP list's names fill its set with real addresses, as any list's do.
+	fakeOn := pl.FakeIPOn(io)
 	for _, z := range pl.Zones {
 		if zoneHasDomains(z) {
 			// Target BOTH the inet and inet6 sets: dnsmasq routes each resolved A record to the
@@ -1131,7 +1254,7 @@ func (pl *Plan) DnsmasqIpsetConfig(io IpsetOptions, maxLine int) string {
 				set4, set6 = io.dynamicSetName(z.Name, "4"), io.dynamicSetName(z.Name, "6")
 			}
 			zones = append(zones, dz{sets: set4 + "," + set6, domains: z.Domains,
-				failClosed: failClosed[z.EgressTag]})
+				failClosed: failClosed[z.EgressTag], fakeIP: z.FakeIP && fakeOn})
 		}
 	}
 	if len(zones) == 0 {
@@ -1162,8 +1285,54 @@ func (pl *Plan) DnsmasqIpsetConfig(io IpsetOptions, maxLine int) string {
 			b.WriteString(line + suffix + "\n")
 		}
 	}
+	var fake []string
+	fakeName := map[string]bool{}
 	for _, z := range zones {
-		batch("ipset", z.domains, "/"+z.sets)
+		if z.fakeIP {
+			fake = append(fake, z.domains...)
+			for _, d := range z.domains {
+				fakeName[d] = true
+			}
+		}
+	}
+	// Another list's names under a FakeIP list's: a name the FakeIP list also holds stays its alone
+	// (dnsmasq's ipset line would put the fake address into the other list's set, whose mark then
+	// misses the DNAT); a longer name is resolved as usual, not by the FakeIP resolver, so its set
+	// gets real addresses (FakeIPOverlaps, which Review reports).
+	var standard []string
+	for i, z := range zones {
+		if z.fakeIP || len(fakeName) == 0 {
+			continue
+		}
+		var keep []string
+		for _, d := range z.domains {
+			switch under := fakeSuffixOf(d, fakeName); {
+			case under == d:
+				continue
+			case under != "" && !(z.failClosed && io.KillSwitchDNS != ""):
+				standard = append(standard, d)
+			}
+			keep = append(keep, d)
+		}
+		zones[i].domains = keep
+	}
+	for _, z := range zones {
+		if !z.fakeIP {
+			batch("ipset", z.domains, "/"+z.sets)
+		}
+	}
+	if len(standard) > 0 {
+		sort.Strings(standard)
+		b.WriteString("# Names of other lists under a FakeIP list's names: the usual servers answer them.\n")
+		batch("server", standard, "/#")
+	}
+	// FakeIP lists: their names are asked of WayHop's FakeIP resolver only, which answers with a
+	// synthetic address and puts it into the list's set itself. dnsmasq must not fill the set with
+	// the real address too, or other sites on that address would follow the list again.
+	if len(fake) > 0 {
+		sort.Strings(fake)
+		b.WriteString("# FakeIP: these names are answered by WayHop's FakeIP resolver.\n")
+		batch("server", fake, "/"+io.FakeIPDNS)
 	}
 	// A kill-switched list's names are asked of the sing-box DNS listener alone. With a domain server
 	// dnsmasq uses only the servers given for that domain, so when the tunnel is down the lookup fails
@@ -1172,7 +1341,9 @@ func (pl *Plan) DnsmasqIpsetConfig(io IpsetOptions, maxLine int) string {
 		var pinned []string
 		seen := map[string]bool{}
 		for _, z := range zones {
-			if !z.failClosed {
+			// A FakeIP zone is already pinned to the FakeIP resolver, which resolves through the
+			// zone's own tunnel and fails with it.
+			if !z.failClosed || z.fakeIP {
 				continue
 			}
 			for _, d := range z.domains {

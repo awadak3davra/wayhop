@@ -3,7 +3,8 @@
 // The panel is served off a router with a slow CPU and a slower uplink, so page weight is a
 // correctness-adjacent property, not a nicety. This measures exactly what a first-time visitor
 // downloads before the app is interactive — the files index.html references EAGERLY, plus at most
-// ONE language dictionary — and fails the build if it exceeds the budget.
+// ONE language dictionary's initial file (i18n/<lang>.js; the page parts under i18n/<lang>/ load with
+// their chunk) — and fails the build if it exceeds the budget.
 //
 // It deliberately does NOT count per-language dictionaries other than the visitor's own. If a
 // lazy asset is ever re-added to index.html as an eager <script>, this check sees it immediately.
@@ -272,7 +273,45 @@ const DIST = 'web/dist';
 // route-scoped page-dns.js; what grew is the Russian dictionary, by 313 strings, which every Russian visitor
 // downloads up front (269657 -> 278075 B gzip, measured, all of it ru; the other languages stay pending). The
 // figure keeps the 26 B of headroom.
-const BUDGET = 266 * 1000 + 12105;
+//
+// Not a budget change: the dictionary is split by page. i18n/<lang>.js now holds only what a page
+// can need before its chunk loads; the 1633 keys only a route chunk shows load with that chunk from
+// i18n/<lang>/page-<name>.js (scripts/i18n-generate.mjs, splitPlan in scripts/i18n-harvest.mjs), and
+// this check counts the initial part, as it counts app.js and not the chunks. Measured in ru: the
+// dictionary 184628 -> 127732 B gzip, app.js +217 B for loading the page files, the payload
+// 342592 -> 286033 B. That is still 7928 B over the figure, which stays where it was: the initial
+// file keeps every key the eager code, index.html or a server text can show, and the 368 keys that
+// no UI file, Go source or index.html names at all (26 KB gzip in ru, alone) are the next thing to
+// look at.
+//
+// Raised by 4200 B for review cycles 3-4 (waves 7-10), after the split and a dead-key sweep. Of those
+// 368 keys, 139 have no run of four words anywhere in the UI, Go, scripts or docs and were deleted from
+// every dictionary; the other 229 still match server text (Go strings split across lines or escaped)
+// and stay, because a finding or a knowledge-base fix shows them through hcText() with no chunk loaded.
+// Measured: 282131 B. The figure before these waves was already short of its own payload (281963 B at
+// 6e977252, 3858 B over), so the waves' growth - feed auto-apply, component updates, the DNS auto-switch,
+// the Automation block, the review-cycle wording, +13 KB of app.js and 282 Russian strings - is paid
+// for entirely by the split; what is raised here is that pre-existing overshoot plus 168 B. Moving more
+// would mean sending server-text translations with a chunk, which shows English in Review & Apply.
+//
+// Raised by 4000 B for review cycle 5 and the OpenWrt pass (282137 B at e564c8f5, 286107 B after).
+// app.js +1.8 KB: every date in the panel's language instead of the browser's, Settings loading the
+// profile itself so Automation counts groups and lists when opened directly, the tunnel verdict
+// refreshed on every page, Review & Apply with only source updates (one button, no restart line), and
+// in-order groups the daemon now keeps ordered on the core. The initial Russian dictionary +2 KB: 32
+// daemon sentences (component-update and source-update reasons) that hcText() translates wherever
+// they appear, so they cannot wait for a page's own file, plus the new panel strings. Nothing was
+// movable: the page files already carry what only one page shows.
+// +400 B: the "WayHop was updated: apply once" row (engineupdate.go). Its eight Russian strings are
+// daemon or review texts the initial dictionary has to carry (+336 B measured, 286618 B in all).
+// +100 B for the 0.6.0 UI gates (286755 B measured): Failover's Install and Open in Connections links
+// name the exit they act on (aria-label, app.js +60 B), and the Exit groups chain declares its column
+// tracks once for subgrid rows plus two AA colour tokens (styles.css +75 B). Comments are already
+// trimmed; the code itself is what grew.
+// +300 B (287029 B measured): the Russian labels for those named controls, and six daemon sentences
+// ("7 routing lists match by domain, ...", "16 lists in force") registered whole as health templates,
+// because the count-and-noun piece alone stayed English inside a translated line on a real router.
+const BUDGET = 266 * 1000 + 12105 + 4200 + 4000 + 400 + 100 + 300;
 
 const gz = (buf) => zlib.gzipSync(buf, { level: 9 }).length;
 

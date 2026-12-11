@@ -334,7 +334,9 @@ func sortedExits(in []Exit) []Exit {
 func (v view) Exits(s Status, page int) (string, *Keyboard) {
 	var b strings.Builder
 	b.WriteString(v.t("ex.title") + "\n")
-	if len(s.Exits) == 0 {
+	// Groups count: without a health snapshot the exits are unknown, not absent, and the groups are
+	// still there to show; "none configured" sent the operator to set up what exists.
+	if len(s.Exits) == 0 && len(s.Groups) == 0 {
 		b.WriteString("\n" + v.t("ex.none"))
 		return b.String(), &Keyboard{Rows: [][]InlineButton{{btn(v.t("b.status"), cbStatus)}}}
 	}
@@ -518,6 +520,16 @@ func (v view) eventLine(e Event) string {
 	if name == "" {
 		name = esc(e.ID)
 	}
+	if e.Underlay != "" && e.Kind != "down" && e.Kind != "up" {
+		from, to := esc(ulName(v.lang, e.From)), esc(ulName(v.lang, e.To))
+		if from == "" {
+			from = "—"
+		}
+		if to == "" {
+			to = "—"
+		}
+		return v.t("ev.switch", name, from, to)
+	}
 	switch e.Kind {
 	case "down":
 		return v.t("ev.down", name)
@@ -529,6 +541,26 @@ func (v view) eventLine(e Event) string {
 		return s
 	case "switch":
 		return v.t("ev.switch", name, esc(e.From), esc(e.To))
+	case "list_update":
+		switch e.From {
+		case "applied":
+			return v.t("ev.list.applied", name, esc(e.To))
+		case "reverted":
+			return v.t("ev.list.reverted", name, esc(e.To))
+		}
+		return v.t("ev.list.held", name, esc(e.To))
+	case "component_update":
+		switch e.From {
+		case "available":
+			return v.t("ev.comp.available", name, esc(e.To))
+		case "installed":
+			return v.t("ev.comp.installed", name, esc(e.To))
+		case "rolled_back":
+			return v.t("ev.comp.rolled", name, esc(e.To))
+		}
+		return v.t("ev.comp.held", name, esc(e.To))
+	case "pending_changes":
+		return v.t("ev.pending", esc(e.To))
 	}
 	return esc(e.Kind) + " " + name
 }

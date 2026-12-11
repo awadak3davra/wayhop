@@ -51,7 +51,7 @@ func parseNDMInterfaces(out string) []DiscoveredVPN {
 		}
 		live := ndmLive(st)
 		res = append(res, DiscoveredVPN{
-			Iface: ndmKernelIface(st.Name),
+			Iface: NDMKernelIface(st.Name),
 			// Capture the raw NDM name verbatim: it is the authoritative handle for the
 			// managed-toggle/state path and is NOT recoverable from the derived kernel name
 			// when the tunnel was created by hand with an arbitrary NDM name.
@@ -95,8 +95,8 @@ func splitNDMKV(s string) (key, val string, ok bool) {
 	return key, strings.TrimSpace(s[i+1:]), true
 }
 
-// ndmKernelIface maps an NDM interface name to its kernel name: "Wireguard0" → "nwg0".
-func ndmKernelIface(ndmName string) string {
+// NDMKernelIface maps an NDM interface name to its kernel name: "Wireguard0" → "nwg0".
+func NDMKernelIface(ndmName string) string {
 	return strings.ReplaceAll(strings.ToLower(ndmName), "wireguard", "nwg")
 }
 

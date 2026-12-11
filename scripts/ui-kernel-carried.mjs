@@ -187,6 +187,10 @@ try {
           plainRowFound: !!plainRow,
           plainRole: plainRow ? (plainRow.querySelector('.upd-r') || {}).textContent : '',
           plainHasPicker: !!(plainRow && plainRow.querySelector('.upd-pick select')),
+          // The row's own install: "Install with apk|opkg" (the package-manager path, drawn once the
+          // daemon's plan says the feed carries it) or the release "Install".
+          plainInstall: plainRow ? [...plainRow.querySelectorAll('button')].map(b => (b.textContent || '').trim())
+            .filter(x => /^Install( with [a-z]+)?…?$/.test(x)) : [],
           plainHasInstallSelected: (() => {
             const row = rowFor('sing-box');
             return row ? [...row.querySelectorAll('button')]
@@ -206,8 +210,16 @@ try {
       check(`${tag}: the optional compatibility core remains visible`, seen.plainRowFound);
       check(`${tag}: sing-box is labelled as optional compatibility`, /optional compatibility/i.test(seen.plainRole),
         JSON.stringify(seen.plainRole));
-      check(`${tag}: the sweep loaded versions for the optional core`, seen.plainHasPicker);
-      check(`${tag}: an unowned optional core remains installable`, seen.plainHasInstallSelected);
+      // The optional core here is ABSENT. Review cycle 2 (7cdbd456, B-C1) stopped "Check updates"
+      // from growing a version picker with its own "Install selected" on an absent engine: that was a
+      // second install path beside the row's one Install, and a check of updates has nothing to
+      // check when nothing is installed. These two used to assert exactly that picker; they now hold
+      // the redesign to its promise: one install path, and it is there.
+      check(`${tag}: the sweep adds no second install path to the absent optional core`,
+        !seen.plainHasPicker && !seen.plainHasInstallSelected,
+        `picker=${seen.plainHasPicker} installSelected=${seen.plainHasInstallSelected}`);
+      check(`${tag}: an unowned optional core remains installable`, seen.plainInstall.length === 1,
+        JSON.stringify(seen.plainInstall));
       check(`${tag}: no kernel-component install control leaks into Updater`, !seen.mentionsKernelInstall);
     }
   }

@@ -29,6 +29,24 @@ func TeardownCommands(plan *Plan) []string {
 	return out
 }
 
+// CreatedInterfaces names the NDM interfaces this Plan creates ("Wireguard10"): exactly the ones
+// TeardownCommands removes, so an applied Plan is the record of which slots WayHop owns. Pure.
+func CreatedInterfaces(plan *Plan) []string {
+	if plan == nil {
+		return nil
+	}
+	out := make([]string, 0, len(plan.Interfaces))
+	for _, block := range plan.Interfaces {
+		if len(block) == 0 {
+			continue
+		}
+		if name, ok := strings.CutPrefix(strings.TrimSpace(block[0]), "interface "); ok && strings.TrimSpace(name) != "" {
+			out = append(out, strings.TrimSpace(name))
+		}
+	}
+	return out
+}
+
 // RouteTeardownCommands is the routes half of TeardownCommands alone: the `no …` removal of every
 // route the Plan added, and nothing about its interfaces. It is what turning WayHop's routing off
 // submits, because that leaves the tunnels themselves up (unrouted) so turning routing back on is

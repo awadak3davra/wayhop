@@ -10,7 +10,19 @@
   "Adopted": "Adopted <object>",
   "Check all": "Check updates",
   "Updater mirrors": "Component download mirrors",
-  "Copy": "Copy <object>"
+  "Copy": "Copy <object>",
+  "Failover": "<removed: declared>",
+  "Connections": "<removed: declared>",
+  "+ New group": "+ Add group",
+  "+ Custom list": "Your own list",
+  "Preset lists": "Ready-made list",
+  "Download the list via": "Set download…",
+  "Check updates for <component>": "Check updates",
+  "Run all checks": "Run the full check",
+  "Host allow-list": "Addresses the panel opens by",
+  "Save settings": "Save",
+  "+ Add your first server": "+ Add server",
+  "Auto-update WayHop": "Components: WayHop updates itself"
  },
  "sources": {
   "http://127.0.0.1:8097": {
@@ -379,6 +391,9 @@
      "sing-box binary",
      "sing-box config"
     ]
+   },
+   "renamed": {
+    "RU heavy platforms (Yandex/VK/Mail.ru/markets/streaming) ena": "<removed: declared>"
    }
   }
  },

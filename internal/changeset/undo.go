@@ -215,18 +215,19 @@ func undoObject(base, desired model.Profile, baseCfg, desiredCfg config.Config, 
 // settingsEqual compares just the settings the differ reports. config.Config as a whole is not
 // comparable (it holds slices), and only these fields are reviewable, so equality is scoped to them.
 func settingsEqual(a, b config.Config) bool {
-	return a.RoutingMode == b.RoutingMode && a.Offload == b.Offload && a.RuleSetDetour == b.RuleSetDetour &&
-		a.CoreOverride == b.CoreOverride
+	for i := range settingSpecs {
+		if settingSpecs[i].value(a) != settingSpecs[i].value(b) {
+			return false
+		}
+	}
+	return true
 }
 
-// restoreSettings copies ONLY the settings the differ reports back to baseline, leaving every other
-// config field (ports, paths, secrets the review never showed) exactly as-is.
 func restoreSettings(baseCfg, desiredCfg config.Config) config.Config {
 	out := desiredCfg
-	out.RoutingMode = baseCfg.RoutingMode
-	out.Offload = baseCfg.Offload
-	out.RuleSetDetour = baseCfg.RuleSetDetour
-	out.CoreOverride = baseCfg.CoreOverride
+	for i := range settingSpecs {
+		settingSpecs[i].revert(&out, baseCfg)
+	}
 	return out
 }
 
@@ -485,15 +486,8 @@ func keepRefreshClock(b, cur model.RoutingList) model.RoutingList {
 func undoField(base, desired model.Profile, baseCfg, desiredCfg config.Config, objType, id, field string) (model.Profile, config.Config, bool) {
 	if wants(objType, objSetting) && id == "settings" {
 		out := desiredCfg
-		switch field {
-		case "Routing mode":
-			out.RoutingMode = baseCfg.RoutingMode
-		case "Flow offload":
-			out.Offload = baseCfg.Offload
-		case "Rule-set download route":
-			out.RuleSetDetour = baseCfg.RuleSetDetour
-		case "Core override":
-			out.CoreOverride = baseCfg.CoreOverride
+		if sp := settingSpecFor(field); sp != nil {
+			sp.revert(&out, baseCfg)
 		}
 		if !settingsEqual(out, desiredCfg) {
 			return desired, out, true
@@ -549,11 +543,21 @@ func undoField(base, desired model.Profile, baseCfg, desiredCfg config.Config, o
 			return p, desiredCfg, true
 		}
 	}
-	if wants(objType, objDNS) && id == "dns" && base.DNS != nil && desired.DNS != nil {
+	if wants(objType, objDNS) && id == "dns" && desired.DNS != nil {
+		// A plane the baseline did not have is reviewed setting by setting against the empty plane
+		// (diffDNSPlane), so each of those rows reverts to the empty plane's value; once nothing is
+		// left but the empty plane, the plane itself goes, as the baseline had it.
+		var b model.DNSSettings
+		if base.DNS != nil {
+			b = *base.DNS
+		}
 		d := *desired.DNS // a copy: the caller's profile may be the store's published one
-		if revertDNSField(&d, *base.DNS, field) {
+		if revertDNSField(&d, b, field) {
 			out := desired
 			out.DNS = &d
+			if base.DNS == nil && sameJSON(d, model.DNSSettings{}) {
+				out.DNS = nil
+			}
 			return out, desiredCfg, true
 		}
 	}
@@ -566,6 +570,9 @@ func undoField(base, desired model.Profile, baseCfg, desiredCfg config.Config, o
 // cannot load, and one such set stops the whole core. The URL row carries the format with it (see
 // revertRoutingField), so that is the row to undo.
 func fieldUndoRefusal(base, desired model.Profile, objType, id, field string) error {
+	if field == "Independent cache" && wants(objType, objDNS) && id == "dns" && undoBlockedDNSCache(base, desired) {
+		return fmt.Errorf("the independent DNS cache cannot go back on its own: FakeIP stays on and needs it; undo the \"FakeIP\" row first")
+	}
 	if field != "Feed format" || !wants(objType, objRoutingList) {
 		return nil
 	}
@@ -578,6 +585,38 @@ func fieldUndoRefusal(base, desired model.Profile, objType, id, field string) er
 		return nil
 	}
 	return fmt.Errorf("the feed format of %q cannot go back to %q on its own: the list's new URL names another kind of file, and read as %q it would not load; undo its \"Source URL\" row, which takes the format with it", id, b.Format, b.Format)
+}
+
+// undoBlockedDNSCache reports whether the "Independent cache" row cannot be undone alone: FakeIP stays
+// on in the desired plane and the baseline value would switch the cache off, which Validate refuses
+// ("fakeip requires independent_cache").
+func undoBlockedDNSCache(base, desired model.Profile) bool {
+	if desired.DNS == nil || !desired.DNS.FakeIP || !desired.DNS.IndependentCache {
+		return false
+	}
+	return base.DNS == nil || !base.DNS.IndependentCache
+}
+
+// Codes for a review row that cannot be undone on its own (Change.UndoBlocked). The panel words them;
+// the row's Undo is replaced by the reason, so the user is told before pressing, not after.
+const (
+	UndoBlockedFeedFormat = "feed_format_follows_url"  // undo the list's "Source URL" row instead
+	UndoBlockedDNSCache   = "independent_cache_fakeip" // undo the "FakeIP" row first
+)
+
+// annotateUndoBlocked marks the rows fieldUndoRefusal would refuse, with the code the panel explains.
+func annotateUndoBlocked(base, desired model.Profile, changes []Change) {
+	for i := range changes {
+		c := &changes[i]
+		if c.Field == "" || fieldUndoRefusal(base, desired, c.ObjectType, c.ID, c.Field) == nil {
+			continue
+		}
+		if c.ObjectType == objDNS {
+			c.UndoBlocked = UndoBlockedDNSCache
+		} else {
+			c.UndoBlocked = UndoBlockedFeedFormat
+		}
+	}
 }
 
 // undoRoutingPosition moves a list back to its baseline-relative position WITHOUT touching its
@@ -642,6 +681,12 @@ func revertDNSField(d *model.DNSSettings, b model.DNSSettings, field string) boo
 		d.ServeClients = b.ServeClients
 	case "FakeIP":
 		d.FakeIP = b.FakeIP
+		// The independent cache is FakeIP's implied change (the panel turns it on with FakeIP), so it
+		// goes back with it: undoing FakeIP alone left a "Independent cache" row with no control on the
+		// DNS page (review cycle 3, C3B-D1). It is kept on only while FakeIP stays on and needs it.
+		if d.IndependentCache != b.IndependentCache && (!d.FakeIP || b.IndependentCache) {
+			d.IndependentCache = b.IndependentCache
+		}
 	case "Strategy":
 		d.Strategy = b.Strategy
 	case "Resolvers":
@@ -716,6 +761,8 @@ func revertEndpointField(e *model.Endpoint, b model.Endpoint, field string) bool
 		e.Transport = b.Transport
 	case "Multiplex":
 		e.Multiplex = b.Multiplex
+	case "Carrier":
+		e.Carrier = b.Carrier
 	case "Health test":
 		e.Health = b.Health
 	default:
@@ -798,6 +845,8 @@ func revertRoutingField(r *model.RoutingList, b model.RoutingList, field string)
 		r.ScopeMode, r.ScopeGroups = b.ScopeMode, b.ScopeGroups
 	case "TLS fragmentation":
 		r.TLSFragment = b.TLSFragment
+	case "FakeIP":
+		r.FakeIP = b.FakeIP
 	case "Tunnels":
 		r.Candidates = append([]string(nil), b.Candidates...)
 		if len(b.Candidates) > 0 {

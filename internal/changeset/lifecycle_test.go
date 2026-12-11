@@ -52,6 +52,24 @@ func TestDescribe_FailSafeWindowWins(t *testing.T) {
 	}
 }
 
+// A Test that outlived its fail-safe window (issue #1) is still live-not-committed with Keep and Roll
+// back, but must not claim an automatic rollback that no longer exists.
+func TestDescribe_LiveUnsavedHasNoAutoRollback(t *testing.T) {
+	got := Describe(LifecycleInputs{LiveUnsaved: true, Effective: "applied"})
+	if got.State != StateLiveNotCommitted || !got.Attention {
+		t.Fatalf("live unsaved = %+v, want live_not_committed demanding attention", got)
+	}
+	if !hasAction(got, "apply_permanently") || !hasAction(got, "rollback_now") {
+		t.Errorf("live unsaved must offer Keep and Roll back, got %v", got.Actions)
+	}
+	if got.Detail != LiveUnsavedDetail {
+		t.Errorf("detail = %q, want the no-auto-rollback sentence", got.Detail)
+	}
+	if armed := Describe(LifecycleInputs{FailSafeArmed: true, LiveUnsaved: true}); armed.Detail == LiveUnsavedDetail {
+		t.Error("an armed window must keep its auto-rollback wording")
+	}
+}
+
 // Drift and unverified must demand attention, and must NEVER be reported as committed.
 func TestDescribe_NeverFalselyCommitted(t *testing.T) {
 	for _, eff := range []string{"drift", "unknown"} {

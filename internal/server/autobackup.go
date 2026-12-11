@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -28,10 +29,56 @@ func (s *Server) backupDir(c config.Config) string {
 }
 
 func backupKeepN(c config.Config) int {
+	if c.Backup.KeepN > autoBackupMaxKeep {
+		return autoBackupMaxKeep
+	}
 	if c.Backup.KeepN > 0 {
 		return c.Backup.KeepN
 	}
 	return autoBackupDefaultKeep
+}
+
+// autoBackupMaxKeep bounds the retention whatever keep_n says. The setting had no upper limit, and
+// each file is a whole setup: a keep_n of a million was never pruned and filled the router's flash.
+const autoBackupMaxKeep = 100
+
+// autoBackupIfChanged is the scheduled backup: writeAutoBackup, unless the newest backup already
+// holds exactly what would be written. A setup that nobody touched was written out again every
+// interval under a new name, which is flash wear with nothing to show for it, and rotated the real
+// history out of the retention with copies of one state. wrote is false when nothing was written,
+// and path then names the backup that already holds the setup.
+func (s *Server) autoBackupIfChanged(now time.Time) (path string, wrote bool, err error) {
+	c := s.config()
+	data, err := json.MarshalIndent(s.buildBackupBundle(), "", "  ")
+	if err != nil {
+		return "", false, fmt.Errorf("marshal: %w", err)
+	}
+	if newest := newestBackup(s.backupDir(c)); newest != "" {
+		if have, rerr := os.ReadFile(newest); rerr == nil && bytes.Equal(have, data) {
+			// Nothing to write, but the retention still applies: a lowered keep_n takes effect now,
+			// not when the setup next changes.
+			pruneBackups(s.backupDir(c), backupKeepN(c), newest)
+			return newest, false, nil
+		}
+	}
+	path, err = s.writeAutoBackup(now)
+	return path, err == nil, err
+}
+
+// newestBackup is the path of the newest finished backup in dir by the stamp in its name, or "".
+func newestBackup(dir string) string {
+	matches, _ := filepath.Glob(filepath.Join(dir, "wayhop-backup-*.json"))
+	best, bestKey := "", ""
+	for _, m := range matches {
+		fi, err := os.Stat(m)
+		if err != nil {
+			continue
+		}
+		if k := backupSortKey(backupFile{m, fi.ModTime()}); best == "" || k > bestKey || (k == bestKey && m > best) {
+			best, bestKey = m, k
+		}
+	}
+	return best
 }
 
 // writeAutoBackup writes a timestamped whole-setup backup into the backup dir (atomically)
@@ -147,11 +194,15 @@ func (s *Server) BackupLoop(ctx context.Context) {
 			if !last.IsZero() && now.Sub(last) < time.Duration(c.Backup.AutoHours)*time.Hour {
 				continue // not due yet
 			}
-			if path, err := s.writeAutoBackup(now); err != nil {
+			path, wrote, err := s.autoBackupIfChanged(now)
+			switch {
+			case err != nil:
 				log.Printf("auto-backup: %v", err)
-			} else {
+			case wrote:
 				last = now
 				log.Printf("auto-backup: wrote %s", path)
+			default:
+				last = now // nothing changed since the newest backup: nothing written, nothing logged
 			}
 		}
 	}

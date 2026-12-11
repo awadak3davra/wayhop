@@ -61,11 +61,15 @@ try{
  for(let i=0;i<160;i++){if(await ev('typeof route==="function"').catch(()=>false))break;await sleep(250)}
  await authenticateCDP({ send, evaluate: ev, url: process.argv[2] });
 
- for (const [page, sel] of [['routing','[data-rlstatus]'],['dns','.dns-rule']]) {
+ // Routing's redesign (5ab639d5, "less noise on Routing") moved the arrows into each row's "…" menu
+ // as "Move up" / "Move down" and the position into its own first column (.rl-num); DNS keeps the
+ // inline .ord control. The promise is the same on both pages, so only the selectors differ.
+ for (const [page, numSel, btnSel] of [['routing','[data-rlframe] .rl-num','[data-rlframe] [data-ord-move]'],
+                                        ['dns','.ord-n','.ord-btn']]) {
    await ev(`location.hash='#${page}'`); await sleep(2600);
    const r = await ev(`(() => {
-     const nums = [...document.querySelectorAll('.ord-n')].map(n => n.textContent.trim());
-     const btns = [...document.querySelectorAll('.ord-btn')];
+     const nums = [...document.querySelectorAll('${numSel}')].map(n => n.textContent.trim());
+     const btns = [...document.querySelectorAll('${btnSel}')];
      const names = btns.map(b => b.getAttribute('aria-label'));
      return { nums, btnCount: btns.length,
               firstUpDisabled: btns.length ? btns[0].hasAttribute('disabled') : null,

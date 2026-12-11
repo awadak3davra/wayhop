@@ -125,8 +125,16 @@ tar -xzf sb.tgz
 BIN=$(find . -type f -name sing-box | head -n1)
 [ -n "$BIN" ] || { echo "WR_UPDATE_ERR=binary not in archive"; exit 1; }
 DST=$(command -v sing-box || echo /usr/local/bin/sing-box)
-cp -f "$DST" "$DST.wayhop.bak" 2>/dev/null || true
-install -m 0755 "$BIN" "$DST"
+if [ -f "$DST" ]; then
+  # The rollback copy must be whole before the live binary is touched: a full disk used to leave it
+  # short, and the failure path then installed that.
+  cp -f "$DST" "$DST.wayhop.bak.new" && cmp -s "$DST" "$DST.wayhop.bak.new" && mv -f "$DST.wayhop.bak.new" "$DST.wayhop.bak" ||
+    { rm -f "$DST.wayhop.bak.new"; echo "WR_UPDATE_ERR=could not keep a copy of the current sing-box (disk full?)"; exit 1; }
+fi
+# Next to the live binary, then renamed over it: a copy killed half way or cut by a full disk leaves
+# the running version in place instead of a truncated one.
+install -m 0755 "$BIN" "$DST.wayhop.new" && cmp -s "$BIN" "$DST.wayhop.new" && mv -f "$DST.wayhop.new" "$DST" ||
+  { rm -f "$DST.wayhop.new"; echo "WR_UPDATE_ERR=could not write the new sing-box (disk full?)"; exit 1; }
 ( systemctl restart sing-box 2>/dev/null || service sing-box restart 2>/dev/null ) || true
 sleep 2
 # Confirm the SERVICE actually came back up — not merely that the new binary prints a

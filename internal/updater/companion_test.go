@@ -301,6 +301,7 @@ func TestCompanionModeSwitch(t *testing.T) {
 		if _, err := u.Install(context.Background(), e, "v3.1.20260828"); err != nil {
 			t.Fatalf("install %d: %v", i, err)
 		}
+		u.EngineCommit(e) // the gzip a raw install replaces is the way back until then
 		if fileExists(raw) != step.raw || fileExists(packed) != step.gzipd {
 			t.Errorf("install %d: unpacked %v, gzip %v; want %v, %v", i, fileExists(raw), fileExists(packed), step.raw, step.gzipd)
 		}

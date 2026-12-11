@@ -280,7 +280,9 @@ try {
   // --- 3. Double-click must not fire two applies; the body is {save, rev, ack} ---------------------
   await c.eval(clearToasts); await c.eval(closePanels);
   await c.eval(seed);
-  setFault({ kind: 'payload', match: '/api/apply', code: 200, payload: OK200 });
+  const ARMED3 = { pending: true, phase: 'armed', seconds_left: 120, last_check_ok: true, in_progress: false };
+  setFault([{ kind: 'payload', match: '/api/apply', code: 200, payload: { ...OK200, failsafe: ARMED3 } },
+            { kind: 'payload', match: '/api/apply/status', code: 200, payload: ARMED3 }]);
   applyPosts = 0;
   lastApplyPayload = null;
   await c.eval(`applyConfig(false); applyConfig(false); applyConfig(false); void 0;`);
@@ -292,10 +294,29 @@ try {
       && Object.keys(lastApplyPayload).sort().join(',') === 'ack,rev,save',
     `payload=${JSON.stringify(lastApplyPayload)}`);
   // (The two swallowed clicks toast "Apply in progress" as .err — that is the re-entry guard speaking,
-  // not the apply's verdict — so only the ok toast and the absence of the error card are asserted.)
+  // not the apply's verdict — so it is not counted against the success.)
+  //
+  // applyConfig(false) is a Safe Test. Since dc09f3a1 (B-A6) a Test is announced by the fail-safe
+  // banner alone — countdown, Keep & Save, Roll back — because a green "applied" toast beside it said
+  // the opposite of "not kept yet". And the daemon always arms the window for an unsaved apply
+  // (armFailSafe), so the old stub's `failsafe.pending:false` described a Test no router returns.
+  // The stub now answers as the daemon does, and the success is the banner; a save is the toast (3b).
   const a3 = await c.eval(OBSERVE);
-  record('a real success is announced as one (ok toast, no error card)', a3.okToast && !a3.errorShown,
-    `toasts=${JSON.stringify(a3.toasts)} errorShown=${a3.errorShown}`);
+  const a3fs = await c.eval(FAILSAFE_OBSERVE);
+  record('a real Test success is announced as one (fail-safe banner, no error card)', a3fs.shown && !a3.errorShown,
+    `banner=${a3fs.shown} toasts=${JSON.stringify(a3.toasts)} errorShown=${a3.errorShown}`);
+  await c.eval(`hideFailsafeBanner(); void 0;`);
+
+  // --- 3b. A real Apply & Save is announced by an ok toast ----------------------------------------
+  await c.eval(clearToasts); await c.eval(closePanels);
+  await c.eval(seed);
+  setFault({ kind: 'payload', match: '/api/apply', code: 200,
+    payload: { ...OK200, saved: true, failsafe: { pending: false, phase: 'idle' } } });
+  await c.eval(`applyConfig(true); void 0;`);
+  await sleep(3000);
+  const a3b = await c.eval(OBSERVE);
+  record('a real save is announced as one (ok toast, no error card)', a3b.okToast && !a3b.errorShown,
+    `toasts=${JSON.stringify(a3b.toasts)} errorShown=${a3b.errorShown}`);
 
   // --- 4. Apply that never answers -------------------------------------------------------------
   // Measured, not assumed. A spinner that stays up is honest while the request is genuinely still
@@ -453,8 +474,12 @@ try {
   await sleep(2500);
   const f0 = await c.eval(FAILSAFE_OBSERVE);
   record('the fail-safe banner appears while the window is open', f0.shown, `text=${JSON.stringify(f0.text)}`);
+  // Worded by 23c0a675 (review cycles 3-4) as "Testing N changes — keep them or they roll back in
+  // 2:00": running now (Testing), not kept yet (keep them or they roll back), and the clock as m:ss.
+  // The promise is the same three facts; only the words and the clock format changed.
   record('the banner says the config is live but not saved, with the countdown',
-    /config applied live/i.test(f0.text || '') && /not saved/i.test(f0.text || '') && /120s/.test(f0.text || ''),
+    /testing \d+ changes?|test configuration is live/i.test(f0.text || '')
+      && /keep (it|them) or (it|they) rolls? back/i.test(f0.text || '') && /(^|\D)2:00(?!\d)/.test(f0.text || ''),
     `text=${JSON.stringify(f0.text)}`);
   record('the banner offers Keep & Save and Roll back',
     f0.buttons.some((b) => /keep & save/i.test(b)) && f0.buttons.some((b) => /roll back/i.test(b)), `buttons=${JSON.stringify(f0.buttons)}`);

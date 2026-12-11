@@ -33,6 +33,18 @@ type SingBox struct {
 	startedAt time.Time
 	exitErr   error
 	log       *ringLog
+	// preStart runs before every spawn (Start, Reload, the watchdog's restart): it puts in place the
+	// files the config reads besides itself (the routing lists' local rule-sets). nil does nothing.
+	preStart func() error
+}
+
+// SetPreStart installs the hook every spawn runs first; an error from it refuses the spawn (sing-box
+// would abort on a missing rule-set file anyway, with a less useful message). The hook runs under the
+// supervisor's lock, so it must not call back into this SingBox.
+func (s *SingBox) SetPreStart(fn func() error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.preStart = fn
 }
 
 // New returns a supervisor for the given binary and config path.
@@ -360,6 +372,12 @@ func (s *SingBox) startLocked() error {
 		// or the watchdog would loop on a process it can never start.
 		return fmt.Errorf("sing-box binary not found at %q", s.bin)
 	}
+	if s.preStart != nil {
+		if err := s.preStart(); err != nil {
+			return fmt.Errorf("prepare sing-box start: %w", err)
+		}
+	}
+	sweepLeakedLoopTables(filepath.Base(s.bin))
 	cmd := exec.Command(s.bin, "run", "-c", s.config)
 	dieWithDaemon(cmd) // Linux: the core does not outlive a daemon that dies uncleanly
 	// One writer value for both streams: os/exec then shares a single pipe and a

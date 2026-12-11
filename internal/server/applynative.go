@@ -40,7 +40,10 @@ type executionNativeCaptureV1 struct {
 	// DomainsViaDNSMasq records that the resolver-backed domain path was available when this was
 	// captured, so a replay compiles the same plan that was reviewed rather than one that quietly
 	// needs a proxy core because the resolver went missing in between.
-	DomainsViaDNSMasq  bool            `json:"domains_via_dnsmasq,omitempty"`
+	DomainsViaDNSMasq bool `json:"domains_via_dnsmasq,omitempty"`
+	// NativeResolver records that WayHop's own forwarder was to carry the DNS plane, for the same
+	// reason: a replay must not start needing the core because the setting changed in between.
+	NativeResolver     bool            `json:"native_resolver,omitempty"`
 	OccupiedInterfaces map[string]bool `json:"occupied_interfaces,omitempty"`
 	// GlobalPriorities is Keenetic-only: each interface's `ip global` priority as the running config
 	// read it. A native default route is expressed by raising one above the rest, so the plan has to
@@ -110,6 +113,7 @@ func buildExecutionNativeArtifactV1(
 		AdoptNDMNames:       cloneNativeInterfaces(capture.AdoptNDMNames),
 		AdoptForeign:        cloneNativeInterfaces(capture.AdoptForeign),
 		DomainsViaDNSMasq:   capture.DomainsViaDNSMasq,
+		NativeResolver:      capture.NativeResolver,
 		OwnedInterfaces:     nativeOwnershipFrom(previous),
 		KeeneticOwnedBlocks: nativeplan.KeeneticOwnedBlocks(previous),
 		PluginDevices:       nativePluginDevicesFrom(previous),
@@ -120,6 +124,7 @@ func buildExecutionNativeArtifactV1(
 		ProbePort:           desired.Config.Ports.Probe(),
 		ClashSecret:         desired.Config.Clash.Secret,
 		CoreVersion:         executionCoreVersion(host),
+		BlockQUIC:           desired.Config.BlockQUIC,
 	}
 	compiled, err := nativeplan.Compile(&desired.Profile, facts)
 	if err != nil {
@@ -140,6 +145,7 @@ func buildExecutionNativeArtifactV1(
 			AdoptNDMNames:      cloneNativeInterfaces(capture.AdoptNDMNames),
 			AdoptForeign:       cloneNativeInterfaces(capture.AdoptForeign),
 			DomainsViaDNSMasq:  capture.DomainsViaDNSMasq,
+			NativeResolver:     capture.NativeResolver,
 			OccupiedInterfaces: cloneNativeInterfaceSet(capture.OccupiedInterfaces),
 			GlobalPriorities:   cloneNativePriorities(capture.GlobalPriorities),
 			ListsViaIpset:      capture.ListsViaIpset,

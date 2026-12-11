@@ -280,8 +280,8 @@ func TestNDMKernelIface(t *testing.T) {
 		{"WIREGUARD2", "nwg2"},
 	}
 	for _, tt := range tests {
-		if got := ndmKernelIface(tt.in); got != tt.want {
-			t.Errorf("ndmKernelIface(%q) = %q, want %q", tt.in, got, tt.want)
+		if got := NDMKernelIface(tt.in); got != tt.want {
+			t.Errorf("NDMKernelIface(%q) = %q, want %q", tt.in, got, tt.want)
 		}
 	}
 }

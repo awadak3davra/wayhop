@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"wayhop/internal/version"
@@ -30,13 +31,41 @@ type healthResp struct {
 	// Build is the identity of the running binary: which commit, built when, and whether the tree
 	// was clean. Carries no secrets — it is the same information `wayhop --version` prints — and it
 	// is here because "which code is actually running on this router" had no answer from outside.
-	Build   version.Info `json:"build"`
-	Demo    bool         `json:"demo"`
+	Build version.Info `json:"build"`
+	Demo  bool         `json:"demo"`
+	// UI is the content hash of the embedded panel (the static ETag without its quoting). The panel
+	// appends it to every route chunk and chunk stylesheet it loads, so a browser can never pair a
+	// page chunk from an earlier build with the app.js of this one; version alone stays the same
+	// between development builds, the hash does not.
+	UI      string `json:"ui,omitempty"`
 	SingBox struct {
 		Available  bool `json:"available"`
 		Running    bool `json:"running"`
 		NativeOnly bool `json:"native_only"`
 	} `json:"singbox"`
+}
+
+// coreAnswersFor is how long one answer of the core's own API stands for the next health requests.
+const coreAnswersFor = 3 * time.Second
+
+// coreAnswers reports whether the proxy core answers its API, asking it at most once per
+// coreAnswersFor. This route needs no session, and each request asked the core for its whole proxy
+// list with a 1.5 s wait: anyone on the LAN could keep the core busy answering, one call a request.
+//
+// The question has its own time limit and not the request's: an answer is kept for every caller, and
+// a client that asked and hung up at once would have had its cancelled probe kept as "the core does
+// not answer" for all of them.
+func (s *Server) coreAnswers(_ context.Context) bool {
+	s.coreProbeMu.Lock()
+	defer s.coreProbeMu.Unlock()
+	if !s.coreProbeAt.IsZero() && time.Since(s.coreProbeAt) < coreAnswersFor {
+		return s.coreProbeOK
+	}
+	cctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	_, err := s.clash.Proxies(cctx)
+	s.coreProbeAt, s.coreProbeOK = time.Now(), err == nil
+	return s.coreProbeOK
 }
 
 // handleHealth reports daemon + core status (used by the UI header pill).
@@ -49,6 +78,9 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	resp.Version = version.Version
 	resp.Build = version.Get()
 	resp.Demo = s.config().Demo
+	if s.ui != nil {
+		resp.UI = strings.TrimSuffix(strings.TrimPrefix(s.uiETag(), `W/"`), `"`)
+	}
 	if s.singbox != nil {
 		resp.SingBox.Available = s.singbox.Available()
 		resp.SingBox.Running = s.singbox.Running()
@@ -57,13 +89,9 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	// when sing-box is up independently and serving the Clash API (the same API that
 	// feeds the live traffic / top-talkers). If we can reach it, the core IS running —
 	// report that so the UI stops showing a false "core not running" while live stats flow.
-	if !resp.SingBox.Running && s.clash != nil {
-		ctx, cancel := context.WithTimeout(r.Context(), 1500*time.Millisecond)
-		defer cancel()
-		if _, err := s.clash.Proxies(ctx); err == nil {
-			resp.SingBox.Running = true
-			resp.SingBox.Available = true
-		}
+	if !resp.SingBox.Running && s.clash != nil && s.coreAnswers(r.Context()) {
+		resp.SingBox.Running = true
+		resp.SingBox.Available = true
 	}
 	// Native-only: the live profile needs no sing-box (generator.DatapathNativeOnly — "fast"
 	// mode + all egresses kernel-native), so an absent core is BY DESIGN. The UI reads this

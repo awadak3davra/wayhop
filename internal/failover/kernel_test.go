@@ -94,8 +94,9 @@ func TestTableElectorURLTestDeadbandDwellAndHold(t *testing.T) {
 	el := awg31(PolicyLatency)
 	e := NewTableElector()
 	now := int64(1_000_000)
-	// First tick: nothing of ours in the table, so the fastest commits at once.
-	e.Tick([]TableUnit{el}, probes(map[string]int{"awg1": -1, "nwg1": 100, "nwg4": 80, "nwg5": 120}), nil, routes, now)
+	// First tick: nothing of ours in the table, and what it holds is beyond the deadband of the
+	// fastest (140 against 80), so the fastest commits at once.
+	e.Tick([]TableUnit{el}, probes(map[string]int{"awg1": -1, "nwg1": 140, "nwg4": 80, "nwg5": 120}), nil, routes, now)
 	if routes.held[152] != "nwg4" {
 		t.Fatalf("first election put %q in the table", routes.held[152])
 	}
@@ -143,8 +144,20 @@ func TestTableElectorEmergencyIsImmediate(t *testing.T) {
 	el := awg31(PolicyLatency)
 	e := NewTableElector()
 	e.Tick([]TableUnit{el}, probes(map[string]int{"awg1": -1, "nwg1": 50, "nwg4": 30, "nwg5": 90}), nil, routes, 1_000)
-	// One second later — inside min-dwell and with no hold — the incumbent dies.
-	sw := e.Tick([]TableUnit{el}, probes(map[string]int{"awg1": -1, "nwg1": 50, "nwg4": -1, "nwg5": 90}), nil, routes, 2_000)
+	// One second later — inside min-dwell and with no hold — the incumbent fails a cycle: not dead yet
+	// (fall hysteresis), the table stays.
+	dead := probes(map[string]int{"awg1": -1, "nwg1": 50, "nwg4": -1, "nwg5": 90})
+	if sw := e.Tick([]TableUnit{el}, dead, nil, routes, 2_000); len(sw) != 0 {
+		t.Fatalf("one dead cycle switched: %+v", sw)
+	}
+	if m := e.States()[0].Measurements["nl4"]; m.Alive || !m.Grace {
+		t.Fatalf("incumbent in its grace cycle: %+v", m)
+	}
+	if sw := e.Tick([]TableUnit{el}, dead, nil, routes, 2_250); len(sw) != 0 {
+		t.Fatalf("two dead cycles switched (default is three): %+v", sw)
+	}
+	// The third consecutive dead cycle is a death: an emergency, still inside min-dwell.
+	sw := e.Tick([]TableUnit{el}, dead, nil, routes, 2_500)
 	if len(sw) != 1 || sw[0].To != "nl1" || !sw[0].Emergency {
 		t.Fatalf("emergency: %+v", sw)
 	}
@@ -187,8 +200,10 @@ func TestTableElectorSelectorKeepsThePick(t *testing.T) {
 	if sw := e.Tick([]TableUnit{el}, all, nil, routes, 1_000); len(sw) != 1 || sw[0].Wrote || routes.held[152] != "nwg4" {
 		t.Fatalf("the pick, already in the table, must be adopted without a write: %+v %v", sw, routes.writes)
 	}
-	// The pick dies: first alive in order.
+	// The pick dies (three cycles): first alive in order.
 	e.Tick([]TableUnit{el}, probes(map[string]int{"awg1": -1, "nwg1": 5, "nwg4": -1, "nwg5": 5}), nil, routes, 2_000)
+	e.Tick([]TableUnit{el}, probes(map[string]int{"awg1": -1, "nwg1": 5, "nwg4": -1, "nwg5": 5}), nil, routes, 2_500)
+	e.Tick([]TableUnit{el}, probes(map[string]int{"awg1": -1, "nwg1": 5, "nwg4": -1, "nwg5": 5}), nil, routes, 3_000)
 	if routes.held[152] != "nwg1" {
 		t.Fatalf("pick down: %q", routes.held[152])
 	}
@@ -228,6 +243,61 @@ func TestTableElectorLeavesTheTableAlone(t *testing.T) {
 
 // A probe that did not run is not a dead member: the monitor's verdict stands in for it. A member
 // with no kernel link is never a candidate. A lossy member stays alive and pays 10 ms per lost percent.
+// A pass that ran out of its budget leaves some candidates without an attempt. Such a candidate
+// keeps the verdict of its own last measurement: ca was measured dead one pass ago and answers its
+// own ping target, so the monitor calls it alive, and an ordered group must not go back to it over
+// nl4, which this pass measured alive.
+func TestTableElectorDoesNotMoveToAMemberMeasuredDeadLastPass(t *testing.T) {
+	routes := &fakeTables{held: map[int]string{152: "awg1"}}
+	el := awg31(PolicyOrdered)
+	mon := monitorStub{"ca": {Alive: true, LatencyMs: 5}, "nl1": {Alive: true, LatencyMs: 5}}
+	e := NewTableElector()
+	e.Tick([]TableUnit{el}, probes(map[string]int{"awg1": -1, "nwg1": 50, "nwg4": 60, "nwg5": 70}), mon, routes, 1_000)
+	if routes.held[152] != "nwg1" {
+		t.Fatalf("first pass: table on %q, want nwg1", routes.held[152])
+	}
+	// nl1 dies (three passes, fall hysteresis); ca got no attempt in any.
+	for _, now := range []int64{21_000, 31_000} {
+		if sw := e.Tick([]TableUnit{el}, probes(map[string]int{"nwg1": -1, "nwg4": 60, "nwg5": 70}), mon, routes, now); len(sw) != 0 {
+			t.Fatalf("a dead pass inside the hysteresis moved the table: %+v", sw)
+		}
+	}
+	sw := e.Tick([]TableUnit{el}, probes(map[string]int{"nwg1": -1, "nwg4": 60, "nwg5": 70}), mon, routes, 41_000)
+	if len(sw) != 1 || sw[0].To != "nl4" || routes.held[152] != "nwg4" {
+		t.Fatalf("third pass: %+v, table on %q, want one move to nl4", sw, routes.held[152])
+	}
+	if m := e.States()[0].Measurements["ca"]; m.Source != "probe" || m.Alive || m.At != 1_000 {
+		t.Fatalf("ca's measurement %+v, want the dead one of the first pass carried over", m)
+	}
+}
+
+// With the uplink away every link times out and the passes run out of budget, each leaving a
+// different member unmeasured, while the monitor's local-fault gate keeps calling all of them alive.
+// The table may move once, to a member last measured alive; it must not bounce between members the
+// passes have already found dead.
+func TestTableElectorDoesNotBounceThroughAnOutage(t *testing.T) {
+	routes := &fakeTables{held: map[int]string{152: "awg1"}}
+	el := awg31(PolicyOrdered)
+	mon := monitorStub{"ca": {Alive: true}, "nl1": {Alive: true}, "nl4": {Alive: true}, "nl5": {Alive: true}}
+	e := NewTableElector()
+	e.Tick([]TableUnit{el}, probes(map[string]int{"awg1": 40, "nwg1": 50, "nwg4": 60, "nwg5": 70}), mon, routes, 1_000)
+	if len(routes.writes) != 0 {
+		t.Fatalf("a healthy first member moved: %v", routes.writes)
+	}
+	starved := []string{"nwg1", "awg1", "nwg1", "awg1", "nwg1"}
+	for i, skip := range starved {
+		ms := map[string]int{"awg1": -1, "nwg1": -1, "nwg4": -1, "nwg5": -1}
+		delete(ms, skip)
+		e.Tick([]TableUnit{el}, probes(ms), mon, routes, int64(21_000+20_000*i))
+	}
+	// The incumbent's dead passes are never two fresh ones in a row before every other member is
+	// found dead too (a carried verdict counts no new cycle), so with the fall hysteresis the table
+	// does not move at all; it used to move once, to nl1.
+	if len(routes.writes) != 0 {
+		t.Fatalf("writes through the outage %v, want none", routes.writes)
+	}
+}
+
 func TestHealthForFallsBackToTheMonitorAndScoresLoss(t *testing.T) {
 	el := awg31(PolicyLatency)
 	el.Candidates = append(el.Candidates, "socks")
@@ -276,12 +346,14 @@ func TestTableElectorState(t *testing.T) {
 	e := NewTableElector()
 	e.Tick([]TableUnit{el}, probes(map[string]int{"awg1": -1, "nwg1": 50, "nwg4": 30, "nwg5": 90}), nil, routes, 1_000)
 	e.Tick([]TableUnit{el}, probes(map[string]int{"awg1": -1, "nwg1": 50, "nwg4": -1, "nwg5": 90}), nil, routes, 2_000)
+	e.Tick([]TableUnit{el}, probes(map[string]int{"awg1": -1, "nwg1": 50, "nwg4": -1, "nwg5": 90}), nil, routes, 2_250)
+	e.Tick([]TableUnit{el}, probes(map[string]int{"awg1": -1, "nwg1": 50, "nwg4": -1, "nwg5": 90}), nil, routes, 2_500)
 	st := e.States()
 	if len(st) != 1 {
 		t.Fatalf("states %+v", st)
 	}
 	s := st[0]
-	if s.ID != "group:grp-awg31@152" || s.Current != "nl1" || s.CurrentIface != "nwg1" || s.Since != 2_000 || s.Reason != ReasonDead {
+	if s.ID != "group:grp-awg31@152" || s.Current != "nl1" || s.CurrentIface != "nwg1" || s.Since != 2_500 || s.Reason != ReasonDead {
 		t.Fatalf("state %+v", s)
 	}
 	if len(s.Events) != 2 || s.Events[0].Reason != ReasonDead || s.Events[0].From != "ca" || s.Events[0].RTTTo != 30 ||
@@ -291,9 +363,10 @@ func TestTableElectorState(t *testing.T) {
 	if m := s.Measurements["nl4"]; m.Alive || m.LossPct != 100 {
 		t.Fatalf("nl4 %+v", m)
 	}
-	for i := 0; i < unitEventCap+5; i++ {
+	for i := 0; i < 3*(unitEventCap+5); i++ {
+		// Three cycles per state: fewer dead cycles of the incumbent are no death (fall hysteresis).
 		alive := map[string]int{"awg1": -1, "nwg1": 50, "nwg4": -1, "nwg5": -1}
-		if i%2 == 1 {
+		if (i/3)%2 == 1 {
 			alive = map[string]int{"awg1": -1, "nwg1": -1, "nwg4": -1, "nwg5": 50}
 		}
 		e.Tick([]TableUnit{el}, probes(alive), nil, routes, int64(3_000+i))

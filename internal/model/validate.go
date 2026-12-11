@@ -263,6 +263,9 @@ func (p *Profile) Validate() error {
 			}
 		}
 	}
+	if err := validateCarriers(p); err != nil {
+		return err
+	}
 
 	for _, g := range p.Groups {
 		if g.ID == "" {
@@ -287,6 +290,12 @@ func (p *Profile) Validate() error {
 			}
 		default:
 			return fmt.Errorf("group %q: invalid election_mode %q (latency|throughput|mixed)", g.ID, g.ElectionMode)
+		}
+		if g.Test != nil && (g.Test.FailCycles < 0 || g.Test.FailCycles > MaxFailCycles) {
+			return fmt.Errorf("group %q: fail_cycles %d out of range (1-%d, 0 = default)", g.ID, g.Test.FailCycles, MaxFailCycles)
+		}
+		if g.Test != nil && (g.Test.FailbackMin < 0 || g.Test.FailbackMin > MaxFailbackMin) {
+			return fmt.Errorf("group %q: failback_min %d out of range (1-%d minutes, 0 = default)", g.ID, g.Test.FailbackMin, MaxFailbackMin)
 		}
 	}
 
@@ -658,6 +667,10 @@ func endpointLoadProblem(e *Endpoint) string {
 		return "missing required " + missing
 	}
 	if p := invalidProtoParam(e); p != "" {
+		return p
+	}
+	// An XHTTP setting sing-box-extended refuses at decode stops its whole shared config.
+	if p := XHTTPProblem(e.Transport); p != "" {
 		return p
 	}
 	// TLS settings the protocol params do not cover: an ECH config sing-box would load and then fail

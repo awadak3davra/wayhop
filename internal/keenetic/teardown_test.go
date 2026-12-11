@@ -102,3 +102,27 @@ func TestRouteTeardownCommandsKeepsInterfaces(t *testing.T) {
 		t.Error("a nil plan has nothing to remove")
 	}
 }
+
+// CreatedInterfaces names exactly the interfaces TeardownCommands removes: the slots WayHop owns.
+func TestCreatedInterfaces(t *testing.T) {
+	awg := awgEndpoint()
+	awg.ID, awg.Enabled = "awg-example", true
+	plan, err := Compile(&model.Profile{Endpoints: []model.Endpoint{awg}}, CompileOptions{
+		OccupiedInterfaces: map[string]bool{"Wireguard10": true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := CreatedInterfaces(plan)
+	if len(got) != 1 || got[0] != "Wireguard11" || plan.IfaceFor["awg-example"] != "Wireguard11" {
+		t.Fatalf("created %v, IfaceFor %v", got, plan.IfaceFor)
+	}
+	for _, command := range TeardownCommands(plan) {
+		if strings.HasPrefix(command, "no interface ") && command != "no interface "+got[0] {
+			t.Fatalf("teardown removes %q, not named by CreatedInterfaces %v", command, got)
+		}
+	}
+	if CreatedInterfaces(nil) != nil {
+		t.Fatal("a nil plan creates nothing")
+	}
+}

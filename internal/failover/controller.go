@@ -54,13 +54,21 @@ type Config struct {
 	// throughput choice, when it is slower than the fastest alive one by more than this AND by more
 	// than that member's own latency (over twice as slow). 0 = 150 ms.
 	MixedLatencySlackMs int
-	FailbackHoldMS      int64 // a non-emergency (failback/optimization) switch's target must stay stably wanted this long before it commits (the Runner enforces it); an emergency switch off a dead member ignores it
+	// FailCycles is the kernel elector's fall hysteresis: consecutive probe cycles without a success
+	// before an alive incumbent is dead (a link that is down is dead at once). 0 = 3.
+	FailCycles int
+	// KeepAfterRecovery: a selector whose manual pick works again stays on the stand-in it moved to,
+	// and the panel offers "works again · switch back?" (manual groups never switch on their own
+	// when nothing is broken). The pick is still where it goes back to when the stand-in fails.
+	KeepAfterRecovery bool
+	FailbackHoldMS    int64 // a non-emergency (failback/optimization) switch's target must stay stably wanted this long before it commits (the Runner enforces it); an emergency switch off a dead member ignores it
 }
 
 const (
 	defaultToleranceMs            = 50
 	defaultMinDwellMS             = 10000
 	defaultFailbackHoldMS         = 30000
+	defaultFailCycles             = 3
 	defaultThroughputTolerancePct = 20
 	defaultMixedLatencySlackMs    = 150
 	throughputSampleFreshWindowMS = 24 * 60 * 60 * 1000
@@ -85,6 +93,13 @@ func (c Config) minDwell() int64 {
 		return c.MinDwellMS
 	}
 	return defaultMinDwellMS
+}
+
+func (c Config) failCycles() int {
+	if c.FailCycles > 0 {
+		return c.FailCycles
+	}
+	return defaultFailCycles
 }
 
 func (c Config) failbackHold() int64 {
@@ -315,6 +330,9 @@ func ideal(in DecideInput) (id, reason string) {
 		if pickAlive, _, _ := in.memberAlive(in.Pick); in.Pick != "" && pickAlive {
 			if in.Pick == in.Current {
 				return in.Current, "manual pick still healthy"
+			}
+			if in.Cfg.KeepAfterRecovery && in.Current != "" && curAlive {
+				return in.Current, "manual pick healthy again; kept until switched back"
 			}
 			return in.Pick, "manual pick healthy again"
 		}

@@ -196,7 +196,7 @@ jobs:
       - name: node --check every embedded dist script
         run: |
           set -euo pipefail
-          for f in web/dist/*.js web/dist/i18n/*.js; do node --check "$f"; echo "  ok: $f"; done
+          for f in web/dist/*.js web/dist/i18n/*.js web/dist/i18n/*/*.js; do node --check "$f"; echo "  ok: $f"; done
       - name: i18n completeness (core dictionaries + the files the browser downloads)
         run: node scripts/check-i18n.mjs
       - name: a11y contract (burger aria-expanded, apply-banner live region, nav guard, redaction)

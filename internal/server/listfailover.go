@@ -168,6 +168,7 @@ func (s *Server) listFailoverTick(ctx context.Context) {
 	}
 	ifaceOf := kernelIfaceByEndpoint(profile, s.appliedKernelDevices())
 	units := kernelUnitsFrom(plan, profile, ifaceOf)
+	markDownLinks(units, io.up) // a group incumbent whose link is down dies at once, any other after two cycles
 	// A fastest list's unit is handed in on every tick (the elector forgets a unit it is not given)
 	// but decides only on its own measurement cycle (fresh).
 	now := time.Now().UnixMilli()
@@ -191,7 +192,18 @@ func (s *Server) listFailoverTick(ctx context.Context) {
 		}
 		u := unitByTable(units, ev)
 		log.Printf("list failover: %s (table %d) %s -> %s: %s (%s)", u.Name, u.Key.Table, orNone(ev.FromIface), ev.ToIface, ev.Reason, ev.Detail)
-		s.monitor.RecordSwitch(u.Group, u.Name, orNone(ev.FromIface), ev.ToIface)
+		// The event names exits, as every other switch does: a chat that read "nwg3 -> nwg5" could not
+		// tell which connection that was. A device no member owns keeps its name.
+		from, to := orNone(ev.FromIface), ev.ToIface
+		if g := profile.GroupByID(u.Group); g != nil {
+			if m := memberOnLink(*g, ifaceOf, ev.FromIface); m != "" {
+				from = m
+			}
+			if m := memberOnLink(*g, ifaceOf, ev.ToIface); m != "" {
+				to = m
+			}
+		}
+		s.monitor.RecordSwitch(u.Group, u.Name, from, to)
 	}
 	// Both families follow one election. Moving only v4 left marked v6 on the dead member: into the
 	// dead tunnel while its device was up, out the WAN once the kernel flushed the route, and still out

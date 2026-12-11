@@ -1,6 +1,8 @@
 package server
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -43,5 +45,20 @@ func TestComputeUIETag(t *testing.T) {
 	added["new-widget.js"] = &fstest.MapFile{Data: []byte("new")}
 	if computeUIETag(added) == e1 {
 		t.Fatal("ETag must change when a new asset is added")
+	}
+}
+
+// TestHealthCarriesTheUIBuild: /api/health names the embedded panel's content hash, and it is the
+// static ETag's hash. The panel appends it to every route chunk it loads (loadChunk), so a chunk of
+// an earlier build is a different URL and cannot be paired with this build's app.js.
+func TestHealthCarriesTheUIBuild(t *testing.T) {
+	s := servererrorpaths_server(t)
+	s.singbox = nil
+	s.ui = fstest.MapFS{"app.js": {Data: []byte("app")}, "page-x.js": {Data: []byte("x")}}
+	w := httptest.NewRecorder()
+	s.handleHealth(w, httptest.NewRequest(http.MethodGet, "/api/health", nil))
+	want := strings.TrimSuffix(strings.TrimPrefix(s.uiETag(), `W/"`), `"`)
+	if !strings.HasPrefix(want, "wr-") || !strings.Contains(w.Body.String(), `"ui":"`+want+`"`) {
+		t.Fatalf("health must carry ui %q: %s", want, w.Body.String())
 	}
 }

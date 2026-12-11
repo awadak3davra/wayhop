@@ -64,6 +64,10 @@ type Plane struct {
 	// servers; without it the generator drops them and every rule that targets them, so those
 	// lookups fall through to the next matching rule or the default resolver.
 	TUN bool
+	// FakeIPLists are the routing lists (by ID) the kernel plane answers with FakeIP (KeeneticOS fast):
+	// dnsmasq hands their names only to WayHop's FakeIP resolver, which asks for the real address
+	// through the list's own device. No lookup of theirs leaves by the plane's servers.
+	FakeIPLists map[string]bool
 }
 
 // DetectAsymmetric reports routing lists whose traffic egress and DNS egress disagree.
@@ -157,7 +161,7 @@ func DetectAsymmetric(p model.Profile, plane Plane) []Asymmetry {
 
 	var out []Asymmetry
 	for _, rl := range p.RoutingLists {
-		if !rl.Enabled || strings.EqualFold(rl.Outbound, "block") {
+		if !rl.Enabled || strings.EqualFold(rl.Outbound, "block") || plane.FakeIPLists[rl.ID] {
 			continue
 		}
 		res, covered := byList[rl.ID]

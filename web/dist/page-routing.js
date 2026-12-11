@@ -21,68 +21,6 @@ function rlCached(rl, kind) {
   return rl[kind + "_cache_count"] || 0;
 }
 
-// RL_MEM_COLOURS gives each list a stable slot colour so the bar and the per-row figures below it
-// name the same thing. Position-based rather than hashed: the row order IS the match order, so the
-// bar reads left to right the way the list does top to bottom.
-const RL_MEM_COLOURS = ["var(--accent)", "var(--ok)", "var(--warn)", "#a78bfa", "#22d3ee", "#f472b6", "#facc15", "#94a3b8"];
-
-// listMemoryCard shows what the routing lists cost in kernel memory: one bar segmented per list, and
-// a figure per list beneath it.
-//
-// The numbers come from the kernel's own accounting (`ipset list -t`, one call), not from an estimate
-// derived from entry counts — a hash set's footprint depends on its sizing, not only on how much is
-// in it. A list the kernel holds no set for is ABSENT rather than zero: on a router where the plane
-// is not installed nothing is measured, and "costs nothing" would be a different claim.
-function listMemoryCard(lists) {
-  const card = el("div", { class: "card rl-mem" });
-  card.appendChild(el("div", { class: "card-title", style: "margin-bottom:8px" }, t("Kernel memory used by these lists")));
-  const body = el("div", {}, el("div", { class: "hint" }, t("measuring…")));
-  card.appendChild(body);
-  api.get("/api/pbr/lists/memory").then(r => {
-    body.innerHTML = "";
-    if (!r || !r.measured) {
-      body.appendChild(el("div", { class: "hint" }, r && r.reason === "nft"
-        ? t("Not measured: nftables does not report how much memory its sets use.")
-        : t("Not measured: the kernel routing plane is not installed on this router, so these lists hold no kernel sets.")));
-      return;
-    }
-    const byID = new Map((r.lists || []).map(e => [e.id, e]));
-    const shown = lists.map((rl, i) => ({ rl, i, bytes: (byID.get(rl.id) || {}).bytes || 0 }))
-      .filter(x => x.bytes > 0);
-    if (!shown.length) {
-      body.appendChild(el("div", { class: "hint" },
-        t("No kernel sets yet — apply the routing plane and these lists will appear here with what they cost.")));
-      return;
-    }
-    const total = shown.reduce((n, x) => n + x.bytes, 0);
-    const bar = el("div", { class: "rl-mem-bar", role: "img",
-      "aria-label": tn("{0} list holding {1} of kernel memory|{0} lists holding {1} of kernel memory", shown.length, fmtBytes(total)) });
-    shown.forEach(x => {
-      // Percent of the total, floored at a visible sliver: a list costing 800 bytes next to one
-      // costing half a megabyte would otherwise be an invisible segment with a legend entry.
-      const pct = Math.max(1.5, (x.bytes * 100) / total);
-      bar.appendChild(el("span", { class: "rl-mem-seg",
-        style: "width:" + pct.toFixed(2) + "%;background:" + RL_MEM_COLOURS[x.i % RL_MEM_COLOURS.length],
-        title: (x.rl.name || x.rl.id) + " — " + fmtBytes(x.bytes) }));
-    });
-    body.appendChild(bar);
-    const legend = el("div", { class: "rl-mem-legend" });
-    shown.sort((a, b) => b.bytes - a.bytes).forEach(x => {
-      legend.appendChild(el("div", { class: "rl-mem-item" },
-        el("span", { class: "rl-mem-dot", style: "background:" + RL_MEM_COLOURS[x.i % RL_MEM_COLOURS.length] }),
-        el("span", { class: "rl-mem-name" }, x.rl.name || x.rl.id),
-        el("span", { class: "rl-mem-size" }, fmtBytes(x.bytes))));
-    });
-    body.appendChild(legend);
-    body.appendChild(el("div", { class: "hint" },
-      t("{0} in total. This is kernel memory, held for as long as the lists are applied.", fmtBytes(total))));
-  }).catch(e => {
-    body.innerHTML = "";
-    body.appendChild(el("div", { class: "hint" }, t("Could not read kernel memory: {0}", e.message)));
-  });
-  return card;
-}
-
 function rlFirstTunnel() {
   const e = state.profile.endpoints.find(x => x.enabled);
   if (e) return e.id;
@@ -90,7 +28,61 @@ function rlFirstTunnel() {
   return "direct";
 }
 
-function rlOutboundFor(suggest) { return suggest === "block" ? "block" : suggest === "direct" ? "direct" : rlFirstTunnel(); }
+function rlOutboundFor(suggest) { return suggest === "block" ? "block" : suggest === "direct" ? "direct" : rlDefaultExit(); }
+
+// rlNeeds is the set of protocols with no native path here (the daemon's capability probe), read
+// once per page load. Until it answers, the Go floor (generator.singboxRequiredProtos) stands in, so
+// a list added in the first second is judged the same way.
+let rlNeeds = new Set(["vless", "vmess", "trojan", "shadowsocks", "hysteria2", "tuic", "anytls", "openvpn", "snell", "openconnect", "ssh", "socks", "http"]);
+let rlNeedsP = null;
+function rlLoadNeeds() {
+  rlNeedsP = rlNeedsP || api.get("/api/native/capabilities")
+    .then(c => { if (c && Array.isArray(c.singbox_required)) rlNeeds = new Set(c.singbox_required.map(x => String(x).toLowerCase())); })
+    .catch(() => {});
+  return rlNeedsP;
+}
+function rlCoreAvailable() { return !!(state.health && state.health.singbox && state.health.singbox.available); }
+
+// rlExitWorks says whether an exit can carry a list on this router now: an enabled connection whose
+// protocol has a native path or whose engine (sing-box) is installed, or a group with at least one
+// such member. A new list used to land on the first enabled connection, which on the review's router
+// was "Reality DE": it needs the missing sing-box, so the list was saved routed nowhere, silently.
+function rlExitWorks(id, depth) {
+  if (!id || id === "direct" || id === "block" || String(id).startsWith("ndm-policy:")) return true;
+  if ((depth || 0) > 4) return false;
+  const p = state.profile || {};
+  const ep = (p.endpoints || []).find(e => e.id === id);
+  if (ep) return !!ep.enabled && (rlCoreAvailable() || !rlNeeds.has(String(ep.protocol || "").toLowerCase()) || ep.engine === "amneziawg" || ep.engine === "external");
+  const g = (p.groups || []).find(x => x.id === id);
+  if (g) return (g.members || []).some(m => rlExitWorks(m, (depth || 0) + 1));
+  return false;
+}
+
+// rlDefaultExit is where a NEW list goes unless the operator picks otherwise: the main exit (the
+// default route's), then the first exit group that can work, then the first connection that can,
+// and only then the old first-enabled guess.
+function rlDefaultExit() {
+  const p = state.profile || {};
+  const def = (p.rules || []).find(r => r.default && r.outbound && r.outbound !== "block" && r.outbound !== "direct");
+  if (def && rlExitWorks(def.outbound)) return def.outbound;
+  const g = (p.groups || []).find(x => rlExitWorks(x.id));
+  if (g) return g.id;
+  const e = (p.endpoints || []).find(x => x.enabled && rlExitWorks(x.id));
+  if (e) return e.id;
+  return rlFirstTunnel();
+}
+
+// rlMarkExits labels, in a route <select>, the exits that cannot work here, so a choice that would
+// carry nothing is visible at the point of choice rather than after Apply.
+function rlMarkExits(sel) {
+  [...sel.options].forEach(o => {
+    if (!rlExitWorks(o.value) && !o.dataset.rlMarked) {
+      o.dataset.rlMarked = "1";
+      o.textContent += " — " + t("needs sing-box");
+    }
+  });
+  return sel;
+}
 
 // rlKeepsFormat is the daemon's rule for a rule-set format carried to a new URL
 // (model.CarriedRuleSetFormat, QA-150): kept when the new URL's file name has no extension (a mirror,
@@ -115,61 +107,354 @@ function rlSlug(s) {
 // The lists ticked for a group change. Kept by id outside the rows so a re-render does not lose them.
 const rlSelected = new Set();
 
-// routingBulkBar is the strip above the lists: tick lists, pick one exit, and move them all there,
-// either where their traffic goes or where their source is downloaded through.
+// routingBulkBar is the batch bar above the lists (UI review cycle 2, B-R3; RULES T2-T4, T10, O1): it
+// appears once a list is ticked and holds every action for the selection, Switch on, Switch off, Set
+// route…, Set download…, Delete and Cancel. While it is up, each row's own controls (its on/off box,
+// its route select and its "…" menu) are disabled, so one change never mixes a row and the selection;
+// Esc or Cancel clears the selection. The tri-state "select all" lives in the table header.
 function routingBulkBar(lists) {
   const ids = lists.map(l => l.id);
   for (const id of Array.from(rlSelected)) if (!ids.includes(id)) rlSelected.delete(id);
   const all = el("input", { type: "checkbox", "aria-label": t("Select all lists") });
-  const count = el("span", { class: "hint" });
-  const routeSel = addKeeneticPolicies(routingOutboundSelect("direct", true));
-  routeSel.setAttribute("aria-label", t("Route the selected lists via"));
-  const dlSel = routingOutboundSelect("direct", false);
-  routeSel.style.cssText = dlSel.style.cssText = "width:auto;min-width:170px;max-width:240px";
-  dlSel.setAttribute("aria-label", t("Download the selected lists via"));
-  const goRoute = el("button", { class: "btn btn-sm", onclick: () => bulkSetExit("outbound", routeSel.value) }, t("Set route"));
-  const goDl = el("button", { class: "btn btn-sm", onclick: () => bulkSetExit("download_via", dlSel.value === "direct" ? "" : dlSel.value) }, t("Set download"));
+  const count = el("span", { class: "rl-bulk-n", role: "status" });
+  const btn = (label, onclick, cls) => el("button", { class: "btn btn-sm" + (cls ? " " + cls : ""), type: "button", onclick }, label);
+  const on = btn(t("Switch on"), () => rlBulkEnable(true));
+  const off = btn(t("Switch off"), () => rlBulkEnable(false));
+  const route = btn(t("Set route…"), () => rlBulkPickExit("outbound"));
+  const dl = btn(t("Set download…"), () => rlBulkPickExit("download_via"));
+  const del = btn(t("Delete"), () => rlBulkDelete(), "btn-danger");
+  const cancel = btn(t("Cancel"), () => { rlSelected.clear(); sync(); }, "btn-ghost");
+  const rowOff = t("Clear the selection to change one list");
   const sync = () => {
     const n = rlSelected.size;
     const vis = shown().length;
     all.checked = n > 0 && n >= vis;
     all.indeterminate = n > 0 && n < vis;
-    count.textContent = n ? tn("{0} list selected|{0} lists selected", n) : t("Tick lists to change their exit together");
-    [routeSel, dlSel, goRoute, goDl].forEach(c => { c.disabled = n === 0; });
+    count.textContent = n ? tn("{0} list selected|{0} lists selected", n) : "";
+    const picked = lists.filter(l => rlSelected.has(l.id));
+    // An action that would change nothing is off, with the reason as its title.
+    on.disabled = !picked.some(l => !l.enabled);
+    on.title = on.disabled ? t("Every selected list is already on") : "";
+    off.disabled = !picked.some(l => l.enabled);
+    off.title = off.disabled ? t("Every selected list is already off") : "";
+    dl.disabled = !picked.some(l => l.source || l.cidr_source || l.domain_source);
+    dl.title = dl.disabled ? t("None of the selected lists downloads anything") : "";
+    bar.hidden = n === 0;
     document.querySelectorAll("[data-rlsel]").forEach(cb => { cb.checked = rlSelected.has(cb.getAttribute("data-rlsel")); });
+    // Batch mode: the rows' own actions wait (RULES T3).
+    document.querySelectorAll("[data-rlframe]").forEach(row => {
+      row.querySelectorAll(".rl-more, .rl-cell select").forEach(c => {
+        c.disabled = n > 0;
+        if (n > 0) c.title = rowOff; else if (c.title === rowOff) c.removeAttribute("title");
+      });
+      const sw = row.querySelector("[data-rlswitch]");
+      if (sw) {
+        if (n > 0) { sw.setAttribute("aria-disabled", "true"); sw.setAttribute("tabindex", "-1"); sw.title = rowOff; }
+        else if (sw.getAttribute("aria-disabled") === "true") { sw.removeAttribute("aria-disabled"); sw.setAttribute("tabindex", "0"); sw.removeAttribute("title"); }
+      }
+    });
   };
   // "All" means every list the filter leaves showing: a change must never reach a row the operator
   // cannot see.
   const shown = () => ids.filter(id => {
-    const row = document.querySelector('[data-rlframe="' + id + '"]');
+    const row = document.querySelector('[data-rlframe="' + CSS.escape(id) + '"]');
     return !row || row.style.display !== "none";
   });
   all.onchange = () => { rlSelected.clear(); if (all.checked) shown().forEach(id => rlSelected.add(id)); sync(); };
   window.rlBulkSync = sync;
+  const bar = el("div", { class: "rl-bulk", hidden: "", role: "toolbar", "aria-label": t("Actions for the selected lists") },
+    count, on, off, route, dl, del, cancel);
+  bar.selectAll = all; // renderRouting puts it in the table header
+  rlBindDocument();
   setTimeout(sync, 0);
-  return el("div", { class: "rl-bulk", style: "display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:10px" },
-    all, count,
-    el("span", {}, t("Route via")), routeSel, goRoute,
-    el("span", {}, t("Download via")), dlSel, goDl);
+  return bar;
+}
+
+// Esc clears the selection (RULES T4), unless a dialog or menu is open: those take Esc first. The
+// page-wide listeners are bound once, by the first render (not at load: harnesses run this chunk).
+let rlDocBound = false;
+function rlBindDocument() {
+  if (rlDocBound) return;
+  rlDocBound = true;
+  document.addEventListener("keydown", ev => {
+    if (ev.key !== "Escape" || ev.defaultPrevented || !rlSelected.size) return;
+    if (document.querySelector(".modal-backdrop")) return;
+    if (!document.querySelector(".rl-bulk:not([hidden])")) return;
+    rlSelected.clear();
+    if (window.rlBulkSync) window.rlBulkSync();
+  });
+  document.addEventListener("wh:pending-painted", () => { if (rlFilterSync) rlFilterSync(); });
+}
+
+// rlPicked is the ticked lists, in the stored order.
+function rlPicked() { return (state.profile.routing_lists || []).filter(l => rlSelected.has(l.id)); }
+
+// rlBulkEnable switches every ticked list on or off, one PATCH each (the row's own write), and says
+// how many changed. A list the server refuses keeps its state and is named.
+async function rlBulkEnable(want) {
+  if (applyInFlight) { toast(t("Apply in progress — finish it first"), "err"); return; }
+  let done = 0; const failed = [], changed = [];
+  for (const rl of rlPicked()) {
+    if (!!rl.enabled === want) continue;
+    try {
+      keepRev(rl, await api.post("/api/routing/" + encodeURIComponent(rl.id), { enabled: want }, 0, "PATCH"));
+      rl.enabled = want; done++; changed.push(rl.id);
+      _pendingLocal.add("routing_list:" + rl.id);
+    } catch (e) { failed.push((rl.name || rl.id) + ": " + e.message); }
+  }
+  rlSelected.clear();
+  updateDirty();
+  route();
+  // Put back switches the same lists the other way (C3B-R4: switching many lists off is the riskier
+  // group change, and a single delete already had its undo).
+  rlBulkSummary(done, failed, want ? "{0} list switched on|{0} lists switched on" : "{0} list switched off|{0} lists switched off",
+    changed.length ? () => rlBulkRevert(changed.map(id => [id, { enabled: !want }])) : null);
+}
+
+// rlBulkSummary says how a group change went. undo (optional) is offered as "Put back" on the toast.
+function rlBulkSummary(done, failed, key, undo) {
+  if (failed.length) toast(tn(key, done) + ". " + t("Refused: {0}", failed.join("; ")), "err");
+  else if (undo) {
+    toast(tn(key, done) + ". " + t("Saved. Takes effect after «Review and apply»."), "ok", { label: t("Put back"), onclick: undo });
+    paintPendingMarks();
+  } else { toastSavedPendingApply(tn(key, done)); paintPendingMarks(); }
+}
+
+// rlBulkRevert writes back the fields a group change replaced: [[id, {field: old value}], ...]. Each
+// list is saved whole against its current revision, as the row's own save does.
+async function rlBulkRevert(prev) {
+  let n = 0; const failed = [];
+  for (const [id, fields] of prev) {
+    const rl = (state.profile.routing_lists || []).find(l => l.id === id);
+    if (!rl) continue;
+    const before = Object.assign({}, rl);
+    Object.assign(rl, fields);
+    try { keepRev(rl, await api.post("/api/routing", rl, ifMatch(rl))); n++; _pendingLocal.add("routing_list:" + id); }
+    catch (e) { Object.assign(rl, before); failed.push((rl.name || id) + ": " + e.message); }
+  }
+  updateDirty();
+  route();
+  if (failed.length) toast(t("Refused: {0}", failed.join("; ")), "err");
+  else toastSavedPendingApply(tn("{0} list put back|{0} lists put back", n));
+}
+
+// rlBulkPickExit asks for one exit in a small dialog and sets it on every ticked list: where their
+// traffic goes (outbound) or what their source is downloaded through (download_via). The picker
+// starts empty and its button stays off until an exit is chosen (B-R2: a preselected "Direct" once
+// sent every ticked list around the tunnel in one click).
+function rlBulkPickExit(field) {
+  const route = field === "outbound";
+  const picked = rlPicked();
+  const sel = route ? addKeeneticPolicies(rlMarkExits(routingOutboundSelect("", true))) : routingOutboundSelect("", false);
+  sel.insertBefore(el("option", { value: "", disabled: "" }, t("Choose an exit…")), sel.firstChild);
+  sel.value = "";
+  sel.title = "";
+  const id = "rl-bulk-exit-" + field;
+  sel.id = id;
+  const go = el("button", { class: "btn btn-primary", type: "button", disabled: "" }, route ? t("Set route") : t("Set download"));
+  sel.addEventListener("change", () => { go.disabled = !sel.value; });
+  const names = picked.map(l => l.name || l.id);
+  const back = modal({
+    title: route ? tn("Route {0} list via|Route {0} lists via", picked.length) : tn("Download {0} list via|Download {0} lists via", picked.length),
+    body: el("div", {},
+      el("div", { class: "field" }, el("label", { for: id }, route ? t("Route matching traffic via") : t("Download the list via")), sel),
+      el("div", { class: "hint" }, names.join(", "))),
+    footer: el("div", { style: "display:flex;gap:10px;justify-content:flex-end" },
+      el("button", { class: "btn", type: "button", onclick: () => back.close() }, t("Cancel")), go),
+  });
+  go.onclick = () => {
+    const v = sel.value;
+    if (!v) return;
+    back.close();
+    bulkSetExit(field, route ? v : (v === "direct" ? "" : v));
+  };
 }
 
 // bulkSetExit writes one field of every ticked list, one save each (the same checked save a single
 // dropdown makes), and says how many went through. A list the server refuses keeps its old value.
 async function bulkSetExit(field, value) {
   if (applyInFlight) { toast(t("Apply in progress — finish it first"), "err"); return; }
-  const picked = (state.profile.routing_lists || []).filter(l => rlSelected.has(l.id));
-  let done = 0; const failed = [];
-  for (const rl of picked) {
+  let done = 0; const failed = [], undo = [];
+  for (const rl of rlPicked()) {
     if (field === "download_via" && !(rl.source || rl.cidr_source || rl.domain_source)) continue; // nothing to download
-    const prev = rl[field];
+    const prev = rl[field], prevC = rl.candidates;
+    if (prev === value) continue;
     rl[field] = value;
-    try { keepRev(rl, await api.post("/api/routing", rl, ifMatch(rl))); done++; }
-    catch (e) { rl[field] = prev; failed.push((rl.name || rl.id) + ": " + e.message); }
+    // As the row's select: with several tunnels the outbound is the first of them (the server keeps
+    // outbound = candidates[0]), so the chosen one moves to the front and the others stay.
+    if (field === "outbound" && Array.isArray(rl.candidates) && rl.candidates.length) {
+      rl.candidates = rlTunnelLike(value) ? [value].concat(rl.candidates.filter(c => c !== value)) : [];
+    }
+    try {
+      keepRev(rl, await api.post("/api/routing", rl, ifMatch(rl))); done++; _pendingLocal.add("routing_list:" + rl.id);
+      undo.push([rl.id, field === "outbound" ? { outbound: prev, candidates: prevC } : { [field]: prev }]);
+    }
+    catch (e) { rl[field] = prev; rl.candidates = prevC; failed.push((rl.name || rl.id) + ": " + e.message); }
   }
+  rlSelected.clear();
   updateDirty();
   route();
-  if (failed.length) toast(tn("{0} list changed, others refused: {1}|{0} lists changed, others refused: {1}", done, failed.join("; ")), "err");
-  else toast(tn("{0} list changed|{0} lists changed", done), "ok");
+  rlBulkSummary(done, failed, field === "outbound" ? "{0} list rerouted|{0} lists rerouted" : "{0} list changed|{0} lists changed",
+    undo.length ? () => rlBulkRevert(undo) : null);
+}
+
+// rlBulkDelete deletes every ticked list after one confirm that names them (RULES T10), then offers
+// Undo like a single delete does.
+async function rlBulkDelete() {
+  if (applyInFlight) { toast(t("Apply in progress — finish it first"), "err"); return; }
+  const picked = rlPicked();
+  if (!picked.length) return;
+  const names = picked.map(l => l.name || l.id);
+  if (!await modalConfirm(t("Their sites and addresses go back to the default route. You can undo this for a few seconds."),
+    { danger: true, title: tn("Delete {0} routing list?|Delete {0} routing lists?", picked.length),
+      okLabel: tn("Delete {0} list|Delete {0} lists", picked.length), dependents: names, dependentsTitle: t("Lists to delete:") })) return;
+  await rlDeleteLists(picked);
+}
+
+// rlDeleteLists deletes lists one by one, in the stored order, keeping each answer's undo token. A
+// list a DNS rule still uses is asked about once for all of them (remove it from those rules and
+// delete, or keep it). Then one toast says what went, with "Undo" for ~10 s.
+async function rlDeleteLists(lists) {
+  const tokens = [], gone = [], inUse = [], failed = [];
+  const del = async (rl, detach) => {
+    const r = await api.del("/api/routing/" + encodeURIComponent(rl.id) + (detach ? "?detach=1" : ""));
+    if (r && r.undo) tokens.push(r.undo);
+    gone.push(rl.name || rl.id);
+  };
+  for (const rl of lists) {
+    try { await del(rl, false); }
+    catch (e) {
+      const data = e && e.data;
+      if (data && data.code === "ROUTING_LIST_IN_USE") inUse.push({ rl, rules: (data.dependents || []).map(d => d.name || d.id) });
+      else failed.push((rl.name || rl.id) + ": " + e.message);
+    }
+  }
+  if (inUse.length) {
+    // A DNS rule still matches on these lists. Offer the way out instead of naming the rule and
+    // leaving the operator to find it: take the list out of those rules (a rule that matched on
+    // nothing else goes with it) and delete. Undo puts the rules back too.
+    const one = inUse.length === 1 ? inUse[0] : null;
+    const msg = one
+      ? t("DNS rules still use {0}: {1}. Remove the list from those rules (a rule that matches nothing else is deleted) and delete the list?", one.rl.name || one.rl.id, one.rules.join(", "))
+      : t("DNS rules still use these lists. Remove the lists from those rules (a rule that matches nothing else is deleted) and delete them?");
+    if (await modalConfirm(msg, { danger: true,
+      title: one ? t("Delete routing list {0}?", one.rl.name || one.rl.id) : tn("Delete {0} routing list?|Delete {0} routing lists?", inUse.length),
+      okLabel: t("Remove from rules and delete"),
+      dependents: inUse.map(x => (one ? "" : (x.rl.name || x.rl.id) + ": ") + x.rules.join(", ")), dependentsTitle: t("DNS rules that use it:") })) {
+      for (const x of inUse) {
+        try { await del(x.rl, true); } catch (e2) { failed.push((x.rl.name || x.rl.id) + ": " + e2.message); }
+      }
+    }
+  }
+  rlSelected.clear();
+  if (gone.length) { await loadProfile(); route(); }
+  if (failed.length) { toast(t("Refused: {0}", failed.join("; ")), "err"); return; }
+  if (!gone.length) return;
+  const what = gone.length === 1 ? t("Deleted «{0}»", gone[0]) : tn("{0} list deleted|{0} lists deleted", gone.length);
+  toast(what + ". " + t("Saved. Takes effect after «Review and apply»."), "ok",
+    tokens.length === gone.length ? { label: t("Put back"), onclick: () => rlUndoDelete(tokens, gone) } : null);
+}
+
+// rlUndoDelete puts deleted lists back through POST /api/routing/restore: same id, position, route,
+// sources and fetched entries, and the DNS rules a detach changed (internal/server/routingundo.go).
+async function rlUndoDelete(tokens, names) {
+  try {
+    await api.post("/api/routing/restore", { tokens });
+    await loadProfile();
+    route();
+    toastSavedPendingApply(names.length === 1 ? t("Restored «{0}»", names[0]) : tn("{0} list restored|{0} lists restored", names.length));
+  } catch (e) { toast(e && e.status === 410 ? t("Too late to undo: the deleted list is no longer kept.") : e.message, "err"); }
+}
+
+// rlFilterBar is the search field and the state chips above the lists (wave 6). The search reads the
+// name, the id, the sources, the exit, the entry count line and the manual entries themselves (so a
+// domain finds the list holding it); the chips narrow to On / Off / Awaiting apply / With an error.
+// Hidden lists leave the selection: a group change never reaches a row the operator cannot see.
+let rlFilterState = { q: "", chip: "" };
+let rlFilterSync = null;
+function rlFilterBar(table, lists) {
+  // A deep link (#routing?q=<list>, e.g. from the Dashboard's lists chip) opens the page searched for
+  // that list. Read once and drop it from the address so a later visit starts unfiltered.
+  const hq = new URLSearchParams((location.hash.split("?")[1]) || "").get("q");
+  if (hq) {
+    rlFilterState.q = hq;
+    if (/^#routing\?/.test(location.hash)) history.replaceState(null, "", "#routing");
+  }
+  const find = el("input", { type: "search", class: "rl-find", value: rlFilterState.q,
+    placeholder: t("Search {0} lists — name, entry, source or exit", lists.length) });
+  find.setAttribute("aria-label", t("Filter routing lists"));
+  const count = el("div", { class: "hint rl-find-n", role: "status" });
+  const rowOf = rl => table.querySelector('[data-rlframe="' + CSS.escape(rl.id) + '"]');
+  const pending = rl => { const m = rowOf(rl) && rowOf(rl).querySelector(".pend-mark"); return !!(m && !m.hidden); };
+  const failing = rl => { const sw = rowOf(rl) && rowOf(rl).querySelector("[data-rlswitch]"); return !!(sw && sw.classList.contains("src-err")); };
+  const CHIPS = [["on", t("Turned on"), rl => !!rl.enabled], ["off", t("Turned off"), rl => !rl.enabled],
+    ["pending", t("Awaiting apply"), pending], ["error", t("With an error"), failing]];
+  const chipBtns = CHIPS.map(([id, label]) => {
+    const b = el("button", { class: "btn btn-sm sx-facet", type: "button", "aria-pressed": "false",
+      onclick: () => { rlFilterState.chip = rlFilterState.chip === id ? "" : id; apply(); } }, label, " ", el("span", { class: "rl-chip-n" }));
+    b.dataset.chip = id;
+    return b;
+  });
+  const apply = () => {
+    if (!document.contains(table)) return;
+    const q = rlFilterState.q = find.value.trim().toLowerCase();
+    const chip = CHIPS.find(c => c[0] === rlFilterState.chip);
+    let shown = 0;
+    lists.forEach(rl => {
+      const row = rowOf(rl);
+      if (!row) return;
+      const sub = row.querySelector(".sub");
+      const hay = [rl.name, rl.id, rl.source, rl.cidr_source, rl.domain_source, nameOf(rl.outbound) || rl.outbound,
+        sub && sub.textContent, (rl.manual || []).join(" ")].filter(Boolean).join(" ").toLowerCase();
+      const hit = (!q || hay.includes(q)) && (!chip || chip[2](rl));
+      row.style.display = hit ? "" : "none";
+      if (hit) shown++;
+      else rlSelected.delete(rl.id);
+    });
+    chipBtns.forEach((b, i) => {
+      const pressed = rlFilterState.chip === CHIPS[i][0];
+      b.classList.toggle("on", pressed);
+      b.setAttribute("aria-pressed", pressed ? "true" : "false");
+      b.querySelector(".rl-chip-n").textContent = String(lists.filter(CHIPS[i][2]).length);
+    });
+    if (window.rlBulkSync) window.rlBulkSync();
+    count.textContent = (q || chip)
+      ? t("{0} of {1} lists — reordering is disabled while filtered", shown, lists.length)
+      : t("{0} lists, evaluated in this order", lists.length);
+  };
+  find.addEventListener("input", apply);
+  rlFilterSync = apply;
+  setTimeout(apply, 0);
+  return el("div", { class: "rl-findbar" }, find,
+    el("div", { class: "sx-facets", role: "group", "aria-label": t("Show lists") }, ...chipBtns), count);
+}
+
+// rlRememberExit makes an "add a list" route picker start on the exit chosen last in this browser
+// session (RULES O5), when that exit is still offered and can carry a list; otherwise it keeps its
+// default. A policy option arrives later (addKeeneticPolicies), so the stored value is tried again
+// then, unless the operator has picked something meanwhile. sessionStorage may be unavailable
+// (private mode, blocked storage): the picker then simply keeps its default.
+const RL_LAST_EXIT = "wayhop.routing.lastExit";
+function rlRememberExit(sel) {
+  let want = "";
+  try { want = sessionStorage.getItem(RL_LAST_EXIT) || ""; } catch (_) { want = ""; }
+  let touched = false;
+  const pick = () => {
+    if (touched || !want || !rlExitWorks(want)) return;
+    if ([...sel.options].some(o => o.value === want && !o.disabled)) {
+      sel.value = want;
+      const o = sel.options[sel.selectedIndex];
+      sel.title = o ? o.textContent : ""; // as routingOutboundSelect's own title sync, without a change event
+
+    }
+  };
+  pick();
+  if (state.ndmPoliciesP) state.ndmPoliciesP.then(pick);
+  sel.addEventListener("change", () => {
+    touched = true;
+    try { sessionStorage.setItem(RL_LAST_EXIT, sel.value); } catch (_) {}
+  });
+  return sel;
 }
 
 function routingRow(rl, idx, total) {
@@ -177,17 +462,33 @@ function routingRow(rl, idx, total) {
   // so colouring it says "on and working" (green) or "on and its source is failing" (red) without
   // adding a second thing to look at; switched off it stays the neutral grey of a control that is
   // simply off. paintRoutingStatus writes the class; the accessible name carries the words.
-  const tog = switchEl(rl.enabled, (s) => toggleRoutingList(rl, s), (rl.name || rl.id) + switchWord(rl.enabled));
+  // A checkbox, not a switch: the click saves the list but it takes effect only with the next Apply,
+  // and the "awaiting apply" marker by the name says so until then (UI review cycle 2, B-R1).
+  // While the batch bar is up the box is aria-disabled (routingBulkBar) and a click does nothing.
+  const tog = checkEl(rl.enabled, (s) => { if (s.getAttribute("aria-disabled") !== "true") toggleRoutingList(rl, s); }, t("Use list {0}", rl.name || rl.id) + switchWord(rl.enabled));
   tog.setAttribute("data-rlswitch", rl.id);
+  // The on/off box carries its word under it (C4B-R1): two bare boxes 50px apart, selection and use,
+  // read as one control twice. The word follows aria-checked, so a failed save that flips the box
+  // back flips the word too; it is hidden from assistive tech, the box's own name says the same.
+  const onWord = el("span", { class: "hint rl-onword", "aria-hidden": "true",
+    style: "font-size:var(--fs-caption);line-height:1;cursor:pointer;user-select:none",
+    onclick: () => tog.click() }, rl.enabled ? t("on") : t("off"));
+  if (typeof MutationObserver === "function") {
+    new MutationObserver(() => { onWord.textContent = tog.getAttribute("aria-checked") === "true" ? t("on") : t("off"); })
+      .observe(tog, { attributes: true, attributeFilter: ["aria-checked"] });
+  }
+  const onCell = el("span", { class: "rl-oncell", style: "display:flex;flex-direction:column;align-items:center;gap:3px;min-width:0" }, tog, onWord);
   const mcount = (rl.manual || []).length;
   // What this list actually CONTAINS right now. A feed that has never been fetched holds nothing, and
   // saying "0 manual entries" hid that behind a true-but-irrelevant fact until Apply refused it.
   const feed = rl.cidr_source || rl.domain_source;
   const fetched = rlCached(rl, "cidr") + rlCached(rl, "domain");
+  // The second line is only what the list holds (a count, or "rule-set" with its address on hover);
+  // where it comes from and how it is downloaded live in the edit dialog.
   const src = rl.source
-    ? el("span", { class: "addr", title: rl.source }, "⛓ " + rlShortURL(rl.source))
+    ? el("span", { class: "addr", title: rl.source }, t("rule-set"))
     : feed
-      ? el("span", { class: "addr" + (fetched ? "" : " rl-unfetched"), title: feed },
+      ? el("span", { class: "addr" + (fetched ? "" : " rl-unfetched"), title: feed, "data-rlfeedcount": rl.id },
         fetched ? t("{0} entries from the feed", fetched) : t("not fetched yet — click ↻ Refresh sources"))
       : el("span", { class: "addr" }, mcount === 1 ? t("{0} manual entry", mcount) : t("{0} manual entries", mcount));
   // Mutate rl in place (it IS the state.profile.routing_lists element) so the two
@@ -203,11 +504,12 @@ function routingRow(rl, idx, total) {
     if (Array.isArray(rl.candidates) && rl.candidates.length) {
       rl.candidates = rlTunnelLike(next) ? [next].concat(rl.candidates.filter(c => c !== next)) : [];
     }
-    saveRoutingList(rl, t("route → {0}", nameOf(next) || next), () => { if (rl.outbound === next) { rl.outbound = prev; rl.candidates = prevC; routeSel.value = prev; } });
+    // The list by name and the route as the select shows it (C5-20), not the raw id ("direct").
+    const shown = (routeSel.selectedOptions && routeSel.selectedOptions[0] && routeSel.selectedOptions[0].textContent.trim()) || targetLabel(next);
+    saveRoutingList(rl, t("«{0}»: route → {1}", rl.name || rl.id, shown), () => { if (rl.outbound === next) { rl.outbound = prev; rl.candidates = prevC; routeSel.value = prev; } });
   }; // revert only if a newer edit hasn't superseded this one
-  const dlSel = routingOutboundSelect(rl.download_via || "direct", false);
-  dlSel.setAttribute("aria-label", t("Download the list via"));
-  dlSel.onchange = () => { const prev = rl.download_via || "", next = dlSel.value === "direct" ? "" : dlSel.value; rl.download_via = next; saveRoutingList(rl, t("download via {0}", nameOf(dlSel.value) || dlSel.value), () => { if (rl.download_via === next) { rl.download_via = prev; dlSel.value = prev || "direct"; } }); };
+  // (The "Download via" select left the row: it is set in the edit dialog, and for several lists at
+  // once in the selection bar.)
   // Per-list source status is carried by the ROW's border (see .rlrow.framed) rather than by a dot
   // that had to float after a name of unpredictable length. This node is what paintRoutingStatus
   // still writes the accessible name to — colour alone is not a state anyone can read.
@@ -221,42 +523,58 @@ function routingRow(rl, idx, total) {
       (rl.scope_mode === "except" ? "👥≠ " : "👥 ") + scopeNames)
     : null;
   // Cells map 1:1 to the .rlhead columns:
-  // [#] [toggle] [list+source] [route via] [download via] [matched] [actions].
+  // [select] [#] [toggle] [list+count] [route via] [matched] [… menu].
   //
   // The position is rendered rather than implied. Order decides which list wins an overlap, and a
   // page that only offered up/down arrows made the reader count rows to work out what "first" meant.
   // A disabled list keeps its number — it is still in the sequence, just skipped.
+  // The selection box is the FIRST column, under the header's tri-state "select all", and apart from
+  // the on/off box: two boxes 50px apart in the name column read as one control (C3B-R1, RULES T2).
   return el("div", { class: "rlrow framed" + (rl.enabled ? "" : " off"), "data-rlframe": rl.id },
+    el("div", { class: "rl-selcell" },
+      // The label is the finger's 44px target on a touch screen (.rl-pick, wave 7); the box stays 20px.
+      el("label", { class: "rl-pick" }, el("input", { type: "checkbox", "data-rlsel": rl.id, checked: rlSelected.has(rl.id) ? "" : null,
+        "aria-label": t("Select {0}", rl.name || rl.id),
+        onchange: (ev) => { if (ev.target.checked) rlSelected.add(rl.id); else rlSelected.delete(rl.id); if (window.rlBulkSync) window.rlBulkSync(); } }))),
     el("div", { class: "rl-num" + (rl.enabled ? "" : " off"),
       title: rl.enabled ? t("Position {0} in match order", idx + 1) : t("Position {0}, currently skipped", idx + 1) },
       String(idx + 1)),
-    tog,
+    onCell,
     el("div", { class: "rl-list" },
       el("div", { class: "name" },
-        el("input", { type: "checkbox", "data-rlsel": rl.id, checked: rlSelected.has(rl.id) ? "" : null, style: "margin-right:8px",
-          "aria-label": t("Select {0}", rl.name || rl.id),
-          onchange: (ev) => { if (ev.target.checked) rlSelected.add(rl.id); else rlSelected.delete(rl.id); if (window.rlBulkSync) window.rlBulkSync(); } }),
-        rl.name || rl.id, dot, scopeTag),
+        rl.name || rl.id, dot, scopeTag, pendingMark("routing_list:" + rl.id)),
       el("div", { class: "sub" }, src),
+      // The feed's own line (C4B-U2/U5): last and next download, a failing source, what the
+      // auto-apply did with the last update. Painted by paintRoutingFeeds from GET /api/routing/feeds.
+      feed && !rl.source ? el("div", { class: "hint rl-feedline", "data-rlfeedline": rl.id, hidden: true }) : null,
       err),
     // The active tunnel of a list in fastest mode rides under its route select (paintFastestRows): the
     // row grid's column tracks are measured by the layout gates, so it is a second line, not a column.
     el("div", { class: "rl-cell", "data-col": t("route via") }, routeSel,
       el("div", { class: "rl-fast", "data-rlfast": rl.id })),
-    // A list of hand-typed entries downloads nothing, and a second select with the same options as
-    // "route via" beside it read as a second routing choice.
-    el("div", { class: "rl-cell", "data-col": t("download via") }, (rl.source || feed) ? dlSel
-      : el("span", { class: "hint", title: t("Nothing to download: this list holds only what you typed in") }, "—")),
     el("div", { class: "rl-cell rl-traffic", "data-col": t("matched"), "data-rltraffic": rl.id },
       el("span", { class: "rl-tr-none" }, t("checking…"))),
-    el("div", { class: "acts" },
-      // Order decides which list wins a match, so it is editable here rather than implied by
-      // whatever order the lists happen to have been created in.
-      (typeof idx === "number" && total > 1)
-        ? orderControls(idx, total, rl.name || rl.id, (from, to) => moveRoutingList(from, to))
-        : null,
-      el("button", { class: "btn btn-sm", "aria-label": t("Edit") + " " + (rl.name || rl.id), onclick: () => openRoutingList(rl) }, "Edit"),
-      el("button", { class: "btn btn-danger btn-sm", "aria-label": t("Delete") + " " + (rl.name || rl.id), onclick: () => delRoutingList(rl) }, "Delete")));
+    el("div", { class: "acts" }, rlRowMenu(rl, idx, total)));
+}
+
+// rlRowMenu holds a row's secondary actions: edit, move up / down (order decides which list wins a
+// match), delete (which asks first, in delRoutingList).
+function rlRowMenu(rl, idx, total) {
+  const name = rl.name || rl.id;
+  const move = (dir, word) => {
+    const at = dir < 0 ? idx === 0 : idx === total - 1;
+    const b = el("button", { class: "btn btn-sm", type: "button", "data-ord-move": "",
+      "aria-label": word + " " + name + " " + t("(position {0} of {1})", idx + 1, total),
+      onclick: () => moveRoutingList(idx, idx + dir) }, word);
+    if (at || !(total > 1)) b.disabled = true;
+    return b;
+  };
+  return menuButton(el("button", { class: "btn btn-sm btn-ghost rl-more", type: "button",
+      "aria-label": t("More actions for {0}", name), title: t("Edit, move or delete") }, "…"), [
+    el("button", { class: "btn btn-sm", type: "button", "aria-label": t("Edit") + " " + name, onclick: () => openRoutingList(rl) }, t("Edit")),
+    move(-1, t("Move up")), move(1, t("Move down")),
+    el("button", { class: "btn btn-danger btn-sm", type: "button", "aria-label": t("Delete") + " " + name, onclick: () => delRoutingList(rl) }, t("Delete")),
+  ], "down");
 }
 
 async function saveRoutingList(rl, msg, revert) {
@@ -265,7 +583,9 @@ async function saveRoutingList(rl, msg, revert) {
     // The whole list goes back, so it must still be the list as saved (QA-152).
     keepRev(rl, await api.post("/api/routing", rl, ifMatch(rl)));
     updateDirty(); // the route-via / download-via change is STAGED — light Apply/Save (mirrors toggleRoutingList)
-    toast(msg || t("Saved"), "ok");
+    // The same saved-not-applied notice as the checkbox (B-R1): the bare "route → X" read as done.
+    paintPendingMarks("routing_list:" + rl.id);
+    toastSavedPendingApply(msg);
   } catch (e) {
     // The caller mutated rl (the live state.profile element) + the <select> optimistically before
     // this POST. On rejection, roll both back so the UI, client state, and server agree — otherwise
@@ -275,23 +595,12 @@ async function saveRoutingList(rl, msg, revert) {
   }
 }
 
+// delRoutingList deletes one list at once and offers "Undo" for ~10 s instead of asking first
+// (UI review cycle 2, B-R10; RULES R5, O3): the undo puts it back exactly. A list a DNS rule still
+// uses is still asked about, because that delete changes the rules too (rlDeleteLists).
 async function delRoutingList(rl) {
-  if (!await modalConfirm(t("Delete routing list {0}?", rl.name || rl.id))) return;
-  const base = "/api/routing/" + encodeURIComponent(rl.id);
-  const finish = async () => { await loadProfile(); route(); toast("Deleted", "ok"); };
-  try { await api.del(base); await finish(); }
-  catch (e) {
-    const data = e && e.data;
-    if (!data || data.code !== "ROUTING_LIST_IN_USE") { toast(e.message, "err"); return; }
-    // A DNS rule still matches on this list. Offer the way out instead of naming the rule and
-    // leaving the operator to find it: take the list out of those rules (a rule that matched on
-    // nothing else goes with it) and delete.
-    const names = (data.dependents || []).map(d => d.name || d.id).join(", ");
-    if (!await modalConfirm(t("DNS rules still use {0}: {1}. Remove the list from those rules (a rule that matches nothing else is deleted) and delete the list?",
-      rl.name || rl.id, names), { okLabel: t("Remove from rules and delete") })) return;
-    try { await api.del(base + "?detach=1"); await finish(); }
-    catch (e2) { toast(e2.message, "err"); }
-  }
+  if (applyInFlight) { toast(t("Apply in progress — finish it first"), "err"); return; }
+  await rlDeleteLists([rl]);
 }
 
 // ---------- Device groups (per-device routing scope) ----------
@@ -327,22 +636,48 @@ async function delDeviceGroup(g, rerender) {
     msg += "\n\n" + tn("{0} more list references it alongside other groups and will keep those: {1}.|{0} more lists reference it alongside other groups and will keep those: {1}.",
       keeping.length, keeping.map(nameOfList).join(", "));
   }
-  if (!await modalConfirm(msg)) return;
+  if (!await modalConfirm(msg, { danger: true, title: t("Delete device group {0}?", g.name || g.id), okLabel: t("Delete device group «{0}»", g.name || g.id),
+    dependents: scoped.map(nameOfList), dependentsTitle: t("Routing lists scoped to it:") })) return;
   try { await api.del("/api/device-groups/" + encodeURIComponent(g.id)); await loadProfile(); if (rerender) rerender(); toast(t("Deleted"), "ok"); }
   catch (e) { toast(e.message, "err"); }
 }
 
 function openRoutingList(rl) {
   const editing = !!rl;
-  rl = rl || { id: "", name: "", source: "", manual: [], outbound: rlFirstTunnel(), download_via: "", enabled: true, refresh_hours: 0 };
-  const name = el("input", { type: "text", value: rl.name || "", placeholder: "My list" });
+  // The capability answer was asked for when the page rendered; until it lands the Go floor stands in.
+  rl = rl || { id: "", name: "", source: "", manual: [], outbound: rlDefaultExit(), download_via: "", enabled: true, refresh_hours: 0 };
+  const name = el("input", { type: "text", value: rl.name || "", placeholder: t("e.g. Work") });
   const mode = el("select", {},
     el("option", { value: "url" }, "From URL (sing-box rule-set .srs / .json)"),
     el("option", { value: "manual" }, "Manual domains / IPs"));
   const source = el("input", { type: "text", value: rl.source || "", placeholder: "https://…/list.srs" });
   const manual = el("textarea", { rows: "6", class: "rl-ta", placeholder: t("one per line:\n{0}", "example.com\nopenai.com\n104.18.0.0/16") }, asList(rl.manual).join("\n"));
-  const routeSel = addKeeneticPolicies(routingOutboundSelect(rl.outbound, true));
+  const routeSel = addKeeneticPolicies(rlMarkExits(routingOutboundSelect(rl.outbound, true)));
+  if (!editing) rlRememberExit(routeSel); // a new list starts on the exit picked last (O5)
   const dlSel = routingOutboundSelect(rl.download_via || "direct", false);
+  // C5-30: when the chosen exit cannot carry the download (a proxy, or a group of proxies only), the
+  // feed goes over the provider; said at the field in one line, with the tunnels that can carry it.
+  const dlWarn = el("div", { class: "cs-warning rl-dl-warn", role: "note", hidden: true });
+  const paintDlWarn = () => {
+    const v = dlSel.value, p = (typeof state !== "undefined" && state.profile) || {};
+    const ep = (p.endpoints || []).find(e => e.id === v), g = (p.groups || []).find(x => x.id === v);
+    let proxyOnly = false;
+    if (ep) proxyOnly = !rlFeedLink(ep);
+    else if (g) {
+      const mem = (g.members || []).filter(m => m !== "direct").map(m => (p.endpoints || []).find(e => e.id === m)).filter(Boolean);
+      proxyOnly = !(g.members || []).includes("direct") && mem.length > 0 && !mem.some(rlFeedLink);
+    }
+    dlWarn.textContent = "";
+    dlWarn.hidden = !proxyOnly;
+    dlWarn.style.display = proxyOnly ? "" : "none";
+    if (!proxyOnly) return;
+    const tunnels = (p.endpoints || []).filter(e => e.enabled && rlFeedLink(e)).map(e => "«" + (e.name || e.id) + "»");
+    dlWarn.append("⚠ ", tunnels.length
+      ? t("{0} cannot carry the download, so it goes over your provider. A tunnel can: {1}.", (ep || g).name || v, tunnels.join(", "))
+      : t("{0} cannot carry the download, so it goes over your provider. Only a tunnel (WireGuard, AmneziaWG, a router tunnel) keeps it off the provider.", (ep || g).name || v));
+  };
+  dlSel.addEventListener("change", paintDlWarn);
+  paintDlWarn();
   const srcField = el("div", { class: "field" }, el("label", {}, "Rule-set URL"), source);
   const manField = el("div", { class: "field" }, el("label", {}, "Domains / IP-CIDRs (one per line)"), manual);
   // Optional auto-refresh CIDR feed (kernel modes hybrid/fast) — independent of the
@@ -368,13 +703,28 @@ function openRoutingList(rl) {
   const cachedNote = cachedCIDRs ? el("span", {}, " " + t("Cached: {0} CIDRs.", cachedCIDRs)) : null;
   // This .field packs two controls, so associateLabels can't wire the two <label>s 1:1 — give each an explicit name.
   cidrSrc.setAttribute("aria-label", t("Auto-refresh CIDR source (optional, kernel modes)"));
-  cidrHours.setAttribute("aria-label", t("Auto-update interval"));
+  cidrHours.setAttribute("aria-label", t("Download updates"));
+  // "Apply updates automatically" (wave 9, C4B-U3): a downloaded update goes into service by itself,
+  // guarded and checked (server/feedauto.go), or waits in Review & Apply. Unset follows the default:
+  // on for a list from the ready-made catalogue, off for a feed typed in (GET /api/routing/feeds says
+  // which this list is).
+  const feedInfo = (typeof routingFeedInfo === "function" && rl.id) ? routingFeedInfo(rl.id) : null;
+  const autoDefault = feedInfo ? !!feedInfo.auto_apply_default : false;
+  const autoCb = el("input", { type: "checkbox" });
+  autoCb.checked = typeof rl.auto_apply === "boolean" ? rl.auto_apply : autoDefault;
+  const autoField = el("div", { class: "field rl-autoapply" },
+    el("label", { class: "check" }, autoCb, el("span", {}, t("Apply updates automatically"))),
+    el("div", { class: "hint" }, t("A downloaded update goes into service by itself, without restarting anything, and is checked for a minute; a large or unusual update, or one during a Safe Test, waits for your review. Off: every update waits in «Review and apply».")));
+  const syncAutoField = () => { autoField.hidden = !(cidrSrc.value.trim() || rl.domain_source); };
+  cidrSrc.addEventListener("input", syncAutoField);
+  syncAutoField();
   const cidrField = el("div", { class: "field" },
     el("label", {}, "Auto-refresh CIDR source (optional, kernel modes)"),
     cidrSrc,
-    el("label", { style: "margin-top:8px" }, "Auto-update interval"),
+    el("label", { style: "margin-top:8px" }, t("Download updates")),
     cidrHours,
-    el("div", { class: "hint" }, "Keep this list's IP-CIDRs current from a feed: asn:N,N (RIPEstat announced prefixes) or an https text list. Cached + unioned with Manual entries; active in hybrid/fast. Auto-updates on the interval above (min 6h, and only rewrites flash when the list actually changes); or click «↻ Refresh sources» then Apply.", cachedNote));
+    el("div", { class: "hint" }, t("Keep this list's IP-CIDRs current from a feed: asn:N,N (RIPEstat announced prefixes) or an https text list. Cached + unioned with Manual entries; active in hybrid/fast. Downloads on the interval above (min 6h; flash is rewritten only when the list actually changes). A downloaded update goes into service by itself when «Apply updates automatically» is ticked, otherwise with «Review and apply»."), cachedNote),
+    autoField);
   // A list can have both a URL and manual entries (the model takes both, and lists from the API or a
   // backup do). Such a list opens in URL mode, and its manual entries were hidden and saved as []
   // on any edit (QA-154). They stay shown and saved beside the URL.
@@ -399,7 +749,7 @@ function openRoutingList(rl) {
     const groups = deviceGroups();
     if (!groups.length) {
       scopeGroupsWrap.appendChild(el("div", { class: "hint" }, t("No device groups yet.")));
-      scopeGroupsWrap.appendChild(el("button", { class: "btn btn-sm", type: "button", style: "margin-top:6px", onclick: () => openDeviceGroup(null, renderScopeGroups) }, t("+ New group")));
+      scopeGroupsWrap.appendChild(el("button", { class: "btn btn-sm", type: "button", style: "margin-top:6px", onclick: () => openDeviceGroup(null, null, { host: scopeGroupsWrap, close: renderScopeGroups }) }, t("+ New group")));
       return;
     }
     const sel = new Set(rl.scope_groups || []);
@@ -422,12 +772,60 @@ function openRoutingList(rl) {
   const syncFrag = () => { fragField.style.display = routeSel.value === "direct" ? "" : "none"; };
   routeSel.addEventListener("change", syncFrag); syncFrag();
   const fast = fastestEditor(rl, routeSel);
+  // FakeIP (KeeneticOS, fast mode): the list's names get addresses of their own, so sites that share a
+  // CDN address with them are not routed along. PBR status supplies the same mode and plane the page
+  // status pill reads; "native" is its KeeneticOS plane. An unchecked, unsupported option stays hidden.
+  // A saved true remains visible but disabled, with the reason, and Save must not silently erase it.
+  const fakeCb = el("input", { type: "checkbox" });
+  fakeCb.checked = !!rl.fake_ip;
+  const fakeHint = el("div", { class: "hint" }, t("Each name gets an address of its own, so other sites on the same CDN address are not sent through the tunnel. KeeneticOS, fast mode. Traceroute shows the substitute address; a device with its own DNS over HTTPS bypasses it."));
+  const fakeScopeHint = el("div", { class: "hint" }, t("FakeIP is available only when this list applies to all devices."));
+  const fakeNoEffect = el("div", { class: "hint" }, t("Saved, but has no effect here: FakeIP requires KeeneticOS, fast mode, all devices and a non-direct, non-block exit."));
+  const fakeField = el("div", { class: "field" },
+    el("label", { class: "check" }, fakeCb, el("span", {}, t("Route these names exactly (FakeIP)"))),
+    fakeHint, fakeScopeHint, fakeNoEffect);
+  let fakeStatus;
+  const fakeSupported = () => !!(fakeStatus && fakeStatus.plane === "native" && fakeStatus.mode === "fast");
+  // The compiler gives FakeIP only to a list whose exit is a kernel interface (pbr.go: never an NDM access
+  // policy, never a proxy the core carries): offering it elsewhere saved a setting that did nothing.
+  const kernelExit = (id, depth = 0) => {
+    if (!id || depth > 8 || String(id).startsWith("ndm-policy:")) return false;
+    const ep = findEndpoint(id);
+    if (ep) return ep.engine === "external" || ep.protocol === "amneziawg" || ep.protocol === "wireguard";
+    const g = findGroup(id);
+    return !!g && (g.members || []).length > 0 && (g.members || []).every(m => kernelExit(m, depth + 1));
+  };
+  const fakeCanWork = () => fakeSupported() && routeSel.value !== "direct" && routeSel.value !== "block" &&
+    kernelExit(routeSel.value) && scopeSel.value === "all";
+  const syncFake = () => {
+    const supported = fakeSupported(), routed = routeSel.value !== "direct" && routeSel.value !== "block";
+    const scoped = scopeSel.value !== "all", workable = fakeCanWork();
+    fakeField.style.display = fakeStatus === undefined ? "none" : workable || (supported && routed && scoped) || rl.fake_ip ? "" : "none";
+    // A stored value that does nothing here can still be cleared, never newly set.
+    fakeCb.disabled = !workable && !rl.fake_ip;
+    fakeHint.style.display = workable ? "" : "none";
+    fakeScopeHint.style.display = supported && routed && scoped && !rl.fake_ip ? "" : "none";
+    fakeNoEffect.style.display = !workable && rl.fake_ip ? "" : "none";
+  };
+  routeSel.addEventListener("change", syncFake);
+  scopeSel.addEventListener("change", syncFake);
+  syncFake();
+  if (typeof api.get === "function") {
+    api.get("/api/pbr/status").then(st => { fakeStatus = st || null; syncFake(); })
+      .catch(() => { fakeStatus = null; syncFake(); });
+  } else { fakeStatus = null; syncFake(); }
 
   async function save(btn) {
-    if (!name.value.trim()) return toast("Name required", "err");
+    const lines = manual.value.split("\n").map(s => s.trim()).filter(Boolean);
+    // Pure form checks first, each written under its own field: a list with no name, or one that
+    // matches nothing (no URL, no entries, no feed) used to save silently or toast far from the field.
+    const nameBad = !name.value.trim() ? t("Give the list a name.") : "";
+    const noFeed = !cidrSrc.value.trim() && !rl.domain_source;
+    const entriesBad = mode.value === "manual" && !lines.length && noFeed ? t("Add at least one domain or IP address, one per line.") : "";
+    const sourceBad = mode.value === "url" && !source.value.trim() ? t("Enter the URL of the list.") : "";
+    if (nameBad || entriesBad || sourceBad) return checkFields([[name, nameBad], [source, sourceBad], [manual, entriesBad]]);
     const body = { id: rl.id || rlUniqueId(rlSlug(name.value)), name: name.value.trim(), outbound: routeSel.value,
       download_via: dlSel.value === "direct" ? "" : dlSel.value, enabled: rl.enabled };
-    const lines = manual.value.split("\n").map(s => s.trim()).filter(Boolean);
     if (mode.value === "url") { body.source = source.value.trim(); body.manual = both ? lines : []; }
     else { body.manual = lines; body.source = ""; }
     // Independent kernel-CIDR auto-refresh feed (the store preserves the system cache on a
@@ -438,6 +836,9 @@ function openRoutingList(rl) {
     // zeroing it when cidr_source is empty would destroy a Source-only list's custom interval on
     // any edit — and omitting it entirely lets the whole-struct Upsert zero it (the original bug).
     body.refresh_hours = parseInt(cidrHours.value, 10) || 0;
+    // Written only when it says something the default does not, or was already set: a catalogue list
+    // nobody touched keeps following the default (model.RoutingList.AutoApply).
+    if ((body.cidr_source || rl.domain_source) && (typeof rl.auto_apply === "boolean" || autoCb.checked !== autoDefault)) body.auto_apply = autoCb.checked;
     // Preserve the domain feed on edit for the same reason, with a sharper consequence. The form
     // has no input for domain_source, and the store reads a MISSING one as a CHANGED one: it then
     // drops domain_cache and domain_refreshed along with it. So renaming a list, or changing its
@@ -452,6 +853,8 @@ function openRoutingList(rl) {
     // list was read as binary, and a rule set that fails to load stops the whole core (QA-150).
     if (rl.format && body.source && (body.source === (rl.source || "").trim() || rlKeepsFormat(rl.format, body.source))) body.format = rl.format;
     body.tls_fragment = routeSel.value === "direct" ? fragSel.value : "";
+    // In an ineligible form the checkbox can only clear a stored value.
+    body.fake_ip = fakeCanWork() ? fakeCb.checked : !!rl.fake_ip && fakeCb.checked;
     // Device scope: "" (all clients) or "only" + the checked device-group ids.
     body.scope_mode = (scopeSel.value === "only" || scopeSel.value === "except") ? scopeSel.value : "";
     if (body.scope_mode) {
@@ -463,18 +866,24 @@ function openRoutingList(rl) {
     if (btn) { if (btn.disabled) return; btn.disabled = true; } // in-flight guard — no duplicate POST from a double-click (mirrors the group editors)
     // An edit is refused, nothing saved, if the list was saved by anything else since it was loaded (QA-152).
     try { await api.post("/api/routing", body, ifMatch(rl)); back.remove(); await loadProfile(); route(); toast(editing ? t("Saved {0}", body.name) : t("Added {0}", body.name), "ok"); }
-    catch (e) { if (btn) btn.disabled = false; toast(e.message, "err"); }
+    catch (e) {
+      if (btn) btn.disabled = false;
+      // A refusal that names a field is written under that field; anything else stays a toast.
+      if (!fieldFromServer(e.message, [[/\bname\b/i, name], [/\bsource\b|\burl\b/i, mode.value === "url" ? source : null],
+        [/\bmanual\b|\bentr(y|ies)\b|\bdomain\b/i, mode.value === "manual" ? manual : null]])) toast(e.message, "err");
+    }
   }
   // Name, entries and where they go are the whole of the common case. The rest (a CIDR feed, a device
   // scope, the download path) is folded away, and opens by itself for a list that already uses any of
   // it, so nothing that is set is ever hidden.
   const adv = el("details", { class: "form-adv" }, el("summary", {}, t("Advanced")),
     cidrField,
+    fakeField,
     scopeField,
-    el("div", { class: "field" }, el("label", {}, "Download the list via"), dlSel,
-      el("div", { class: "hint" }, t("Feeds and rule sets leave through this connection. If it is down the list keeps what it has and tries again, and never falls to your provider, unless this is a failover group ending in direct. A proxy connection has no network link to bind to, so its feeds leave over your provider."))),
+    el("div", { class: "field" }, el("label", {}, "Download the list via"), dlSel, dlWarn,
+      el("div", { class: "hint" }, t("Feeds and rule sets leave through this connection. If it is down the list keeps what it has and tries again, and never falls to your provider, unless this is an exit group ending in direct. A proxy connection has no network link to bind to, so its feeds leave over your provider."))),
     el("div", { class: "hint" }, "Download-via lets a blocked list source (GitHub) be fetched through a working tunnel."));
-  adv.open = !!(rl.cidr_source || rl.download_via || rl.scope_mode === "only" || rl.scope_mode === "except");
+  adv.open = !!(rl.cidr_source || rl.download_via || rl.fake_ip || rl.scope_mode === "only" || rl.scope_mode === "except");
   const body = el("div", {},
     el("div", { class: "field" }, el("label", {}, "Name"), name),
     el("div", { class: "field" }, el("label", {}, "Source"), mode),
@@ -485,12 +894,12 @@ function openRoutingList(rl) {
     adv);
   const back = modal({ title: editing ? "Edit routing list" : "New routing list", body,
     footer: [el("button", { class: "btn btn-ghost", onclick: () => back.remove() }, "Cancel"),
-    el("button", { class: "btn btn-primary", onclick: (e) => save(e.currentTarget) }, editing ? "Save" : "Add")] });
+    el("button", { class: "btn btn-primary", onclick: (e) => save(e.currentTarget) }, editing ? "Save" : "Create")] });
 }
 
 // The router's own KeeneticOS access policies as list exits (competitor gap 6): NDM then routes the
 // list by the policy's ladder, fail-back and drop. Asked once per load, shared by every select on the
-// page; a router that is not KeeneticOS answers 422 and the selects stay as they are.
+// page; a router that is not KeeneticOS answers an empty list and the selects stay as they are.
 function addKeeneticPolicies(sel) {
   state.ndmPoliciesP = state.ndmPoliciesP || api.get("/api/keenetic/policies")
     .then(ps => (state.ndmPolicies = ps || []))
@@ -503,54 +912,142 @@ function addKeeneticPolicies(sel) {
   return sel;
 }
 
+// RL_POPULAR is the order the catalogue opens with: the services people come to unblock, each with
+// its kernel (IP-list) twin beside it, ahead of the technical network lists. The review found
+// YouTube and Telegram under fourteen hosting-network lists.
+const RL_POPULAR = ["svc-youtube", "svc-telegram", "cidr-telegram", "svc-meta", "cidr-meta", "svc-discord",
+  "cidr-discord", "svc-discord-voice", "svc-twitter", "cidr-twitter", "svc-tiktok", "svc-ai", "svc-telegram-calls",
+  "svc-google-meet", "cidr-google-meet", "svc-roblox", "cidr-roblox", "svc-netflix", "svc-spotify", "ru-bundle", "cidr-antifilter"];
+
 async function openRoutingCatalog() {
   let presets;
-  try { presets = await api.get("/api/routing/catalog"); }
+  try { [presets] = await Promise.all([api.get("/api/routing/catalog"), rlLoadNeeds()]); }
   catch (e) { return toast(e.message, "err"); }
   const have = new Set((state.profile.routing_lists || []).map(rl => rl.id));
   // The engine's presence decides which half of the catalog is usable at all.
-  const coreAvailable = !!(state.health && state.health.singbox && state.health.singbox.available);
+  const coreAvailable = rlCoreAvailable();
+  const popRank = (p) => { const i = RL_POPULAR.indexOf(p.id); return i < 0 ? RL_POPULAR.length : i; };
+  // A rule-set preset matches domains, which only the proxy core can do. Adding one without an engine
+  // produces a saved list that blocks every Apply. They are not listed one greyed row each (35 of 49
+  // on the review's router): they fold into one row that says what they need and installs it.
+  const usable = presets.filter(p => !(p.requires_core && !coreAvailable));
+  const blocked = presets.filter(p => p.requires_core && !coreAvailable).sort((a, b) => popRank(a) - popRank(b));
+
+  // Where the lists added here go: asked once, here, before adding, instead of after (the list used
+  // to land on the first enabled connection and had to be re-routed in its own dialog). A preset
+  // that suggests direct or block keeps its suggestion.
+  const routeSel = rlRememberExit(addKeeneticPolicies(rlMarkExits(routingOutboundSelect(rlDefaultExit(), true))));
+  routeSel.setAttribute("aria-label", t("Send added lists through"));
+  const search = el("input", { type: "search", placeholder: t("Search lists"), "aria-label": t("Search lists") });
+  const list = el("div", { class: "rl-cat" });
+  const none = el("div", { class: "hint filter-none", role: "status", hidden: "" }, t("Nothing found"));
+  const head = el("div", { class: "rl-cat-head" },
+    el("div", { class: "field" }, el("label", {}, t("Send added lists through")), routeSel),
+    el("div", { class: "field" }, search));
+
+  // Several lists in one visit (C3B-R2, RULES O1/C1): a box per list and one sticky "Add selected (N)"
+  // that keeps the dialog open; the per-list "+ Add" is secondary, and an added list says "Added" in
+  // place of its button. The page behind is re-rendered once, when the dialog closes.
+  const picked = new Set();
+  const addedNow = new Set();
+  const addSel = el("button", { class: "btn btn-primary", type: "button", disabled: "" });
+  const syncPicked = () => {
+    const n = picked.size;
+    addSel.disabled = n === 0;
+    addSel.textContent = n ? t("Add selected ({0})", n) : t("Add selected");
+  };
+  const markAdded = (p, acts) => {
+    have.add(p.id); addedNow.add(p.id); picked.delete(p.id);
+    if (acts) { acts.textContent = ""; acts.appendChild(el("span", { class: "pill ok", style: "margin:0" }, el("span", { class: "dot" }), t("Added"))); }
+    const box = list.querySelector('[data-rlcat="' + CSS.escape(p.id) + '"]');
+    if (box) { box.checked = false; box.disabled = true; }
+    syncPicked();
+  };
+  const actsOf = new Map();
+  const row = (p) => {
+    const badge = p.requires_core
+      ? el("span", { class: "badge" }, t("needs sing-box"))
+      : el("span", { class: "badge ok" }, t("kernel"));
+    const added = have.has(p.id);
+    const acts = el("div", { class: "acts" },
+      added ? el("span", { class: "pill ok", style: "margin:0" }, el("span", { class: "dot" }), t("Added"))
+        : el("button", {
+          class: "btn btn-sm", type: "button", "aria-label": t("Add") + " " + p.name,
+          onclick: async (ev) => { if (await addPreset(p, null, routeSel.value, ev.currentTarget, { keepOpen: true })) markAdded(p, acts); },
+        }, t("+ Add")));
+    actsOf.set(p.id, acts);
+    const box = el("input", { type: "checkbox", "data-rlcat": p.id, disabled: added ? "" : null, "aria-label": t("Select {0}", p.name),
+      onchange: (ev) => { if (ev.target.checked) picked.add(p.id); else picked.delete(p.id); syncPicked(); } });
+    return el("div", { class: "conn rl-cat-row", "data-q": (p.name + " " + (p.description || "") + " " + p.id).toLowerCase() },
+      el("label", { class: "rl-pick rl-cat-pick" }, box),
+      el("div", { class: "body" },
+        el("div", { class: "name" }, p.name),
+        el("div", { class: "sub" }, el("span", { class: "addr", title: p.cidr_source || p.source }, p.description))),
+      el("div", { class: "preset-tags" }, el("span", { class: "badge proto" }, p.kind), badge),
+      acts);
+  };
+  addSel.onclick = async () => {
+    if (addSel.disabled) return;
+    addSel.disabled = true;
+    const byId = new Map(usable.map(p => [p.id, p]));
+    for (const id of [...picked]) {
+      const p = byId.get(id);
+      if (p && await addPreset(p, null, routeSel.value, null, { keepOpen: true })) markAdded(p, actsOf.get(id));
+    }
+    syncPicked();
+  };
+  syncPicked();
+  const section = (title, items) => items.length
+    ? el("div", { class: "rl-cat-sec" }, el("div", { class: "card-title", style: "margin:10px 0 6px" }, title), ...items.map(row)) : null;
+
+  const popular = usable.filter(p => RL_POPULAR.includes(p.id)).sort((a, b) => popRank(a) - popRank(b));
+  const rest = usable.filter(p => !RL_POPULAR.includes(p.id));
   const groups = {};
-  presets.forEach(p => { (groups[p.category] = groups[p.category] || []).push(p); });
-  const body = el("div", {});
-  Object.keys(groups).forEach(cat => {
-    body.appendChild(el("div", { class: "card-title", style: "margin:10px 0 6px" }, cat));
-    groups[cat].forEach(p => {
-      // A rule-set preset matches domains, which only the proxy core can do. Adding one without an
-      // engine installed produces a saved list that blocks every Apply with "the proxy core is
-      // unavailable" — the product looks broken when the truth is a missing package. Offer it
-      // greyed out with the reason instead.
-      const blocked = p.requires_core && !coreAvailable;
-      const badge = p.requires_core
-        ? el("span", { class: "badge" }, t("needs sing-box"))
-        : el("span", { class: "badge ok" }, t("kernel"));
-      // What a preset MATCHES (domain/ip/mixed) and which plane RUNS it (kernel / sing-box) are two
-      // facts the reader compares across rows, so they live in their own column at the right edge
-      // rather than trailing each name at whatever x the name happens to end. Same reason the exits
-      // list pins its protocol pill: a column can be scanned, a suffix has to be hunted.
-      body.appendChild(el("div", { class: "conn" },
-        el("div", { class: "body" },
-          el("div", { class: "name" }, p.name),
-          el("div", { class: "sub" }, el("span", { class: "addr", title: p.cidr_source || p.source },
-            // Why it is unavailable is the DELIVERY FORMAT, not always the matching: three of these
-            // carry nothing but IP prefixes and were still described as "domain rules". A .srs is a
-            // compiled sing-box artifact — the kernel plane cannot read one whatever is inside it.
-            !blocked ? p.description
-              : p.kind === "ip"
-                ? t("Ships as a sing-box rule-set, which only the core can read — install the core in Components, or pick the IP-list version above.")
-                : t("Needs the sing-box core for its domain rules — install the core in Components, or pick an IP list.")))),
-        el("div", { class: "preset-tags" }, el("span", { class: "badge proto" }, p.kind), badge),
-        el("div", { class: "acts" },
-          have.has(p.id) ? el("span", { class: "pill ok", style: "margin:0" }, el("span", { class: "dot" }), "Added")
-            : el("button", {
-              class: "btn btn-sm btn-primary", disabled: blocked || undefined,
-              title: blocked ? t("Install sing-box to use domain rule-sets") : "",
-              "aria-label": t("Add") + " " + p.name,
-              onclick: () => { if (!blocked) addPreset(p, back); },
-            }, "+ Add"))));
-    });
+  rest.forEach(p => { (groups[p.category] = groups[p.category] || []).push(p); });
+  const popSec = section(t("Popular"), popular);
+  if (popSec) list.appendChild(popSec);
+  Object.keys(groups).forEach(cat => list.appendChild(section(cat, groups[cat])));
+  let fold = null;
+  if (blocked.length) {
+    const names = blocked.slice(0, 4).map(p => p.name).join(", ");
+    fold = el("details", { class: "rl-cat-blocked" },
+      el("summary", {},
+        el("span", {}, tn("{0} more list needs sing-box|{0} more lists need sing-box", blocked.length)),
+        el("span", { class: "hint" }, " · " + names + (blocked.length > 4 ? ", …" : ""))),
+      el("div", { class: "hint" }, t("These match domains with sing-box rule-sets, which only the sing-box engine can read. Install it in Components, or pick an IP-list version above.")),
+      el("div", { class: "acts", style: "margin:var(--sp-2) 0" },
+        el("a", { class: "btn btn-sm btn-primary", href: "#updater", onclick: () => back.remove() }, t("Install sing-box"))),
+      ...blocked.map(p => el("div", { class: "conn", "data-q": (p.name + " " + (p.description || "") + " " + p.id).toLowerCase() },
+        el("div", { class: "body" }, el("div", { class: "name" }, p.name),
+          el("div", { class: "sub" }, el("span", { class: "addr", title: p.source }, p.description))),
+        el("div", { class: "preset-tags" }, el("span", { class: "badge proto" }, p.kind), el("span", { class: "badge" }, t("needs sing-box"))))));
+    list.appendChild(fold);
+  }
+  list.appendChild(none);
+  search.addEventListener("input", () => {
+    const q = search.value.trim().toLowerCase();
+    let shown = 0;
+    list.querySelectorAll(".conn").forEach(r => { const hit = !q || r.dataset.q.includes(q); r.hidden = !hit; if (hit) shown++; });
+    list.querySelectorAll(".rl-cat-sec").forEach(sec => { sec.hidden = ![...sec.querySelectorAll(".conn")].some(r => !r.hidden); });
+    if (fold) {
+      const any = [...fold.querySelectorAll(".conn")].some(r => !r.hidden);
+      fold.hidden = !any;
+      if (q && any) fold.open = true;
+    }
+    none.hidden = !q || shown > 0;
   });
-  const back = modal({ title: "Preset routing lists", body });
+  const via = el("span", { class: "hint rl-cat-via" });
+  const syncVia = () => { via.textContent = t("through {0}", (routeSel.options[routeSel.selectedIndex] || {}).textContent || routeSel.value); };
+  routeSel.addEventListener("change", syncVia);
+  syncVia();
+  const back = modal({ title: t("Ready-made lists"), body: el("div", {}, head, list),
+    footer: el("div", { class: "rl-cat-foot" }, via,
+      el("button", { class: "btn btn-ghost", type: "button", onclick: () => back.remove() }, t("Done")), addSel) });
+  // The page behind shows the added lists once the dialog is gone (route() itself closes dialogs, so
+  // it cannot run while this one is open).
+  const mo = new MutationObserver(() => { if (!document.contains(back)) { mo.disconnect(); if (addedNow.size) route(); } });
+  mo.observe(document.body, { childList: true });
+  setTimeout(() => search.focus(), 0);
 }
 
 // refusedLines names, by list, the lines a refreshed feed loaded without as too broad for any list
@@ -562,17 +1059,23 @@ function refusedLines(r, name) {
     t("{0}: refused as too broad: {1}", of(id), x.slice(0, 3).join(", ") + (x.length > 3 ? " +" + (x.length - 3) : "")));
 }
 
-async function addPreset(p, back) {
+// opts.keepOpen (the catalogue's multi-add): the dialog stays, the page is not re-rendered, and the
+// answer says whether the list was added.
+async function addPreset(p, back, via, btn, opts) {
+  opts = opts || {};
   // The catalog knows how fast each feed moves, so a preset arrives already set to re-fetch at that
   // cadence instead of inheriting one default for all of them. It is an ordinary list field
   // afterwards — editable in the list's own dialog, and clamped by the refresh loop either way.
+  // `via` is the exit chosen in the catalogue; a preset that suggests direct or block keeps that.
+  const outbound = p.suggest === "block" || p.suggest === "direct" ? p.suggest : (via || rlOutboundFor(p.suggest));
   const body = { id: p.id, name: p.name, source: p.source || "", cidr_source: p.cidr_source || "",
     domain_source: p.domain_source || "",
-    format: p.format || "", manual: [], outbound: rlOutboundFor(p.suggest), download_via: "",
+    format: p.format || "", manual: [], outbound, download_via: "",
     refresh_hours: p.refresh_hours || 0, enabled: true };
+  if (btn) { if (btn.disabled) return false; btn.disabled = true; }
   try {
     await api.post("/api/routing", body);
-    if (back) back.remove();
+    if (back && !opts.keepOpen) back.remove();
     toast(t("Added {0} → {1}", p.name, nameOf(body.outbound) || body.outbound), "ok");
     // A preset is a FEED, and a feed that has never been fetched is an empty list: Apply refuses it
     // ("CIDR source has no reviewed CIDR cache"), which is a dead end reached one screen after the
@@ -588,8 +1091,9 @@ async function addPreset(p, back) {
       } catch (e) { toast(t("{0} was added but its source could not be fetched: {1}", p.name, e.message), "err"); }
     }
     await loadProfile();
-    route();
-  } catch (e) { toast(e.message, "err"); }
+    if (!opts.keepOpen) route();
+    return true;
+  } catch (e) { if (btn) btn.disabled = false; toast(e.message, "err"); return false; }
 }
 
 // Routing lists from what the operator already runs (competitor gap 14): the Keenetic's own FQDN
@@ -600,7 +1104,7 @@ async function addPreset(p, back) {
 async function openRoutingImport() {
   const rows = el("div", {});
   const picked = new Map(); // checkbox -> the server's suggested list
-  const routeSel = addKeeneticPolicies(routingOutboundSelect(rlOutboundFor("proxy"), true));
+  const routeSel = rlRememberExit(addKeeneticPolicies(routingOutboundSelect(rlOutboundFor("proxy"), true)));
   const show = (res) => {
     rows.textContent = "";
     picked.clear();
@@ -659,6 +1163,13 @@ async function openRoutingImport() {
 // destinations (KeeneticOS kernel plane; listfastest.go). The editor collects the tunnels and the
 // policy, the row shows the active tunnel, and the panel shows the measurements and the journal.
 
+// rlFeedLink mirrors pbr.KernelDevice: whether a list feed can be bound to this exit's network link
+// (an adopted router tunnel, AmneziaWG, WireGuard). A proxy has none, so its feeds use the provider.
+function rlFeedLink(e) {
+  if (!e) return false;
+  if (e.engine === "external") return !!(e.params && e.params.interface);
+  return e.engine === "amneziawg" || e.protocol === "wireguard";
+}
 // rlTunnelLike: an outbound that can be one of several tunnels (not direct/block or an NDM policy).
 function rlTunnelLike(id) { return !!id && id !== "direct" && id !== "block" && !String(id).startsWith("ndm-policy:"); }
 
@@ -711,7 +1222,7 @@ function fastestEditor(rl, routeSel) {
     try {
       const d = await api.get("/api/lists/" + encodeURIComponent(rl.id) + "/fastest");
       autoNote.textContent = t("Automatic targets: {0}", (d.auto_targets ? d.targets : []).join(", ") || "—");
-    } catch (e) { autoNote.textContent = e.message; }
+    } catch (e) { autoNote.replaceChildren(errNode(e.message)); }
   };
   const syncTargets = () => { tgts.style.display = tgtMode.value === "custom" ? "" : "none"; };
   tgtMode.onchange = syncTargets; syncTargets();
@@ -882,7 +1393,7 @@ async function openFastestPanel(id) {
     t("A target answers through no tunnel, so measuring it says nothing: {0}", d.dead_targets.join(", "))));
   if (d.pinned) body.appendChild(el("div", { class: "row-between", style: "gap:8px;align-items:center;margin-top:8px" },
     el("span", {}, t("Pinned to {0}", (d.candidates.find(c => c.id === d.pinned) || {}).name || d.pinned) + " " +
-      (d.pinned_until ? t("until {0}", new Date(d.pinned_until * 1000).toLocaleString()) : t("until cancelled"))),
+      (d.pinned_until ? t("until {0}", new Date(d.pinned_until * 1000).toLocaleString(lang())) : t("until cancelled"))),
     el("button", { class: "btn btn-sm", type: "button", onclick: () => staged("unpin", {}, t("Unpinned")) }, t("Unpin"))));
 
   // Matrix: tunnel x target.

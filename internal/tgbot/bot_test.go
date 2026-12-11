@@ -42,16 +42,18 @@ type fakeBackend struct {
 	preview    ApplyPreview
 	applied    []string
 	applyErr   error
-	backups    int
-	update     UpdateInfo
-	checks2    int
-	installed  []string
-	installErr error
-	claimed    []string // days ClaimDigest granted
-	speed      SpeedReport
-	speedErr   error
-	speedRuns  int
-	speedExits []string // the exit each run measured, "" for the default route
+	// applyCtxErr is the state of the context the last ApplyTest was given.
+	applyCtxErr error
+	backups     int
+	update      UpdateInfo
+	checks2     int
+	installed   []string
+	installErr  error
+	claimed     []string // days ClaimDigest granted
+	speed       SpeedReport
+	speedErr    error
+	speedRuns   int
+	speedExits  []string // the exit each run measured, "" for the default route
 	// routed records every SetRouting call (true = on); routeErr fails them.
 	routed   []bool
 	routeErr error
@@ -138,10 +140,11 @@ func (f *fakeBackend) ApplyPreview(context.Context) (ApplyPreview, error) {
 	return f.preview, nil
 }
 
-func (f *fakeBackend) ApplyTest(_ context.Context, rev string) error {
+func (f *fakeBackend) ApplyTest(ctx context.Context, rev string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.applied = append(f.applied, rev)
+	f.applyCtxErr = ctx.Err()
 	return f.applyErr
 }
 
@@ -271,6 +274,8 @@ func (f *fakeBackend) Events(int) EventLog {
 type fakeStore struct {
 	mu sync.Mutex
 	t  config.Telegram
+	// saves counts the updates that were stored: each is a rewrite of config.json on a router.
+	saves int
 }
 
 func (s *fakeStore) Telegram() config.Telegram {
@@ -291,6 +296,7 @@ func (s *fakeStore) UpdateTelegram(fn func(*config.Telegram) error) error {
 		return err
 	}
 	s.t = c
+	s.saves++
 	return nil
 }
 
@@ -343,6 +349,7 @@ func (h *harness) press(chat int64, data string) {
 		Message: &Message{MessageID: 99, Chat: Chat{ID: chat, Type: "private"}},
 	}})
 	h.bot.wg.Wait()
+	h.bot.actions.Wait()
 }
 
 func (h *harness) sent() []string {

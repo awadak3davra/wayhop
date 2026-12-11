@@ -111,7 +111,11 @@ const RULES = path.join(ROOT, 'publish', 'scrub-rules.json');
 // "192.168.2." rewriting the string but not the same address as bytes or /proc/net/route hex
 // (ctflush direct_test, killswitchlocal_test). Those fixtures now use ids and addresses no rule
 // matches, so nothing in them is rewritten. 223 files / 909 substitutions against the floors below.
-const EXPECTED_GO_COVERAGE_SHA256 = 'a026d70bbdb37c18463791fc32a0a83c24dbfbe2eec13fa405c0eb17716805ee';
+// Moved for 0.6.0 (2026-12-08), a shrink only: the fixtures and comments added since 0.5.12 (underlay
+// carriers, feed auto-apply, discovery of WayHop's own NDM interfaces) were written with the values
+// the rules produce, so they add no coverage, and keenetic/teardown_test.go lost its two "awg-example" and
+// two scrubbed-address substitutions the same way. Every other (rule, file) count equals 0.5.12's.
+const EXPECTED_GO_COVERAGE_SHA256 = '577ce1c1f790ac417fa555b8b1cb043ea968c84afdfe9bddcbb09714a1681678';
 // K5 intentionally retired seven more personal-device-derived Keenetic migration/cutover Go files.
 // Their scrub matches disappeared with the code; pin the reduced subject so any further loss fails.
 const MIN_REWRITTEN_GO_FILES = 108;

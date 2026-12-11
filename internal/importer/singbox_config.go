@@ -123,6 +123,9 @@ func parseSingbox(text string) (eps []model.Endpoint, errs, notes []string) {
 	// persist path does NOT re-validate, so an out-of-range value would be durably persisted and then
 	// FATAL every future Apply. Returns a non-nil error to skip the endpoint with a per-entry message.
 	boundsCheck := func(e *model.Endpoint) error {
+		if p := importProblem(e); p != "" {
+			return fmt.Errorf("%s", p)
+		}
 		if e.Port < 1 || e.Port > 65535 {
 			return fmt.Errorf("port %d out of range (must be 1-65535)", e.Port)
 		}

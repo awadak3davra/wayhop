@@ -183,7 +183,8 @@ func (s *Server) armFailSafe(live *appliedRevision) {
 		// last connectivity check is what tells them apart for the webhook below.
 		st := s.failsafe.Status()
 		lost := st.LastCheckAt > 0 && !st.LastCheckOk
-		log.Printf("fail-safe: restoring the committed configuration (connectivity lost: %v)", lost)
+		timedOut := st.Reason == failsafe.ReasonTimeout
+		log.Printf("fail-safe: restoring the committed configuration (connectivity lost: %v, window ended unconfirmed: %v)", lost, timedOut)
 		// What this window tested, as armed — not re-read from the record. A retry after a failed
 		// rollback must undo the same configuration; reading the record made it depend on nothing
 		// having cleared Live in between.
@@ -197,7 +198,7 @@ func (s *Server) armFailSafe(live *appliedRevision) {
 		// Notify (fire-and-forget, async) so a remote operator learns what happened to their Apply. Sent
 		// once the outcome is known: it used to say "rolled back" before the rollback ran and stayed the
 		// only word on a rollback that then failed.
-		s.alert(failSafeRollbackAlert(lost, err))
+		s.alert(failSafeRollbackAlert(lost, timedOut, err))
 		if err != nil {
 			// Keep the record on the tested revision. Dropping it here made the retry (Roll back, or
 			// the auto path's escalation) roll back nothing — a teardown of nil, or an additive
@@ -231,10 +232,13 @@ func (s *Server) armFailSafe(live *appliedRevision) {
 // failSafeRollbackAlert is the webhook's word on a fail-safe window's rollback: what came of it, and
 // that connectivity was lost when the last check says so (a Roll back pressed during the window runs
 // the same rollback with the connection fine).
-func failSafeRollbackAlert(lost bool, err error) string {
+func failSafeRollbackAlert(lost, timedOut bool, err error) string {
 	cause := ""
-	if lost {
+	switch {
+	case lost:
 		cause = "connectivity was lost after Apply — "
+	case timedOut:
+		cause = "the test was not confirmed before its window ended — "
 	}
 	if err != nil {
 		return "❌ WayHop fail-safe: " + cause + "the rollback to the previous configuration FAILED: " +
@@ -242,6 +246,9 @@ func failSafeRollbackAlert(lost bool, err error) string {
 	}
 	if lost {
 		return "⚠️ WayHop fail-safe: " + cause + "rolled back to the previous configuration."
+	}
+	if timedOut {
+		return "↩️ WayHop fail-safe: " + cause + "rolled back to the previous configuration. Apply & Save keeps a change for good."
 	}
 	return "↩️ WayHop fail-safe: the test Apply was rolled back to the previous configuration."
 }

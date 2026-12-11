@@ -185,6 +185,12 @@ type Updater struct {
 	// selfStageDir is where a self-update stages its download before the flash is touched (see
 	// stageSelfInRAM); "" is os.TempDir(), the router's tmpfs. A seam for the same reason as availBytes.
 	selfStageDir string
+	// companionPrev is what a companion install replaced, by engine ID, until EngineCommit or
+	// EngineRollback: the version record to put back, and whether the previous copy is the gzip kept
+	// beside the new binary. Guarded by mu.
+	companionPrev map[string]companionPrev
+	// swapCredit reports what replacing a binary frees, as a seam (see replaceCredit).
+	swapCredit func(path string) (uint64, string)
 	// pmStatusMu serializes package-ownership/catalog reads. The Updater page loads the WayHop row
 	// and engine rows concurrently; Entware opkg can reject even read-only commands while another
 	// opkg process is inspecting its database. A single failed Owner call made a packaged sing-box
@@ -441,6 +447,14 @@ type Installed struct {
 	// Source says who put the binary there, where that is known: SourceRelease, SourcePackage or
 	// SourceOther. Empty for an engine whose version the binary itself reports truthfully.
 	Source string `json:"source,omitempty"`
+	// Variant is the build line of an engine that has more than one (sing-box: "" upstream,
+	// VariantExtended for the sing-box-extended fork). Version stays the upstream x.y.z either way,
+	// because that is what feature gates compare; RawVersion is what the binary printed
+	// ("1.14.3-extended-2.7.3") and Label how the panel names it.
+	Variant        string `json:"variant,omitempty"`
+	VariantVersion string `json:"variant_version,omitempty"`
+	RawVersion     string `json:"raw_version,omitempty"`
+	Label          string `json:"label,omitempty"`
 }
 
 // Where an installed binary came from.
@@ -490,8 +504,14 @@ func (u *Updater) Installed(e Engine) Installed {
 	if !exists {
 		return Installed{Present: false}
 	}
-	v, _ := engineVersion(e, path)
-	return Installed{Present: true, Path: path, Version: v}
+	v, out, _ := engineVersionOut(e, path)
+	in := Installed{Present: true, Path: path, Version: v}
+	if hasVariants(e) {
+		if vr := ParseVariant(firstLine(out)); vr.Base != "" {
+			in.Variant, in.VariantVersion, in.RawVersion, in.Label = vr.Kind, vr.Fork, vr.Raw(), vr.Label()
+		}
+	}
+	return in
 }
 
 // binaryRunnable runs path's version command to confirm it EXECUTES on this arch, returning the
@@ -504,14 +524,17 @@ var shortVerRe = regexp.MustCompile(`\b(\d+)\.(\d+)\b`)
 
 // engineVersion is binaryRunnable with the engine's own version reading.
 func engineVersion(e Engine, path string) (string, error) {
-	v, err := binaryRunnable(path, e.VersionArgs)
-	if v == "" && e.ShortVersion && len(e.VersionArgs) > 0 {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		out, _ := exec.CommandContext(ctx, path, e.VersionArgs...).CombinedOutput()
-		v = parseShortVersion(string(out))
-	}
+	v, _, err := engineVersionOut(e, path)
 	return v, err
+}
+
+// engineVersionOut is engineVersion with what the binary printed.
+func engineVersionOut(e Engine, path string) (string, string, error) {
+	v, out, err := binaryRunnableOut(path, e.VersionArgs)
+	if v == "" && e.ShortVersion && len(e.VersionArgs) > 0 {
+		v = parseShortVersion(out)
+	}
+	return v, out, err
 }
 
 // parseShortVersion reads "17.3" as the 0.17.3 its release is tagged.
@@ -523,8 +546,14 @@ func parseShortVersion(out string) string {
 }
 
 func binaryRunnable(path string, versionArgs []string) (version string, err error) {
+	v, _, err := binaryRunnableOut(path, versionArgs)
+	return v, err
+}
+
+// binaryRunnableOut is binaryRunnable with the command's output.
+func binaryRunnableOut(path string, versionArgs []string) (version, output string, err error) {
 	if len(versionArgs) == 0 {
-		return "", nil
+		return "", "", nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -533,10 +562,10 @@ func binaryRunnable(path string, versionArgs []string) (version string, err erro
 	if runErr != nil {
 		var exitErr *exec.ExitError
 		if !errors.As(runErr, &exitErr) {
-			return v, fmt.Errorf("does not execute: %v", runErr)
+			return v, string(out), fmt.Errorf("does not execute: %v", runErr)
 		}
 	}
-	return v, nil
+	return v, string(out), nil
 }
 
 // --- GitHub releases (mirror-aware) ---------------------------------------
@@ -980,6 +1009,11 @@ func enoughMemForUpdate(avail uint64, known bool, assetSize int64, assetName str
 }
 
 func (u *Updater) Install(ctx context.Context, e Engine, tag string) (string, error) {
+	return u.InstallWith(ctx, e, tag, InstallOptions{})
+}
+
+// InstallWith is Install with the operator's answers (see InstallOptions).
+func (u *Updater) InstallWith(ctx context.Context, e Engine, tag string, opts InstallOptions) (string, error) {
 	if e.SourceOnly {
 		return "", fmt.Errorf("%s has no prebuilt releases: %s", e.ID, e.Note)
 	}
@@ -991,6 +1025,16 @@ func (u *Updater) Install(ctx context.Context, e Engine, tag string) (string, er
 	// FAIL-CLOSED: if the PM can't answer (db locked by a concurrent opkg/apk run), refuse + retry.
 	if err := u.engineManagedErr(e, "update"); err != nil {
 		return "", err
+	}
+	// An update stays on the installed line: upstream sing-box over the sing-box-extended fork (or
+	// the other way round) is a switch the operator confirms, never an update (see variant.go). The
+	// release is then looked up where that line publishes it.
+	if hasVariants(e) {
+		target := ParseVariant(tag)
+		if in := u.Installed(e); in.Present && in.RawVersion != "" && in.Variant != target.Kind && !opts.ReplaceVariant {
+			return "", &VariantSwitchError{Installed: ParseVariant(in.RawVersion), Target: target, Tag: tag}
+		}
+		e = EngineForTag(e, tag)
 	}
 	// Fetch the digest-bearing release JSON over the DIRECT GitHub API, never a mirror — the same
 	// rule the root self-update follows (see SelfUpdate/releaseDirect). The staged binary is verified
@@ -1019,11 +1063,23 @@ func (u *Updater) Install(ctx context.Context, e Engine, tag string) (string, er
 	// The staging files an interrupted install of this engine left behind (only Install writes these
 	// names, and it holds u.mu): on a full overlay a partial sing-box.new is the room this one needs.
 	for _, p := range []string{filepath.Join(u.BinDir, e.BinName) + ".new", filepath.Join(u.BinDir, e.BinName) + ".new.zip",
+		enginePrev(u.BinDir, e),
 		binstore.Stored(u.BinDir, e.BinName, true) + ".new"} {
 		if fi, err := os.Lstat(p); err == nil && fi.Mode().IsRegular() && os.Remove(p) == nil {
 			log.Printf("updater: removed %s, left by an interrupted install", p)
 		}
 	}
+	if e.Companion != "" {
+		return u.installCompanionRelease(ctx, e, rel, asset)
+	}
+	return u.installEngineRelease(ctx, e, rel, *asset)
+}
+
+// installCompanionRelease is the install of a companion (amneziawg-go): the gzip it ships may be kept
+// compressed on a flash too small for the unpacked binary, so it keeps its own pre-flight.
+func (u *Updater) installCompanionRelease(ctx context.Context, e Engine, rel Release, asset *Asset) (string, error) {
+	// What an earlier install left for its rollback is not what this one replaces.
+	delete(u.companionPrev, e.ID)
 	// Flash pre-flight BEFORE downloading: streamAssetToFile writes the decompressed binary into
 	// BinDir as it downloads. On a tiny router overlay a large core simply cannot fit, so refuse
 	// early with an actionable message instead of failing mid-write. (Streaming retired the old
@@ -1078,15 +1134,39 @@ func (u *Updater) Install(ctx context.Context, e Engine, tag string) (string, er
 		_ = os.Remove(tmp)
 		return "", err
 	}
+	// The binary about to be replaced stays reachable under a second name until the caller has seen
+	// the engine start on the new one (EngineCommit), or puts it back (EngineRollback). A hard link:
+	// it costs no flash beyond what the two binaries already held side by side during the download.
+	// Best effort, since a file system without hard links only loses the way back.
+	prev := enginePrev(u.BinDir, e)
+	if err := os.Link(dst, prev); err != nil && !os.IsNotExist(err) {
+		log.Printf("wayhop: %s: the binary being replaced could not be kept for a rollback: %v", e.ID, err)
+	}
+	// The record the install replaces goes back with the binary on a rollback. A previous install
+	// kept as a gzip has no binary to link: the gzip itself is the way back, so it stays until
+	// EngineCommit (it is already on flash, so keeping it costs nothing more).
+	var cp companionPrev
+	if e.Companion != "" {
+		cp.rec, cp.recorded = binstore.Read(u.BinDir, e.BinName)
+		cp.gz = cp.recorded && cp.rec.Compressed
+	}
 	if err := os.Rename(tmp, dst); err != nil {
 		_ = os.Remove(tmp)
+		_ = os.Remove(prev)
 		return "", err
 	}
 	if e.Companion != "" {
+		if u.companionPrev == nil {
+			u.companionPrev = map[string]companionPrev{}
+		}
+		u.companionPrev[e.ID] = cp
 		// A gzip kept from an earlier install on a fuller flash is no longer the copy that runs, and
 		// neither is the copy unpacked from it into RAM: the plugin prefers the binary in BinDir, so
 		// that copy would hold 3-4 MB of tmpfs until reboot, uncounted once the record says raw.
-		_ = os.Remove(binstore.Stored(u.BinDir, e.BinName, true))
+		// The gzip that is the previous install waits for EngineCommit.
+		if !cp.gz {
+			_ = os.Remove(binstore.Stored(u.BinDir, e.BinName, true))
+		}
 		if _, err := binstore.RemoveUnpacked(u.BinDir, e.BinName, u.RunDir); err != nil {
 			log.Printf("wayhop: %s installed, but the copy unpacked from its old gzip could not be removed: %v", e.ID, err)
 		}
@@ -1097,7 +1177,7 @@ func (u *Updater) Install(ctx context.Context, e Engine, tag string) (string, er
 		return rel.Tag, nil
 	}
 	if v != "" {
-		return v, nil // report the REAL running version, not just the release tag
+		return v, nil
 	}
 	return rel.Tag, nil
 }
@@ -1107,10 +1187,78 @@ func (u *Updater) Install(ctx context.Context, e Engine, tag string) (string, er
 // panel never installed must not report "removed"), which the HTTP handler ALSO runs before
 // stopping any process. It only ever deletes inside BinDir, never a PATH-resolved system binary,
 // so it can't nuke an OS-provided tool.
+// enginePrev is where Install keeps the binary it replaced until the install is committed.
+func enginePrev(binDir string, e Engine) string { return filepath.Join(binDir, e.BinName) + ".prev" }
+
+// EngineCommit drops the binary Install kept for a rollback: the engine runs on the new one, or
+// nothing is going to check that it does.
+func (u *Updater) EngineCommit(e Engine) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	_ = os.Remove(enginePrev(u.BinDir, e))
+	cp, ok := u.companionPrev[e.ID]
+	delete(u.companionPrev, e.ID)
+	// The kept gzip goes only once the record names the new binary: while it still names the gzip,
+	// the gzip is the only copy the record can run.
+	if ok && cp.gz {
+		if rec, cur := binstore.Read(u.BinDir, e.BinName); cur && !rec.Compressed {
+			_ = os.Remove(binstore.Stored(u.BinDir, e.BinName, true))
+		}
+	}
+}
+
+// companionPrev is what a companion install replaced (Updater.companionPrev).
+type companionPrev struct {
+	rec      binstore.Record
+	recorded bool // rec describes the copy that was replaced
+	gz       bool // that copy is the gzip, kept in place until EngineCommit
+}
+
+// EngineRollback puts back the binary the last Install replaced, and for a companion its version
+// record. It reports false when there is none to put back (a first install, an install that was
+// committed, a file system without hard links), and then the new binary stays.
+func (u *Updater) EngineRollback(e Engine) (bool, error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	prev := enginePrev(u.BinDir, e)
+	dst := filepath.Join(u.BinDir, e.BinName)
+	cp, tracked := u.companionPrev[e.ID]
+	delete(u.companionPrev, e.ID)
+	if tracked && cp.gz {
+		// The previous install is the gzip: its record goes back first, so the gzip stays runnable
+		// whatever happens next, then the new binary goes (the plugin would prefer it).
+		gz := binstore.Stored(u.BinDir, e.BinName, true)
+		if fi, err := os.Stat(gz); err != nil || fi.Size() != cp.rec.Size || fi.ModTime().UnixNano() != cp.rec.ModTime {
+			return false, nil
+		}
+		if err := binstore.Write(u.BinDir, e.BinName, cp.rec.Version, true); err != nil {
+			return false, fmt.Errorf("record %s: %w", filepath.Base(gz), err)
+		}
+		_ = os.Remove(prev)
+		if err := os.Remove(dst); err != nil && !os.IsNotExist(err) {
+			return false, err
+		}
+		return true, nil
+	}
+	if _, err := os.Stat(prev); err != nil {
+		return false, nil
+	}
+	if err := os.Rename(prev, dst); err != nil {
+		return false, err
+	}
+	if tracked && cp.recorded {
+		if err := binstore.Write(u.BinDir, e.BinName, cp.rec.Version, false); err != nil {
+			log.Printf("wayhop: %s was put back, but its version record could not be written: %v", e.ID, err)
+		}
+	}
+	return true, nil
+}
+
 func (u *Updater) Uninstall(e Engine) error {
 	if err := u.UninstallPrecheck(e); err != nil {
 		return err
 	}
+	_ = os.Remove(enginePrev(u.BinDir, e))
 	if e.Companion != "" {
 		// Either stored form, its record, and the copy unpacked into RAM to run.
 		binstore.Remove(u.BinDir, e.BinName, u.RunDir)
@@ -1719,11 +1867,18 @@ func Newer(current, latest string) bool {
 	return false
 }
 
-var comparableVersionRe = regexp.MustCompile(`(?:^|[^0-9])(\d+)\.(\d+)\.(\d+)(?:-r([1-9]\d*))?(?:$|[^0-9A-Za-z])`)
+var comparableVersionRe = regexp.MustCompile(`(?:^|[^0-9])(\d+)\.(\d+)\.(\d+)(?:-r([1-9]\d*)|-(alpha|beta|rc)\.?(\d{0,3}))?(?:$|[^0-9A-Za-z])`)
+
+// preReleaseRank places a pre-release below every revision of its release (the base release is
+// revision 1) and orders alpha, beta and rc among themselves.
+var preReleaseRank = map[string]int{"alpha": -3000, "beta": -2000, "rc": -1000}
 
 // comparableVersion recognises WayHop's immutable package revision suffix. The base release
 // v0.5.5 is package revision 1; v0.5.5-r2 is a newer rebuild from a different, immutable source
 // commit while the product version remains 0.5.5. Ordinary upstream x.y.z versions keep revision 1.
+//
+// A pre-release (0.6.0-rc1, 1.13.0-beta.5) ranks below its release. Read as equal to it, a build
+// running an rc was told it was up to date when the release came out and never moved off the rc.
 func comparableVersion(s string) ([4]int, bool) {
 	match := comparableVersionRe.FindStringSubmatch(s)
 	if match == nil {
@@ -1743,6 +1898,10 @@ func comparableVersion(s string) ([4]int, bool) {
 			return [4]int{}, false
 		}
 		parts[3] = n
+	}
+	if match[5] != "" {
+		n, _ := strconv.Atoi(match[6]) // "" (a bare -rc) is 0
+		parts[3] = preReleaseRank[match[5]] + n
 	}
 	return parts, true
 }

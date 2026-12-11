@@ -31,6 +31,27 @@ import (
 // roll back to — the three shapes the Components page has branches for.
 var offlineTags = []string{"v1.13.19", "v1.13.18", "v1.13.16"}
 
+// offlineRepoTags gives an engine that is not sing-box its own version line. Every repository used to
+// report the sing-box line above, so the demo offered to install the Telegram bridge as "v1.13.19"
+// and listed sing-box's versions under its update check: a component shown with another one's
+// version. Each line is shaped like its upstream's tags (tg-ws-proxy-rs is at v2.5.x, ByeDPI v0.17).
+var offlineRepoTags = map[string][]string{
+	"valnesfjord/tg-ws-proxy-rs": {"v2.5.8", "v2.5.7", "v2.5.0"},
+	"hufrea/byedpi":              {"v0.17.2", "v0.17.1", "v0.16.6"},
+	"MetaCubeX/mihomo":           {"v1.19.17", "v1.19.16", "v1.19.14"},
+	"XTLS/Xray-core":             {"v25.10.15", "v25.9.11", "v25.8.3"},
+	"apernet/hysteria":           {"v2.6.5", "v2.6.4", "v2.6.2"},
+	"DNSCrypt/dnscrypt-proxy":    {"2.1.14", "2.1.13", "2.1.12"},
+}
+
+// offlineTagsFor is the demo catalogue of one repository: its own line, or the sing-box line.
+func offlineTagsFor(repo string) []string {
+	if tags, ok := offlineRepoTags[repo]; ok {
+		return tags
+	}
+	return offlineTags
+}
+
 // WayHop's OWN repository reports nothing. Handing an engine's version line to every repo made the
 // demo announce a WayHop 1.13.19 over a daemon at 0.5.6 — a self-update to a release that does not
 // exist, offered by the one control that replaces the running binary. A demo may stand in for the
@@ -59,8 +80,9 @@ func offlineReleases(repo, arch string, limit int) []Release {
 	if !repoHasOfflineReleases(repo) {
 		return nil
 	}
-	out := make([]Release, 0, len(offlineTags))
-	for _, tag := range offlineTags {
+	tags := offlineTagsFor(repo)
+	out := make([]Release, 0, len(tags))
+	for _, tag := range tags {
 		out = append(out, offlineRelease(base, arch, tag))
 		if limit > 0 && len(out) >= limit {
 			break

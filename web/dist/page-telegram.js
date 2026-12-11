@@ -12,7 +12,7 @@
 // The manager's styles travel with it, so they stay out of the initial payload. The dialog waits for
 // them: opening unstyled for a frame and then jumping is worse than opening a few ms later.
 const tgStylesReady = new Promise(resolve => {
-  const link = el("link", { rel: "stylesheet", href: "page-telegram.css" });
+  const link = el("link", { rel: "stylesheet", href: chunkURL("page-telegram.css") }); // the build, like its chunk (loadChunk)
   link.addEventListener("load", () => resolve());
   link.addEventListener("error", () => resolve()); // an unstyled dialog still works
   document.head.appendChild(link);
@@ -20,13 +20,16 @@ const tgStylesReady = new Promise(resolve => {
 
 const TG_KINDS = [
   ["exits", L("Exits go down and come back"), L("With the cause and where the traffic went; the recovery replies to the outage.")],
-  ["switches", L("Failover groups switch exits"), L("Which group moved, from which exit to which.")],
+  ["switches", L("Exit groups switch connections"), L("Which group moved, from which exit to which.")],
   ["uplink", L("The internet is lost on the uplink"), L("Every exit failing at once is one alert about the provider, not one per tunnel.")],
   ["core", L("The routing core crashes or stays down"), L("sing-box crash-restarts, and a core that stays down for a minute.")],
   ["apply", L("Test Apply: keep or roll back"), L("Owners get Keep and Roll back buttons with the countdown.")],
   ["boot", L("The router or WayHop restarts"), L("After a power cut: when it came back and roughly how long it was gone.")],
   ["system", L("RAM is almost full"), L("Above 92% for a while, and when it is back to normal.")],
   ["updates", L("A new WayHop release"), L("Once per release, with an Install button for owners.")],
+  ["lists", L("List updates"), L("A routing list update held for review or put back, at once; updates applied automatically go in the daily summary.")],
+  ["components", L("Component updates"), L("A component update held or rolled back, at once; updates found or installed automatically go in the daily summary.")],
+  ["pending", L("Changes wait unapplied for 24 h"), L("Once per saved version: changes saved a day ago and still not applied.")],
 ];
 
 const TG_ROLES = [
@@ -91,12 +94,7 @@ function telegramCardFill(slot) {
 function tgAgo(iso) {
   const ms = Date.now() - Date.parse(iso || "");
   if (!isFinite(ms) || ms < 0) return "";
-  const m = Math.round(ms / 60000);
-  if (m < 1) return t("just now");
-  if (m < 60) return t("{0} min ago", m);
-  const h = Math.round(m / 60);
-  if (h < 48) return t("{0} h ago", h);
-  return t("{0} d ago", Math.round(h / 24));
+  return fmtAgo(Date.now() - ms);
 }
 
 // telegramManage opens the manager. onChange runs after anything is saved, so the Settings card
@@ -126,7 +124,9 @@ async function telegramManage(onChange) {
   const via = el("select", { "aria-label": t("Reach Telegram through") });
   const apiBase = el("input", { type: "text", spellcheck: "false", placeholder: "https://api.telegram.org",
     "aria-label": t("Bot API server") });
-  const saveConn = el("button", { class: "btn btn-primary", type: "button" }, t("Save connection"));
+  // One Save for the whole dialog, in its footer: both halves always saved the same settings object
+  // (settingsBody), so two buttons only made people wonder which one kept what.
+  const saveAll = el("button", { class: "btn btn-primary", type: "button" }, t("Save"));
 
   // The path in force, as the daemon resolves it now: a chosen tunnel or group that cannot carry the
   // bot keeps it offline rather than letting it reach Telegram another way.
@@ -142,7 +142,7 @@ async function telegramManage(onChange) {
     const groups = paths.filter(p => p.group);
     const eps = paths.filter(p => !p.group);
     if (groups.length) {
-      const og = el("optgroup", { label: t("Failover groups") });
+      const og = el("optgroup", { label: t("Exit groups") });
       groups.forEach(g => og.appendChild(el("option", { value: g.id }, g.name)));
       via.appendChild(og);
     }
@@ -194,6 +194,14 @@ async function telegramManage(onChange) {
   });
 
   checkBtn.addEventListener("click", async () => {
+    // Nothing typed and nothing saved: say so here, in the panel's language, rather than send an empty
+    // token for the daemon to refuse in English (UI review cycle 2, B-S10).
+    if (!connBody().token && !model.has_token) {
+      checkOut.className = "hint tg-check err";
+      checkOut.textContent = t("Paste the token from @BotFather first.");
+      if (!tokenInput.hidden) tokenInput.focus();
+      return;
+    }
     checkBtn.disabled = true;
     checkOut.className = "hint tg-check";
     checkOut.textContent = t("Asking Telegram…");
@@ -208,7 +216,7 @@ async function telegramManage(onChange) {
       }
     } catch (e) {
       checkOut.className = "hint tg-check err";
-      checkOut.textContent = e.message;
+      checkOut.replaceChildren(errNode(e.message));
     } finally { checkBtn.disabled = false; }
   });
 
@@ -225,6 +233,9 @@ async function telegramManage(onChange) {
 
   const save = async (btn, okMsg) => {
     btn.disabled = true;
+    // The first token saved switches the bot on (C3B-S1): a pasted token with the bot left off was a
+    // bot that silently did nothing, its on/off hidden under "Advanced".
+    if (!model.has_token && connBody().token && !enabled.checked) enabled.checked = true;
     try {
       model = await api.put("/api/telegram", settingsBody());
       delete tokenInput.dataset.replacing;
@@ -234,10 +245,11 @@ async function telegramManage(onChange) {
       renderLive();
       toast(okMsg, "ok");
       changed();
+      dlg.markClean(); // saved: closing the dialog now loses nothing
     } catch (e) { toast(e.message, "err"); }
     finally { btn.disabled = false; }
   };
-  saveConn.addEventListener("click", () => save(saveConn, t("Telegram connection saved.")));
+  saveAll.addEventListener("click", () => save(saveAll, t("Saved.")));
 
   // ── Alerts ──────────────────────────────────────────────────────────────────────────────────
   const kindBoxes = {};
@@ -269,8 +281,6 @@ async function telegramManage(onChange) {
     clockNote.textContent = model.clock ? t("Router clock: {0}; quiet hours and the summary follow it.",
       "⁦" + model.clock + (model.zone ? " (" + model.zone + ")" : "") + "⁩") : "";
   };
-  const saveAlerts = el("button", { class: "btn btn-primary", type: "button" }, t("Save alerts"));
-  saveAlerts.addEventListener("click", () => save(saveAlerts, t("Alert settings saved.")));
 
   // ── Chats ───────────────────────────────────────────────────────────────────────────────────
   // The option names are short so they fit a row; what a role may do is the select's title and,
@@ -302,7 +312,7 @@ async function telegramManage(onChange) {
       const role = roleSelect(c.role, isGroup, c.type === "channel");
       role.setAttribute("aria-label", t("Role of {0}", c.name || c.id));
       role.addEventListener("change", async () => {
-        try { model = await api.put("/api/telegram/chats/" + c.id, { role: role.value }); renderLive(); changed(); }
+        try { model = await api.put("/api/telegram/chats/" + c.id, { role: role.value }); renderLive(); changed(); dlg.markClean(); }
         catch (e) { toast(e.message, "err"); role.value = c.role; }
       });
       const langSel = el("select", { "aria-label": t("Language of {0}", c.name || c.id) },
@@ -310,12 +320,13 @@ async function telegramManage(onChange) {
         el("option", { value: "uk" }, "Українська"));
       langSel.value = c.lang || "en";
       langSel.addEventListener("change", async () => {
-        try { model = await api.put("/api/telegram/chats/" + c.id, { lang: langSel.value }); changed(); }
+        try { model = await api.put("/api/telegram/chats/" + c.id, { lang: langSel.value }); changed(); dlg.markClean(); }
         catch (e) { toast(e.message, "err"); }
       });
       const drop = el("button", { class: "btn btn-sm btn-danger", type: "button" }, t("Disconnect"));
       drop.addEventListener("click", async () => {
-        if (!await modalConfirm(t("Disconnect {0} from the bot? It stops getting alerts and can no longer ask the router anything.", c.name || c.id))) return;
+        if (!await modalConfirm(t("Disconnect {0} from the bot? It stops getting alerts and can no longer ask the router anything.", c.name || c.id),
+          { danger: true, title: t("Disconnect {0}?", c.name || c.id), okLabel: t("Disconnect «{0}»", c.name || c.id) })) return;
         try { model = await api.del("/api/telegram/chats/" + c.id); renderLive(); changed(); }
         catch (e) { toast(e.message, "err"); }
       });
@@ -368,20 +379,20 @@ async function telegramManage(onChange) {
   const renderPair = () => {
     pairBox.innerHTML = "";
     if (!pairing) {
-      pairBox.appendChild(el("div", { class: "tg-pair-start" }, el("span", { class: "hint" }, t("Connect a new chat as")), pairRole, pairBtn));
+      pairBox.appendChild(el("div", { class: "tg-pair-start" }, el("span", { class: "hint" }, t("Connect a new chat as")), pairRole, pairBtn, pairWhy));
       pairBox.appendChild(pairHint);
       return;
     }
     const left = Math.max(0, Math.round((pairing.exp - Date.now()) / 1000));
     if (pairing.done) {
       pairBox.appendChild(el("div", { class: "tg-pair-done" }, "✅ " + t("{0} is connected.", pairing.done)));
-      pairBox.appendChild(el("div", { class: "tg-pair-start" }, el("span", { class: "hint" }, t("Connect a new chat as")), pairRole, pairBtn));
+      pairBox.appendChild(el("div", { class: "tg-pair-start" }, el("span", { class: "hint" }, t("Connect a new chat as")), pairRole, pairBtn, pairWhy));
       pairBox.appendChild(pairHint);
       return;
     }
     if (!left) {
       pairBox.appendChild(el("div", { class: "hint" }, t("The code expired. Get a new one.")));
-      pairBox.appendChild(el("div", { class: "tg-pair-start" }, el("span", { class: "hint" }, t("Connect a new chat as")), pairRole, pairBtn));
+      pairBox.appendChild(el("div", { class: "tg-pair-start" }, el("span", { class: "hint" }, t("Connect a new chat as")), pairRole, pairBtn, pairWhy));
       pairBox.appendChild(pairHint);
       return;
     }
@@ -428,10 +439,27 @@ async function telegramManage(onChange) {
         chatsBefore: new Set((model.chats || []).map(c => c.id)) };
       renderPair();
     } catch (e) { toast(e.message, "err"); }
-    finally { pairBtn.disabled = !model.has_token; }
+    finally { offWhy(pairBtn, pairWhy, pairReason()); }
   });
 
   const testBtn = el("button", { class: "btn btn-sm", type: "button" }, t("Send a test message"));
+  // A button that cannot work now says why beside it (and to a screen reader), not only by going grey.
+  const testWhy = el("span", { class: "why-off", id: "tg-test-why", hidden: "" });
+  const pairWhy = el("span", { class: "why-off", id: "tg-pair-why", hidden: "" });
+  const offWhy = (btn, why, reason) => {
+    btn.disabled = !!reason;
+    why.textContent = reason || "";
+    why.hidden = !reason;
+    if (reason) { btn.title = reason; btn.setAttribute("aria-describedby", why.id); }
+    else { btn.removeAttribute("title"); btn.removeAttribute("aria-describedby"); }
+  };
+  const testReason = () => {
+    if (!model.has_token) return t("Save the bot token first.");
+    if ((model.bot || {}).state !== "online") return t("The bot is not connected yet.");
+    if (!(model.chats || []).length) return t("Connect a chat first.");
+    return "";
+  };
+  const pairReason = () => model.has_token ? "" : t("Save the bot token first.");
   testBtn.addEventListener("click", async () => {
     testBtn.disabled = true;
     try {
@@ -440,9 +468,17 @@ async function telegramManage(onChange) {
       if (!bad.length) toast(t("Sent to {0} chat(s).", (r.results || []).length), "ok");
       else toast(bad.map(x => (x.name || x.id) + ": " + x.error).join("; "), "err");
     } catch (e) { toast(e.message, "err"); }
-    finally { testBtn.disabled = false; }
+    finally { offWhy(testBtn, testWhy, testReason()); }
   });
 
+  // The bot's on/off is the status row's own control (C3B-S1): "Off [Switch on]". It saves at once,
+  // like every other control in this dialog that is not in the form. Without a token there is nothing
+  // to switch on, and the row says where the token goes instead.
+  const powerBtn = el("button", { class: "btn btn-sm", type: "button" });
+  powerBtn.addEventListener("click", () => {
+    enabled.checked = !model.enabled;
+    save(powerBtn, enabled.checked ? t("Bot switched on.") : t("Bot switched off."));
+  });
   // renderLive redraws what the router can change under the open dialog: the connection state, the
   // chats, the strangers. The forms are left alone, so a poll never eats what is being typed.
   const renderLive = () => {
@@ -452,10 +488,14 @@ async function telegramManage(onChange) {
     const b = model.bot || {};
     statusRow.appendChild(telegramPill(b));
     statusRow.appendChild(el("span", { class: "tg-status-line" }, telegramSummary(model)));
-    testBtn.disabled = b.state !== "online" || !(model.chats || []).length;
+    if (model.has_token) {
+      powerBtn.textContent = model.enabled ? t("Switch off") : t("Switch on");
+      powerBtn.className = model.enabled ? "btn btn-sm" : "btn btn-sm btn-primary";
+      statusRow.appendChild(powerBtn);
+    } else statusRow.appendChild(el("span", { class: "hint" }, t("Paste the bot token below; saving it switches the bot on.")));
+    offWhy(testBtn, testWhy, testReason());
     // No token, no bot: a code would be sent nowhere (QA-034). A bot still starting may take one.
-    pairBtn.disabled = !model.has_token;
-    statusRow.appendChild(testBtn);
+    offWhy(pairBtn, pairWhy, pairReason());
     if (pairing && !pairing.done) {
       const fresh = (model.chats || []).find(c => !pairing.chatsBefore.has(c.id));
       if (fresh) { pairing.done = fresh.name || String(fresh.id); changed(); renderPair(); }
@@ -482,19 +522,21 @@ async function telegramManage(onChange) {
       el("div", { class: "hint" }, t("Where Telegram is blocked, send the bot through a tunnel or through WayHop's own routing."))),
     el("details", { class: "tg-adv" }, el("summary", {}, t("Advanced")),
       el("div", { class: "field" }, el("label", {}, t("Bot API server")), apiBase,
-        el("div", { class: "hint" }, t("Only for a self-hosted Bot API server or a relay. Leave blank for Telegram's own.")))),
-    el("div", { class: "tg-actions" },
-      el("label", { class: "check" }, enabled, el("span", {}, t("Bot enabled"))), saveConn)));
-  body.appendChild(section(L("Chats"), chatsBox, pairBox, strangersBox));
-  body.appendChild(section(L("Alerts"), kindsGrid,
+        el("div", { class: "hint" }, t("Only for a self-hosted Bot API server or a relay. Leave blank for Telegram's own."))))));
+  // The test message comes after the chats it is sent to (C3B-S1), not first in the dialog.
+  body.appendChild(section(L("Chats"), chatsBox, pairBox, strangersBox,
+    el("div", { class: "tg-actions" }, testBtn, testWhy)));
+  // Alerts fold by default: the dialog opens on what has to be done first (token, chats).
+  const alertsFold = el("details", { class: "tg-section tg-alerts" },
+    el("summary", { class: "tg-sub" }, t("Alerts")), el("div", {}, kindsGrid,
     el("div", { class: "tg-quiet" },
       el("label", { class: "check" }, quietOn, el("span", {}, t("Quiet hours"))), quietFrom, el("span", {}, "–"), quietTo),
     el("div", { class: "hint" }, t("During quiet hours alerts wait and arrive as one summary afterwards; critical ones and Keep/Roll back requests arrive at once.")),
     el("div", { class: "tg-quiet" },
       el("label", { class: "check" }, digestOn, el("span", {}, t("Daily summary at"))), digestAt),
     el("div", { class: "hint" }, t("Outages, switches, traffic by exit. Silent, even in quiet hours.")),
-    clockNote,
-    el("div", { class: "tg-actions" }, saveAlerts)));
+    clockNote));
+  body.appendChild(alertsFold);
 
   apiBase.value = model.api_base || "";
   fillVia();
@@ -502,7 +544,8 @@ async function telegramManage(onChange) {
   renderLive();
   renderPair();
 
-  const dlg = modal({ title: t("Telegram bot"), body, fixed: false });
+  const dlg = modal({ title: t("Telegram bot"), body, fixed: false,
+    footer: [el("button", { class: "btn btn-ghost", type: "button", onclick: () => dlg.dismiss ? dlg.dismiss() : dlg.remove() }, t("Close")), saveAll] });
   const alive = () => document.contains(dlg);
   pairTimer = setInterval(() => { if (!alive()) return clearInterval(pairTimer); tickPair(); }, 1000);
   pollTimer = setInterval(async () => {
@@ -558,14 +601,26 @@ function tgBridgeInstallLink(onGo) {
 function tgBridgeCardFill(slot) {
   const line = el("div", { class: "tg-card-line" });
   const manage = el("button", { class: "btn", type: "button", "aria-label": t("Set up…") + " " + t("Telegram bridge") }, t("Set up…"));
+  const manageSlot = el("span", {}, manage);
   const fill = v => {
     line.innerHTML = "";
     line.appendChild(tgBridgePill(v));
     const text = tgBridgeSummary(v);
     if (text) line.appendChild(el("span", { class: "hint tg-card-text" }, text));
-    if (!v.installed) line.appendChild(tgBridgeInstallLink());
     manage.textContent = v.enabled ? t("Manage…") : t("Set up…");
     manage.setAttribute("aria-label", manage.textContent + " " + t("Telegram bridge"));
+    // Not installed and not switched on: there is nothing to set up yet, so the button is disabled
+    // with the reason and the way to install it. Switched on but missing, it stays usable (to turn
+    // it off) and the install link stays on the line.
+    if (!v.installed && !v.enabled) {
+      manage.title = "";
+      manageSlot.replaceChildren(disabledWithReason(manage, t("The bridge is not installed."),
+        { label: t("Install it on the Components page first."), href: "#updater" }));
+    } else {
+      if (!v.installed) line.appendChild(tgBridgeInstallLink());
+      manage.disabled = false; manage.removeAttribute("aria-disabled"); manage.removeAttribute("aria-describedby");
+      manageSlot.replaceChildren(manage);
+    }
   };
   manage.addEventListener("click", async () => {
     manage.disabled = true;
@@ -574,10 +629,10 @@ function tgBridgeCardFill(slot) {
   });
   slot.innerHTML = "";
   slot.appendChild(line);
-  slot.appendChild(manage);
+  slot.appendChild(manageSlot);
   api.get("/api/telegram-bridge").then(fill).catch(e => {
     line.innerHTML = "";
-    line.appendChild(el("span", { class: "hint" }, e.message));
+    line.appendChild(el("span", { class: "hint" }, errNode(e.message)));
   });
 }
 
@@ -655,6 +710,7 @@ async function tgBridgeManage(onChange) {
       renderLive();
       toast(t("Saved."), "ok");
       changed();
+      if (dlg) dlg.markClean(); // saved: closing the dialog now loses nothing
     } catch (e) { toast(e.message, "err"); }
     finally { btn.disabled = false; }
   };
@@ -662,7 +718,8 @@ async function tgBridgeManage(onChange) {
   // A new secret changes only the secret: the saved settings go back as they are, whatever the form
   // holds unsaved. Every link handed out so far stops working, hence the question first.
   regen.addEventListener("click", async () => {
-    if (!await modalConfirm(t("Make a new secret? Every device using the bridge then needs the new link."))) return;
+    if (!await modalConfirm(t("Make a new secret? Every device using the bridge then needs the new link."),
+      { danger: true, title: t("Make a new bridge secret?"), okLabel: t("Make a new secret") })) return;
     put(regen, { enabled: !!v.enabled, port: v.port || 0, cf_domain: v.cf_domain || "",
       cf_worker_domain: v.cf_worker_domain || "", regenerate_secret: true });
   });

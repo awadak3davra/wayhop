@@ -18,9 +18,9 @@ import (
 
 // handleRoutingRefresh (POST /api/routing/refresh) re-fetches every routing list that has a
 // CIDRSource and updates its CIDRCache (last-good kept on a per-feed failure). It does NOT
-// apply — the refreshed CIDRs activate on the next /api/apply (the normal, fail-safe-
-// protected path), matching the app's stage-then-Apply model and avoiding a second apply
-// path. Returns per-list cache sizes + any per-feed errors so the UI can report
+// apply: the refreshed content waits in Review & Apply as a source update, which goes in with the
+// next Apply or alone with "Apply source updates only" (feedauto.go); the refresh loop, not this
+// button, is what puts an auto-applying list's update in by itself. Returns per-list cache sizes + any per-feed errors so the UI can report
 // "refreshed N, M failed", and under refused, by list ID, the entries a feed that did load carried
 // and no list may: those are named, not counted as failures.
 //
@@ -193,8 +193,8 @@ func feedRefusals(err error) []*feedRefusal {
 // refreshOne fetches a routing list's CIDRSource and, when the result differs from the list's current
 // CIDRCache, persists the new cache (a single-list write, source-guarded: a mid-fetch re-source of
 // the list drops the now-stale result instead of resurrecting the old feed's CIDRs). Used by the
-// MANUAL refreshAll path. It does NOT re-apply — the manual button follows the stage-then-Apply
-// model (the auto-refresh ticker is what re-applies). Last-good is preserved on a fetch error /
+// MANUAL refreshAll path. It does NOT apply: the update waits in Review & Apply (the refresh loop's
+// feed auto-apply, feedauto.go, is the only thing that puts one in by itself). Last-good is preserved on a fetch error /
 // zero-entry result via fetchOne.
 func (s *Server) refreshOne(ctx context.Context, rl model.RoutingList) (changed bool, err error) {
 	cidrs, cidrChanged, cidrErr := s.fetchOne(ctx, rl)
@@ -248,8 +248,8 @@ func (s *Server) fetchDomainsOne(ctx context.Context, rl model.RoutingList) (dom
 
 // refreshAll refreshes every ENABLED routing list that has a CIDRSource (refreshOne each),
 // returning whether ANY list's cache changed plus the per-list errors — one feed failing
-// does NOT stop the others (each keeps its own last-good). The caller (the refresh ticker
-// / a manual "refresh now") re-applies once when changed. Lists with no CIDRSource, or
+// does NOT stop the others (each keeps its own last-good). Nothing is applied here: the caller (the
+// manual "refresh now") reports what changed, and it waits in Review & Apply. Lists with no CIDRSource, or
 // disabled, are skipped.
 func (s *Server) refreshAll(ctx context.Context) (changed bool, errs []error) {
 	p := s.store.Profile()
@@ -349,9 +349,10 @@ func cidrIntervalHours(rl model.RoutingList) int {
 // model.MinCIDRRefreshHours even if a hand-edited profile set it lower (cidrIntervalHours), and the
 // hourly ticker is a hard sub-hourly floor at the mechanism level; (4) the first tick only SEEDS
 // per-list timers (refreshing nothing) so a reboot/crash-loop never makes all lists due at once.
-// After a batch it re-applies the KERNEL plane ONCE under applyMu — no sing-box reload, no fail-safe
-// window (the CIDR carve-out is kernel-only in hybrid/fast mode; applyPBR is DeepEqual-idempotent).
-// No-op in demo mode. Cancels with ctx (the process signal context), like the sibling loops.
+// A changed feed is written into the SAVED profile only and waits in Review & Apply as a source
+// update; nothing here re-applies. A list with "Apply updates automatically" then has its update put
+// in by feedAutoPass, as a guarded, checked swap of the kernel set alone (feedauto.go), never
+// sweeping the user's other pending edits. No-op in demo mode. Cancels with ctx (the process signal context), like the sibling loops.
 func (s *Server) CIDRRefreshLoop(ctx context.Context) {
 	t := time.NewTicker(1 * time.Hour)
 	defer t.Stop()
@@ -374,8 +375,8 @@ func (s *Server) CIDRRefreshLoop(ctx context.Context) {
 // writes no flash and thus never advances CIDRRefreshed) is refetched once per interval per daemon
 // life, not every tick. Deleted/disabled lists are dropped from the schedule; a shortened interval
 // takes effect by clamping. Fetches run serially under per-list 60s timeouts; all changed caches
-// coalesce into ONE source-guarded store write. The kernel plane is then re-applied ONLY when it is
-// safe (see the block below). No-op in demo mode.
+// coalesce into ONE source-guarded store write. Then feedAutoPass decides the pending updates of
+// the lists that apply theirs by themselves. No-op in demo mode.
 func (s *Server) cidrRefreshTick(ctx context.Context, due map[string]time.Time, now time.Time) {
 	c := s.config()
 	if c.Demo { // must not touch host state / make network calls in demo mode
@@ -411,6 +412,7 @@ func (s *Server) cidrRefreshTick(ctx context.Context, due map[string]time.Time, 
 			nd = now.Add(interval)
 			due[rl.ID] = nd
 		}
+		s.feedStateUpdate(rl.ID, func(st *feedListState) { st.Next = nd })
 		if !now.Before(nd) {
 			dueList = append(dueList, rl)
 		}
@@ -421,6 +423,10 @@ func (s *Server) cidrRefreshTick(ctx context.Context, due map[string]time.Time, 
 		}
 	}
 	s.forgetFeeds(eligible)
+	s.forgetFeedStates(eligible)
+	// Every tick, due or not: an update held only because a test or an Apply was running, or because
+	// the router was offline, is decided again once that has passed.
+	defer s.feedAutoPass(ctx)
 	if len(dueList) == 0 {
 		return
 	}
@@ -440,6 +446,8 @@ func (s *Server) cidrRefreshTick(ctx context.Context, due map[string]time.Time, 
 		if errors.Is(cidrErr, errFeedPathDown) || errors.Is(domainErr, errFeedPathDown) {
 			due[rl.ID] = now
 		}
+		answered := feedFault(cidrErr) == nil && feedFault(domainErr) == nil
+		s.noteFeedFetch(rl.ID, now, due[rl.ID], answered, s.feedLeftOverWAN(rl))
 		s.noteFeedRefresh(rl, now, errors.Join(cidrErr, domainErr))
 		for _, err := range []error{cidrErr, domainErr} {
 			if err != nil {
@@ -470,6 +478,5 @@ func (s *Server) cidrRefreshTick(ctx context.Context, due map[string]time.Time, 
 		log.Printf("cidr auto-refresh: %d list(s) changed but were deleted/re-sourced mid-fetch — skipped", len(caches))
 		return
 	}
-	log.Printf("cidr auto-refresh: updated %d list(s)", matched)
-	log.Printf("cidr auto-refresh: staged for strict reviewed Apply")
+	log.Printf("cidr auto-refresh: updated %d list(s); each waits in Review & Apply unless it applies its updates automatically", matched)
 }

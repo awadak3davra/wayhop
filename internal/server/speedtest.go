@@ -64,7 +64,16 @@ func (s *Server) handleSpeedtest(w http.ResponseWriter, r *http.Request) {
 	// run through it left by the core's final, the provider's line, under the name "proxy".
 	link := ""
 	if via != "direct" {
-		if e := p.EndpointByID(route); e != nil {
+		e := p.EndpointByID(route)
+		// A group the kernel carries (steered by the elector, or no core to carry it): measured through
+		// the member in use, bound to its tunnel. Unbound, the router's own test left by the provider and
+		// was reported as "direct".
+		if g := p.GroupByID(route); e == nil && g != nil {
+			if m := s.groupMemberInUse(*g, &p, coreRunning); m != "" {
+				e = p.EndpointByID(m)
+			}
+		}
+		if e != nil {
 			native, known := s.currentNativeInterfaceBindings()
 			if l := tunnelLink(*e, native, known); l != "" && speedBindDial(l) != nil {
 				link, viaProxy, name = l, false, exitName(e)

@@ -58,9 +58,16 @@ func (c *staticGzipCache) get(name string) (body []byte, ok bool) {
 		// gets the source as written, which is the same program.
 		raw = uimin.Minify(name, raw)
 	}
-	if err != nil || len(raw) < gzipMinBytes || !gzipCompressible(contentTypeFor(name)) {
+	if err != nil {
+		// Not a file of the panel. Nothing is remembered for it: the name is whatever the client
+		// asked for, this route needs no session, and a map entry per name let anyone on the LAN
+		// grow the daemon's memory by a megabyte a request (the longest path a request line holds)
+		// until the router ran out.
+		return nil, false
+	}
+	if len(raw) < gzipMinBytes || !gzipCompressible(contentTypeFor(name)) {
 		c.mu.Lock()
-		c.m[name] = nil // remember the negative answer so we do not re-stat on every request
+		c.m[name] = nil // remember the negative answer so we do not re-read the file on every request
 		c.mu.Unlock()
 		return nil, false
 	}

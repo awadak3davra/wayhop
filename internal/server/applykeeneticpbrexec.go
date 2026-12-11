@@ -128,7 +128,29 @@ func (adapter *exactKeeneticKernelAdapter) apply(
 	}
 	// `-!` is ipset's "ignore errors that mean the object already exists", which is what makes the
 	// restore stream idempotent across a re-apply and across the netfilter.d hook re-running it.
-	if _, err := adapter.runner.Run(ctx, string(artifact.Restore), executionToolIpset, "restore", "-!"); err != nil {
+	// A staging chain left by a fallback stopped half way still marks with the previous rules behind
+	// the live chain; the program's own cleanup runs only on its fallback path.
+	if cleanup := pbr.StageCleanup(string(artifact.Script)); cleanup != "" {
+		if err := adapter.runProgram(ctx, artifact, cleanup); err != nil {
+			log.Printf("apply: staging chain cleanup: %v", err)
+		}
+	}
+	restore := string(artifact.Restore)
+	// A set whose size changed (a remote feed crossed a power of two) cannot be re-created in place:
+	// build it under a temporary name and swap it in. A router whose ipset cannot list headers keeps
+	// the plain stream, which is what every earlier build ran.
+	if headers, err := adapter.runner.Run(ctx, "", executionToolIpset, "list", "-t"); err == nil {
+		resized, temps := pbr.IpsetResizeRestore(restore, pbr.ParseIpsetHeaders(headers))
+		for _, name := range temps {
+			// A leftover of an interrupted Apply; a miss is the normal case.
+			_, _ = adapter.runner.Run(ctx, "", executionToolIpset, "destroy", name)
+		}
+		if len(temps) > 0 {
+			log.Printf("apply: resizing %d ipset set(s) by swap", len(temps))
+		}
+		restore = resized
+	}
+	if _, err := adapter.runner.Run(ctx, restore, executionToolIpset, "restore", "-!"); err != nil {
 		return fmt.Errorf("%w: ipset restore: %v", errExactProductionKernelApply, err)
 	}
 	// The program is fed on stdin rather than passed as `-c <text>`: a plan with many zones renders
@@ -228,7 +250,7 @@ func keeneticPlanePostcheck(ctx context.Context, artifact executionKernelIpsetAr
 	}
 	// A missing ip6tables is a router shape, not drift: ask, and judge the v6 sets only if answered.
 	v6Rules, v6Err := run(ctx, "", executionToolIp6tables, "-w", "-t", "mangle", "-S")
-	if missing := unreferencedSets(artifact.SetNames, v4Rules, v6Rules, v6Err == nil); len(missing) > 0 {
+	if missing := unreferencedSets(setsTheProgramReads(artifact.SetNames, string(artifact.Script)), v4Rules, v6Rules, v6Err == nil); len(missing) > 0 {
 		return fmt.Errorf("%w: set %q exists but no mangle rule reads it",
 			errExactProductionKernelApply, missing[0])
 	}
@@ -493,19 +515,53 @@ func iptablesRuleKey(fields []string) string {
 // from one zone). v6Known is false when ip6tables could not be asked at all: a router without that
 // tool is not drifting, so its v6 sets are left unjudged rather than reported missing — inventing
 // drift here would reinstall the plane every supervision tick forever.
-func unreferencedSets(setNames []string, v4Rules, v6Rules string, v6Known bool) []string {
+// setsTheProgramReads keeps the owned sets the plane program itself matches with `--match-set NAME`:
+// a set the plane owns but rightly reads with no rule (a domain zone's inet6 set when the list is scoped
+// to a device known only by IPv4) cannot be judged unreferenced. A program that names none of them (an
+// artifact recorded without its script) keeps them all, as before.
+func setsTheProgramReads(setNames []string, script string) []string {
+	if script == "" {
+		return setNames
+	}
 	var out []string
 	for _, name := range setNames {
-		if strings.HasSuffix(name, "_6") {
+		if strings.Contains(script, "--match-set "+name+" ") {
+			out = append(out, name)
+		}
+	}
+	if len(out) == 0 {
+		return setNames
+	}
+	return out
+}
+
+func unreferencedSets(setNames []string, v4Rules, v6Rules string, v6Known bool) []string {
+	// A whole-name match: a plain substring let a longer set's rule ("wr_list_a_4x_4") stand in for
+	// a missing one ("wr_list_a_4").
+	reads := func(rules, name string) bool {
+		for _, line := range strings.Split(rules, "\n") {
+			f := strings.Fields(line)
+			for i := 0; i+1 < len(f); i++ {
+				if f[i] == "--match-set" && f[i+1] == name {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	var out []string
+	for _, name := range setNames {
+		// "_s6" is a zone's IPv6 source set (srcSetName), read by ip6tables like "_6".
+		if strings.HasSuffix(name, "_6") || strings.HasSuffix(name, "_s6") {
 			if !v6Known {
 				continue
 			}
-			if !strings.Contains(v6Rules, name) {
+			if !reads(v6Rules, name) {
 				out = append(out, name)
 			}
 			continue
 		}
-		if !strings.Contains(v4Rules, name) {
+		if !reads(v4Rules, name) {
 			out = append(out, name)
 		}
 	}

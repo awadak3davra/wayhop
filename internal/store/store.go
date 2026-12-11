@@ -11,6 +11,7 @@ import (
 	"log"
 	"math/rand/v2"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -357,6 +358,13 @@ func (s *Store) DeleteEndpoint(id string) error {
 			return fmt.Errorf("endpoint %q is the only member of group %q; remove or repoint that group first", id, g.ID)
 		}
 	}
+	// A tunnel carried over this one loses it as a path; one carried ONLY over it would be left with no
+	// path, which Validate refuses, so the delete is refused instead and names the tunnel.
+	for _, e := range p.Endpoints {
+		if e.Carrier != nil && onlyMember(e.Carrier.Paths, id) {
+			return fmt.Errorf("endpoint %q is the only carrier path of %q; remove that tunnel's carrier first", id, e.ID)
+		}
+	}
 	// A list with other tunnels drops this one and moves on to the next (its operator named them);
 	// only a list left with nothing to route by still refuses below.
 	model.RepointListCandidates(&p, id, "")
@@ -401,6 +409,14 @@ func (s *Store) DeleteEndpoint(id string) error {
 	p.Endpoints = kept
 	for gi := range p.Groups {
 		p.Groups[gi].Members = removeString(p.Groups[gi].Members, id)
+	}
+	// The Carrier is shared with the published profile, so a pruned one is a fresh copy.
+	for ei := range p.Endpoints {
+		if c := p.Endpoints[ei].Carrier; c != nil && slices.Contains(c.Paths, id) {
+			cc := *c
+			cc.Paths = slices.DeleteFunc(slices.Clone(c.Paths), func(x string) bool { return x == id })
+			p.Endpoints[ei].Carrier = &cc
+		}
 	}
 	return s.publish(&p)
 }
@@ -703,42 +719,11 @@ func (s *Store) SetRoutingListCaches(caches map[string]CacheUpdate) (int, error)
 	return matched, s.publish(&p)
 }
 
-// DeleteRoutingList removes a routing list by ID.
+// DeleteRoutingList removes a routing list by ID. It refuses while an enabled DNS rule names the
+// list (see DeleteRoutingListUndoable).
 func (s *Store) DeleteRoutingList(id string) error {
-	s.wmu.Lock()
-	defer s.wmu.Unlock()
-	p := s.snapshot()
-	// Refuse if an ENABLED DNS rule still references this list via rule_sets — a dangling rule_set
-	// fails validateDNS ("rule_set %q is not a routing list") and blocks EVERY subsequent Apply,
-	// mirroring the endpoint/group detour delete guards. Disabled rules are skipped by validateDNS,
-	// so they don't block. p.DNS is an optional pointer (nil when no DNS plane exists).
-	if p.DNS != nil {
-		for i := range p.DNS.Rules {
-			r := &p.DNS.Rules[i]
-			if r.Disabled {
-				continue
-			}
-			for _, rs := range r.RuleSets {
-				if rs == id {
-					return fmt.Errorf("routing list %q is used by DNS rule %q (rule_set); remove or repoint that DNS rule first", id, r.ID)
-				}
-			}
-		}
-	}
-	kept := p.RoutingLists[:0]
-	found := false
-	for _, rl := range p.RoutingLists {
-		if rl.ID == id {
-			found = true
-			continue
-		}
-		kept = append(kept, rl)
-	}
-	if !found {
-		return fmt.Errorf("routing list %q not found", id)
-	}
-	p.RoutingLists = kept
-	return s.publish(&p)
+	_, err := s.DeleteRoutingListUndoable(id, false)
+	return err
 }
 
 // UpsertDeviceGroup adds or replaces a device group (a named MAC/IP set that RoutingLists scope to).
@@ -1726,36 +1711,8 @@ func (s *Store) RoutingListDNSRules(id string) []EndpointDependent {
 // one revision. A rule that matched on nothing but this list is removed with it: left with no matcher
 // it would send every query to its server. A rule with other matchers keeps them.
 func (s *Store) DeleteRoutingListDetaching(id string) error {
-	s.wmu.Lock()
-	defer s.wmu.Unlock()
-	p := s.snapshot()
-	found := false
-	kept := p.RoutingLists[:0]
-	for _, rl := range p.RoutingLists {
-		if rl.ID == id {
-			found = true
-			continue
-		}
-		kept = append(kept, rl)
-	}
-	if !found {
-		return fmt.Errorf("routing list %q not found", id)
-	}
-	p.RoutingLists = kept
-	if p.DNS != nil {
-		rules := make([]model.DNSRule, 0, len(p.DNS.Rules))
-		for _, r := range p.DNS.Rules {
-			if containsString(r.RuleSets, id) {
-				r.RuleSets = removeString(r.RuleSets, id)
-				if len(r.RuleSets) == 0 && len(r.DomainSuffix) == 0 && len(r.Domain) == 0 && len(r.GeoSite) == 0 {
-					continue
-				}
-			}
-			rules = append(rules, r)
-		}
-		p.DNS.Rules = rules
-	}
-	return s.publish(&p)
+	_, err := s.DeleteRoutingListUndoable(id, true)
+	return err
 }
 
 // groupReplacementLoops reports whether putting group repl where group id was would close a loop: some

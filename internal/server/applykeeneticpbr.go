@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"wayhop/internal/config"
 	"wayhop/internal/model"
 	"wayhop/internal/pbr"
 )
@@ -148,6 +149,18 @@ func keeneticKernelPlaneCarriesLists(mode string) bool {
 	return (mode == "hybrid" || mode == "fast") && keeneticKernelPBRPresent()
 }
 
+// keeneticNativeResolver reports whether WayHop's own forwarder carries the profile's DNS plane on
+// this router: a routing mode whose datapath is not the core's TUN (fast, or mixed, KeeneticOS's
+// native integration mode), and the setting on. The forwarder runs in this process, so nothing on
+// the router has to be probed for it.
+func keeneticNativeResolver(cfg config.Config) bool {
+	switch desiredRoutingMode(cfg) {
+	case "fast", "mixed":
+		return cfg.NativeResolverOn()
+	}
+	return false
+}
+
 // keeneticDomainsViaDNSMasq reports whether a domain can reach the kernel plane on this router.
 //
 // It needs both halves: the plane itself, and a resolver that can put an answer into an ipset. With
@@ -248,6 +261,7 @@ func buildKeeneticKernelIpsetArtifact(
 	artifact.FastDNSEnforce = io.FastDNSEnforce
 	artifact.LANIfaces = append([]string(nil), io.LANIfaces...)
 	artifact.KillSwitchDNS = io.KillSwitchDNS
+	artifact.FakeIPDNS, artifact.FakeIPState = io.FakeIPDNS, io.FakeIPState
 	artifact.HandoffIface = io.HandoffIface
 	artifact.BackstopPref = io.BackstopPref
 	artifact.FillTool, artifact.BootHoldLift = io.FillTool, io.BootHoldLift
@@ -302,6 +316,7 @@ func validExactKernelPresentIpsetArtifact(artifact executionKernelArtifactV1) bo
 	io.DynamicDomainSets = stored.DynamicDomainSets
 	io.FastDNSEnforce = stored.FastDNSEnforce
 	io.LANIfaces, io.KillSwitchDNS, io.HandoffIface = stored.LANIfaces, stored.KillSwitchDNS, stored.HandoffIface
+	io.FakeIPDNS, io.FakeIPState = stored.FakeIPDNS, stored.FakeIPState
 	io.BackstopPref = stored.BackstopPref
 	io.FillTool, io.BootHoldLift = stored.FillTool, stored.BootHoldLift
 	rendered, err := buildKeeneticKernelIpsetArtifact(artifact.Plan, exactKernelOptions(), io, stored)

@@ -74,6 +74,7 @@ func (s *Server) kernelElector() *failover.TableElector {
 	s.unitElectorOnce.Do(func() {
 		s.unitElector = failover.NewTableElector()
 		s.initFastestJournal(s.unitElector)
+		s.initElectedMemory(s.unitElector)
 	})
 	return s.unitElector
 }
@@ -112,9 +113,18 @@ func kernelUnitsFrom(plan *pbr.Plan, profile *model.Profile, ifaceOf map[string]
 		}
 		if u.Policy == failover.PolicySelector {
 			u.Pick = pick
+			// A manual group never moves back on its own; the panel asks (failover.Config.KeepAfterRecovery).
+			u.Cfg.KeepAfterRecovery = true
+		}
+		if u.Policy == failover.PolicyOrdered {
+			// "In order": back to the first member once it has worked for the group's failback time.
+			u.Cfg.FailbackHoldMS = int64(g.Test.FailbackMinutes()) * 60_000
 		}
 		if g.Test != nil && g.Test.Tolerance > 0 {
 			u.Cfg.ToleranceMs = g.Test.Tolerance
+		}
+		if g.Test != nil && g.Test.FailCycles > 0 && g.Test.FailCycles <= model.MaxFailCycles {
+			u.Cfg.FailCycles = g.Test.FailCycles // 0 = the elector's default (3)
 		}
 		out = append(out, u)
 	}
@@ -293,7 +303,7 @@ func probeKeysWith(ctx context.Context, keys []failover.ProbeKey, resolve func(c
 	n := len(live)
 	start := 0
 	if n > 0 {
-		start = int(probeRotation.Add(1) % uint32(n))
+		start = int(probeRotation.Load() % uint32(n))
 	}
 	runWorkers(n*unitProbeAttempts, func(j int) {
 		if ctx.Err() != nil {
@@ -305,6 +315,29 @@ func probeKeysWith(ctx context.Context, keys []failover.ProbeKey, resolve func(c
 		samples[k] = append(samples[k], sample{ms, ok, ran})
 		mu.Unlock()
 	})
+	// The next cycle starts where this one's budget ran out. Moved on by one key a cycle, a budget
+	// that reached 40 of 60 keys left the same key without a single attempt for twenty cycles in a
+	// row; started after the last key reached, every key is measured within two.
+	if n > 0 {
+		ran := func(k failover.ProbeKey) bool {
+			for _, sm := range samples[k] {
+				if sm.ran {
+					return true
+				}
+			}
+			return false
+		}
+		// The keys measured in a row from the start: the first one the budget did not reach is where
+		// the next cycle begins.
+		step := 0
+		for step < n && ran(live[(start+step)%n]) {
+			step++
+		}
+		if step == 0 || step == n {
+			step = 1 // nothing or everything was reached: move on by one, so the longer samples go round
+		}
+		probeRotation.Store(uint32((start + step) % n))
+	}
 	out := make(map[failover.ProbeKey]failover.ProbeResult, len(samples))
 	for k, ss := range samples {
 		r := failover.ProbeResult{}
@@ -326,7 +359,7 @@ func probeKeysWith(ctx context.Context, keys []failover.ProbeKey, resolve func(c
 	return out
 }
 
-// probeRotation moves the first probe job of each cycle.
+// probeRotation is the key the next cycle's first probe job goes to.
 var probeRotation atomic.Uint32
 
 // runWorkers runs job(0..n-1) on at most unitProbeConcurrency goroutines: a fixed pool, not one
@@ -459,7 +492,7 @@ func (s *Server) kernelElected() (elected map[string]string, owned map[string]bo
 	if !s.kernelElectionPlatform() {
 		return elected, owned, nil
 	}
-	for _, g := range s.selfSwitchingGroups() {
+	for _, g := range s.kernelSwitchingGroups() {
 		owned[g] = true
 	}
 	if len(owned) == 0 {

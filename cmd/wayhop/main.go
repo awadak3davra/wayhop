@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -255,9 +256,11 @@ func main() {
 	go supervise(ctx, "interface sampling", srv.SampleInterfacesLoop)      // RAM-only per-iface counter history so a fresh dashboard seeds recent throughput (no flash writes)
 	go supervise(ctx, "fast DNS", srv.FastDNSLoop)                         // fast mode: new resolver-fed addresses, set warm-up, remote rule-sets
 	go supervise(ctx, "list refresh", srv.CIDRRefreshLoop)                 // updates the saved routing-list caches only; activation is Apply
-	go supervise(ctx, "DNS chain guard", srv.NativeDNSChainGuardLoop)      // restarts dnsmasq when a tunnel its upstream chain binds to was recreated
-	srv.StartTelegram(ctx)                                                 // the Telegram bot, when enabled in Settings (off by default)
-	go supervise(ctx, "auto update", srv.AutoUpdateLoop)                   // opt-in binary update, serialized with Apply
+	go supervise(ctx, "DNS chain guard", srv.NativeDNSChainGuardLoop)
+	go supervise(ctx, "native resolver", srv.NativeResolverLoop) // the DNS plane's DoH/DoT on a plan that runs no proxy core      // restarts dnsmasq when a tunnel its upstream chain binds to was recreated
+	go supervise(ctx, "fakeip", srv.FakeIPLoop)                  // FakeIP lists: resolver on loopback and their DNAT mappings
+	srv.StartTelegram(ctx)                                       // the Telegram bot, when enabled in Settings (off by default)
+	go supervise(ctx, "auto update", srv.AutoUpdateLoop)         // opt-in binary update, serialized with Apply
 	// The Telegram bridge (tg-ws-proxy) on the LAN, when enabled (off by default); the shutdown below
 	// waits for its loop before StopAll.
 	bridgeDone := srv.StartTelegramBridge(ctx)
@@ -268,6 +271,9 @@ func main() {
 		Addr:              cfg.Listen,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second, // bounds a slow-HEADERS slowloris
+		// The panel's own requests carry a few hundred bytes of headers. The default of 1 MiB let one
+		// request line hold a megabyte of path, which the daemon then parsed, cleaned and logged.
+		MaxHeaderBytes: 32 << 10,
 		// IdleTimeout closes a kept-alive connection that sits between requests instead of holding a
 		// goroutine and a file descriptor open indefinitely. Without it (and with no ReadTimeout) an
 		// unauthenticated LAN client can open many connections and simply keep them, exhausting a
@@ -281,7 +287,12 @@ func main() {
 		// The full identity, not just the version: a router running a build nobody can trace back to a
 		// commit is exactly what the audit found, and the log is where an operator looks first.
 		log.Printf("wayhop %s listening on %s (demo=%v)", version.Get(), cfg.Listen, cfg.Demo)
-		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		ln, err := net.Listen("tcp", cfg.Listen)
+		if err != nil {
+			log.Fatalf("http server: %v", err)
+		}
+		// ListenAndServe with a bound on how many connections are held open, per client and in all.
+		if err := httpSrv.Serve(server.LimitConns(ln)); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("http server: %v", err)
 		}
 	}()

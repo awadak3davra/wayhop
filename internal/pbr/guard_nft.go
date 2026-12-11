@@ -135,7 +135,9 @@ func zoneMatches(z Zone) []string {
 		}
 		out = append(out, fmt.Sprintf("%s%sip6 daddr @%s_6", pre, src, z.Name))
 	}
-	if len(z.V4) == 0 && len(z.V6) == 0 && z.SrcScoped {
+	// Source-only exactly as RenderNft has it: a domain or remote zone with no static members is not
+	// "every destination of its sources" (guarding it so dropped all of a scoped device's traffic).
+	if len(z.V4) == 0 && len(z.V6) == 0 && !zoneHasDomains(z) && z.SrcScoped {
 		wrote := false
 		if len(z.SrcV4) > 0 {
 			out = append(out, fmt.Sprintf("%sip saddr %s@%s_s4", pre, neg, z.Name))
@@ -289,7 +291,8 @@ func (pl *Plan) judgedSplit() (named, swept []netip.Prefix) {
 	}
 	bySource := false
 	for _, z := range pl.Zones {
-		bySource = bySource || z.NDMPolicy == "" && closed(z) && len(z.V4)+len(z.V6) == 0
+		// Source-only zones only: a domain or remote zone without static members is not one.
+		bySource = bySource || z.NDMPolicy == "" && closed(z) && len(z.V4)+len(z.V6) == 0 && !zoneHasDomains(z) && z.SrcScoped
 	}
 	if bySource {
 		tabled := map[string]bool{}

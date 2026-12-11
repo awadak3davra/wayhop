@@ -1,0 +1,285 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"log"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"wayhop/internal/dnsfwd"
+	"wayhop/internal/keenetic"
+	"wayhop/internal/model"
+	"wayhop/internal/netdiag"
+	"wayhop/internal/pbr"
+	"wayhop/internal/platform"
+)
+
+// nativeresolver.go runs WayHop's own DNS forwarder (internal/dnsfwd) for the profile's DNS plane on
+// a plan that runs no proxy core. Without it the DNS plane alone kept sing-box running on KeeneticOS
+// in routing mode "fast": its DoH resolvers were the core's, and nothing else of the core was used.
+//
+// It runs when the DNS plane serves clients (dns.serve_clients): it then answers on 127.0.0.1 at
+// ports.dns, where the core's DNS inbound would have, and the DNS page's "WayHop's encrypted
+// resolver" row in dnsmasq's chain reaches it unchanged. Without serve_clients the plane's resolvers
+// had one consumer, the core itself, and a plan without a core has none.
+//
+// Everything it reads comes from the APPLIED revision, never the live config: a setting saved and not
+// applied must not move or stop the resolver the running plan relies on. The port is shared with the
+// core's DNS inbound, so the Apply executor stops the forwarder before it starts a core
+// (applyexec.go), and the loop leaves the forwarder alone while an Apply holds applyMu.
+
+// nativeResolverTick is how often the loop compares the wanted forwarder with the running one; a
+// recorded Apply also wakes it at once (kickNativeResolver).
+const nativeResolverTick = 3 * time.Second
+
+// maxNativeResolverUpstreams bounds the expanded list (a group detour adds one row per member).
+const maxNativeResolverUpstreams = 16
+
+// nativeResolverRuntime is the forwarder this process runs and why.
+type nativeResolverRuntime struct {
+	mu      sync.Mutex
+	srv     *dnsfwd.Server
+	key     string // the config the running forwarder was built from
+	err     string // why the wanted forwarder could not start
+	since   time.Time
+	skipped []string // what the forwarder could not carry, in words
+	kick    chan struct{}
+	once    sync.Once
+}
+
+func (r *nativeResolverRuntime) kickChan() chan struct{} {
+	r.once.Do(func() { r.kick = make(chan struct{}, 1) })
+	return r.kick
+}
+
+// kickNativeResolver asks the loop to reconcile now. Never blocks.
+func (s *Server) kickNativeResolver() {
+	select {
+	case s.nativeResolver.kickChan() <- struct{}{}:
+	default:
+	}
+}
+
+// nativeResolverUpstreams is the forwarder's upstream list: the DNS plane's default server, the one
+// the core sent every client query to (there are no per-name rules on a core-free plan). A detour to
+// an endpoint binds to the device the applied plan runs it on; a detour to a group adds one row per
+// member, in member order, so a dead member is passed over by the forwarder's own fallback and the
+// queries never leave by another resolver. A detour without a device leaves the list empty rather
+// than sending the queries by the WAN. skipped says why when nothing could be built.
+func nativeResolverUpstreams(p *model.Profile, bindings map[string]string) (ups []dnsfwd.Upstream, skipped []string) {
+	if p == nil || p.DNS == nil || !p.DNS.Enabled {
+		return nil, nil
+	}
+	s := p.DNS.DefaultServer(false)
+	if s == nil {
+		return nil, []string{"the DNS plane has no enabled server"}
+	}
+	tag := s.Tag
+	if tag == "" {
+		tag = s.Type
+	}
+	typ := strings.ToLower(strings.TrimSpace(s.Type))
+	if !keenetic.NativeResolverSpeaks(typ) {
+		return nil, []string{tag + ": type " + typ + " is not spoken by WayHop's resolver"}
+	}
+	host := strings.TrimSpace(s.Server)
+	if !isIPLiteral(host) {
+		return nil, []string{tag + ": the server is a hostname"}
+	}
+	addr := host
+	if s.ServerPort > 0 {
+		addr = net.JoinHostPort(host, strconv.Itoa(s.ServerPort))
+	}
+	base := dnsfwd.Upstream{Tag: tag, Type: typ, Addr: addr, SNI: strings.TrimSpace(s.SNI), Path: strings.TrimSpace(s.Path)}
+	if (typ == "https" || typ == "tls") && base.SNI == "" {
+		// A resolver reached by address presents a certificate for that address (Cloudflare and
+		// Quad9 do); naming it keeps verification on.
+		base.SNI = host
+	}
+	ifaces, ok := nativeResolverIfaces(p, strings.TrimSpace(s.Detour), bindings)
+	if !ok {
+		return nil, []string{tag + ": its detour has no interface in the applied plan"}
+	}
+	for _, iface := range ifaces {
+		u := base
+		u.Iface = iface
+		if iface != "" && len(ifaces) > 1 {
+			u.Tag = tag + "@" + iface
+		}
+		if len(ups) == maxNativeResolverUpstreams {
+			skipped = append(skipped, u.Tag+": more than "+strconv.Itoa(maxNativeResolverUpstreams)+" upstreams")
+			continue
+		}
+		ups = append(ups, u)
+	}
+	return ups, skipped
+}
+
+// nativeResolverIfaces is the device list a detour binds to: [""] for direct, the endpoint's device,
+// or each member's device for a group. ok is false when nothing in it has a device.
+func nativeResolverIfaces(p *model.Profile, detour string, bindings map[string]string) ([]string, bool) {
+	if detour == "" || detour == model.OutboundDirect {
+		return []string{""}, true
+	}
+	device := func(id string) string {
+		if dev := bindings[id]; dev != "" {
+			return dev
+		}
+		if e := p.EndpointByID(id); e != nil && e.Enabled && e.IsExternal() {
+			return pbr.KernelIface(e)
+		}
+		return ""
+	}
+	if e := p.EndpointByID(detour); e != nil {
+		dev := device(e.ID)
+		return []string{dev}, dev != ""
+	}
+	if g := p.GroupByID(detour); g != nil {
+		var out []string
+		for _, m := range g.Members {
+			if dev := device(m); dev != "" {
+				out = append(out, dev)
+			}
+		}
+		return out, len(out) > 0
+	}
+	return nil, false
+}
+
+// nativeResolverWanted is the forwarder config the applied revision calls for, with its identity, or
+// ok false when none should run: not KeeneticOS, the setting off in that revision, a plan that runs a
+// core, a DNS plane that does not serve clients, or a default server it cannot carry.
+func (s *Server) nativeResolverWanted() (cfg dnsfwd.Config, key string, skipped []string, ok bool) {
+	if platform.Detect() != platform.Keenetic || !s.coreFreeDatapath() {
+		return dnsfwd.Config{}, "", nil, false
+	}
+	base := s.supervisedBaseline() // the plane the router runs, as coreFreeDatapath reads it
+	if base == nil || base.Desired == nil {
+		return dnsfwd.Config{}, "", nil, false
+	}
+	applied := base.Desired.Config
+	if !keeneticNativeResolver(applied) {
+		return dnsfwd.Config{}, "", nil, false
+	}
+	prof := base.Desired.Profile
+	port := servedDNSPort(applied, prof)
+	if port <= 0 {
+		return dnsfwd.Config{}, "", nil, false
+	}
+	bindings, _ := s.currentNativeInterfaceBindings()
+	ups, skipped := nativeResolverUpstreams(&prof, bindings)
+	if len(ups) == 0 {
+		return dnsfwd.Config{}, "", skipped, false
+	}
+	cfg = dnsfwd.Config{Listen: net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), Upstreams: ups, Control: netdiag.BindToDevice}
+	raw, _ := json.Marshal(struct {
+		Listen    string
+		Upstreams []dnsfwd.Upstream
+	}{cfg.Listen, ups})
+	return cfg, string(raw), skipped, true
+}
+
+// NativeResolverLoop keeps the forwarder matching the applied revision until ctx ends.
+func (s *Server) NativeResolverLoop(ctx context.Context) {
+	t := time.NewTicker(nativeResolverTick)
+	defer t.Stop()
+	defer s.stopNativeResolver()
+	kick := s.nativeResolver.kickChan()
+	for {
+		s.reconcileNativeResolver()
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		case <-kick:
+		}
+	}
+}
+
+// reconcileNativeResolver starts, restarts or stops the forwarder so it matches nativeResolverWanted.
+// An Apply in progress owns the port (it may be starting a core on it), so a tick that finds applyMu
+// held does nothing; the Apply's record kicks the loop when it is done.
+func (s *Server) reconcileNativeResolver() {
+	if !s.applyMu.TryLock() {
+		return
+	}
+	defer s.applyMu.Unlock()
+	cfg, key, skipped, want := s.nativeResolverWanted()
+	r := &s.nativeResolver
+	r.mu.Lock()
+	r.skipped = skipped
+	if want && r.srv != nil && r.key == key {
+		r.mu.Unlock()
+		return
+	}
+	old := r.srv
+	r.srv, r.key = nil, ""
+	if !want {
+		r.err = ""
+	}
+	r.mu.Unlock()
+	if old != nil {
+		_ = old.Close()
+		log.Printf("native resolver: stopped")
+	}
+	if !want {
+		return
+	}
+	srv, err := dnsfwd.New(cfg)
+	if err == nil {
+		err = srv.Start()
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err != nil {
+		if srv != nil {
+			_ = srv.Close()
+		}
+		if r.err != err.Error() {
+			log.Printf("native resolver: cannot start on %s: %v", cfg.Listen, err)
+		}
+		r.err = err.Error()
+		return
+	}
+	r.srv, r.key, r.err, r.since = srv, key, "", time.Now()
+	log.Printf("native resolver: listening on %s with %d upstreams", cfg.Listen, len(cfg.Upstreams))
+}
+
+// stopNativeResolver closes the running forwarder, if any.
+func (s *Server) stopNativeResolver() {
+	r := &s.nativeResolver
+	r.mu.Lock()
+	old := r.srv
+	r.srv, r.key = nil, ""
+	r.mu.Unlock()
+	if old != nil {
+		_ = old.Close()
+		log.Printf("native resolver: stopped")
+	}
+}
+
+// nativeResolverStatus is the forwarder's state for the panel and the DNS page.
+func (s *Server) nativeResolverStatus() map[string]any {
+	r := &s.nativeResolver
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := map[string]any{"running": r.srv != nil}
+	if r.err != "" {
+		out["error"] = r.err
+	}
+	if len(r.skipped) > 0 {
+		out["skipped"] = append([]string(nil), r.skipped...)
+	}
+	if r.srv != nil {
+		if udp, _ := r.srv.Addr(); udp != nil {
+			out["listen"] = udp.String()
+		}
+		out["since"] = r.since.Unix()
+		out["stats"] = r.srv.Stats()
+	}
+	return out
+}

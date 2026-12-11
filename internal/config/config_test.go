@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 )
 
@@ -122,6 +123,8 @@ func TestConfigValidate(t *testing.T) {
 		{"duplicate ports", func(c *Config) { c.Ports.Clash = c.Ports.UI }, false},
 		{"clash controller bad", func(c *Config) { c.Clash.Controller = "nope" }, false},
 		{"clash controller empty ok", func(c *Config) { c.Clash.Controller = "" }, true},
+		{"clash controller on the panel port", func(c *Config) { c.Clash.Controller = "127.0.0.1:" + strconv.Itoa(c.Ports.UI) }, false},
+		{"clash controller on its own port ok", func(c *Config) { c.Clash.Controller = "127.0.0.1:" + strconv.Itoa(c.Ports.Clash) }, true},
 		{"routing mode valid", func(c *Config) { c.RoutingMode = "fast" }, true},
 		{"routing mode invalid", func(c *Config) { c.RoutingMode = "turbo" }, false},
 		{"offload valid", func(c *Config) { c.Offload = "hw" }, true},

@@ -16,6 +16,8 @@
 // rows: [{ e, checked }] already in the desired initial order.
 function memberPicker(rows) {
   const box = el("div", { class: "checks checks-members" });
+  // A protocol badge tells members apart only when they differ; five identical "amneziawg" badges say nothing.
+  const protos = new Set(rows.map(({ e }) => e.protocol || ""));
   rows.forEach(({ e, checked }) => {
     const cb = el("input", { type: "checkbox", value: e.id });
     if (checked) cb.setAttribute("checked", "true");
@@ -25,18 +27,21 @@ function memberPicker(rows) {
     // live state comes from the same healthMap the exits list reads, so "which of these is actually
     // up right now" is answered where the choice is made rather than one page away. The word beside
     // the dot carries the state for anyone who cannot use its colour.
-    const h = healthMap[e.id];
+    // One vocabulary with the list, the cards and the Dashboard (exitState): a member that cannot run
+    // says why here, where it is picked, not only one page away.
     let dotCls = "muted", note = "";
+    const st = e.member ? null : exitState(e.id);
     if (e.member) { note = t(e.member); } // a member that is not a connection (QA-149): what it is
-    else if (!e.enabled) { note = t("off"); }
-    else if (h && h.state === "down") { dotCls = "err"; note = t("down"); }
-    else if (h && h.state === "alive") { dotCls = h.latency_ms >= 600 ? "warn" : "ok"; note = t("{0} ms", h.latency_ms || "?"); }
-    else { note = t("checking…"); }
+    else if (st.kind === "off") { note = st.short; }
+    else if (st.kind === "down") { dotCls = "err"; note = st.text; }
+    else if (st.kind === "ok") { dotCls = st.cls; note = st.short; }
+    else { note = st.short; }
     const row = el("label", { class: "check member-row" }, cb,
       el("span", { class: "insp-dot " + dotCls, "aria-hidden": "true" }),
-      el("span", { class: "member-n" }, e.name || e.id),
+      el("span", { class: "member-n", title: e.name || e.id }, ufShort(e.name || e.id),
+        ufShort(e.name || e.id) !== (e.name || e.id) && ufTechName(e) ? el("small", { class: "uf-ndm" }, ufTechName(e)) : null),
       el("span", { class: "member-m" }, note),
-      e.protocol ? el("span", { class: "badge proto member-p" }, e.protocol) : el("span", { class: "member-p" }),
+      e.protocol && protos.size > 1 ? el("span", { class: "badge proto member-p" }, e.protocol) : el("span", { class: "member-p" }),
       el("span", { class: "member-ord" }, up, dn));
     row._up = up; row._dn = dn;
     const move = (dir) => (ev) => {
@@ -63,18 +68,14 @@ function memberPicker(rows) {
     });
   };
   syncEnds();
+  // The arrows show only where the order decides (in order, manual); a fastest group picks by
+  // measurement, so arrows there promised a control that does nothing.
+  box.setOrderable = on => box.querySelectorAll(".member-ord").forEach(n => { n.hidden = !on; n.style.display = on ? "" : "none"; });
   return box;
 }
 
-// memberOrderHint explains what the ▲/▼ order actually does.
-//
-// It used to say "urltest/fallback auto-pick the fastest working member and use your order as a
-// tiebreak" — flatly, in a dialog whose own type dropdown offers "fallback — strict order", and whose
-// group card afterwards says fallback follows the order top to bottom. Three statements, two of them
-// wrong depending on the carrier, all on screen within one workflow. What decides it is who carries
-// the group, which is not known while the form is still being filled in, so the hint now says which
-// answers exist and leaves the group's own card to state the one in force.
-const MEMBER_ORDER_HINT = "Use ▲/▼ to set priority. A selector group uses the top member. Order is followed strictly on router tunnels; on the proxy core the fastest working member wins and your order is the tiebreak — the group's card says which applies to it.";
+// What the ▲/▼ order does is said per group type under the Type control (groupDialog syncType); the
+// one footnote that used to cover all three types told an "in order" group its order was ignored.
 
 // dialogNotes moves a form's explanatory prose out from between its controls and into the footer,
 // where it becomes one line that follows what the operator is touching: any section carrying
@@ -113,43 +114,99 @@ function testTuningFields(test) {
   const url = el("input", { type: "text", value: test.url || "", placeholder: "http://cp.cloudflare.com/generate_204" });
   const interval = el("input", { type: "number", min: "5", step: "5", value: String(test.interval || 60) });
   const tolerance = el("input", { type: "number", min: "0", step: "10", value: String(test.tolerance != null ? test.tolerance : 50) });
+  // fail_cycles: how many probe cycles in a row the current exit may fail before the group leaves it
+  // (0/absent = the daemon default 3; a link that is down switches at once regardless).
+  const failCycles = el("input", { type: "number", min: "1", max: "10", step: "1", value: String(test.fail_cycles > 0 ? test.fail_cycles : 3) });
+  let tolField = null; // shown only for a fastest group, the one type that compares delays (G3-05)
   // The tuning note rides along as data-note instead of a paragraph under the fields: the dialog's
-  // footer shows it while these three inputs are in use (see dialogNotes).
+  // footer shows it while these inputs are in use (see dialogNotes).
   const node = el("div", { "data-note": t("Higher tolerance = stickier exit on a jittery/DPI link (try 100–150 ms); lower interval = faster failover (floored to 5 s). Tunes urltest/fallback auto-failover; a selector group only uses the URL for its health badge.") },
     el("div", { class: "field" }, el("label", {}, t("Health check URL")), url),
-    el("div", { style: "display:flex;gap:12px" },
-      el("div", { class: "field", style: "flex:1" }, el("label", {}, t("Probe interval (s)")), interval),
-      el("div", { class: "field", style: "flex:1" }, el("label", {}, t("Flap tolerance (ms)")), tolerance)));
+    el("div", { style: "display:flex;gap:12px;flex-wrap:wrap" },
+      el("div", { class: "field", style: "flex:1;min-width:120px" }, el("label", {}, t("Probe interval (s)")), interval),
+      tolField = el("div", { class: "field", style: "flex:1;min-width:120px" }, el("label", {}, t("Flap tolerance (ms)")), tolerance),
+      el("div", { class: "field", style: "flex:1;min-width:120px", title: t("How many checks in a row the current connection may fail before the group leaves it. A connection whose link is down is left at once.") },
+        el("label", {}, t("Failed checks before switching")), failCycles)));
   const read = () => {
     const iv = parseInt(interval.value, 10);
     const tol = parseInt(tolerance.value, 10);
-    return {
+    const fc = parseInt(failCycles.value, 10);
+    const out = Object.assign({}, test, {
       url: url.value.trim() || "http://cp.cloudflare.com/generate_204",
       interval: Number.isFinite(iv) && iv > 0 ? iv : 60,
       tolerance: Number.isFinite(tol) && tol >= 0 ? tol : 50,
-    };
+    });
+    // The default (3) is stored as absent so an untouched group stays byte-identical.
+    if (Number.isFinite(fc) && fc >= 1 && fc <= 10 && fc !== 3) out.fail_cycles = fc; else delete out.fail_cycles;
+    return out;
   };
-  return { node, read };
+  // setType: the tolerance compares the delays of two working members, which only a fastest group does.
+  const setType = v => { if (tolField) tolField.hidden = v !== "urltest"; };
+  return { node, read, setType };
 }
 
-// wanFallbackRow is the line under a group's members for what happens when every one of them is down:
-// the traffic goes out the router's own WAN, unless the kill switch is on, which drops it instead. It
-// is not a member (it cannot be moved or unticked), it shows the rule in force, so it is struck
-// through while the kill switch is ticked and follows that checkbox live.
-function wanFallbackRow(killSwitch) {
-  const name = el("span", { class: "member-n" }, t("WAN (direct)"));
-  const note = el("span", { class: "member-m" });
-  const row = el("div", { class: "check member-row wan-fallback", style: "opacity:.85;border-top:1px dashed var(--border,#8884);margin-top:4px;padding-top:6px" },
-    el("span", { class: "insp-dot muted", "aria-hidden": "true" }), name, note);
-  const sync = () => {
-    const off = killSwitch.checked;
-    name.style.textDecoration = off ? "line-through" : "";
-    row.style.opacity = off ? ".55" : ".85";
-    note.textContent = off ? t("not used: kill switch drops traffic") : t("last resort when every member is down");
+// allDownField is the ONE choice for what a group does when every member is down: straight through
+// the provider, or block (the kill switch, model.Group.KillSwitch). It replaced a fixed, uneditable
+// "WAN (direct) — last resort" row under the members plus a separate kill-switch checkbox far below,
+// which together contradicted the card ("nothing left to fall to"). The card words the saved choice
+// with the same phrases (app.js foAllDownWord).
+// One radio name per dialog (G3-07): two open dialogs shared "fo-alldown" and the first lost its choice.
+// type: the group's type select. A manual group never falls anywhere (its card says traffic through it
+// stops), so the choice is hidden there instead of being offered and ignored (C5-22).
+function allDownField(killSwitch, type) {
+  allDownField.seq = (allDownField.seq || 0) + 1;
+  const name = "fo-alldown-" + allDownField.seq;
+  const mk = (value, label, hint) => {
+    const r = el("input", { type: "radio", name, value });
+    if ((value === "block") === !!killSwitch) r.setAttribute("checked", "true");
+    return { r, node: el("label", { class: "check" }, r, el("span", {}, label, el("small", { class: "hint", style: "display:block" }, hint))) };
   };
-  killSwitch.addEventListener("change", sync);
-  sync();
-  return row;
+  const direct = mk("direct", t("straight through the provider"), t("Traffic leaves through the router's own internet, unprotected, until a member is back."));
+  const block = mk("block", t("block the traffic (kill switch)"), t("Nothing leaks to the open internet: the traffic stops until a member is back."));
+  const node = el("fieldset", { class: "field fo-alldown", style: "border:0;padding:0;margin:0 0 12px" },
+    el("legend", { style: "font-weight:600;margin-bottom:6px" }, t("If every member fails")), direct.node, block.node);
+  if (type) {
+    const sync = () => { node.hidden = type.value === "selector"; node.style.display = node.hidden ? "none" : ""; };
+    type.addEventListener("change", sync); sync();
+  }
+  return { node, read: () => !!block.r.checked };
+}
+
+// interruptField is "Drop old connections after a switch" (model.Group.InterruptOnSwitch, G4-05): without
+// it apps stay pinned to the dead exit until they time out. A checkbox, not a toggle: it waits for Save.
+// New fastest/in-order groups start with it on, manual ones off; a stored group keeps its value.
+function interruptField(g, type) {
+  const cb = el("input", { type: "checkbox" });
+  let touched = false;
+  cb.addEventListener("change", () => { touched = true; });
+  if (g ? !!g.interrupt_on_switch : type.value !== "selector") cb.checked = true;
+  // A new group follows its type until the operator touches the box.
+  if (!g) type.addEventListener("change", () => { if (!touched) cb.checked = type.value !== "selector"; });
+  const node = el("label", { class: "check fo-interrupt", style: "margin:0 0 12px" }, cb,
+    el("span", {}, t("Drop old connections after a switch"),
+      el("small", { class: "hint", style: "display:block" }, t("Apps reconnect through the new exit instead of hanging on the dead one; long downloads restart."))));
+  return { node, read: () => cb.checked };
+}
+
+// failbackField is the "in order" failback hold (model.Health.FailbackMin, A4-03): the router returns to
+// the first member only after it has worked this many minutes, so a flapping link does not pull the
+// traffic back and forth. Shown only for an in-order group.
+function failbackField(test, type) {
+  const cur = test && test.failback_min > 0 ? test.failback_min : 5;
+  const inp = el("input", { type: "number", min: "1", max: "120", step: "1", value: String(cur), style: "width:6em", "aria-label": t("Minutes before returning to the first member") });
+  const node = el("div", { class: "field fo-failback" },
+    // No literal "N" beside the box (C5-23): the label names what the number is.
+    el("label", {}, t("Minutes of stable work before returning to the first member")), inp,
+    el("small", { class: "hint", style: "display:block" }, t("Default 5. Stops the group from flapping between members on an unstable link.")));
+  const sync = () => { node.hidden = type.value !== "fallback"; node.style.display = node.hidden ? "none" : ""; };
+  type.addEventListener("change", sync); sync();
+  // read: minutes (1..120), or null when the field is not shown or invalid.
+  const read = () => {
+    if (type.value !== "fallback") return null;
+    const v = parseInt(inp.value, 10);
+    return Number.isFinite(v) && v >= 1 && v <= 120 ? v : null;
+  };
+  return { node, read, input: inp };
 }
 
 // electionField is "Choose by" for a urltest group: delay (as always), measured download speed, or
@@ -166,115 +223,182 @@ function electionField(type, value) {
   return { node, read: () => (type.value === "urltest" ? sel.value : "") };
 }
 
-function openNewGroup() {
-  if (!state.profile.endpoints.length) { toast("Add some connections first", "err"); return; }
-  const name = el("input", { type: "text", placeholder: "Main failover" });
-  const type = el("select", {}, el("option", { value: "urltest" }, "urltest — auto, fastest working"),
-    el("option", { value: "fallback" }, "fallback — strict order"),
-    el("option", { value: "selector" }, "selector — manual"));
-  const checks = memberPicker(state.profile.endpoints.map(e => ({ e, checked: false })));
-  const election = electionField(type, "");
-  const tuning = testTuningFields();
-  const asDefault = el("input", { type: "checkbox" });
-  const killSwitch = el("input", { type: "checkbox" });
-  const wanRow = wanFallbackRow(killSwitch);
+// The create and edit dialogs are ONE dialog (groupDialog): the review found "Make default route" in
+// the create dialog and not in the edit one, members unticked by default, order arrows on groups whose
+// order decides nothing, and no word that a member needs the missing proxy core until the group card
+// said "Not working". Both entry points keep their names: the page and the gates call them.
+function openNewGroup() { return groupDialog(null); }
 
-  async function create(btn) {
-    const members = $$("input[type=checkbox]:checked", checks).map(c => c.value);
-    if (!name.value.trim()) return toast("Name required", "err");
-    if (!members.length) return toast("Pick at least one member", "err");
-    if (btn) { if (btn.disabled) return; btn.disabled = true; } // in-flight guard — no duplicate group from a double-click
-    // rlUniqueId walks endpoint/group/rule/list ids so a new group whose name slugs to an existing
-    // group's id gets a fresh id instead of silently OVERWRITING that group (UpsertGroup is by-id).
-    const id = rlUniqueId("grp-" + name.value.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, ""));
-    // kill_switch is omitted from the payload when unchecked (omitempty / false =
-    // current behavior: WAN fallback when all members are down).
-    const g = { id, name: name.value.trim(), type: type.value, members, test: tuning.read() };
-    if (election.read()) g.election_mode = election.read();
-    if (killSwitch.checked) g.kill_switch = true;
-    try { await api.post("/api/groups", g); }
-    catch (e) { if (btn) btn.disabled = false; return toast(e.message, "err"); } // group not created — re-enable, modal stays open for retry
-    // The group now exists. Setting it as the default route is a best-effort follow-up:
-    // if it fails, keep the created group (don't discard the success) and surface the error
-    // separately, so a retry can't collide on the already-created group id.
-    let ruleErr = null;
-    if (asDefault.checked) {
-      try { await api.post("/api/rules", { id: "default", default: true, outbound: id }); }
-      catch (e) { ruleErr = e; }
-    }
-    back.remove(); await loadProfile(); route();
-    toast(t("Created {0}", name.value.trim()), "ok");
-    if (ruleErr) toast(ruleErr.message, "err");
-  }
+// openEditGroup edits an existing failover group's settings. It re-posts the SAME group (POST
+// /api/groups upserts by id) with the editable fields, preserving every other field (test config,
+// etc.) verbatim so an edit never silently drops it.
+function openEditGroup(g) { return groupDialog(g); }
 
-  const notes = dialogNotes(t(MEMBER_ORDER_HINT));
-  const body = notes.wire(el("div", {},
-    el("div", { class: "field" }, el("label", {}, "Group name"), name),
-    el("div", { class: "field" }, el("label", {}, "Type"), type),
-    election.node,
-    el("div", { class: "field", "data-note": t(MEMBER_ORDER_HINT) }, el("label", {}, t("Members (priority order)")), checks, wanRow),
-    tuning.node,
-    el("label", { class: "check" }, asDefault, el("span", {}, "Set as default route (all traffic)")),
-    el("label", { class: "check", "data-note": t("When on, traffic is dropped instead of falling back to the open WAN if every member is down — no leak to the unprotected internet.") },
-      killSwitch, el("span", {}, t("Kill switch (drop when all members down)")))));
-  const back = modal({ title: "New failover group", body, fixed: true,
-    footer: notes.footer(el("button", { class: "btn btn-ghost", onclick: () => back.remove() }, "Cancel"),
-      el("button", { class: "btn btn-primary", onclick: (e) => create(e.currentTarget) }, "Create")) });
-}
-
-// openEditGroup edits an existing failover group's settings. The create modal builds new
-// groups; this re-posts the SAME group (POST /api/groups upserts by id) with the editable
-// fields — name, type, members, and the kill_switch toggle — preserving every other field
-// (test config, etc.) verbatim so an edit never silently drops it.
-function openEditGroup(g) {
-  const name = el("input", { type: "text", value: g.name || "" });
+function groupDialog(g) {
+  const edit = !!g;
+  if (!edit && !state.profile.endpoints.length) { toast("Add some connections first", "err"); return; }
+  const name = el("input", { type: "text", value: edit ? (g.name || "") : "", placeholder: t("e.g. Europe") });
   const type = el("select", {},
-    el("option", { value: "urltest" }, "urltest — auto, fastest working"),
-    el("option", { value: "fallback" }, "fallback — strict order"),
-    el("option", { value: "selector" }, "selector — manual"));
-  type.value = g.type || "urltest";
-  const have = new Set(g.members || []);
-  // List current members first (in saved preference order), then the remaining endpoints.
-  //
-  // A member is not always a connection: a group can hold another group or `direct` (the model takes
-  // both). Those were left out of the list, and Save wrote back only what the list showed checked, so
-  // saving without a change turned [vless-de, auto, direct] into [vless-de] (QA-149). They are listed
-  // in their place, checked, and say what they are; unchecking one is how to drop it.
-  const ordered = (g.members || []).map(m => findEndpoint(m) ||
-    { id: m, name: nameOf(m), enabled: true, member: findGroup(m) ? "nested group" : m === "direct" ? "direct" : "" })
-    .concat(state.profile.endpoints.filter(e => !have.has(e.id)));
-  const checks = memberPicker(ordered.map(e => ({ e, checked: have.has(e.id) })));
-  const election = electionField(type, g.election_mode);
-  const tuning = testTuningFields(g.test);
-  const killSwitch = el("input", { type: "checkbox" });
-  if (g.kill_switch) killSwitch.setAttribute("checked", "true");
-  const wanRow = wanFallbackRow(killSwitch);
+    el("option", { value: "urltest" }, t("fastest")),
+    el("option", { value: "fallback" }, t("in order")),
+    el("option", { value: "selector" }, t("manual")));
+  type.value = edit ? (g.type || "urltest") : "urltest";
+  // The type is three radio cards, each with what it does (G3-05, G-09: a select hid the choice). The
+  // select stays as the value holder every sync below already reads; the cards drive it.
+  groupDialog.seq = (groupDialog.seq || 0) + 1;
+  const typeName = "fo-type-" + groupDialog.seq;
+  const TYPES = [["urltest", t("fastest"), t("The fastest working connection carries the traffic.")],
+    ["fallback", t("in order"), t("The first working connection in your order carries it.")],
+    ["selector", t("manual"), t("The connection you put at the top carries it; no switching.")]];
+  const typeCards = el("div", { class: "fo-type-cards", role: "radiogroup", "aria-label": t("Type") },
+    ...TYPES.map(([v, label, hint]) => {
+      const r = el("input", { type: "radio", name: typeName, value: v });
+      if (type.value === v) r.setAttribute("checked", "true");
+      r.addEventListener("change", () => { if (r.checked) { type.value = v; type.dispatchEvent(new Event("change")); } });
+      return el("label", { class: "fo-type-card" }, r, el("span", {}, el("b", {}, label), el("small", { class: "hint", style: "display:block" }, hint)));
+    }));
+  type.hidden = true;
+  // One plain line under the type, following it.
+  const typeHint = el("div", { class: "hint" });
+  let rows;
+  if (edit) {
+    const have = new Set(g.members || []);
+    // Current members first (in saved preference order), checked, then the remaining endpoints.
+    //
+    // A member is not always a connection: a group can hold another group or `direct` (the model takes
+    // both). Those were left out of the list, and Save wrote back only what the list showed checked, so
+    // saving without a change turned [vless-de, auto, direct] into [vless-de] (QA-149). They are listed
+    // in their place, checked, and say what they are; unchecking one is how to drop it.
+    const ordered = (g.members || []).map(m => findEndpoint(m) ||
+      { id: m, name: nameOf(m), enabled: true, member: findGroup(m) ? "nested group" : m === "direct" ? "direct" : "" })
+      .concat(state.profile.endpoints.filter(e => !have.has(e.id)));
+    rows = ordered.map(e => ({ e, checked: have.has(e.id) }));
+  } else {
+    // A new group starts with the connections that can serve in it ticked: switched on and not known
+    // to be down. Unticking is one click; finding and ticking each of them was one click per member.
+    rows = state.profile.endpoints.map(e => ({ e, checked: !!e.enabled && (healthMap[e.id] || {}).state !== "down" }));
+  }
+  const checks = memberPicker(rows);
+  const picked = () => $$("input[type=checkbox]:checked", checks).map(c => c.value);
+  // Said where the members are chosen, not later on the card: a member that needs the proxy core
+  // while the core is not installed cannot carry anything.
+  const coreMsg = el("span", {});
+  const coreWarn = el("div", { class: "hint field-warn", role: "status" }, coreMsg, " ",
+    el("a", { class: "btn-link", href: "#updater", onclick: ev => { const m = ev.currentTarget.closest(".modal-backdrop"); if (m) m.remove(); } }, t("Install")));
+  const syncCore = () => {
+    const sb = (state.health && state.health.singbox) || {};
+    const members = picked();
+    const needs = members.length > 0 && typeof foGroupNeedsCore === "function" && foGroupNeedsCore({ members }, 1);
+    // Which ones, and the way out, beside the warning.
+    const who = needs ? members.filter(id => foGroupNeedsCore({ members: [id] }, 1)).map(id => nameOf(id) || id) : [];
+    coreMsg.textContent = needs && sb.available === false
+      ? t("{0} need the proxy core (sing-box), which is not installed: this group will not work until it is.", who.join(", ")) : "";
+    coreWarn.hidden = !coreMsg.textContent;
+  };
+  // What the member order means, for THIS type, next to the type (it used to be one footnote for all
+  // three, telling an "in order" group that proxies ignore its order).
+  //   fastest:  the order only breaks a tie;
+  //   in order: the order decides — the first working member is used;
+  //   manual:   the member at the top is the one used.
+  // Only when an "in order" group really cannot keep the order — a ticked proxy member, carried by the
+  // core, which has no strict-order mode — is that said, naming those members.
+  const syncType = () => {
+    membersLabel.textContent = type.value === "urltest" ? t("Members") : t("Members (priority order)");
+    if (tuning && tuning.setType) tuning.setType(type.value);
+    typeHint.textContent = type.value === "fallback" ? t("Uses the first working connection in your order: ▲/▼ decide which one.")
+      : type.value === "selector" ? t("Uses the connection at the top of the list (▲/▼); it does not switch by itself.")
+        : t("Uses the fastest working connection. The order only breaks a tie.");
+    // Order arrows only where the order decides: a fastest group picks by measurement.
+    if (checks.setOrderable) checks.setOrderable(type.value !== "urltest");
+    // No "the proxy core cannot keep the order" warning any more: an in-order group the core carries is
+    // a selector the daemon moves in the operator's order (server/coreorder.go), like the kernel's.
+    orderWarn.hidden = true;
+  };
+  const orderWarn = el("div", { class: "hint field-warn", role: "status", hidden: "" });
+  const membersLabel = el("label", {}, t("Members (priority order)"));
+  let tuning = null;
+  checks.addEventListener("change", () => { syncCore(); syncType(); });
+  type.addEventListener("change", syncType);
+  syncType();
+  syncCore();
+  const election = electionField(type, edit ? g.election_mode : "");
+  tuning = testTuningFields(edit ? g.test : undefined);
+  if (tuning.setType) tuning.setType(type.value);
+  const defRule = ((state.profile && state.profile.rules) || []).find(r => r.default && !r.disabled);
+  const wasDefault = !!(edit && defRule && defRule.outbound === g.id);
+  const asDefault = el("input", { type: "checkbox" });
+  if (wasDefault) asDefault.setAttribute("checked", "true");
+  const allDown = allDownField(edit && g.kill_switch, type);
+  const interrupt = interruptField(edit ? g : null, type);
+  const failback = failbackField(edit ? g.test : null, type);
 
   async function save(btn) {
-    const members = $$("input[type=checkbox]:checked", checks).map(c => c.value);
-    if (!name.value.trim()) return toast("Name required", "err");
+    const members = picked();
+    if (!name.value.trim()) return typeof checkFields === "function" ? checkFields([[name, t("Name required")]]) : toast("Name required", "err");
     if (!members.length) return toast("Pick at least one member", "err");
+    if (type.value === "fallback" && failback.read() == null) {
+      return typeof checkFields === "function" ? checkFields([[failback.input, t("Enter 1 to 120 minutes")]]) : toast(t("Enter 1 to 120 minutes"), "err");
+    }
     if (btn) { if (btn.disabled) return; btn.disabled = true; } // in-flight guard — no duplicate POST from a double-click
-    try {
+    let out;
+    if (edit) {
       // Spread g first so unedited fields round-trip unchanged; test is rebuilt from the tuning
       // block (seeded from g.test, so untouched values round-trip and no Health field is dropped).
-      const out = { ...g, name: name.value.trim(), type: type.value, members, kill_switch: killSwitch.checked, test: tuning.read() };
+      out = { ...g, name: name.value.trim(), type: type.value, members, kill_switch: allDown.read(), test: tuning.read() };
       if (election.read()) out.election_mode = election.read(); else delete out.election_mode;
-      await api.post("/api/groups", out, ifMatch(g)); // refused if g changed since it was loaded (QA-152)
-      back.remove(); await loadProfile(); route(); toast(t("Saved {0}", name.value.trim()), "ok");
-    } catch (e) { if (btn) btn.disabled = false; toast(e.message, "err"); }
+    } else {
+      // rlUniqueId walks endpoint/group/rule/list ids so a new group whose name slugs to an existing
+      // group's id gets a fresh id instead of silently OVERWRITING that group (UpsertGroup is by-id).
+      const id = rlUniqueId("grp-" + name.value.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, ""));
+      // kill_switch is omitted when unchecked (omitempty / false = WAN fallback when all are down).
+      out = { id, name: name.value.trim(), type: type.value, members, test: tuning.read() };
+      if (election.read()) out.election_mode = election.read();
+      if (allDown.read()) out.kill_switch = true;
+    }
+    if (interrupt.read()) out.interrupt_on_switch = true; else delete out.interrupt_on_switch;
+    // The failback hold is stored only for an in-order group and only when it is not the default (5),
+    // so an untouched group stays byte-identical; another type keeps whatever it had.
+    if (type.value === "fallback" && out.test) {
+      const fb = failback.read();
+      if (fb && fb !== 5) out.test.failback_min = fb; else delete out.test.failback_min;
+    }
+    try {
+      if (edit) await api.post("/api/groups", out, ifMatch(g)); // refused if g changed since it was loaded (QA-152)
+      else await api.post("/api/groups", out);
+    } catch (e) { if (btn) btn.disabled = false; return toast(e.message, "err"); } // nothing saved — the dialog stays open for a retry
+    back.remove(); await loadProfile(); route();
+    toast(edit ? t("Saved {0}", out.name) : t("Created {0}", out.name), "ok");
+    // The default route is a separate, confirmed step (setDefault / unsetDefault name the risk and
+    // the way back); the group is saved either way, so a refusal there costs nothing here.
+    if (asDefault.checked && !wasDefault) await setDefault(out);
+    else if (!asDefault.checked && wasDefault) await unsetDefault(out, null);
+    else if (!edit) groupNextStep(out);
   }
 
-  const notes = dialogNotes(t(MEMBER_ORDER_HINT));
+  // No standing footnote about the order: the hint under the type says what the order means for the
+  // type chosen (syncType), and the footer line only explains what is being touched.
+  const notes = dialogNotes("");
   const body = notes.wire(el("div", {},
     el("div", { class: "field" }, el("label", {}, "Group name"), name),
-    el("div", { class: "field" }, el("label", {}, "Type"), type),
+    el("div", { class: "field" }, el("label", {}, "Type"), type, typeCards, typeHint),
     election.node,
-    el("div", { class: "field", "data-note": t(MEMBER_ORDER_HINT) }, el("label", {}, t("Members (priority order)")), checks, wanRow),
-    tuning.node,
-    el("label", { class: "check", "data-note": t("When on, traffic is dropped instead of falling back to the open WAN if every member is down — no leak to the unprotected internet.") },
-      killSwitch, el("span", {}, t("Kill switch (drop when all members down)")))));
-  const back = modal({ title: t("Edit failover group"), body, fixed: true,
+    el("div", { class: "field" }, membersLabel, checks, coreWarn, orderWarn),
+    allDown.node,
+    interrupt.node,
+    failback.node,
+    // The probe settings are folded: defaults serve almost every group (G3-05, G-09).
+    el("details", { class: "fo-probe" }, el("summary", {}, t("Health check")), tuning.node),
+    el("label", { class: "check", "data-note": t("Asks first: everything no list sends elsewhere then goes through this group.") },
+      asDefault, el("span", {}, t("Set as default route (all traffic)")))));
+  const back = modal({ title: edit ? t("Edit exit group") : "New exit group", body, fixed: true,
     footer: notes.footer(el("button", { class: "btn btn-ghost", onclick: () => back.remove() }, "Cancel"),
-      el("button", { class: "btn btn-primary", onclick: (e) => save(e.currentTarget) }, "Save")) });
+      el("button", { class: "btn btn-primary", onclick: (e) => save(e.currentTarget) }, edit ? "Save" : "Create")) });
+}
+
+// groupNextStep says what a new group is for, right after it exists: nothing routes through it yet.
+function groupNextStep(g) {
+  nextStepDialog(t("Group «{0}» created", g.name),
+    t("Nothing goes through it yet. Point a routing list at it, or make it the default route for everything else."),
+    [{ label: t("Open Routing"), href: "#routing" },
+      { label: t("Make it the default route"), onclick: () => setDefault(g) }]);
 }

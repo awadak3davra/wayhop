@@ -18,10 +18,11 @@ import (
 // (FIXES.md "Kill switch audit / precedence").
 
 const (
-	findingOverlap    = "routing_list.overlap"
-	findingOverridden = "kill_switch.overridden"
-	findingHandoff    = "routing_list.handoff"
-	findingSharedCDN  = "routing_list.shared_cdn"
+	findingOverlap       = "routing_list.overlap"
+	findingOverridden    = "kill_switch.overridden"
+	findingHandoff       = "routing_list.handoff"
+	findingFakeIPOverlap = "routing_list.fakeip_overlap"
+	findingSharedCDN     = "routing_list.shared_cdn"
 )
 
 // ipCheckDomains are address-echo services apps ask to learn the address they appear from (some
@@ -73,7 +74,15 @@ func keeneticOverlapPreflight(prof model.Profile, carries bool, members func(set
 	for _, p := range h.Pairs {
 		winners[p.Domain] = append(winners[p.Domain], listOf(p.Stronger))
 	}
+	fakeIP := map[string]bool{}
+	for _, z := range plan.Zones {
+		fakeIP[z.Name] = z.FakeIP
+	}
 	for _, r := range h.Routes {
+		// A FakeIP list's names have addresses of their own: nothing else shares them.
+		if fakeIP[r.Zone] {
+			continue
+		}
 		x := listOf(r.Zone)
 		others := strings.Join(winners[r.Zone], ", ")
 		out = append(out, platform.Unsupported{
@@ -82,6 +91,21 @@ func keeneticOverlapPreflight(prof model.Profile, carries bool, members func(set
 				"are told apart from other sites on them by sing-box (SNI/Host) and keep their own exit. While the core is not running they "+
 				"follow the other list too", x, others, x),
 			Remedy: "Nothing is required.",
+		})
+	}
+	for _, o := range plan.FakeIPOverlaps() {
+		x, f := listOf(o.Zone), listOf(o.FakeZone)
+		reason := fmt.Sprintf("%q is a name of %q and falls under FakeIP list %q; it is resolved as usual and follows %q by its real addresses", o.Name, x, f, x)
+		switch {
+		case o.Same:
+			reason = fmt.Sprintf("%q is in both %q and FakeIP list %q; only %q routes it", o.Name, x, f, f)
+		case o.Covered:
+			reason = fmt.Sprintf("FakeIP name %q of %q falls under a name of %q; its FakeIP address also enters %q, and if %q's mark wins the name stops working", o.Name, f, x, x, x)
+		}
+		out = append(out, platform.Unsupported{
+			Setting: findingFakeIPOverlap + ":" + x + ":" + o.Name, Value: f, Severity: platform.SeverityDegraded,
+			Reason: reason,
+			Remedy: "Keep each name in one list, or turn FakeIP on for both.",
 		})
 	}
 	cdn := dnscheck.CloudflareRanges()

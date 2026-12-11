@@ -51,11 +51,20 @@ func TestShallowKernelGroups(t *testing.T) {
 		t.Errorf("with a kill switch it is dropped instead: %q", drop)
 	}
 
-	// Singular honesty, for the reason countWordLists spells out.
-	if got := countWordGroups(1); !strings.HasPrefix(got, "1 group has") {
-		t.Errorf("one group is not %q", got)
-	}
-	if got := countWordGroups(3); !strings.HasPrefix(got, "3 groups have") {
-		t.Errorf("three groups are not %q", got)
+	// Singular honesty, for the reason countWordLists spells out, and whole sentences: the panel
+	// translates a row by matching a whole format, so a spliced one came out half translated.
+	for _, c := range []struct {
+		n       int
+		shallow bool
+		want    string
+	}{
+		{1, true, "1 group has fewer exits in the kernel than it names"},
+		{3, true, "3 groups have fewer exits in the kernel than they name"},
+		{1, false, "1 group is as deep in the kernel as it names"},
+		{2, false, "2 groups are as deep in the kernel as they name"},
+	} {
+		if got := groupDepthSummary(c.n, c.shallow); got != c.want {
+			t.Errorf("groupDepthSummary(%d, %v) = %q, want %q", c.n, c.shallow, got, c.want)
+		}
 	}
 }

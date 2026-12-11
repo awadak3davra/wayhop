@@ -275,9 +275,12 @@ type CorePulse struct {
 
 // FailSafePulse is the test-Apply window.
 type FailSafePulse struct {
-	Pending     bool   // the window is running
-	Live        bool   // a tested configuration runs unsaved
-	Phase       string // the fail-safe phase: armed, degraded, committed, rolled_back, ...
+	Pending bool   // the window is running
+	Live    bool   // a tested configuration runs unsaved
+	Phase   string // the fail-safe phase: armed, degraded, committed, rolled_back, ...
+	// Reason is why the window rolled back (failsafe.Reason*): "timeout" when its keep window ended
+	// without Keep, which is neither a lost connection nor a pressed Roll back.
+	Reason      string
 	SecondsLeft int
 	LastError   string
 	// Checked and CheckOK are the last connectivity check: an automatic rollback follows a failed
@@ -495,6 +498,12 @@ type Event struct {
 	Name      string
 	From, To  string
 	LatencyMs int
+	// Underlay is a carried tunnel's carrier event (fail | switch | direct | down | back | manual), ""
+	// for any other entry; From/To are then carrier names and TookS how long the move took.
+	Underlay string
+	TookS    int
+	// Detail is why a "list_update" event (From: applied | held | reverted) was held or reverted.
+	Detail string
 }
 
 // EventLog is a page of the failover log.

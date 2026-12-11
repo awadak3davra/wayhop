@@ -28,8 +28,22 @@ type Durations struct {
 	Interval      time.Duration // between connectivity checks
 	RollbackAfter time.Duration // bad-for this long -> rollback
 	RebootAfter   time.Duration // bad-for this long -> reboot
-	KeepWindow    time.Duration // good-for this long -> leave live (unsaved)
+	// KeepWindow is how long a Test runs before it must be confirmed. When it ends without Keep the
+	// window rolls back, healthy or not (Junos "commit confirmed"): an unattended change must not stay
+	// live until the next reboot (review cycle 2, B-A7; decided 04.12).
+	KeepWindow time.Duration
 }
+
+// Why a window rolled back (Status.Reason).
+const (
+	ReasonTimeout = "timeout"           // the keep window ended without Keep
+	ReasonLost    = "lost_connectivity" // connectivity stayed down past RollbackAfter
+	ReasonManual  = "manual"            // Roll back was pressed
+)
+
+// MaxWindowFactor bounds Extend: the time left can never exceed this many keep windows, so repeated
+// presses cannot turn a Test into a permanent unsaved configuration.
+const MaxWindowFactor = 3
 
 // DefaultDurations are sensible production defaults.
 func DefaultDurations() Durations {
@@ -50,6 +64,14 @@ type Status struct {
 	LastCheckOk bool   `json:"last_check_ok"`
 	LastCheckAt int64  `json:"last_check_at"`
 	LastError   string `json:"last_error,omitempty"` // why a rollback failed, if it did
+	// Reason says why the window rolled back (Reason* constants); empty while nothing rolled back.
+	Reason string `json:"reason,omitempty"`
+	// ArmedAt (unix ms) identifies the window, so the panel can announce its outcome once.
+	ArmedAt int64 `json:"armed_at,omitempty"`
+	// WindowSeconds is one keep window, the step Extend adds.
+	WindowSeconds int `json:"window_seconds,omitempty"`
+	// Extendable says Extend would succeed now: a pending window that has not begun to roll back.
+	Extendable bool `json:"extendable"`
 }
 
 // ErrSuperseded is what a rollback reports when a newer Apply, Keep or Disarm replaced its window
@@ -75,6 +97,7 @@ type Manager struct {
 	lastOk         bool
 	lastAt         int64
 	lastErr        string
+	reason         string // why the window rolled back (Reason*)
 
 	rollback    func() error
 	reboot      func()
@@ -132,6 +155,7 @@ func (m *Manager) ArmHealth(check func() Health, rollback func() error, reboot f
 	m.bad = false
 	m.badSince = 0
 	m.lastErr = ""
+	m.reason = ""
 	m.armedAt = now
 	m.deadline = now + int64(m.d.KeepWindow/time.Millisecond)
 	m.rollback = rollback // kept for RollbackNow() (read under the lock)
@@ -164,8 +188,6 @@ func (m *Manager) run(ctx context.Context, myEpoch int64, check func() Health, r
 		return
 	}
 	grace.Stop() // drain in case both channels are ready
-	t := time.NewTicker(m.d.Interval)
-	defer t.Stop()
 	for {
 		if ctx.Err() != nil {
 			return
@@ -176,7 +198,13 @@ func (m *Manager) run(ctx context.Context, myEpoch int64, check func() Health, r
 		if !pending {
 			return
 		}
-		switch m.tickHealth(nowMS(), check()) {
+		// The keep window's end is decided without a probe: it rolls back whatever a check would say,
+		// so waiting up to 8 s for a ping first would only delay the rollback past the countdown.
+		act := m.expire(nowMS())
+		if act == ActNone {
+			act = m.tickHealth(nowMS(), check())
+		}
+		switch act {
 		case ActRollback:
 			// Fire at most once per window: skip if a manual RollbackNow already
 			// claimed (and is running/ran) the rollback for this window, OR if a newer
@@ -201,12 +229,80 @@ func (m *Manager) run(ctx context.Context, myEpoch int64, check func() Health, r
 		case ActDone:
 			return
 		}
+		// The next check, or the keep window's end when that comes first.
+		wait := m.d.Interval
+		m.mu.Lock()
+		if !m.rolledBack && !m.dispatched {
+			if until := time.Duration(m.deadline-nowMS()) * time.Millisecond; until < wait {
+				wait = until
+			}
+		}
+		m.mu.Unlock()
+		if wait < time.Millisecond {
+			wait = time.Millisecond
+		}
+		t := time.NewTimer(wait)
 		select {
 		case <-t.C:
 		case <-ctx.Done():
+			t.Stop()
 			return
 		}
 	}
+}
+
+// expire rolls the window back when its keep window has ended without Keep: ActRollback once, then
+// ActNone. A window already rolling back, or whose rollback failed, is left to the rules it is under.
+func (m *Manager) expire(now int64) Action {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.expireLocked(now)
+}
+
+func (m *Manager) expireLocked(now int64) Action {
+	if !m.pending || now < m.deadline || m.rolledBack || m.rollbackFailed || m.dispatched {
+		return ActNone
+	}
+	m.rolledBack = true
+	m.phase = "rolled_back"
+	m.reason = ReasonTimeout
+	return ActRollback
+}
+
+// Extend pushes the end of the window identified by epoch out by one keep window (from now when the
+// end has passed), up to MaxWindowFactor windows ahead. It is refused, touching nothing, when a newer
+// window replaced that one (ErrSuperseded) or when there is nothing left to extend: the window closed,
+// or its rollback has begun. Returns the seconds now left.
+func (m *Manager) Extend(epoch int64) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.epoch != epoch {
+		return 0, ErrSuperseded
+	}
+	if !m.extendableLocked() {
+		return 0, ErrNotExtendable
+	}
+	now := nowMS()
+	step := int64(m.d.KeepWindow / time.Millisecond)
+	from := m.deadline
+	if from < now {
+		from = now
+	}
+	next := from + step
+	if limit := now + int64(MaxWindowFactor)*step; next > limit {
+		next = limit
+	}
+	if next > m.deadline {
+		m.deadline = next
+	}
+	return int((m.deadline - now) / 1000), nil
+}
+
+// ErrNotExtendable is Extend's answer for a window that has closed or begun to roll back.
+var ErrNotExtendable = errors.New("the test window has closed or is rolling back, so it cannot be extended")
+
+func (m *Manager) extendableLocked() bool {
+	return m.pending && !m.rolledBack && !m.rollbackFailed && !m.dispatched
 }
 
 // claimRollback atomically claims the right to invoke rb() for the fail-safe window
@@ -302,6 +398,14 @@ func (m *Manager) tickHealth(now int64, h Health) Action {
 		return ActNone
 	}
 	prevAt := m.lastAt
+	// The keep window ended without Keep: roll back whatever this observation says.
+	if act := m.expireLocked(now); act != ActNone {
+		m.lastAt = now
+		if h != HealthUnknown {
+			m.lastOk = h == HealthUp
+		}
+		return act
+	}
 	if h == HealthUnknown {
 		// Hold. Do not confirm health (the keep window must not complete on no evidence), do not
 		// begin or advance the bad timer. When already counting down, push badSince forward by the
@@ -333,15 +437,16 @@ func (m *Manager) tickHealth(now int64, h Health) Action {
 			m.pending = false // internet recovered after rollback
 			return ActDone
 		}
-		// A manual Roll back that failed leaves rolledBack false but its verdict in phase: the
-		// Test is still partly on the router, so neither "armed" nor "live_unsaved" is true. The window
-		// closes on the failure it already reports.
+		// Past the keep window only a failed or running manual Roll back is left (expireLocked rolls
+		// back everything else). A failed one leaves rolledBack false but its verdict in phase: the Test
+		// is still partly on the router, so neither "armed" nor "live_unsaved" is true, and the window
+		// closes on the failure it already reports. A running one finishes the window itself.
 		if now >= m.deadline {
-			m.pending = false // stayed healthy through the keep window -> live (unsaved)
-			if !m.rollbackFailed {
-				m.phase = "live_unsaved"
+			if m.rollbackFailed {
+				m.pending = false
+				return ActDone
 			}
-			return ActDone
+			return ActNone
 		}
 		if !m.rollbackFailed {
 			m.phase = "armed"
@@ -376,6 +481,7 @@ func (m *Manager) tickHealth(now int64, h Health) Action {
 	if !m.rolledBack && badFor >= int64(m.d.RollbackAfter/time.Millisecond) {
 		m.rolledBack = true
 		m.phase = "rolled_back"
+		m.reason = ReasonLost
 		return ActRollback
 	}
 	if !m.rolledBack && !m.rollbackFailed {
@@ -494,6 +600,7 @@ func (m *Manager) rollbackNow(epoch int64, only bool) error {
 	priorSucceeded := m.rollbackDone && !m.rollbackFailed
 	m.dispatched = true // claim the fire-once dispatch (already true after an auto/failed dispatch)
 	if !priorSucceeded {
+		m.reason = ReasonManual
 		// This call's rb() is now the one in flight. A retry after a failed dispatch left rollbackFailed
 		// set, so a second press during it (two owners, a double tap in Telegram) passed the in-flight
 		// check above and ran the rollback again: over the configuration the first one had just restored,
@@ -560,7 +667,8 @@ func (m *Manager) rollbackNow(epoch int64, only bool) error {
 func (m *Manager) Status() Status {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	s := Status{Pending: m.pending, Phase: m.phase, LastCheckOk: m.lastOk, LastCheckAt: m.lastAt, LastError: m.lastErr}
+	s := Status{Pending: m.pending, Phase: m.phase, LastCheckOk: m.lastOk, LastCheckAt: m.lastAt, LastError: m.lastErr,
+		Reason: m.reason, ArmedAt: m.armedAt, WindowSeconds: int(m.d.KeepWindow / time.Second), Extendable: m.extendableLocked()}
 	if m.pending && !m.rolledBack {
 		if left := (m.deadline - nowMS()) / 1000; left > 0 {
 			s.SecondsLeft = int(left)

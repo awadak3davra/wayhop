@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -41,6 +42,22 @@ func putConfig(t *testing.T, s *Server, body string) *httptest.ResponseRecorder 
 // bind (Listen) — the documented escape from the lighttpd :8088 conflict — not silently no-op.
 // Listen's host/interface is preserved, and a malformed Listen is rejected at save, not at restart.
 func TestHandlePutConfig_ListenFollowsUIPort(t *testing.T) {
+	// The address the test moves the panel to is one of the router's (a save refuses any other). It
+	// is read out of the request below, so the two cannot come apart.
+	hostBody := `{"listen":"192.168.50.1:8088","ports":{"ui":8090,"clash":9090,"dns":5353,"mixed":7890}}`
+	var asked struct {
+		Listen string `json:"listen"`
+	}
+	if err := json.Unmarshal([]byte(hostBody), &asked); err != nil {
+		t.Fatal(err)
+	}
+	host, _, err := net.SplitHostPort(asked.Listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prevAddrs := localAddrs
+	localAddrs = func() map[string]struct{} { return map[string]struct{}{host: {}} }
+	defer func() { localAddrs = prevAddrs }()
 	cfg, err := config.Load(filepath.Join(t.TempDir(), "config.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -55,7 +72,7 @@ func TestHandlePutConfig_ListenFollowsUIPort(t *testing.T) {
 		t.Errorf("Listen must follow Ports.UI: got %q, want :8089", s.cfg.Listen)
 	}
 
-	w = putConfig(t, s, `{"listen":"192.168.50.1:8088","ports":{"ui":8090,"clash":9090,"dns":5353,"mixed":7890}}`)
+	w = putConfig(t, s, hostBody)
 	if w.Code != http.StatusOK || s.cfg.Listen != "192.168.50.1:8090" {
 		t.Errorf("host preserved + port from UI: got %q (code %d), want 192.168.50.1:8090", s.cfg.Listen, w.Code)
 	}

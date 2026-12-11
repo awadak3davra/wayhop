@@ -30,6 +30,7 @@ import (
 	"sync"
 	"time"
 
+	"wayhop/internal/atomicfile"
 	"wayhop/internal/cidrfeed"
 	"wayhop/internal/config"
 	"wayhop/internal/model"
@@ -375,7 +376,9 @@ func saveRemoteCopy(id string, set pbr.RemoteSet) {
 	zw := gzip.NewWriter(&buf)
 	_, _ = zw.Write(b)
 	_ = zw.Close()
-	_ = os.WriteFile(filepath.Join(dir, safeFileName(id)+".remote.json.gz"), buf.Bytes(), 0o600)
+	// Replaced, not truncated in place: a refresh killed half way left no copy, and the next start
+	// waited for a refetch instead of restoring the last good set.
+	_ = atomicfile.Write(filepath.Join(dir, safeFileName(id)+".remote.json.gz"), buf.Bytes(), 0o600)
 }
 
 // LoadFastDNSRemoteCache reads the copies saveRemoteCopy left in /tmp for the profile's remote lists

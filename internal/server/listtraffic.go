@@ -54,8 +54,8 @@ type kernelListStats struct {
 
 // listIDFromRulePayload maps a Clash rulePayload to the routing list it belongs to.
 //
-// A list contributes up to two rule-sets: "rs-<id>" for its remote source and "rsm-<id>" for its
-// manual entries. sing-box may report several tags at once for a rule that references both, so the
+// A list contributes up to three rule-sets: "rs-<id>" for its remote source, "rsm-<id>" for its
+// manual entries and "rsf-<id>" for its downloaded feeds when they live in a file. sing-box may report several tags at once for a rule that references both, so the
 // payload is split and the first recognised tag wins — both halves belong to the same list, and
 // counting the connection twice would double its bytes.
 func listIDFromRulePayload(payload string) string {
@@ -63,6 +63,9 @@ func listIDFromRulePayload(payload string) string {
 		return r == ',' || r == ' ' || r == '[' || r == ']' || r == '"'
 	}) {
 		if id := strings.TrimPrefix(raw, "rsm-"); id != raw && id != "" {
+			return id
+		}
+		if id := strings.TrimPrefix(raw, "rsf-"); id != raw && id != "" {
 			return id
 		}
 		if id := strings.TrimPrefix(raw, "rs-"); id != raw && id != "" {

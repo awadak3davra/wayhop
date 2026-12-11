@@ -76,7 +76,9 @@ type Bot struct {
 	started  time.Time
 	refs     *refTable
 	sem      chan struct{}
+	groupSem chan struct{} // the share of sem that updates from group chats may hold (see dispatch)
 	wg       sync.WaitGroup
+	actions  sync.WaitGroup // the router-changing actions under way (see detachAction)
 	out      *outbox
 	watch    *watcher
 	asks     asks
@@ -86,7 +88,12 @@ type Bot struct {
 	// lateTold is when each chat was last told a message came too late (see late).
 	lateMu   sync.Mutex
 	lateTold map[int64]time.Time
-	upd      updates
+	// groupDropLog is when dispatch last logged a dropped group update; the poll loop's alone.
+	groupDropLog time.Time
+	// prefSaves is when each chat last changed a setting the bot stores in config.json (see prefAllowed).
+	prefMu    sync.Mutex
+	prefSaves map[int64][]time.Time
+	upd       updates
 	// updateFirst and updateEvery pace the daily update check (tests shorten them).
 	updateFirst, updateEvery time.Duration
 	// counters are the totals the next digest measures from: the digest loop moves them, /summary
@@ -123,7 +130,7 @@ func New(api *Client, be Backend, st Store, o Options) *Bot {
 		o.out = newOutbox()
 	}
 	b := &Bot{api: api, be: be, st: st, gate: o.Gate, now: o.Now, logf: o.Logf, refs: newRefTable(),
-		sem: make(chan struct{}, maxInflight), out: o.out, watch: newWatcher(),
+		sem: make(chan struct{}, maxInflight), groupSem: make(chan struct{}, maxInflight-1), out: o.out, watch: newWatcher(),
 		updateFirst: updateFirst, updateEvery: updateEvery}
 	b.started = b.now()
 	b.info = Info{State: StateConnecting, Since: b.started}
@@ -369,16 +376,46 @@ func commandMenu(lang string) []Command { return chatMenu(lang, roleViewer) }
 
 // dispatch hands one update to a worker. A handler panic is contained: the bot is a convenience,
 // and a bug in a view must never take the router's daemon down with it.
+//
+// The poll loop waits here for a free slot, so whoever fills the slots decides when the next update
+// is read. In a group any member can send commands, and each answer may wait out Telegram's flood
+// control: four of them held every slot and an owner's Keep was not read until one came back. Group
+// chats share all slots but one, and an update from a group that finds its share taken is dropped
+// instead of waited for; a private chat always has a slot no group can hold.
 func (b *Bot) dispatch(ctx context.Context, u Update) {
+	group := false
+	// A Keep or Roll back press is never dropped: Telegram does not send a press again, and the test
+	// Apply it answers rolls back by itself when its window ends. It waits for a slot like a private
+	// chat's update.
+	if chat, ok := updateChat(u); ok && chat < 0 && !isDecision(u) {
+		select {
+		case b.groupSem <- struct{}{}:
+			group = true
+		default:
+			if now := b.now(); now.Sub(b.groupDropLog) > time.Minute {
+				b.groupDropLog = now
+				b.logf("telegram: updates from group chats are arriving faster than they are handled; dropping some (chat %d)", chat)
+			}
+			return
+		}
+	}
 	select {
 	case b.sem <- struct{}{}:
 	case <-ctx.Done():
+		if group {
+			<-b.groupSem
+		}
 		return
 	}
 	b.wg.Add(1)
 	go func() {
 		defer b.wg.Done()
-		defer func() { <-b.sem }()
+		defer func() {
+			<-b.sem
+			if group {
+				<-b.groupSem
+			}
+		}()
 		defer func() {
 			if r := recover(); r != nil {
 				b.logf("telegram: handler panic: %v\n%s", r, debug.Stack())
@@ -391,6 +428,23 @@ func (b *Bot) dispatch(ctx context.Context, u Update) {
 // detach runs a long confirmed action outside the handler slots, which it would otherwise hold for
 // its whole length while other chats' presses queue behind it. Run waits for it like for a handler,
 // and a panic in it is contained the same way.
+// detachAction is detach for an action that changes what the router runs (an Apply, a routing
+// switch, an install). Such an action is not cancelled by the bot's stop (see detachedAction), so it
+// is not something the stop waits for either: counted in wg, it kept the restart of the bot, and
+// with it the panel's Telegram page, waiting its ten seconds out. Tests wait on actions.
+func (b *Bot) detachAction(f func()) {
+	b.actions.Add(1)
+	go func() {
+		defer b.actions.Done()
+		defer func() {
+			if r := recover(); r != nil {
+				b.logf("telegram: action panic: %v\n%s", r, debug.Stack())
+			}
+		}()
+		f()
+	}()
+}
+
 func (b *Bot) detach(f func()) {
 	b.wg.Add(1)
 	go func() {
@@ -413,6 +467,26 @@ func (b *Bot) handle(ctx context.Context, u Update) {
 	case u.ChannelPost != nil:
 		b.onMessage(ctx, u.ChannelPost)
 	}
+}
+
+// isDecision reports whether u is a press of Keep or Roll back on a test Apply's prompt.
+func isDecision(u Update) bool {
+	q := u.CallbackQuery
+	return q != nil && (strings.HasPrefix(q.Data, cbKeep) || strings.HasPrefix(q.Data, cbRollbackOld))
+}
+
+// updateChat is the chat an update came from; Telegram gives groups, supergroups and channels
+// negative ids and private chats positive ones.
+func updateChat(u Update) (int64, bool) {
+	switch {
+	case u.CallbackQuery != nil && u.CallbackQuery.Message != nil:
+		return u.CallbackQuery.Message.Chat.ID, true
+	case u.Message != nil:
+		return u.Message.Chat.ID, true
+	case u.ChannelPost != nil:
+		return u.ChannelPost.Chat.ID, true
+	}
+	return 0, false
 }
 
 // chatRecord finds a paired chat.
@@ -595,10 +669,19 @@ func (b *Bot) onMessage(ctx context.Context, m *Message) {
 		b.reply(ctx, m.Chat.ID, "", func() (string, *Keyboard) { return v.Alerts(b.st.Telegram(), rec) })
 	case "lang", "language":
 		b.reply(ctx, m.Chat.ID, "", v.Lang)
-	case "mute":
+	case "mute", "unmute":
+		var from int64
+		if m.From != nil {
+			from = m.From.ID
+		}
+		if !b.maySet(rec, from) {
+			b.reply(ctx, m.Chat.ID, T(lang, "grp.owner"), nil)
+			return
+		}
+		if cmd == "unmute" {
+			arg = "0"
+		}
 		b.setMute(ctx, rec, lang, arg, nil)
-	case "unmute":
-		b.setMute(ctx, rec, lang, "0", nil)
 	default:
 		if !b.toolCommand(ctx, v, rec, cmd, arg) && !b.maintCommand(ctx, v, rec, cmd) {
 			b.reply(ctx, m.Chat.ID, T(lang, "unknown.cmd"), nil)
@@ -826,6 +909,10 @@ func (b *Bot) onCallback(ctx context.Context, q *CallbackQuery) {
 		text, kb := v.Alerts(b.st.Telegram(), rec)
 		b.show(ctx, q.Message, text, kb)
 	case strings.HasPrefix(data, cbAlertKind):
+		if !b.maySet(rec, q.From.ID) {
+			b.answer(ctx, q, v.t("grp.owner"), true)
+			return
+		}
 		b.toggleAlert(ctx, v, q, rec, strings.TrimPrefix(data, cbAlertKind))
 	case data == cbStatus:
 		b.answer(ctx, q, "", false)
@@ -856,8 +943,16 @@ func (b *Bot) onCallback(ctx context.Context, q *CallbackQuery) {
 		text, kb := v.Events(b.be.Events(256), page)
 		b.show(ctx, q.Message, text, kb)
 	case strings.HasPrefix(data, cbLang):
+		if !b.maySet(rec, q.From.ID) {
+			b.answer(ctx, q, v.t("grp.owner"), true)
+			return
+		}
 		b.setLang(ctx, q, rec, strings.TrimPrefix(data, cbLang))
 	case strings.HasPrefix(data, cbMute):
+		if !b.maySet(rec, q.From.ID) {
+			b.answer(ctx, q, v.t("grp.owner"), true)
+			return
+		}
 		b.setMute(ctx, rec, lang, strings.TrimPrefix(data, cbMute), q)
 	case strings.HasPrefix(data, cbKeep):
 		b.decideApply(ctx, q, v, rec, true, strings.TrimPrefix(data, cbKeep))
@@ -916,14 +1011,22 @@ func (b *Bot) setLang(ctx context.Context, q *CallbackQuery, rec config.Telegram
 		b.answer(ctx, q, "", false)
 		return
 	}
-	err := b.st.UpdateTelegram(func(t *config.Telegram) error {
-		for i := range t.Chats {
-			if t.Chats[i].ID == rec.ID {
-				t.Chats[i].Lang = lang
-			}
+	var err error
+	// The language the chat already speaks is nothing to store: the config file is not rewritten.
+	if cur, found := b.chatRecord(rec.ID); !found || cur.Lang != lang {
+		if !b.prefAllowed(rec.ID) {
+			b.answer(ctx, q, T(rec.Lang, "err.save"), true)
+			return
 		}
-		return nil
-	})
+		err = b.st.UpdateTelegram(func(t *config.Telegram) error {
+			for i := range t.Chats {
+				if t.Chats[i].ID == rec.ID {
+					t.Chats[i].Lang = lang
+				}
+			}
+			return nil
+		})
+	}
 	if err != nil {
 		b.answer(ctx, q, err.Error(), true)
 		return
@@ -932,6 +1035,55 @@ func (b *Bot) setLang(ctx context.Context, q *CallbackQuery, rec config.Telegram
 	v := b.chatView(lang, rec) // the new language, the chat's own role and mute
 	text, kb := v.Status(b.status(ctx))
 	b.show(ctx, q.Message, text, kb)
+}
+
+// maySet says whether the user who pressed or wrote may change the settings of chat rec: its alert
+// switches, its language, its mute. In a private chat that is the chat's own person. In a group
+// the chat is what was paired, so every member reaches its buttons, and any of them could switch
+// the group's alerts off or mute it for a week without the owner knowing. There an owner decides:
+// someone whose own private chat with the bot is paired as owner. A setup with no such chat (only
+// groups were paired) keeps the old rule, or nobody could change the group from Telegram at all.
+func (b *Bot) maySet(rec config.TelegramChat, user int64) bool {
+	if rec.ID > 0 {
+		return true
+	}
+	owners := false
+	for _, c := range b.st.Telegram().Chats {
+		if c.Role == roleOwner && c.ID > 0 {
+			if c.ID == user {
+				return true
+			}
+			owners = true
+		}
+	}
+	return !owners
+}
+
+// prefSavesPerMinute is how many settings a chat may change in a minute.
+const prefSavesPerMinute = 6
+
+// prefAllowed says whether chat may change one more stored setting now, and counts it when it may.
+// Each change rewrites config.json on the router's flash, and in a group any member can press the
+// buttons, or send their callback data in a loop: a hundred presses were a hundred writes.
+func (b *Bot) prefAllowed(chat int64) bool {
+	now := b.now()
+	b.prefMu.Lock()
+	defer b.prefMu.Unlock()
+	recent := b.prefSaves[chat][:0:0]
+	for _, at := range b.prefSaves[chat] {
+		if now.Sub(at) < time.Minute {
+			recent = append(recent, at)
+		}
+	}
+	if len(recent) >= prefSavesPerMinute {
+		b.prefSaves[chat] = recent
+		return false
+	}
+	if b.prefSaves == nil {
+		b.prefSaves = map[int64][]time.Time{}
+	}
+	b.prefSaves[chat] = append(recent, now)
+	return true
 }
 
 // claimDecision reserves window for one Keep or Roll back; false while another is under way for it.

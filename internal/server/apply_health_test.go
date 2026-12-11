@@ -253,7 +253,7 @@ func TestApplyHealth_ApplyRollbackTransitionsToRolledBack(t *testing.T) {
 }
 
 // TestApplyHealth_ApplyRollbackRestoresCommittedWithoutArmedWindow: a live state without an armed
-// window (the window expired into live_unsaved) is still rolled back on request.
+// window (the daemon restarted during a Test, so no window watches it) is still rolled back on request.
 func TestApplyHealth_ApplyRollbackRestoresCommittedWithoutArmedWindow(t *testing.T) {
 	s := applyhealth_server(t)
 	s.recordApplied(true, &appliedRevision{Rev: "c1", At: 1, Materialization: applyhealth_demoMaterialization()})

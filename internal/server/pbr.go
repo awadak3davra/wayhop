@@ -32,7 +32,13 @@ func (s *Server) handlePBRStatus(w http.ResponseWriter, r *http.Request) {
 	// without asking NDM on every poll; a policy list added since is uncompiled here, and stale - as it
 	// should read until the next Apply. Without them the count never matched (gap 6 review).
 	var opts pbr.Options
+	// Names compile to zones only where Apply collects them: the KeeneticOS plane always, OpenWrt's fast
+	// DNS plane when the installed plan has it. Bare options gave a names-only list no zone here and the
+	// page read "stale" forever after an Apply of exactly this profile (OPUS-D21).
+	opts.CollectDomainZones = s.detectedPlatform() == platform.Keenetic
+	opts.ListEgresses = true
 	if installedPlan != nil {
+		opts.FastDNS = installedPlan.FastDNS
 		for _, ps := range installedPlan.NDMPolicySlots() {
 			if opts.NDMPolicies == nil {
 				opts.NDMPolicies = map[string]uint32{}
@@ -42,6 +48,16 @@ func (s *Server) handlePBRStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	if fresh, _, err := pbr.Compile(&p, opts); err == nil {
 		compiledZones = len(fresh.Zones)
+	}
+	// A remote list's zone exists only when its fetched content is compiled in (the fast plane's
+	// options), which this poll does not gather: count the installed ones in, or a plan carrying a
+	// remote list read as stale forever.
+	if installedPlan != nil {
+		for _, z := range installedPlan.Zones {
+			if z.RemoteList != "" {
+				compiledZones++
+			}
+		}
 	}
 	if masqIfaces == nil {
 		masqIfaces = []string{}

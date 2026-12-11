@@ -38,11 +38,16 @@ type LogSource interface {
 }
 
 type stat struct {
-	name, kind                       string
-	probes, ok, fail                 int
-	sumLatency                       int64
-	lastLatency                      int
-	state                            State
+	name, kind       string
+	probes, ok, fail int
+	sumLatency       int64
+	lastLatency      int
+	state            State
+	everUp           bool // committed Alive at least once since it was first seen
+	// atStart: first seen within startupWindow of the monitor starting, so it was configured before
+	// this run began. Its outage at boot is news (a tunnel that did not come back after a power cut),
+	// and so is its recovery, unlike a connection added or switched on while the daemon runs.
+	atStart                          bool
 	reconnects                       int
 	consecFail                       int   // consecutive Down probes not yet promoted to a flip (fast-out hysteresis)
 	consecOK                         int   // consecutive Alive probes while still marked Down (slow-in recovery hysteresis)
@@ -130,12 +135,15 @@ type View struct {
 	Probes       int    `json:"probes"`
 	Reconnects   int    `json:"reconnects"`
 	UptimeS      int64  `json:"uptime_s"`
-	RateUpBps    int64  `json:"rate_up_bps"`
-	RateDownBps  int64  `json:"rate_down_bps"`
-	BytesUp      int64  `json:"bytes_up"`
-	BytesDown    int64  `json:"bytes_down"`
-	Cause        string `json:"cause,omitempty"` // why it's down
-	CauseFix     string `json:"cause_fix,omitempty"`
+	// DownSinceMs is when the monitor last saw this endpoint go down (unix ms), set only while its own
+	// probes say down. The panel says "not working since 14:38" instead of an uptime for a down exit.
+	DownSinceMs int64  `json:"down_since_ms,omitempty"`
+	RateUpBps   int64  `json:"rate_up_bps"`
+	RateDownBps int64  `json:"rate_down_bps"`
+	BytesUp     int64  `json:"bytes_up"`
+	BytesDown   int64  `json:"bytes_down"`
+	Cause       string `json:"cause,omitempty"` // why it's down
+	CauseFix    string `json:"cause_fix,omitempty"`
 	// CauseID names the cause for a reader that words it itself: causeEngineMissing, causeNoResponse,
 	// or the kb entry's id.
 	CauseID string `json:"cause_id,omitempty"`
@@ -143,7 +151,9 @@ type View struct {
 
 // Monitor probes targets and accumulates their stats.
 type Monitor struct {
-	mu         sync.Mutex
+	mu sync.Mutex
+	// startedAt is when Run began (unix ms), 0 before; see stat.atStart.
+	startedAt  int64
 	stats      map[string]*stat
 	localFault bool // last tick saw EVERY endpoint down at once ⇒ likely local uplink, not N exits
 	// probeFails counts each endpoint's consecutive Down probes, leaving out those the local-fault
@@ -172,6 +182,8 @@ type Monitor struct {
 	// its own lock rather than sharing the stats lock across ledger I/O.
 	interfaceMu      sync.RWMutex
 	nativeInterfaces func() (map[string]string, bool)
+	// kernelGroups names the groups the daemon's own elector steers (SetKernelGroupResolver).
+	kernelGroups func() []string
 	// plugins resolves a plugin-run exit (ByeDPI) to its process state (plugincause.go).
 	plugins pluginStates
 
@@ -196,6 +208,16 @@ type Monitor struct {
 	events  []Event           // ring buffer, cap eventCap
 	evHead  int               // oldest slot once the ring has wrapped
 	elected map[string]string // group id -> member the proxy core last reported routing through
+
+	// notRunning holds the adopted tunnels the last router discovery found absent (notrunning.go).
+	// Its own lock: the server writes it from a request, the snapshot reads it.
+	nrMu       sync.Mutex
+	notRunning map[string]notRunningMark
+
+	// demoDown is the endpoint the demo shows as down. Chosen once and kept while it exists: picking
+	// "the last endpoint" on every tick moved the outage onto each newly added connection and logged
+	// the previous one as "came back".
+	demoDown string
 }
 
 // SetCoreAvailable installs the resolver that reports whether the compatibility core is present.
@@ -251,6 +273,32 @@ func (m *Monitor) SetNativeInterfaceResolver(resolver func() (map[string]string,
 	m.interfaceMu.Unlock()
 }
 
+// SetKernelGroupResolver installs the list of groups whose routing the daemon itself steers (the
+// kernel plane's elector), by group id. For those the proxy core's own election is not what traffic
+// follows, and its changes are not logged as switches (sampleElection).
+func (m *Monitor) SetKernelGroupResolver(resolver func() []string) {
+	if m == nil {
+		return
+	}
+	m.interfaceMu.Lock()
+	m.kernelGroups = resolver
+	m.interfaceMu.Unlock()
+}
+
+func (m *Monitor) currentKernelGroups() map[string]bool {
+	m.interfaceMu.RLock()
+	resolver := m.kernelGroups
+	m.interfaceMu.RUnlock()
+	if resolver == nil {
+		return nil
+	}
+	out := map[string]bool{}
+	for _, id := range resolver() {
+		out[id] = true
+	}
+	return out
+}
+
 func (m *Monitor) currentNativeInterfaces() (map[string]string, bool) {
 	if m == nil {
 		return nil, false
@@ -266,12 +314,17 @@ func (m *Monitor) currentNativeInterfaces() (map[string]string, bool) {
 
 func nowMS() int64 { return time.Now().UnixMilli() }
 
+// startupWindow is how long after Run starts an endpoint first seen counts as configured before the
+// start (stat.atStart): long enough for the first probe rounds, cold endpoints included.
+const startupWindow = 5 * time.Minute
+
 func (m *Monitor) record(id, name, kind string, state State, latency int, now int64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	s := m.stats[id]
 	if s == nil {
-		s = &stat{state: Unknown, firstSeen: now, lastChange: now}
+		s = &stat{state: Unknown, firstSeen: now, lastChange: now,
+			atStart: m.startedAt != 0 && now-m.startedAt < startupWindow.Milliseconds()}
 		m.stats[id] = s
 	}
 	if name != "" {
@@ -329,7 +382,17 @@ func (m *Monitor) record(id, name, kind string, state State, latency int, now in
 		// Log the transition here, after hysteresis, so the failover log carries confirmed outages
 		// and recoveries rather than every dropped probe. The initial Unknown->Alive bring-up is
 		// skipped: a daemon starting up is not an exit coming back.
-		if kind := eventKindFor(s.state, commit); kind != "" {
+		kind := eventKindFor(s.state, commit)
+		if s.state == Unknown && commit == Down && s.atStart {
+			kind = EventDown // configured before the start and down at boot: an outage
+		}
+		if kind == EventUp && !s.everUp && !s.atStart {
+			kind = "" // its first time up (added while down, or switched back on): not a return
+		}
+		if commit == Alive {
+			s.everUp = true
+		}
+		if kind != "" {
 			m.pushEvent(Event{
 				At: now, Kind: kind, ID: id, Name: s.name,
 				From: string(s.state), To: string(commit), LatencyMS: latency,
@@ -343,9 +406,13 @@ func (m *Monitor) record(id, name, kind string, state State, latency int, now in
 // eventKindFor names a committed transition, or "" when it is not worth logging. Only the crossings
 // that change whether an exit can carry traffic qualify — Unknown->Alive is a first reading, not a
 // recovery, and logging it would fill the log with the daemon's own startup.
+//
+// Down is logged only for an exit that was up (C4-05): a connection added a moment ago that never
+// ran, or one switched back on by an undo, is not "an exit that went down", and the line fed the
+// Telegram exit alerts too.
 func eventKindFor(from, to State) string {
 	switch {
-	case to == Down && from != Down:
+	case to == Down && from == Alive:
 		return EventDown
 	case to == Alive && from == Down:
 		return EventUp
@@ -469,6 +536,11 @@ func (m *Monitor) targetsFrom(p model.Profile) []target {
 
 // Run probes all targets on a ticker until ctx is cancelled.
 func (m *Monitor) Run(ctx context.Context) {
+	m.mu.Lock()
+	if m.startedAt == 0 {
+		m.startedAt = nowMS()
+	}
+	m.mu.Unlock()
 	t := time.NewTicker(m.interval)
 	defer t.Stop()
 	m.tick(ctx)
@@ -871,25 +943,39 @@ func hashStr(s string) int {
 	return h
 }
 
+// pickDemoDown keeps the demo's one down endpoint while it exists, else picks the last of two or more.
+func pickDemoDown(m *Monitor, tgs []target) {
+	lastEp, nEp, keep := -1, 0, false
+	for i, tg := range tgs {
+		if tg.kind != "endpoint" {
+			continue
+		}
+		lastEp = i
+		nEp++
+		if tg.id == m.demoDown {
+			keep = true
+		}
+	}
+	if keep && nEp > 1 {
+		return
+	}
+	m.demoDown = ""
+	if lastEp >= 0 && nEp > 1 {
+		m.demoDown = tgs[lastEp].id
+	}
+}
+
 // demoTick fabricates believable per-tunnel health so the demo dashboard shows
 // ping/speed/traffic/uptime (and one endpoint "down" to show the failure cause).
 func (m *Monitor) demoTick(now int64) {
 	p := m.store.Profile()
 	tgs := m.targetsFrom(p)
-	lastEp := -1
-	for i, tg := range tgs {
-		if tg.kind != "endpoint" {
-			continue
-		}
-		if tg.kind == "endpoint" {
-			lastEp = i
-		}
-	}
-	for i, tg := range tgs {
+	pickDemoDown(m, tgs)
+	for _, tg := range tgs {
 		base := hashStr(tg.id)
 		state := Alive
 		lat := 25 + base%90 + int((now/1000)%15)
-		if i == lastEp && lastEp > 0 { // demonstrate the "down + cause" row
+		if tg.kind == "endpoint" && tg.id == m.demoDown { // demonstrate the "down + cause" row
 			state, lat = Down, 0
 		}
 		m.record(tg.id, tg.name, tg.kind, state, lat, now)
@@ -944,6 +1030,12 @@ func (m *Monitor) ProbeOne(ctx context.Context, id string) View {
 		m.recordDerivedGroups(p.Groups, nowMS())
 		return m.viewWithCause(id)
 	}
+	if m.demo {
+		// The demo has no core to dial through: a real probe waited out its timeout (10 s) and then
+		// recorded "unknown" over the synthetic state, so a Test or Check all on the demo answered
+		// late and wrongly. It answers with the state the demo tick keeps.
+		return m.viewWithCause(id)
+	}
 	tctx, cancel := context.WithTimeout(ctx, time.Duration(m.timeoutMS)*time.Millisecond+m.probeHeadroom)
 	defer cancel()
 	st, lat := m.probe(tctx, id, tgt.testURL, tgt.iface)
@@ -975,6 +1067,30 @@ func (m *Monitor) Snapshot() []View {
 		views = append(views, v)
 	}
 	m.mu.Unlock()
+	// A tunnel the router reports absent is down whatever its last probe said: one answer per
+	// connection, and the groups below are derived from that answer, not from the stale probe.
+	for i := range views {
+		m.applyNotRunning(&views[i], now)
+	}
+	// The engine per endpoint, so a down exit whose core is missing is told that instead of the
+	// global log-derived cause. Built from the profile already in hand rather than re-fetching.
+	engines := make(map[string]model.Engine, len(p.Endpoints))
+	for _, e := range p.Endpoints {
+		engines[e.ID] = e.Engine
+	}
+	coreAvail, coreKnown := m.coreState()
+	// An exit that only the missing core could carry cannot run, whatever its last probe said, and it
+	// is decided here, before the groups below derive their health from their members: a group whose
+	// every member cannot run is down, and none of them is ever its "current" member.
+	ifaceOf := make(map[string]string, len(tgs))
+	for _, tg := range tgs {
+		ifaceOf[tg.id] = tg.iface
+	}
+	for i := range views {
+		if views[i].CauseID != causeTunnelNotRunning {
+			applyCannotRun(&views[i], engines[views[i].ID], ifaceOf[views[i].ID], coreKnown, coreAvail)
+		}
+	}
 	// A group selector can't be Clash-delay-probed, so derive its health from its members:
 	// alive if any member endpoint is alive (or a "direct"/WAN member, always reachable); down only
 	// if at least one member is down and none alive; otherwise Unknown — all members unprobed/unknown
@@ -1099,21 +1215,25 @@ func (m *Monitor) Snapshot() []View {
 	// so compute it once per snapshot rather than re-scanning per down endpoint.
 	var id, cause, fix string
 	var computed bool
-	// The engine per endpoint, so a down exit whose core is missing is told that instead of the
-	// global log-derived cause. Built from the profile already in hand rather than re-fetching.
-	engines := make(map[string]model.Engine, len(p.Endpoints))
-	for _, e := range p.Endpoints {
-		engines[e.ID] = e.Engine
+	// Endpoints the applied plane carries natively (a WireGuard compiled to a kernel tunnel) do not need
+	// the core even though their engine reads sing-box: a down one is not "install sing-box".
+	m.interfaceMu.Lock()
+	resolve := m.nativeInterfaces
+	m.interfaceMu.Unlock()
+	var native map[string]string
+	if resolve != nil {
+		if n, ok := resolve(); ok {
+			native = n
+		}
 	}
-	coreAvail, coreKnown := m.coreState()
 	for i := range views {
-		if views[i].State == "down" {
+		if views[i].State == "down" && views[i].CauseID != causeTunnelNotRunning {
 			st, known := m.pluginState(views[i].ID)
 			if cid, t, f, ok := localProxyCause(engines[views[i].ID], st, known, coreKnown, coreAvail); ok {
 				views[i].CauseID, views[i].Cause, views[i].CauseFix = cid, t, f
 				continue
 			}
-			if t, f := coreMissingCause(engines[views[i].ID], coreKnown, coreAvail); t != "" {
+			if t, f := coreMissingCause(engines[views[i].ID], coreKnown, coreAvail); t != "" && native[views[i].ID] == "" {
 				views[i].CauseID, views[i].Cause, views[i].CauseFix = causeEngineMissing, t, f
 				continue
 			}
@@ -1131,19 +1251,30 @@ func (m *Monitor) viewWithCause(id string) View {
 	m.mu.Lock()
 	v := toView(id, m.stats[id], nowMS())
 	m.mu.Unlock()
-	if v.State != "down" {
+	if m.applyNotRunning(&v, nowMS()) {
 		return v
 	}
 	// Same rule as the snapshot path. Both are reachable from the panel — the card reads the
 	// snapshot, the Test button reads this one — and a remedy that changes with which control you
 	// pressed would be its own defect.
 	coreAvail, coreKnown := m.coreState()
+	p := m.store.Profile()
 	var engine model.Engine
-	for _, e := range m.store.Profile().Endpoints {
+	for _, e := range p.Endpoints {
 		if e.ID == id {
 			engine = e.Engine
 			break
 		}
+	}
+	iface := ""
+	for _, tg := range m.targetsFrom(p) {
+		if tg.id == id {
+			iface = tg.iface
+			break
+		}
+	}
+	if applyCannotRun(&v, engine, iface, coreKnown, coreAvail) || v.State != "down" {
+		return v
 	}
 	st, known := m.pluginState(id)
 	if cid, t, f, ok := localProxyCause(engine, st, known, coreKnown, coreAvail); ok {
@@ -1175,8 +1306,9 @@ func (m *Monitor) causeFor() (id, title, fix string) {
 
 // The causes the monitor words itself, as CauseID names them; a kb match is named by its entry.
 const (
-	causeEngineMissing = "engine-missing"
-	causeNoResponse    = "no-response"
+	causeEngineMissing    = "engine-missing"
+	causeNoResponse       = "no-response"
+	causeTunnelNotRunning = "tunnel-not-running"
 )
 
 // coreMissingCause answers a question the log-derived cause cannot: is this endpoint down because
@@ -1199,6 +1331,36 @@ func coreMissingCause(engine model.Engine, coreKnown, coreAvailable bool) (title
 	}
 	return "The engine this exit needs is not installed",
 		"Install sing-box on the Components page. This protocol runs inside it, so no change of server, port or transport can bring the exit up until it is there."
+}
+
+// applyCannotRun overrides v when the exit cannot run at all because the core that would carry it is
+// known to be missing, and says whether it did.
+//
+// The cause above was only attached to an exit that was ALREADY down, so the precedence ran the wrong
+// way: a probe that read alive (the demo's synthetic one, or a stale reading from before the core
+// went) kept a VLESS exit green at ~100 ms and "current" in its group, while the group card beside it
+// said the group cannot run without sing-box and Check config said sing-box is not installed. Whether
+// the carrier exists is a fact about the router; a probe cannot outvote it. An exit with a kernel
+// interface of its own (iface) does not need the core whatever its engine reads, so it is left to its
+// probe. Only stated when core availability is KNOWN, for the reason coreMissingCause gives.
+func applyCannotRun(v *View, engine model.Engine, iface string, coreKnown, coreAvailable bool) bool {
+	if iface != "" || !coreKnown || coreAvailable {
+		return false
+	}
+	title, fix := coreMissingCause(engine, coreKnown, coreAvailable)
+	if engine == model.EngineByeDPI {
+		title, fix = "The engine this exit needs is not installed",
+			"Install sing-box on the Components page: it is what sends a routing list to ByeDPI."
+	}
+	if title == "" {
+		return false
+	}
+	v.State = string(Down)
+	v.Handshake = "unknown" // nothing was dialled
+	v.LatencyMs, v.AvgLatencyMs = 0, 0
+	v.RateUpBps, v.RateDownBps = 0, 0
+	v.CauseID, v.Cause, v.CauseFix = causeEngineMissing, title, fix
+	return true
 }
 
 // deriveCause scans recent engine log lines (newest first) for a known error and
@@ -1256,6 +1418,9 @@ func toView(id string, s *stat, now int64) View {
 	}
 	if s.state == Alive {
 		v.UptimeS = (now - s.lastChange) / 1000
+	}
+	if s.state == Down {
+		v.DownSinceMs = s.lastChange
 	}
 	return v
 }

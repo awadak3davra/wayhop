@@ -99,3 +99,56 @@ func TestSnapshotUsesCoreMissingCause(t *testing.T) {
 		t.Errorf("Test says %q but the card says %q", single.CauseFix, byID["e-vless"].CauseFix)
 	}
 }
+
+// TestSnapshotCannotRunOutranksProbe pins the precedence the panel depends on: an exit only the
+// missing core could carry reads down with the engine cause even when its last probe said alive, and a
+// group of such exits derives down from it (so no member of it is ever shown as the current one). A
+// kernel exit beside it keeps its probe.
+func TestSnapshotCannotRunOutranksProbe(t *testing.T) {
+	p := model.Profile{
+		Endpoints: []model.Endpoint{
+			{ID: "e-vless", Name: "V", Engine: model.EngineSingBox, Protocol: model.ProtoVLESS,
+				Server: "203.0.113.9", Port: 443, Enabled: true, Params: map[string]any{"uuid": "u"}},
+			{ID: "e-awg", Name: "W", Engine: model.EngineAmneziaWG, Protocol: model.ProtoAmneziaWG,
+				Server: "203.0.113.10", Port: 51820, Enabled: true,
+				Params: map[string]any{"private_key": "aGVsbG8td29ybGQtaGVsbG8td29ybGQtaGVsbG8tMTI=", "peer_public_key": "aGVsbG8td29ybGQtaGVsbG8td29ybGQtaGVsbG8tMTI="}},
+		},
+		Groups: []model.Group{{ID: "g-proxy", Name: "G", Type: model.GroupURLTest, Members: []string{"e-vless"}}},
+	}
+	m := NewMonitor(nil, health_newStore(t, p), nil, false)
+	now := nowMS()
+	for _, id := range []string{"e-vless", "e-awg"} {
+		m.record(id, id, "endpoint", Alive, 90, now)
+		m.record(id, id, "endpoint", Alive, 90, now)
+	}
+	byID := func() map[string]View {
+		out := map[string]View{}
+		for _, v := range m.Snapshot() {
+			out[v.ID] = v
+		}
+		return out
+	}
+	// Availability not reported: the probe stands.
+	if v := byID()["e-vless"]; v.State != string(Alive) {
+		t.Fatalf("availability unknown, yet the probe was overruled: %+v", v)
+	}
+	m.SetCoreAvailable(func() bool { return false })
+	got := byID()
+	if v := got["e-vless"]; v.State != string(Down) || v.CauseID != causeEngineMissing || v.LatencyMs != 0 {
+		t.Fatalf("a core-carried exit without the core read %q/%q/%d ms, want down/engine-missing/0", v.State, v.CauseID, v.LatencyMs)
+	}
+	if v := got["g-proxy"]; v.State != string(Down) {
+		t.Fatalf("a group whose only member cannot run read %q, want down", v.State)
+	}
+	if v := got["e-awg"]; v.State != string(Alive) {
+		t.Fatalf("a kernel exit needs no core but read %q", v.State)
+	}
+	// The Test button's path answers the same.
+	if v := m.viewWithCause("e-vless"); v.State != string(Down) || v.CauseID != causeEngineMissing {
+		t.Fatalf("viewWithCause disagrees with the snapshot: %q/%q", v.State, v.CauseID)
+	}
+	m.SetCoreAvailable(func() bool { return true })
+	if v := byID()["e-vless"]; v.State != string(Alive) {
+		t.Fatalf("core present again, yet the exit stayed %q", v.State)
+	}
+}

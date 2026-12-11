@@ -115,8 +115,11 @@ func (s *Server) handleKeeneticPolicies(w http.ResponseWriter, r *http.Request) 
 		writeJSONNoStore(w, http.StatusOK, ndmPolicyAnswers(demoNDMPolicies))
 		return
 	}
+	// Off KeeneticOS there are no access policies, and an empty list says exactly that. A 422 here made
+	// the browser log a failed request on every OpenWrt Routing page load (found by router-live on a real
+	// OpenWrt router before 0.6.0), although the page itself ignored it.
 	if s.detectedPlatform() != platform.Keenetic {
-		writeErr(w, http.StatusUnprocessableEntity, "access policies are read from KeeneticOS, and this router is not running KeeneticOS")
+		writeJSONNoStore(w, http.StatusOK, []ndmPolicyAnswer{})
 		return
 	}
 	policies, err := s.keeneticPolicies(r.Context())

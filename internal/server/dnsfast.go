@@ -54,11 +54,20 @@ func (s *Server) handleDNSFastStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !s.dnsFastLaunch(via, chosen) {
+		writeErr(w, http.StatusConflict, "an encrypted-resolver measurement is already running")
+		return
+	}
+	writeJSON(w, http.StatusAccepted, s.dnsFastState(via))
+}
+
+// dnsFastLaunch starts one measurement of the quick list through chosen in the background, or answers
+// false when one is already running. The button and the daily auto switch (dnsauto.go) both start here.
+func (s *Server) dnsFastLaunch(via string, chosen dnscheck.FastVia) bool {
 	s.dnsFastMu.Lock()
 	if s.dnsFastRunning {
 		s.dnsFastMu.Unlock()
-		writeErr(w, http.StatusConflict, "an encrypted-resolver measurement is already running")
-		return
+		return false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), dnsFastJobTimeout)
 	started := time.Now().UTC()
@@ -69,7 +78,7 @@ func (s *Server) handleDNSFastStart(w http.ResponseWriter, r *http.Request) {
 
 	path := dnscheck.Path{Iface: chosen.Iface, Kind: chosen.Kind, Label: chosen.Label}
 	go s.runDNSFast(ctx, via, path, started)
-	writeJSON(w, http.StatusAccepted, s.dnsFastState(via))
+	return true
 }
 
 func (s *Server) dnsFastState(via string) dnscheck.FastState {
@@ -109,6 +118,8 @@ func (s *Server) runDNSFast(ctx context.Context, via string, path dnscheck.Path,
 		}
 		s.dnsFastCancel = nil
 		s.dnsFastMu.Unlock()
+		// The daily auto switch keeps a few of these in RAM and watches the default resolver in them.
+		s.dnsAutoNote(via, &report)
 	}()
 
 	n := s.dnsFastNet()

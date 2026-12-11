@@ -53,6 +53,7 @@ type appliedRevisionRef struct {
 	Rev    string `json:"rev"`
 	At     int64  `json:"at"`
 	BootID string `json:"boot_id,omitempty"`
+	Build  string `json:"build,omitempty"`
 	// Desired is the blob of the desired snapshot, "" when the revision has none (an imported ledger).
 	Desired         string `json:"desired_blob,omitempty"`
 	Materialization string `json:"materialization_blob"`
@@ -197,7 +198,7 @@ func (s *Server) refFor(dir string, rev *appliedRevision, memo map[*appliedRevis
 		}
 	}
 	memo[rev] = b
-	return &appliedRevisionRef{Rev: rev.Rev, At: rev.At, BootID: rev.BootID, Desired: b.desired, Materialization: b.mat}, nil
+	return &appliedRevisionRef{Rev: rev.Rev, At: rev.At, BootID: rev.BootID, Build: rev.Build, Desired: b.desired, Materialization: b.mat}, nil
 }
 
 func blobExists(dir, sum string) bool {
@@ -292,7 +293,7 @@ func (s *Server) decodeApplyState(raw []byte) (applyStateRecord, error) {
 		if ref == nil {
 			return nil, nil
 		}
-		rev := &appliedRevision{Rev: ref.Rev, At: ref.At, BootID: ref.BootID}
+		rev := &appliedRevision{Rev: ref.Rev, At: ref.At, BootID: ref.BootID, Build: ref.Build}
 		if ref.Desired != "" {
 			rev.Desired = &appliedDesired{}
 			if err := getBlob(dir, ref.Desired, rev.Desired); err != nil {

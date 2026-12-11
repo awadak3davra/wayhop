@@ -140,6 +140,14 @@ func hysteria2Link(e model.Endpoint) string {
 		if op := str(e.Params, "obfs_password"); op != "" {
 			q.Set("obfs-password", op)
 		}
+		// gecko's packet size bounds under v2rayN's names (the importer reads them back).
+		if strings.EqualFold(o, "gecko") {
+			for k, param := range map[string]string{"minPacketSize": "obfs_min_packet_size", "maxPacketSize": "obfs_max_packet_size"} {
+				if v := intStr(e.Params, param); v != "0" && v != "" {
+					q.Set(k, v)
+				}
+			}
+		}
 	}
 	setHysteria2PinQuery(q, e)
 	if r, _ := model.Hy2RealmOf(&e); r != nil {
@@ -250,6 +258,14 @@ func vmessLink(e model.Endpoint) string {
 		m["host"] = e.Transport.Host
 		if e.Transport.Type == "grpc" {
 			m["path"] = e.Transport.ServiceName
+		}
+		if e.Transport.Type == model.TransportXHTTP {
+			if e.Transport.Mode != "" {
+				m["mode"] = e.Transport.Mode
+			}
+			if e.Transport.Extra != "" {
+				m["extra"] = e.Transport.Extra
+			}
 		}
 	}
 	if e.TLS != nil && e.TLS.Enabled {
@@ -460,6 +476,12 @@ func setTransportQuery(q url.Values, t *model.Transport) {
 		if t.ServiceName != "" {
 			q.Set("serviceName", t.ServiceName)
 		}
+	case model.TransportXHTTP:
+		// As v2rayN writes it (BaseFmt): extra= is the XHTTP settings JSON as the link carried it.
+		setIf(q, "path", t.Path)
+		setIf(q, "host", t.Host)
+		setIf(q, "mode", t.Mode)
+		setIf(q, "extra", t.Extra)
 	}
 }
 

@@ -40,8 +40,14 @@ const (
 
 // LifecycleInputs are the facts the server can observe.
 type LifecycleInputs struct {
-	PendingChanges  int    // reviewable differences between saved and applied
-	FailSafeArmed   bool   // an un-confirmed fail-safe window is open
+	PendingChanges int  // reviewable differences between saved and applied
+	FailSafeArmed  bool // an un-confirmed fail-safe window is open
+	// LiveUnsaved: a Test (live) revision runs that was never kept, with no fail-safe window watching
+	// it — the window stayed healthy through its keep period and closed, so nothing rolls it back on
+	// its own. Still live-not-committed (Keep and Roll back both apply), but saying "will roll back
+	// automatically" there was false and is what left issue #1's user waiting on a countdown that
+	// had already ended.
+	LiveUnsaved     bool
 	Effective       string // "applied" | "drift" | "unknown" (runtime verification verdict)
 	EffectiveReason string
 	// NothingConfigured: the ledger attests an explicit-none baseline AND the saved configuration
@@ -61,6 +67,14 @@ func Describe(in LifecycleInputs) Lifecycle {
 		return Lifecycle{
 			State: StateLiveNotCommitted, Label: "Live — not saved permanently",
 			Detail:    "These changes are running now but will roll back automatically unless you confirm them.",
+			Actions:   []string{"apply_permanently", "rollback_now", "review_changes"},
+			Attention: true,
+		}
+
+	case in.LiveUnsaved:
+		return Lifecycle{
+			State: StateLiveNotCommitted, Label: "Live — not saved permanently",
+			Detail:    LiveUnsavedDetail,
 			Actions:   []string{"apply_permanently", "rollback_now", "review_changes"},
 			Attention: true,
 		}
@@ -108,6 +122,10 @@ func Describe(in LifecycleInputs) Lifecycle {
 		Actions: []string{"review_changes"},
 	}
 }
+
+// LiveUnsavedDetail is the plain-language detail of a Test that runs with no fail-safe window left
+// (the panel's banner shows the same sentence, so one translation serves both).
+const LiveUnsavedDetail = "Running now but not saved, and there is no automatic rollback any more: a reboot reverts it. Keep & Save or Roll back."
 
 func reasonOr(reason, fallback string) string {
 	if reason == "" {

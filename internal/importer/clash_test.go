@@ -653,7 +653,7 @@ func TestParseClash_VMess_H2HostList(t *testing.T) {
 // first.
 func TestParseClash_H2MultiHostList(t *testing.T) {
 	cfg := `proxies:
-  - {name: mh, type: vless, server: 1.2.3.4, port: 443, tls: true, network: h2, h2-opts: {host: [a.example.com, b.example.com], path: /h2}}
+  - {name: mh, type: vless, server: 1.2.3.4, port: 443, uuid: 11111111-1111-4111-8111-111111111111, tls: true, network: h2, h2-opts: {host: [a.example.com, b.example.com], path: /h2}}
 `
 	eps, errs := ParseClash(cfg)
 	if len(errs) != 0 {

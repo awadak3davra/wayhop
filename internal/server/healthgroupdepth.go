@@ -76,8 +76,7 @@ func (s *Server) groupDepthCheck(_ context.Context) healthRow {
 	shallow := shallowKernelGroups(profile.Groups, electable)
 	if len(shallow) == 0 {
 		row.Status = "pass"
-		row.Summary = fmt.Sprintf("%s as deep in the kernel as %s names",
-			countWordGroupsAre(len(electable)), pluralIt(len(electable)))
+		row.Summary = groupDepthSummary(len(electable), false)
 		return row
 	}
 	names := make([]string, 0, len(shallow))
@@ -85,35 +84,27 @@ func (s *Server) groupDepthCheck(_ context.Context) healthRow {
 		names = append(names, fmt.Sprintf("%s (%d of %d)", g.Name, g.Electable, g.Members))
 	}
 	row.Status = "warn"
-	row.Summary = fmt.Sprintf("%s fewer exits in the kernel than %s names",
-		countWordGroups(len(shallow)), pluralIt(len(shallow)))
+	row.Summary = groupDepthSummary(len(shallow), true)
 	row.Detail = strings.Join(names, ", ") + " — only members with a kernel link can be elected; " +
 		groupDepthConsequence(shallow[0].KillSwitch) + "."
 	row.Fix = "Give the group a second member the kernel can route to (a native tunnel), or turn on its kill switch so the traffic is dropped rather than sent out the provider."
 	return row
 }
 
-// countWordGroups keeps the singular honest, for the reason countWordLists spells out: a router that
-// writes "1 groups" invites the reader to doubt the number beside it. Two forms because the two
-// sentences need different verbs, and "1 group has as deep as it names" is the kind of line that
-// makes a reader stop reading the number.
-func countWordGroups(n int) string {
-	if n == 1 {
-		return "1 group has"
+// groupDepthSummary is the row's sentence, written whole for one group and for several. It was
+// spliced from "1 group has" + "fewer exits in the kernel than" + "it" + "names", and the panel,
+// which translates the daemon's rows by matching whole formats, matched the middle and left the
+// pieces: "1 group has: в ядре меньше выходов, чем указано в it" (UI review cycle 2, B-G2). The
+// singular stays honest for the reason countWordLists spells out.
+func groupDepthSummary(n int, shallow bool) string {
+	switch {
+	case shallow && n == 1:
+		return "1 group has fewer exits in the kernel than it names"
+	case shallow:
+		return fmt.Sprintf("%d groups have fewer exits in the kernel than they name", n)
+	case n == 1:
+		return "1 group is as deep in the kernel as it names"
+	default:
+		return fmt.Sprintf("%d groups are as deep in the kernel as they name", n)
 	}
-	return fmt.Sprintf("%d groups have", n)
-}
-
-func countWordGroupsAre(n int) string {
-	if n == 1 {
-		return "1 group is"
-	}
-	return fmt.Sprintf("%d groups are", n)
-}
-
-func pluralIt(n int) string {
-	if n == 1 {
-		return "it"
-	}
-	return "they"
 }

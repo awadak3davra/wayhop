@@ -238,6 +238,9 @@ type RuntimeFacts struct {
 	// the router's DNS with no rollback.
 	NativeDNSRead  bool
 	NativeDNSWrite bool
+	// NativeResolver means WayHop's own forwarder carries DoH and DoT for the DNS plane here, so those
+	// two do not need the core. DoQ and DoH3 still do.
+	NativeResolver bool
 	// NativeOperations names exact operation-capability IDs whose strict production executor is
 	// wired for this process. Host carriage alone never sets these; absent entries fail closed.
 	NativeOperations map[string]bool
@@ -409,6 +412,10 @@ func Evaluate(caps Capabilities, rt RuntimeFacts) CapabilitySet {
 	needCore(CapDNSFakeIP, "fake-IP", "Install sing-box.")
 	needCore(CapRemoteRuleset, "remote rule-sets", "Install sing-box.")
 	for _, enc := range []string{CapDNSDoH, CapDNSDoT, CapDNSDoQ, CapDNSDoH3} {
+		if rt.NativeResolver && (enc == CapDNSDoH || enc == CapDNSDoT) {
+			add(newCap(enc, yes, yes, yes, ReasonNone, "", "", "", BlocksNothing))
+			continue
+		}
 		needCore(enc, "encrypted DNS", "Install sing-box.")
 	}
 

@@ -46,6 +46,11 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// An XHTTP link on a core without XHTTP is previewed disabled, so saving it keeps it rather than
+	// being refused (gateEndpoint says why).
+	if generator.XHTTPNeedsExtended(e, s.coreVersion(s.config())) {
+		e.Enabled = false
+	}
 	writeJSON(w, http.StatusOK, e)
 }
 
@@ -184,6 +189,11 @@ func (s *Server) handleRestoreProfile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid profile: "+err.Error())
 		return
 	}
+	// As after a backup restore: the lists' contents came with the profile and are written now, not
+	// with the next Apply or the daily flush, so a power cut in between does not bring them back empty.
+	if err := s.store.FlushListCaches(); err != nil {
+		log.Printf("profile restore: the restored lists' contents could not be written yet: %v", err)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"restored": true, "endpoints": len(p.Endpoints), "groups": len(p.Groups),
 		"rules": len(p.Rules), "lists": len(p.RoutingLists),
@@ -244,6 +254,17 @@ func (s *Server) handlePatchEndpoint(w http.ResponseWriter, r *http.Request) {
 func (s *Server) saveEndpoint(ctx context.Context, e model.Endpoint, q url.Values, rev store.Rev) (int, any) {
 	fail := func(code int, msg string) (int, any) { return code, map[string]any{"error": msg} }
 	e.Import = "" // a parse's format, never stored (model.Endpoint.Import)
+	// The subscription origin is the server's to keep, not the form's to send: a connection keeps the
+	// one stored while what it dials is unchanged (renamed, switched on or off), and an edit of the
+	// server, credential, transport or TLS makes it the operator's own, so a refresh that no longer
+	// finds the provider's original never removes the edited one. A new one from the form is the
+	// operator's.
+	e.Origin = ""
+	stored := s.store.Profile()
+	if cur := stored.EndpointByID(e.ID); cur != nil && cur.Origin != "" &&
+		importer.ContentKey(*cur) == importer.ContentKey(e) {
+		e.Origin = cur.Origin
+	}
 	// Asked first: an empty id read as a disabled exit further down, and the answer was a 409 naming
 	// every list that downloads directly as its dependents.
 	if strings.TrimSpace(e.ID) == "" {
@@ -251,6 +272,9 @@ func (s *Server) saveEndpoint(ctx context.Context, e model.Endpoint, q url.Value
 	}
 	if code, msg := s.gateEndpoint(ctx, e); code != 0 {
 		return fail(code, msg)
+	}
+	if msg := s.underlayCarrierProblem(e); msg != "" {
+		return fail(http.StatusUnprocessableEntity, msg)
 	}
 	// Enabled, an endpoint the core cannot load fails model.Validate and with it every Apply of the
 	// whole profile. Refuse it here, where the caller can still fix it, as the gate does.
@@ -352,6 +376,14 @@ func (s *Server) gateEndpoint(ctx context.Context, e model.Endpoint) (int, strin
 		// wireguard joins singboxRequired, the Native loop stops overriding it (an id already taken is
 		// skipped) and every adopted native tunnel would become un-enableable.
 		return 0, ""
+	}
+	// XHTTP exists only in sing-box-extended. Enabled on any other core it reaches no server, so the
+	// save refuses it and the bulk import and the subscription refresh store it disabled with this
+	// reason, rather than dropping it (it used to be refused at parse, and a refresh dropped it
+	// without a word).
+	if generator.XHTTPNeedsExtended(&e, s.coreVersion(s.config())) {
+		return http.StatusUnprocessableEntity, generator.XHTTPNeedsExtendedReason(s.coreVersion(s.config())) + "." +
+			" Save it disabled to keep it until then."
 	}
 	if e.Engine == model.EngineByeDPI && s.byedpiUnavailable() {
 		// The capabilities below can all be met on KeeneticOS (the core and its SOCKS client), and every
@@ -725,25 +757,29 @@ func (s *Server) handlePatchRoutingList(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleDeleteRoutingList(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	// Both answers carry an undo token: POST /api/routing/restore puts the list back exactly, with
+	// its position, feed caches and the DNS rules a detach changed (routingundo.go).
 	if r.URL.Query().Get("detach") == "1" {
-		if err := s.store.DeleteRoutingListDetaching(id); err != nil {
+		removed, err := s.store.DeleteRoutingListUndoable(id, true)
+		if err != nil {
 			writeErr(w, http.StatusConflict, err.Error())
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"deleted": id, "detached": true})
+		writeJSON(w, http.StatusOK, map[string]any{"deleted": id, "detached": true, "undo": s.routingUndo.put(removed, time.Now())})
 		return
 	}
-	if err := s.store.DeleteRoutingList(id); err != nil {
-		if rules := s.store.RoutingListDNSRules(id); len(rules) != 0 {
-			writeJSON(w, http.StatusConflict, map[string]any{
-				"error": err.Error(), "code": "ROUTING_LIST_IN_USE", "dependents": rules,
-			})
-			return
-		}
-		writeErr(w, http.StatusConflict, err.Error())
+	removed, err := s.store.DeleteRoutingListUndoable(id, false)
+	if err == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"deleted": id, "undo": s.routingUndo.put(removed, time.Now())})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"deleted": id})
+	if rules := s.store.RoutingListDNSRules(id); len(rules) != 0 {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error": err.Error(), "code": "ROUTING_LIST_IN_USE", "dependents": rules,
+		})
+		return
+	}
+	writeErr(w, http.StatusConflict, err.Error())
 }
 
 // handleUpsertDeviceGroup adds/replaces a device group (named MAC/IP set that RoutingLists scope to).
@@ -1036,6 +1072,11 @@ func (s *Server) handleEndpointCheck(w http.ResponseWriter, r *http.Request) {
 			"error": "a Hysteria2 realm needs sing-box 1.14 or newer; this router runs " + opts.CoreVersion + ", so this connection cannot come up"})
 		return
 	}
+	if generator.XHTTPNeedsExtended(&e, opts.CoreVersion) {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "checked_by": checkedByGenerator,
+			"error": generator.XHTTPNeedsExtendedReason(opts.CoreVersion)})
+		return
+	}
 	if generator.GeckoNeedsNewerCore(&e, opts.CoreVersion) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "checked_by": checkedByGenerator,
 			"error": "gecko obfuscation needs sing-box 1.14 or newer; this router runs " + opts.CoreVersion + ", so this connection cannot reach its server"})
@@ -1280,7 +1321,16 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadGateway, subscriptionStatusError(resp.Status, resp.StatusCode, hwid))
 			return
 		}
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+		b, rerr := io.ReadAll(io.LimitReader(resp.Body, subscriptionMaxBytes+1))
+		if rerr == nil && len(b) > subscriptionMaxBytes {
+			rerr = fmt.Errorf("the subscription is larger than %d bytes", subscriptionMaxBytes)
+		}
+		if rerr != nil {
+			// A connection dropped mid-body leaves a partial one, and its last link cut short would be
+			// previewed as a connection (the refresh path refuses this the same way).
+			writeErr(w, http.StatusBadGateway, "the subscription download broke off before the end: "+redactSubscriptionError(rerr.Error()))
+			return
+		}
 		text = string(b)
 		name = subscriptionTitle(resp.Header) // "" when the server sends no usable title
 		// Remember the URL so the opt-in periodic refresh (SubscriptionRefreshLoop)
@@ -1291,7 +1341,18 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 		// same way. Only here, after the fetch: the HWID belongs to this URL, and a failed import (or
 		// one that never got here) must leave the stored URL asking as before.
 		sub := &s.cfg.Subscription
-		if sub.URL != body.URL || sub.UserAgent != body.UserAgent || sub.HWID != hwid {
+		// A NEW subscription removes on refresh what its provider drops (config.Subscription.Prune);
+		// the one already stored keeps the setting it had, which for one imported before the setting
+		// existed is off, and an operator's explicit choice is never overridden.
+		newSub := sub.URL != body.URL && sub.Prune == nil
+		if newSub || sub.URL != body.URL || sub.UserAgent != body.UserAgent || sub.HWID != hwid {
+			if newSub {
+				on := true
+				sub.Prune = &on
+			}
+			if sub.URL != body.URL {
+				sub.TargetGroup = "" // the group belonged to the old subscription; the panel asks again
+			}
 			sub.URL, sub.UserAgent, sub.HWID = body.URL, body.UserAgent, hwid
 			if err := s.cfg.Save(); err != nil {
 				log.Printf("wayhop: could not persist subscription URL for auto-refresh: %v", err)
@@ -1305,7 +1366,46 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 	if notes == nil {
 		notes = []string{}
 	}
-	out := map[string]any{"endpoints": eps, "errors": errs, "name": name, "notes": notes}
+	// XHTTP entries on a core without XHTTP are kept, disabled, and the preview says why once.
+	coreVer := s.coreVersion(s.config())
+	held := 0
+	for i := range eps {
+		if generator.XHTTPNeedsExtended(&eps[i], coreVer) {
+			eps[i].Enabled = false
+			held++
+		}
+	}
+	if held > 0 {
+		notes = append(notes, fmt.Sprintf("%d XHTTP connection(s) will be added disabled: %s.", held,
+			generator.XHTTPNeedsExtendedReason(coreVer)))
+	}
+	// A fetched subscription is previewed as its refresh will read it: the provider's info entries
+	// (traffic left, expiry) are said instead of offered as connections, the stored include/exclude
+	// setting applies, and what it offers carries the subscription's origin, so a later refresh can
+	// tell its own endpoints from the operator's. Pasted text has no source and carries none.
+	f := subFilter{} // pasted text is not the stored subscription, so its filter does not apply
+	if body.URL != "" {
+		var ferr error
+		if f, ferr = compileSubFilter(s.config().Subscription); ferr != nil {
+			f = subFilter{} // a hand-edited filter that no longer compiles hides nothing here; refresh refuses it
+		}
+	}
+	split := splitSubscription(text, eps, errs, f)
+	eps, errs, infoN, filtered := split.keep, split.errs, split.infoN, split.filtered
+	if errs == nil {
+		errs = []string{}
+	}
+	if eps == nil {
+		eps = []model.Endpoint{}
+	}
+	info := append([]string{}, split.info...)
+	if origin := subscriptionOrigin(body.URL); origin != "" {
+		for i := range eps {
+			eps[i].Origin = origin
+		}
+	}
+	out := map[string]any{"endpoints": eps, "errors": errs, "name": name, "notes": notes,
+		"info": info, "info_count": infoN, "filtered": filtered}
 	if body.URL != "" {
 		// The panel shows the ID it was fetched with ("" = none), e.g. one just generated, and reads
 		// the mode from it: "generate" when it is the generated one.
@@ -1811,6 +1911,7 @@ func (s *Server) genOptionsWithPlan(p *model.Profile, c config.Config) (generato
 		// Default download outbound for remote rule-sets ("" = direct). On a censored WAN direct
 		// downloads fail/return block pages, and one failing rule-set aborts the whole core.
 		RuleSetDetour: c.RuleSetDetour,
+		BlockQUIC:     c.BlockQUIC,
 		// The TUN capture-all inbound is driven by the RESOLVED routing mode, not c.Gateway:
 		// "tun"/"hybrid" need the TUN, "mixed"/"fast" do not. c.Gateway is only a mode INPUT
 		// (routingMode derives "" from it), so keying TunEnabled off it directly meant an
@@ -1932,6 +2033,11 @@ func (s *Server) datapathNativeOnly(c config.Config, p *model.Profile) bool {
 func (s *Server) nativeOnlyCached() bool {
 	if s.store == nil {
 		return false
+	}
+	// A plan applied without a core runs none, whatever the saved profile has staged since (an
+	// endpoint added but not applied): health must not call that router's core down.
+	if s.coreFreeDatapath() {
+		return true
 	}
 	gen := s.store.Gen()
 	mode := s.routingMode(s.config())

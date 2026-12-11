@@ -223,7 +223,7 @@ function dnsCheckSchedule(session) {
 }
 function dnsCheckError(e) { return (e && e.message) || String(e || t("unknown error")); }
 
-function dnsCheckCard(view) {
+function dnsCheckCard(view, nat) {
   dnsCheckStop();
   const body = el("div", { class: "dns-check-body" },
     el("div", { class: "hint", role: "status" }, t("Reading DNS check…")));
@@ -234,7 +234,7 @@ function dnsCheckCard(view) {
   const session = {
     id: ++dnsCheckSerial, view, card, body, timer: null, loading: false, starting: false,
     autoStarted: false, canaries: false, extraNames: "", scenario: "", state: null, error: "", errorKind: "",
-    expanded: new Set(),
+    expanded: new Set(), nat: nat || null,
   };
   dnsCheckSession = session;
   dnsCheckRead(session);
@@ -320,8 +320,9 @@ function dnsCheckDraw(session) {
   }
   session._focusedKey = focusedKey;
   session.body.textContent = "";
-  if (session.error) session.body.appendChild(el("div", { class: "hint qp-warn", role: "alert" }, session.error));
   const st = session.state || {};
+  session.body.appendChild(dnsCheckTop(session, st));
+  if (session.error) session.body.appendChild(el("div", { class: "hint qp-warn", role: "alert" }, session.error));
   if (session.starting || st.running) session.body.appendChild(dnsCheckProgress(session, st));
   if (st.report) {
     session.body.appendChild(dnsCheckReport(session, st, st.report));
@@ -337,6 +338,146 @@ function dnsCheckDraw(session) {
     const back = [...session.body.querySelectorAll("[data-expand-key]")].find(node => node.dataset.expandKey === focusedKey);
     if (back) back.focus({ preventScroll: true });
   }
+}
+
+// dnsCheckTop is the page's answer in one block: a status pill, one sentence, and the warnings that
+// matter most, the IPv6 bypass among them (it was a small line deep in the Query path card). The
+// ladder, the warning list and the tables below are the detail behind it.
+function dnsCheckTop(session, st) {
+  const report = st.report || null;
+  const level = report ? String(report.level || "unknown") : "";
+  const kind = !report ? "idle" : level === "tunnel_encrypted" ? "ok" : level === "provider_plain" ? "err" : level === "unknown" ? "idle" : "warn";
+  const word = !report ? t("Checking…") : dnsCheckLevel(level).label;
+  const pill = typeof statusPill === "function" ? statusPill(kind, word)
+    : el("span", { class: "pill st " + (kind === "idle" ? "muted" : kind) }, word);
+  const sentence = !report ? t("Measuring the path your lookups take; the answer appears here.")
+    : dnsCheckText(DNS_CHECK_EXPOSURE_TEXT, (report.path || {}).exposure || "unknown");
+  const box = el("div", { class: "dns-top", role: "status" },
+    el("div", { class: "dns-top-head" }, pill, el("span", { class: "dns-top-t" }, sentence)));
+  // One verdict line and one fix (C3B-D3): the warnings are listed once, in their own section below,
+  // not repeated here. The IPv6 bypass stays: no warning row below states it.
+  const warn = [];
+  const eff = session.nat && session.nat.effective;
+  if (eff && (eff.ipv6_gaps || []).length) {
+    warn.push(t("This LAN also has IPv6, and over it devices can bypass the router's DNS: {0}.", dnsIPv6Routes(eff.ipv6_gaps)));
+  }
+  if (warn.length) box.appendChild(el("ul", { class: "dns-top-warn" }, ...warn.map(x => el("li", {}, x))));
+  const fix = report ? dnsCheckOptionPlan(session, report).find(p => p.primary) : null;
+  let fixRow = null;
+  if (fix) {
+    const note = el("span", { class: "hint dns-check-action-note", role: "status" });
+    fixRow = el("div", { class: "dns-top-fix" },
+      dnsCheckOptionButton(session, fix, note, true),
+      el("span", { class: "hint" }, t(fix.copy.gives || fix.copy.title)), note);
+    box.appendChild(fixRow);
+  }
+  // Staged DNS changes come first (C4B-D2): the report measures what the router runs now, so while
+  // changes wait for Apply the top line says so and opens Review & Apply instead of asking the user
+  // to fix again what is already fixed.
+  if (report) {
+    const pend = el("div", { class: "dns-top-fix", hidden: true });
+    box.appendChild(pend);
+    box._whPendFill = (fresh) => { if (fresh) session._pendAt = 0; return dnsTopPendingFill(session, pend, fixRow); };
+    box.setAttribute("data-dns-pending-top", "");
+    box._whPendFill();
+  }
+  return box;
+}
+
+// dnsTopPendingFill shows "N DNS changes wait for Apply" in the verdict block when GET /api/changeset
+// lists rows of the DNS plane. The report redraws while it polls, so one answer is kept on the session
+// for a few seconds; a pending-mark repaint (any staged save or undo) drops it.
+async function dnsTopPendingFill(session, pend, fixRow) {
+  let n = 0;
+  const now = Date.now();
+  if (session._pendAt && now - session._pendAt < 4000) n = session._pendN || 0;
+  else {
+    try {
+      const cs = await api.get("/api/changeset");
+      n = cs && cs.baseline_available ? (cs.changes || []).filter(c => c && c.object_type === "dns").length : 0;
+    } catch (_) { n = 0; }
+    session._pendAt = Date.now();
+    session._pendN = n;
+  }
+  if (pend.isConnected === false) return;
+  pend.textContent = "";
+  pend.hidden = !n;
+  if (fixRow) fixRow.hidden = !!n;
+  if (!n) return;
+  pend.appendChild(el("button", { class: "btn btn-primary btn-sm", type: "button",
+    onclick: () => { if (typeof openReviewChanges === "function") openReviewChanges(); } }, t("Review and apply")));
+  pend.appendChild(el("span", { class: "hint" },
+    tn("{0} DNS change waits for Apply|{0} DNS changes wait for Apply", n) + ". " +
+    t("This result is from before them; check again after Apply.")));
+}
+// One listener for the chunk: a staged save or undo repaints the pending marks, and the verdict
+// block on screen re-reads its count.
+if (typeof document !== "undefined" && typeof document.addEventListener === "function" && !window.__whDnsPendTop) {
+  window.__whDnsPendTop = true;
+  document.addEventListener("wh:pending-painted", () => {
+    document.querySelectorAll("[data-dns-pending-top]").forEach(box => { if (box._whPendFill) box._whPendFill(true); });
+  });
+  window.addEventListener("wh:after-fix", () => {
+    document.querySelectorAll("[data-dns-pending-top]").forEach(box => { if (box._whPendFill) box._whPendFill(true); });
+  });
+}
+
+// Options a DNS report suggests, each with whether this router can do it from this page (C3B-D2).
+// A chain this router cannot take here is not a fix this page can make: it keeps its router steps as a
+// secondary action, and where WayHop's own resolver path gives the same result, that is offered as the
+// step that is possible. The first possible step, recommended first, is the one primary.
+const DNS_CHECK_VIA_WAYHOP = new Set(["chain_into_tunnels", "encrypted_upstream", "encrypted_in_tunnel"]);
+function dnsCheckOptionPlan(session, report) {
+  const options = dnsCheckList(report.options).slice().sort((a, b) => Number(!!b.recommended) - Number(!!a.recommended));
+  const nat = session.nat || {};
+  const chainEditable = !!(nat.chain && nat.chain.editable);
+  const has = id => !!(id && session.view && session.view.querySelector && session.view.querySelector("#" + id));
+  const plan = options.map(option => {
+    const copy = DNS_CHECK_OPTION_TEXT[option.id] || { title: String(option.id || "unknown"), gives: "", cost: "" };
+    const action = option.action || {};
+    const p = { option, copy, action, doable: false, alt: null, why: "", primary: false };
+    if (action.kind === "chain") {
+      p.doable = chainEditable;
+      if (!chainEditable) {
+        // The router's reason, or "" for the plain case; worded as a whole sentence where it is shown.
+        p.why = (nat.chain && nat.chain.reason) || "default";
+        if (DNS_CHECK_VIA_WAYHOP.has(option.id) && has("dns-serve-clients") && !(typeof dnsState !== "undefined" && dnsState && dnsState.serve_clients)) {
+          p.alt = { target: "dns-serve-clients", label: t("Answer devices through WayHop") };
+        }
+      }
+    } else if (action.kind === "section") {
+      p.doable = has(action.target);
+    }
+    return p;
+  });
+  const first = plan.find(p => p.doable || p.alt);
+  if (first) first.primary = true;
+  return plan;
+}
+// The button that carries out one planned option; primary styles it as the page's one main action.
+function dnsCheckOptionButton(session, p, note, primary) {
+  const cls = primary ? "btn btn-primary btn-sm" : "btn btn-sm";
+  // The verdict's fix (primary) repeats one option of the list below it; its name says which one it is,
+  // so the two do not read as the same control to a screen reader or voice control.
+  const title = t(p.copy.title);
+  const named = (s) => primary ? t("Fix now: {0}", s) : s;
+  if (p.alt) {
+    return el("button", { class: cls, type: "button", "aria-label": named(p.alt.label + ": " + title),
+      onclick: () => dnsCheckOpenSection(p.alt.target, note) }, p.alt.label);
+  }
+  if (p.action.kind === "chain") {
+    const b = el("button", { class: p.doable ? cls : "btn btn-sm", type: "button",
+      "aria-label": named((p.doable ? t("Review resolver chain") : t("Show the router's own steps")) + ": " + title),
+      onclick: () => dnsCheckOpenChain(p.action, note, b) }, p.doable ? t("Review resolver chain") : t("Show the router's own steps"));
+    return b;
+  }
+  if (p.action.kind === "section") {
+    return el("button", { class: cls, type: "button", "aria-label": named(t("Open setting") + ": " + title), disabled: p.doable ? null : true,
+      onclick: () => dnsCheckOpenSection(p.action.target, note) }, t("Open setting"));
+  }
+  // A kind this page does not know (a newer daemon) stays visible by its name.
+  return el("button", { class: "btn btn-sm", type: "button", disabled: true },
+    p.action.kind && p.action.kind !== "none" ? String(p.action.kind) : t("No control available"));
 }
 
 function dnsCheckProgress(session, st) {
@@ -471,18 +612,20 @@ function dnsCheckLadder(session, st, report) {
     },
       el("div", { class: "dns-check-rung-title" }, text.label),
       el("div", { class: "hint" }, text.text),
-      current ? el("span", { class: "pill " + cls }, t("Current")) : null));
+      current ? el("span", { class: "dns-rung-mark" }, "▲ " + t("You are here")) : null));
   });
   if (!DNS_CHECK_LEVEL_TEXT[report.level] || report.level === "unknown") {
     const unknown = dnsCheckLevel(report.level || "unknown");
     ladder.appendChild(el("div", { class: "dns-check-rung unknown current", "aria-current": "step" },
       el("div", { class: "dns-check-rung-title" }, unknown.label),
       el("div", { class: "hint" }, unknown.text),
-      el("span", { class: "pill muted" }, t("Current"))));
+      el("span", { class: "dns-rung-mark" }, "▲ " + t("You are here"))));
   }
   section.appendChild(ladder);
-  const exposure = dnsCheckText(DNS_CHECK_EXPOSURE_TEXT, (report.path || {}).exposure || "unknown");
-  section.appendChild(el("div", { class: "dns-check-exposure" }, exposure));
+  // The exposure sentence is the verdict line at the top of the card; it is not repeated here (C3B-D3),
+  // except a code this page has no sentence for (a newer daemon), which stays visible by its name.
+  const exposure = (report.path || {}).exposure || "unknown";
+  if (!DNS_CHECK_EXPOSURE_TEXT[exposure]) section.appendChild(el("div", { class: "dns-check-exposure" }, String(exposure)));
   return section;
 }
 
@@ -557,23 +700,17 @@ function dnsCheckWarnings(report) {
 }
 
 function dnsCheckOptions(session, report) {
-  const options = dnsCheckList(report.options).slice().sort((a, b) => Number(!!b.recommended) - Number(!!a.recommended));
-  if (!options.length) return el("div", { class: "hint dns-check-none" }, t("No changes are suggested by this report."));
+  const plan = dnsCheckOptionPlan(session, report);
+  if (!plan.length) return el("div", { class: "hint dns-check-none" }, t("No changes are suggested by this report."));
   const section = dnsCheckSection(t("What you can do"));
-  options.forEach(option => {
-    const copy = DNS_CHECK_OPTION_TEXT[option.id] || { title: String(option.id || "unknown"), gives: "", cost: "" };
+  plan.forEach(p => {
+    const { option, copy } = p;
     const note = el("div", { class: "hint dns-check-action-note", role: "status" });
-    const action = option.action || {};
-    let button;
-    if (action.kind === "chain") {
-      button = el("button", { class: option.recommended ? "btn btn-primary btn-sm" : "btn btn-sm", "aria-label": t("Review resolver chain") + ": " + t(copy.title),
-        onclick: () => dnsCheckOpenChain(action, note, button) }, t("Review resolver chain"));
-    } else if (action.kind === "section") {
-      button = el("button", { class: option.recommended ? "btn btn-primary btn-sm" : "btn btn-sm", "aria-label": t("Open setting") + ": " + t(copy.title),
-        onclick: () => dnsCheckOpenSection(action.target, note) }, t("Open setting"));
-    } else {
-      button = el("button", { class: "btn btn-sm", disabled: true }, action.kind && action.kind !== "none" ? String(action.kind) : t("No control available"));
-    }
+    // The page's one primary is in the verdict line at the top (dnsCheckTop); the same step here is a
+    // plain button, so one screen never shows two identical main actions (C4B-D3).
+    const buttons = [dnsCheckOptionButton(session, p, note, false)];
+    // The router's own steps stay reachable beside the WayHop alternative.
+    if (p.alt) buttons.push(dnsCheckOptionButton(session, Object.assign({}, p, { alt: null }), note, false));
     const row = el("div", { class: "dns-check-option" + (option.recommended ? " recommended" : "") },
       el("div", { class: "dns-check-option-main" },
         el("div", { class: "dns-check-option-title" }, t(copy.title),
@@ -581,9 +718,14 @@ function dnsCheckOptions(session, report) {
         copy.gives ? el("div", {}, t(copy.gives)) : null,
         option.gives ? el("div", { class: "hint" }, t("Reaches: {0}", dnsCheckLevel(option.gives).label)) : null,
         copy.cost ? el("div", { class: "hint" }, t("Cost: {0}", t(copy.cost))) : null,
+        // Whole sentences (C5-29): the reason used to repeat "on this router" and ran into the next one.
+        p.why ? el("div", { class: "hint qp-warn" }, (p.why === "default"
+          ? t("WayHop cannot edit this router's built-in DNS chain.")
+          : t("WayHop cannot change the resolver chain here: {0}.", hcText(String(p.why).replace(/\.$/, "")))) +
+          (p.alt ? " " + t("Answering devices through WayHop's resolvers reaches the same result.") : "")) : null,
         dnsCheckList(option.facts).length ? el("div", { class: "hint" }, dnsCheckList(option.facts).join(" · ")) : null,
         note),
-      el("div", { class: "acts" }, button));
+      el("div", { class: "acts" }, ...buttons));
     section.appendChild(row);
   });
   return section;
@@ -595,16 +737,40 @@ function dnsCheckOpenSection(targetId, note) {
     note.textContent = t("This control is not available on this page yet.");
     return;
   }
+  // A section folded inside another (the router's own lookups under "Query path") opens first.
+  const fold = typeof target.closest === "function" ? target.closest("details") : null;
+  if (fold) fold.open = true;
   const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  // The target can sit deep inside a card (the "Answer clients" row in Settings), where the page's
+  // scroll-margin rule for its sections does not reach: it landed under the sticky header and the
+  // jump bar (C4B-D1). The margin is measured from whatever is sticky on screen right now.
+  target.style.scrollMarginTop = dnsStickyOffset() + 12 + "px";
   target.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "start" });
   target.classList.add("dns-check-target");
-  const hadTabindex = target.hasAttribute("tabindex");
-  if (!hadTabindex) target.setAttribute("tabindex", "-1");
-  target.focus({ preventScroll: true });
+  // The control itself takes focus (the row's checkbox), so Space toggles it at once; a section with
+  // no control of its own is focused as a whole.
+  const ctl = typeof target.querySelector === "function"
+    ? target.querySelector("[role=checkbox], [role=switch], input:not([type=hidden]), select, textarea") : null;
+  const focusEl = ctl && !ctl.disabled ? ctl : target;
+  const hadTabindex = focusEl.hasAttribute("tabindex");
+  if (focusEl === target && !hadTabindex) target.setAttribute("tabindex", "-1");
+  focusEl.focus({ preventScroll: true });
   setTimeout(() => {
     target.classList.remove("dns-check-target");
-    if (!hadTabindex) target.removeAttribute("tabindex");
+    if (focusEl === target && !hadTabindex) target.removeAttribute("tabindex");
   }, 1800);
+}
+// dnsStickyOffset is the height of what stays pinned at the top of the viewport: the topbar and,
+// where it is sticky (wide screens), the DNS jump bar.
+function dnsStickyOffset() {
+  let h = 0;
+  [".topbar", ".dns-nav"].forEach(sel => {
+    const n = document.querySelector(sel);
+    if (!n || typeof getComputedStyle !== "function") return;
+    const pos = getComputedStyle(n).position;
+    if (pos === "sticky" || pos === "fixed") h += n.getBoundingClientRect().height;
+  });
+  return Math.round(h);
 }
 
 async function dnsCheckOpenChain(action, note, button) {
@@ -618,9 +784,14 @@ async function dnsCheckOpenChain(action, note, button) {
       vias: dnsCheckChainVias(action, base),
     });
     const editor = el("div", {});
-    if (!chain.editable) editor.appendChild(el("div", { class: "hint qp-warn" },
-      t("The resolver chain cannot be edited here: {0}", chain.reason || t("this router has no editable native DNS chain"))));
-    dnsChainEditor(editor, chain, (nat && nat.serve_clients) || {});
+    // A chain this router cannot take here used to open as the full editor (fields, Delete, Apply)
+    // under a line saying nothing can be changed. It is now shown as what it is: the recommendation,
+    // read-only, with where it can be set instead.
+    if (!chain.editable) {
+      editor.appendChild(el("div", { class: "hint qp-warn" },
+        t("The resolver chain cannot be edited here: {0}", chain.reason || t("this router has no editable native DNS chain"))));
+      dnsChainReadOnly(editor, chain);
+    } else dnsChainEditor(editor, chain, (nat && nat.serve_clients) || {});
     const back = modal({
       title: t("Review the resolver chain"), body: editor,
       footer: el("button", { class: "btn", onclick: () => back.close() }, t("Close")),
@@ -925,11 +1096,17 @@ function dnsFastCard(view, nat) {
       el("div", { class: "acts dns-fast-controls" },
         el("label", { class: "dns-fast-via", for: "dns-fast-via" }, el("span", {}, t("Measure through")), viaSelect),
         measure)),
-    progress, summary, providerNote, body);
+    progress, summary, providerNote);
+  const autoBox = el("div", { class: "dns-fast-auto" });
+  card.appendChild(autoBox);
+  card.appendChild(body);
   const session = {
     id: ++dnsFastSerial, view, nat, card, body, viaSelect, measure, progress, progressFill, summary, providerNote,
     via: dnsFastLastVia, state: null, timer: null, loading: false, starting: false, autoChecked: false, measureRequested: false,
+    // The sort is this viewer's choice and outlives a reload (C3B-D5, O5).
+    sort: (() => { try { return localStorage.getItem("wh.dns.fastSort") === "name" ? "name" : "ms"; } catch (_) { return "ms"; } })(),
     filter: "all", expanded: new Set(), noAnswerOpen: false, error: "", optionSignature: "",
+    autoBox, auto: null, wasRunning: false,
   };
   dnsFastSession = session;
   viaSelect.onchange = () => {
@@ -945,7 +1122,98 @@ function dnsFastCard(view, nat) {
   measure.onclick = () => dnsFastStart(session);
   dnsFastDraw(session);
   dnsFastRead(session);
+  dnsFastAutoLoad(session);
   return card;
+}
+
+// ── Daily switch to the fastest resolver (C4B-U9, server/dnsauto.go) ───────────────────────────
+// Opt-in, off by default. The daemon measures through the default resolver's way out a few times a
+// day and, at most once a day, stages the same change "Use" makes when one of this list (same
+// filtering) is clearly faster. It never applies: the change waits in Review & Apply.
+const DNS_AUTO_REASON_TEXT = {
+  "no clear winner": L("no clear winner"),
+  "DNS changes wait in Review & Apply": L("DNS changes wait in Review & Apply"),
+  "it switched less than a day ago": L("it switched less than a day ago"),
+  "waits in Review & Apply": L("waits in Review & Apply"),
+  "the default resolver is not one of the encrypted resolvers on this card": L("the default resolver is not one of the encrypted resolvers on this card"),
+  "the default resolver's way out cannot be measured from this router": L("the default resolver's way out cannot be measured from this router"),
+};
+
+async function dnsFastAutoLoad(session) {
+  let auto;
+  try { auto = await api.get("/api/dns/fast/auto"); }
+  catch (e) {
+    if (!dnsFastActive(session)) return;
+    session.autoBox.textContent = "";
+    session.autoBox.appendChild(el("div", { class: "hint" }, t("Could not read the daily switch: {0}", dnsCheckError(e))));
+    return;
+  }
+  if (!dnsFastActive(session)) return;
+  session.auto = auto || {};
+  dnsFastAutoDraw(session);
+}
+
+function dnsFastAutoDate(at) {
+  const ms = Date.parse(at || "");
+  return ms ? new Date(ms).toLocaleDateString(lang()) : t("time not reported");
+}
+
+function dnsFastAutoDecisionText(auto) {
+  const d = auto.decision;
+  if (!d) {
+    if (!auto.enabled) return "";
+    return t("Collecting measurements: {0} of {1}.", Math.min(auto.measures || 0, auto.needed || 3), auto.needed || 3);
+  }
+  const when = dnsFastAutoDate(d.at);
+  const ms = value => value ? t("{0} ms", value) : t("no answer");
+  const reason = d.reason ? dnsCheckText(DNS_AUTO_REASON_TEXT, d.reason) : "";
+  if (d.outcome === "switched") return t("Switched to {0} on {1}: {2} vs {3}.", d.to, when, ms(d.to_ms), ms(d.from_ms));
+  if (d.outcome === "kept") return t("Kept {0} on {1}: {2}.", d.from || t("the current resolver"), when, reason || t("no clear winner"));
+  return t("Did not switch on {0}: {1}.", when, reason || t("not reported"));
+}
+
+function dnsFastAutoDraw(session) {
+  const auto = session.auto || {};
+  const box = session.autoBox;
+  box.textContent = "";
+  // It acts at once, so it is a switch like the other instant automation controls (C5-17, RULES S4),
+  // and it says what it does: it proposes, the change waits in Review & Apply.
+  const label = t("Suggest the fastest resolver once a day");
+  const note = el("div", { class: "hint dns-fast-auto-note", role: "status" });
+  let busy = false;
+  const sw = switchEl(!!auto.enabled, async s => {
+    if (busy || auto.unavailable) return;
+    const want = !s.classList.contains("on");
+    busy = true;
+    try {
+      session.auto = await api.put("/api/dns/fast/auto", { enabled: want });
+      dnsFastAutoDraw(session);
+    } catch (e) {
+      busy = false;
+      note.textContent = t("Could not save the daily switch: {0}", dnsCheckError(e));
+    }
+  }, label);
+  sw.id = "dns-fast-auto-on";
+  if (auto.unavailable) { sw.setAttribute("aria-disabled", "true"); sw.classList.add("disabled"); sw.tabIndex = -1; }
+  box.appendChild(el("div", { class: "row-between upd-auto" },
+    el("div", {}, el("div", {}, label)), sw));
+  box.appendChild(el("div", { class: "hint" }, auto.unavailable
+    ? (auto.unavailable_via
+      ? t("The default resolver goes out through «{0}», which the router cannot measure from here: only the provider and the router's own tunnels can be measured. So its failures are not watched and it is not switched automatically.", auto.unavailable_via)
+      : t("This host cannot measure"))
+    : t("Only among this list's encrypted resolvers with the same filtering, and only when one is faster in each of the last {1} measurements and at least {0}% faster overall. The change waits in Review & Apply; it is never applied by itself.", auto.margin_pct || 20, auto.needed || 3)));
+  const text = dnsFastAutoDecisionText(auto);
+  if (text) note.textContent = text;
+  box.appendChild(note);
+  if (auto.waits_apply) {
+    box.appendChild(el("div", { class: "hint dns-fast-auto-wait" },
+      el("span", {}, t("The switch waits in Review & Apply.")), " ",
+      el("button", { class: "btn btn-sm", type: "button", onclick: () => openReviewChanges() }, t("Review & Apply"))));
+  }
+  if ((auto.fail_streak || 0) >= 3) {
+    box.appendChild(el("div", { class: "hint qp-warn", role: "alert" },
+      t("The default resolver did not answer the last {0} measurements while others did.", auto.fail_streak)));
+  }
 }
 
 async function dnsFastRead(session) {
@@ -968,6 +1236,9 @@ async function dnsFastRead(session) {
   if (!dnsFastActive(session)) return;
   if (asked !== session.via) { dnsFastRead(session); return; }
   session.state = next || {};
+  // A measurement that just ended can change the daily switch's count, streak or decision.
+  if (session.wasRunning && !session.state.running) dnsFastAutoLoad(session);
+  session.wasRunning = !!session.state.running;
   const vias = dnsFastList(session.state.vias);
   if (session.via && !vias.some(item => item && item.id === session.via)) session.via = "";
   if (!session.via) session.via = session.state.default || (vias[0] && vias[0].id) || "direct";
@@ -1054,7 +1325,7 @@ function dnsFastSyncHead(session) {
   session.providerNote.hidden = session.via !== "direct";
 }
 
-const DNS_FAST_TOP = 8;
+const DNS_FAST_TOP = 5; // the panel-wide top-N before "Show all N"
 
 function dnsFastDraw(session) {
   if (!dnsFastActive(session)) return;
@@ -1090,19 +1361,29 @@ function dnsFastDraw(session) {
   }
   const list = el("div", { class: "dns-fast-list" + (unmeasuredHost ? " unmeasured" : "") });
   const maxMs = Math.max(0, ...filtered.map(row => row.result && row.result.alive ? Number(row.result.ms) || 0 : 0));
-  let fastestLeft = true;
+  // The fastest is the quickest live answer whatever the order shown (wave 6: the list can be sorted
+  // by name too), so it is found by delay, not by being first.
+  let fastestRow = null;
+  filtered.forEach(row => {
+    if (row.result && row.result.alive
+      && (!fastestRow || (Number(row.result.ms) || 0) < (Number(fastestRow.result.ms) || 0))) fastestRow = row;
+  });
   const alive = [], bad = [], silent = [], unmeasured = [];
   filtered.forEach(row => {
-    row.fastest = !!(row.result && row.result.alive && fastestLeft);
-    if (row.fastest) fastestLeft = false;
+    row.fastest = row === fastestRow;
     row.maxMs = maxMs;
     if (unmeasuredHost || !row.result) unmeasured.push(row);
     else if (row.result.alive) alive.push(row);
     else if (dnsFastBadCert(row.result)) bad.push(row);
     else silent.push(row);
   });
+  // Sort: by delay (the measured order, quickest first) or by name (wave 6).
+  const byName = (a, b) => String(a.entry.name || a.entry.id || "").localeCompare(String(b.entry.name || b.entry.id || ""));
+  const byMs = (a, b) => (Number(a.result && a.result.ms) || 0) - (Number(b.result && b.result.ms) || 0);
+  if (session.sort === "name") [alive, unmeasured, bad, silent].forEach(g => g.sort(byName));
+  else alive.sort(byMs);
   const shown = alive.concat(unmeasured);
-  const limit = session.filter === "all" && !session.showAll && !unmeasured.length && shown.length > DNS_FAST_TOP;
+  const limit = session.filter === "all" && !session.showAll && shown.length > DNS_FAST_TOP;
   shown.filter((row, i) => !limit || i < DNS_FAST_TOP || dnsFastInUse(row.entry))
     .forEach(row => list.appendChild(dnsFastRow(session, row)));
   if (limit) {
@@ -1165,6 +1446,18 @@ function dnsFastFilters(session, rows) {
     }, el("span", {}, t(label)), el("span", { class: "dns-fast-count" }, String(count)));
     bar.appendChild(button);
   });
+  // Sort order, remembered for the page's life in the session object like the filter.
+  const sorts = el("div", { class: "dns-fast-sort", role: "group", "aria-label": t("Sort resolvers") },
+    el("span", { class: "hint" }, t("Sort:")));
+  [["ms", t("By delay")], ["name", t("By name")]].forEach(([id, label]) => {
+    const cur = (session.sort || "ms") === id;
+    sorts.appendChild(el("button", {
+      class: "btn btn-sm dns-fast-filter" + (cur ? " on" : ""), type: "button",
+      "aria-pressed": cur ? "true" : "false", "data-fast-focus": "sort-" + id,
+      onclick: () => { session.sort = id; try { localStorage.setItem("wh.dns.fastSort", id); } catch (_) {} dnsFastDraw(session); },
+    }, label));
+  });
+  bar.appendChild(sorts);
   return bar;
 }
 
@@ -1192,7 +1485,7 @@ function dnsFastRow(session, row) {
         "data-fast-focus": "name-" + entry.id, onclick: toggle,
       }, entry.name || entry.id || ""),
       row.fastest ? el("span", { class: "badge badge-ok" }, t("Fastest")) : null,
-      dnsFastInUse(entry) ? el("span", { class: "badge" }, t("In use")) : null),
+      dnsFastInUse(entry) ? statusPill("ok", t("In use")) : null),
     el("div", { class: "dns-fast-sub" },
       country ? el("span", {}, country) : null,
       el("span", {}, filterText)));
@@ -1465,6 +1758,7 @@ function dnsFastUse(session, entry, result) {
 // tun is GET /api/dns's reading of the core this plane is generated into: only with TUN does it keep
 // FakeIP servers.
 function dnsQueryPath(nat, tun) {
+  dnsLastTun = !!tun;
   const eff = (nat && nat.effective) || null;
   const measured = !!(nat && nat.available && eff);
   const wrap = el("div", { class: "card qp", id: "dns-query-path" });
@@ -1528,7 +1822,7 @@ function dnsQueryPath(nat, tun) {
   const QP_VISIBLE = 4;
   const qpMore = rules.length > QP_VISIBLE
     ? el("details", { class: "qp-more" },
-        el("summary", { class: "hint" }, t("Show all {0} rules in order", rules.length)))
+        el("summary", { class: "hint" }, t("Show all {0}", rules.length)))
     : null;
   branches.appendChild(el("div", { class: "qp-brhead" },
     el("span", {}, "#"),
@@ -1565,7 +1859,7 @@ function dnsQueryPath(nat, tun) {
       row.appendChild(el("span", { class: "qp-br-r" }, s.tag,
         s.enabled === false ? el("span", { class: "pill muted" }, t("off")) : null));
       row.appendChild(el("span", { class: "qp-br-t" },
-        el("span", { class: "badge proto" + (enc ? " enc" : "") }, s.type),
+        el("span", { class: "badge proto" + (enc ? " enc" : "") }, t(DNS_TYPE_BADGE[s.type] || s.type)),
         // A VPN's pushed resolvers are asked inside its tunnel: the WAN sees only the tunnel.
         enc ? null : DNS_VPN_TYPES[s.type] ? el("span", {}, t("via tunnel"))
           : el("span", { class: "qp-plain", title: t("Unencrypted — whoever carries it can read it") }, t("plaintext"))));
@@ -1579,11 +1873,20 @@ function dnsQueryPath(nat, tun) {
     return row;
   };
 
+  // More than a few rules: a selection box per rule and a batch bar above them (wave 6; RULES T2-T4).
+  const bulk = rules.length > DNS_BULK_MIN ? dnsRuleBulkBar(rules) : null;
   rules.forEach((r, i) => {
     const parts = (r.rule_sets || []).map(x => nameOf(x) || x)
       .concat(r.domain_suffix || [], r.domain || [], r.geosite || []);
     const match = parts.length ? parts.join(", ") : t("(no match)");
     const row = branchRow(String(i + 1), match, r.server, false);
+    if (bulk) {
+      const key = dnsRuleKey(r, i);
+      row.setAttribute("data-dnsrule", key);
+      row.querySelector(".qp-br-m").prepend(el("input", { type: "checkbox", class: "qp-sel", "data-dnssel": key,
+        checked: dnsSelected.has(key) ? "" : null, "aria-label": t("Select DNS rule {0}", match),
+        onchange: (ev) => { if (ev.target.checked) dnsSelected.add(key); else dnsSelected.delete(key); bulk.sync(); } }));
+    }
     if (r.disabled) row.classList.add("off");
     // A rule that matches by routing lists needs one of them switched on: with every one off no set
     // is emitted for it and Apply leaves the rule out (it never widens to its other matchers). The
@@ -1602,7 +1905,7 @@ function dnsQueryPath(nat, tun) {
       // panel showed one order while the router enforced another. Mutating INSIDE the chain
       // operates on the latest state, and adopting r.dns keeps this path identical to every
       // other DNS write.
-      orderControls(i, rules.length, "DNS rule " + match, (from, to) => {
+      orderControls(i, rules.length, t("DNS rule {0}", match), (from, to) => {
         dnsSaveChain = dnsSaveChain.then(async () => {
           const prev = dnsState.rules.slice();
           dnsState.rules = moveInArray(dnsState.rules, from, to);
@@ -1611,19 +1914,12 @@ function dnsQueryPath(nat, tun) {
         });
         return dnsSaveChain;
       }),
-      el("button", { class: "btn btn-sm", "aria-label": t("Edit") + " rule " + match, onclick: () => openDNSRule(i) }, t("Edit")),
+      el("button", { class: "btn btn-sm", "aria-label": t("Edit DNS rule {0}", match), onclick: () => openDNSRule(i) }, t("Edit")),
       // Identity first, then by unique id — a non-rerendering saveDNS reassigns dnsState and
       // orphans the rule instance this row captured.
-      el("button", { class: "btn btn-danger btn-sm", "aria-label": t("Delete") + " rule " + match,
-        onclick: async () => {
-          if (!await modalConfirm(t("Delete this DNS rule?"))) return;
-          saveDNSAfter(() => {
-            let idx = dnsState.rules.indexOf(r);
-            if (idx < 0 && r.id) idx = dnsState.rules.findIndex(x => x && x.id === r.id);
-            if (idx < 0) return false;
-            dnsState.rules.splice(idx, 1);
-          }, t("rule ✕"), true);
-        } }, t("Delete"))));
+      el("button", { class: "btn btn-danger btn-sm", "aria-label": t("Delete DNS rule {0}", match),
+        // Deleted at once with "Undo" for ~10 s instead of a confirm (wave 6; RULES R5, O3).
+        onclick: () => dnsDeleteRules([r], [match]) }, t("Delete"))));
     if (qpMore && i >= QP_VISIBLE) qpMore.appendChild(row); else branches.appendChild(row);
   });
   // The fold sits between the last visible rule and the catch-all, so the catch-all stays where it
@@ -1643,6 +1939,7 @@ function dnsQueryPath(nat, tun) {
     wrap.appendChild(el("div", { class: "hint qp-warn" },
       t("These rows are sing-box's own lookups, not your devices'. {0} answers devices, through the upstreams in the card below.", nat.answering.process)));
   }
+  if (bulk) wrap.appendChild(bulk);
   wrap.appendChild(branches);
 
   // The escape hatch. A perfect chain above means nothing if a client can ignore all of it, and that
@@ -1675,10 +1972,162 @@ function dnsQueryPath(nat, tun) {
   return wrap;
 }
 
+// ---- DNS rules: selection, batch bar, delete with undo (wave 6) ----
+// The rules are ordered and edited on the query path; past DNS_BULK_MIN of them a box per rule and a
+// batch bar (Switch on, Switch off, Delete, Cancel) appear above them, as on Routing. A rule is keyed
+// by its id, or by its position when it has none; a save re-renders and the keys are read again.
+// Two rules are enough to select (C3B-D5: with the demo's few rules the bar never rendered).
+const DNS_BULK_MIN = 1;
+const dnsSelected = new Set();
+function dnsRuleKey(r, i) { return r && r.id ? "id:" + r.id : "at:" + i; }
+// dnsRulesByKeys finds the selected rules in the CURRENT dnsState (a save replaces the objects).
+function dnsRulesByKeys(keys) {
+  return (dnsState.rules || []).filter((r, i) => keys.has(dnsRuleKey(r, i)));
+}
+function dnsRuleMatch(r) {
+  const parts = (r.rule_sets || []).map(x => nameOf(x) || x).concat(r.domain_suffix || [], r.domain || [], r.geosite || []);
+  return parts.length ? parts.join(", ") : t("(no match)");
+}
+
+function dnsRuleBulkBar(rules) {
+  const keys = rules.map((r, i) => dnsRuleKey(r, i));
+  for (const k of Array.from(dnsSelected)) if (!keys.includes(k)) dnsSelected.delete(k);
+  const all = el("input", { type: "checkbox", "aria-label": t("Select all DNS rules") });
+  const count = el("span", { class: "rl-bulk-n", role: "status" });
+  const btn = (label, onclick, cls) => el("button", { class: "btn btn-sm" + (cls ? " " + cls : ""), type: "button", onclick }, label);
+  const on = btn(t("Switch on"), () => dnsBulkEnable(true));
+  const off = btn(t("Switch off"), () => dnsBulkEnable(false));
+  const del = btn(t("Delete"), () => dnsBulkDelete(), "btn-danger");
+  const cancel = btn(t("Cancel"), () => { dnsSelected.clear(); sync(); }, "btn-ghost");
+  const rowOff = t("Clear the selection to change one rule");
+  const bar = el("div", { class: "rl-bulk", hidden: "", role: "toolbar", "aria-label": t("Actions for the selected DNS rules") },
+    count, on, off, del, cancel);
+  const sync = () => {
+    const n = dnsSelected.size;
+    all.checked = n > 0 && n >= keys.length;
+    all.indeterminate = n > 0 && n < keys.length;
+    count.textContent = n ? tn("{0} rule selected|{0} rules selected", n) : "";
+    const picked = rules.filter((r, i) => dnsSelected.has(dnsRuleKey(r, i)));
+    on.disabled = !picked.some(r => r.disabled);
+    off.disabled = !picked.some(r => !r.disabled);
+    bar.hidden = n === 0;
+    document.querySelectorAll("[data-dnssel]").forEach(cb => { cb.checked = dnsSelected.has(cb.getAttribute("data-dnssel")); });
+    document.querySelectorAll("[data-dnsrule] .qp-br-a button").forEach(b => {
+      // A move button at the end of the list stays disabled when the selection clears: re-enabling
+      // every row button turned the first rule's "up" and the last one's "down" live.
+      b.disabled = n > 0 || b.hasAttribute("data-ord-end");
+      if (n > 0) b.title = rowOff; else if (b.title === rowOff) b.removeAttribute("title");
+    });
+  };
+  all.onchange = () => { dnsSelected.clear(); if (all.checked) keys.forEach(k => dnsSelected.add(k)); sync(); };
+  bar.sync = sync;
+  // "Select all" leads the bar's header line, above the rules, so it is there before anything is ticked.
+  const head = el("label", { class: "qp-selall hint" }, all, " ", t("Select all DNS rules"));
+  const box = el("div", { class: "qp-bulk" }, head, bar);
+  box.sync = sync;
+  dnsBindEsc();
+  setTimeout(sync, 0);
+  return box;
+}
+
+// Esc clears the rule selection while its bar is up, unless a dialog or menu takes Esc first.
+// Registered once, by the first bar (not at load: the chunk also runs under test harnesses).
+let dnsEscBound = false;
+function dnsBindEsc() {
+  if (dnsEscBound) return;
+  dnsEscBound = true;
+  document.addEventListener("keydown", ev => {
+    if (ev.key !== "Escape" || ev.defaultPrevented || !dnsSelected.size) return;
+    if (document.querySelector(".modal-backdrop")) return;
+    const bar = document.querySelector(".qp-bulk");
+    if (!bar || !bar.sync) return;
+    dnsSelected.clear();
+    bar.sync();
+  });
+}
+
+function dnsBulkEnable(want) {
+  const keys = new Set(dnsSelected);
+  let n = 0;
+  dnsSelected.clear();
+  saveDNSAfter(() => {
+    n = 0;
+    dnsRulesByKeys(keys).forEach(r => { if (!!r.disabled === want) { r.disabled = !want; n++; } });
+    if (!n) return false;
+  }, null, true).then(ok => {
+    if (ok) toastSavedPendingApply(tn(want ? "{0} DNS rule switched on|{0} DNS rules switched on" : "{0} DNS rule switched off|{0} DNS rules switched off", n));
+  });
+}
+
+async function dnsBulkDelete() {
+  const picked = dnsRulesByKeys(dnsSelected);
+  if (!picked.length) return;
+  const names = picked.map(dnsRuleMatch);
+  if (!await modalConfirm(t("Names they matched are then answered by the resolvers below them. You can undo this for a few seconds."),
+    { danger: true, title: tn("Delete {0} DNS rule?|Delete {0} DNS rules?", picked.length),
+      okLabel: tn("Delete {0} rule|Delete {0} rules", picked.length), dependents: names, dependentsTitle: t("Rules to delete:") })) return;
+  dnsSelected.clear();
+  dnsDeleteRules(picked, names);
+}
+
+// dnsDeleteRules removes rules (found again in the current state) and offers Undo: the same rules,
+// back at the positions they had, in one save.
+function dnsDeleteRules(rules, names) {
+  let removed = [];
+  saveDNSAfter(() => {
+    removed = [];
+    rules.forEach(r => {
+      let idx = dnsState.rules.indexOf(r);
+      if (idx < 0 && r.id) idx = dnsState.rules.findIndex(x => x && x.id === r.id);
+      if (idx >= 0) removed.push({ idx, rule: JSON.parse(JSON.stringify(dnsState.rules[idx])) });
+    });
+    if (!removed.length) return false;
+    const drop = new Set(removed.map(x => x.idx));
+    dnsState.rules = dnsState.rules.filter((_, i) => !drop.has(i));
+    removed.sort((a, b) => a.idx - b.idx);
+  }, null, true).then(ok => {
+    if (!ok) return;
+    const what = removed.length === 1 ? t("Deleted DNS rule «{0}»", names[0] || dnsRuleMatch(removed[0].rule)) : tn("{0} DNS rule deleted|{0} DNS rules deleted", removed.length);
+    const back = removed.slice();
+    toast(what + ". " + t("Saved. Takes effect after «Review and apply»."), "ok", { label: t("Put back"), onclick: () => {
+      saveDNSAfter(() => {
+        // Ascending positions: each goes back where it stood, the earlier ones already in place.
+        back.forEach(x => {
+          if (x.rule.id && dnsState.rules.some(r => r && r.id === x.rule.id)) return; // made again meanwhile
+          dnsState.rules.splice(Math.min(x.idx, dnsState.rules.length), 0, x.rule);
+        });
+      }, back.length === 1 ? t("Restored DNS rule «{0}»", dnsRuleMatch(back[0].rule)) : tn("{0} DNS rule restored|{0} DNS rules restored", back.length), true);
+    } });
+  });
+}
+
 // dnsAnswersAll names the resolver that answers what no rule matches, as the core will run it
 // (model.DNSSettings.DefaultServer): the chosen default while the core keeps it, else the first server
 // it keeps. A disabled server is never kept, and without TUN (fast or mixed mode) neither is a FakeIP
 // one: the page showed an enabled FakeIP server at the top as the catch-all there.
+// dnsLastTun is the TUN answer the query path was last drawn with: whether a FakeIP resolver can be
+// the catch-all decides who takes over when the default one is deleted.
+let dnsLastTun = true;
+
+// dnsDeleteResolver asks before a resolver goes, naming everything that leans on it: the DNS rules
+// that send names to it, and — the one the confirm used to leave out (UI review cycle 2, B-D6) —
+// every lookup no rule claims, when it is the resolver that answers those. It says which resolver
+// will answer them instead, or that none is left.
+async function dnsDeleteResolver(s) {
+  const usedBy = (dnsState.rules || []).filter(r => r && r.server === s.tag).map(r => (r.rule_sets || []).map(x => nameOf(x) || x).concat(r.domain_suffix || [], r.domain || [], r.geosite || []).slice(0, 3).join(", ") || t("rule"));
+  const lines = [];
+  if (dnsAnswersAll(dnsState, dnsLastTun) === s.tag) {
+    const after = { ...dnsState, servers: (dnsState.servers || []).filter(x => x && x.tag !== s.tag), final: dnsState.final === s.tag ? "" : dnsState.final };
+    const next = dnsAnswersAll(after, dnsLastTun);
+    lines.push(next
+      ? t("{0} is the default resolver: it answers every lookup no rule claims. After deleting it, {1} answers them.", s.tag, next)
+      : t("{0} is the default resolver: it answers every lookup no rule claims. After deleting it, no resolver is left for them.", s.tag));
+  }
+  if (usedBy.length) lines.push(t("Rules that use it stop matching anything until you pick another resolver for them."));
+  if (!await modalConfirm(lines.join(" "), { danger: true, title: t("Delete DNS resolver {0}?", s.tag), okLabel: t("Delete resolver «{0}»", s.tag), dependents: usedBy, dependentsTitle: t("DNS rules that use it:") })) return;
+  saveDNSAfter(() => { let idx = dnsState.servers.indexOf(s); if (idx < 0) idx = dnsState.servers.findIndex(x => x && x.tag === s.tag); if (idx < 0) return false; dnsState.servers.splice(idx, 1); if (dnsState.final === s.tag) dnsState.final = ""; }, s.tag + " ✕", true);
+}
+
 function dnsAnswersAll(d, tun) {
   const runs = s => s.enabled && (tun || s.type !== "fakeip");
   const named = (d.servers || []).find(s => s.tag === d.final);
@@ -1750,9 +2199,12 @@ function dnsFilterBox(view) {
       });
       card.hidden = shown === 0;
     });
+    // A query that hid every card left a blank page under the box, which reads as broken.
+    none.hidden = !q || [...view.querySelectorAll(".card")].some(c => !c.hidden);
   };
+  const none = el("div", { class: "hint filter-none", role: "status", hidden: "" }, t("Nothing found"));
   inp.addEventListener("input", apply);
-  return el("div", { class: "field dns-filter" }, inp);
+  return el("div", { class: "field dns-filter" }, inp, none);
 }
 
 // dnsToggleRow — a labelled accessible switch bound to a boolean key on dnsState. Optimistic: flips
@@ -1769,9 +2221,16 @@ function dnsFilterBox(view) {
 // client's DNS to this router, which is a decision with its own consequences and its own switch one
 // row above; making it a side effect of a different click is how a router starts answering queries
 // nobody asked it to answer.
+// The field names GET /api/changeset gives each DNS switch (changeset.diffDNSPlane), so a row can show
+// "awaiting apply" for exactly its own change.
+const DNS_CHANGE_FIELD = { enabled: "DNS management", leak_proof: "Leak protection", serve_clients: "Answer clients",
+  fakeip: "FakeIP", intercept: "Intercept DNS", intercept_reject_encrypted: "Reject encrypted DNS" };
+// A checkbox, not a switch: the click saves at once but the router changes only with the next Apply
+// (UI review cycle 2, B-D2), and the row says "awaiting apply" until then.
 function dnsToggleRow(label, key, hint, gate) {
   const blocked = gate && !dnsState[gate.key] ? gate.reason : "";
-  const sw = switchEl(!!dnsState[key], (s) => {
+  const pendKey = "dns:dns:" + (DNS_CHANGE_FIELD[key] || key);
+  const sw = checkEl(!!dnsState[key], (s) => {
     if (applyInFlight) { toast(t("Apply in progress — finish it first"), "err"); return; } // don't mutate staged DNS mid-Apply (checked before flipSwitch, so no visual desync)
     // Only the ON direction is refused. Switching an already-stored no-op back OFF is cleanup and
     // must always be possible: a gate that locks a setting into the state it should not be in is a
@@ -1787,14 +2246,34 @@ function dnsToggleRow(label, key, hint, gate) {
     if (blocked) { setGateLook(s, !want, blocked); }
     // A switch other rows depend on must redraw the page: leaving a dependent row enabled after its
     // gate closed (or greyed after it opened) is the same stale-state lie in the other direction.
-    saveDNS(label + (want ? " ✓" : " ✕"), DNS_GATE_KEYS.has(key));
+    // The one saved-not-applied notice every page uses, naming what changed: a bare "label ✓" did not
+    // read as a save, and a DNS change only reaches the router with the next Apply.
+    saveDNS(want ? t("{0}: on", label) : t("{0}: off", label), DNS_GATE_KEYS.has(key))
+      .then(ok => { if (ok) paintPendingMarks(pendKey); if (ok && key === "fakeip" && !want) dnsDropImpliedCache(); });
   }, label);
   // Greyed only while it cannot be turned ON. Already on and inert stays clickable, and the hint
   // below says why it is doing nothing.
   setGateLook(sw, blocked && !dnsState[key], blocked);
   return el("div", { class: "dns-tog" },
-    el("div", { class: "top" }, el("label", { onclick: () => sw.click() }, label), sw),
+    el("div", { class: "top" }, el("label", { onclick: () => sw.click() }, label, pendingMark(pendKey)), sw),
     hint ? el("div", { class: "hint" }, blocked ? blocked + " " + hint : hint) : null);
+}
+
+// dnsDropImpliedCache undoes the "Independent cache" change FakeIP brought with it, once FakeIP is
+// off again: the page has no control for that cache, so a leftover row in Review & Apply was a pending
+// change nobody could see here (review cycle 3, C3B-D1). Only the row the change set still lists is
+// undone, against the baseline it was computed from; anything else is left alone.
+async function dnsDropImpliedCache() {
+  if (dnsState.fakeip || !dnsState.independent_cache) return;
+  try {
+    const cs = await api.get("/api/changeset");
+    const row = cs && cs.baseline_available && (cs.changes || []).find(c => c.object_type === "dns" && c.field === "Independent cache" && !c.undo_blocked);
+    if (!row) return;
+    await api.post("/api/changeset/undo", { baseline_rev: cs.baseline_rev || "", scope: "field", object_type: "dns", id: "dns", field: "Independent cache" });
+    await loadProfile();
+    refreshApplyState();
+    route();
+  } catch (_) { /* the row stays in the review with its own Undo */ }
 }
 
 // setGateLook marks a switch as unavailable-rather-than-off, in one place so the render and the
@@ -1828,7 +2307,7 @@ async function openNativePlan(nat) {
 // The DNS server types that ask the resolvers a VPN connection pushes (sing-box 1.14+), each named
 // after the protocol of the connection it needs. They have no address and no detour: the connection
 // is both, so a row names it where the address goes and reads its tunnel as the path.
-const DNS_VPN_TYPES = { openvpn: "OpenVPN (pushed resolvers)", openconnect: "OpenConnect (pushed resolvers)" };
+const DNS_VPN_TYPES = { openvpn: L("OpenVPN (pushed resolvers)"), openconnect: L("OpenConnect (pushed resolvers)") };
 
 function dnsServerRow(s, i) {
   const net = DNS_NET_TYPES.includes(s.type);
@@ -1839,18 +2318,18 @@ function dnsServerRow(s, i) {
   const via = net ? t("via {0}", nameOf(s.detour) || (s.detour ? s.detour : t("direct"))) : null;
   const path = net ? dnsPathNote(s.detour) : vpn ? dnsPathNote(s.endpoint) : null;
   return el("div", { class: "dns-row" },
-    el("span", { class: "badge" }, DNS_TYPE_BADGE[s.type] || s.type),
+    el("span", { class: "badge" }, t(DNS_TYPE_BADGE[s.type] || s.type)),
     el("div", { class: "main" },
       el("div", { class: "name" }, el("span", { class: "tag" }, s.tag), leakWarn),
       el("div", { class: "sub" }, el("span", { class: "addr" }, addr), via ? el("span", {}, "· " + via) : null),
       path ? el("div", { class: "dns-row-path " + path.cls }, path.text) : null),
     el("div", { class: "acts" },
-      el("button", { class: "btn btn-sm", "aria-label": t("Edit") + " resolver " + s.tag, onclick: () => openDNSServer(i) }, t("Edit")),
+      el("button", { class: "btn btn-sm", "aria-label": t("Edit resolver {0}", s.tag), onclick: () => openDNSServer(i) }, t("Edit")),
       // Identity first (robust to in-flight index shifts), then by unique tag: a non-rerendering
       // saveDNS (toggle/strategy/default-resolver) reassigns dnsState to fresh round-tripped
       // instances while the rendered rows still close over the OLD objects, so indexOf(s) alone
       // returns -1 and the confirmed delete silently no-ops until a re-render.
-      el("button", { class: "btn btn-danger btn-sm", onclick: async () => { if (!await modalConfirm(t("Delete DNS resolver {0}?", s.tag))) return; saveDNSAfter(() => { let idx = dnsState.servers.indexOf(s); if (idx < 0) idx = dnsState.servers.findIndex(x => x && x.tag === s.tag); if (idx < 0) return false; dnsState.servers.splice(idx, 1); if (dnsState.final === s.tag) dnsState.final = ""; }, s.tag + " ✕", true); } , "aria-label": t("Delete") + " resolver " + s.tag }, t("Delete"))));
+      el("button", { class: "btn btn-danger btn-sm", onclick: () => dnsDeleteResolver(s), "aria-label": t("Delete resolver {0}", s.tag) }, t("Delete"))));
 }
 
 // dnsPlaneNotice says which plane answers clients, as measured. The profile's resolvers and rules are
@@ -1887,18 +2366,80 @@ function dnsPlaneNotice(nat) {
     ...lines.map(x => el("div", { class: cls }, x)));
 }
 
+// dnsPathSection is the one "Query path" section (UI review stage 3). "Who answers your devices",
+// "Query path" and "Router's native DNS" explained the same chain three times; they are now one card:
+// a step diagram (device -> router -> resolver -> exit), the plane notice under it, the router's
+// upstream chain (its editor on KeeneticOS) and, folded, the proxy core's own lookups — open when the
+// core is what answers devices, because then those rows ARE the devices' path. The three parts are
+// built by their own functions as before and only placed here; their ids stay, so links still land.
+function dnsPathSection(nat, plane, qp, nativeCard) {
+  if (!plane && !qp && !nativeCard) return null;
+  const card = el("section", { class: "card dns-path", id: "dns-path" },
+    el("div", { class: "card-head" }, el("div", { class: "card-title" }, t("Query path"))),
+    dnsPathSteps(nat));
+  if (plane) {
+    const head = plane.querySelector(".card-head");
+    if (head) head.remove();
+    plane.classList.remove("card");
+    plane.classList.add("dns-path-plane");
+    card.appendChild(plane);
+  }
+  if (nativeCard) { nativeCard.classList.add("dns-path-sub"); card.appendChild(nativeCard); }
+  if (qp) {
+    qp.classList.add("dns-path-sub");
+    // The core answers devices when it holds port 53, or when no native stack was read at all.
+    const core = !nativeCard || !!(nat && nat.answering && nat.answering.plane === "core");
+    const own = el("details", { class: "dns-path-own" },
+      el("summary", {}, core ? t("Rules and resolvers of sing-box, which answers your devices") : t("The router's own lookups (sing-box)")), qp);
+    if (core) own.open = true;
+    card.appendChild(own);
+  }
+  return card;
+}
+
+// dnsPathSteps draws the chain as four steps; a step that leaks (plaintext on the provider's line) is
+// marked warn. What is not known says so rather than guessing.
+function dnsPathSteps(nat) {
+  let ans = (nat && nat.available && nat.answering) || null;
+  let first = (((nat && nat.native) || {}).resolvers || [])[0] || null;
+  // No native stack read (another platform, or the core answers devices): the chain is the proxy
+  // core's own, so draw its default resolver instead of three "not read" steps.
+  let exitName = "";
+  if (!first && (!ans || ans.plane === "core") && typeof dnsState === "object" && dnsState && (dnsState.servers || []).length) {
+    const sv = dnsState.servers.find(x => x.tag === dnsState.final) || dnsState.servers[0];
+    const kind = DNS_ENC_TYPES.includes(sv.type) ? (sv.type === "tls" ? "dot" : "doh") : DNS_NET_TYPES.includes(sv.type) ? "plain" : "local";
+    exitName = sv.detour && sv.detour !== "direct" ? (nameOf(sv.detour) || sv.detour) : "";
+    first = { address: sv.server || sv.tag, kind, via_tunnel: !!exitName };
+    if (!ans) ans = { plane: "core" };
+  }
+  const enc = first && (first.kind === "doh" || first.kind === "dot");
+  const router = !ans ? t("not read") : ans.plane === "core" ? "sing-box" : ans.plane === "unknown" ? t("not read") : (ans.process || t("not read"));
+  const resolver = !first ? t("not read") : (first.address || t("not read")) + " · " + (enc ? t("encrypted") : first.kind === "local" ? t("on this router") : t("plain"));
+  const exit = !first ? "—" : first.via_tunnel ? (exitName ? ufShort(exitName) : t("through a tunnel")) : t("the provider's line");
+  const leak = first && !enc && !first.via_tunnel && first.kind !== "local";
+  const step = (k, v, cls) => el("li", { class: "dns-step" + (cls ? " " + cls : "") },
+    el("span", { class: "dns-step-k" }, k), el("span", { class: "dns-step-v" }, v));
+  return el("ol", { class: "dns-steps", "aria-label": t("How a lookup travels") },
+    step(t("Device"), t("asks for a name")),
+    step(t("Router"), router, ans && ans.plane === "unknown" ? "warn" : ""),
+    step(t("Resolver"), resolver, leak ? "warn" : ""),
+    step(t("Exit"), exit, leak ? "warn" : first && first.via_tunnel ? "ok" : ""));
+}
+
 // dnsNativeCard renders the router's ADOPTED native DNS stack, the resolvers the device actually
 // serves, in order. On KeeneticOS the rows are the editor of that chain; elsewhere they are read-only
 // with a preview of the write-back. A router that cannot take a chain says why.
 const DNS_TIER_LABEL = { 1: "via VPN", 2: "WAN-encrypted", 3: "geo-fallback" };
 // The page is long, and most visits want one part of it. Stays in reach while scrolling and marks where you are.
 function dnsPageNav(view) {
+  // An anchor bar, not tabs: every section stays on the page and a click scrolls to it.
   const items = [
-    ["dns-check", t("Privacy check")], ["dns-fast", t("Encrypted DNS")], ["dns-query-path", t("Query path")],
-    ["dns-native", t("Router's native DNS")], ["dns-toggles", t("Settings")], ["dns-resolvers", t("Resolvers")],
+    ["dns-check", t("Privacy check")], ["dns-fast", t("Encrypted DNS")], ["dns-path", t("Query path")],
+    ["dns-toggles", t("Settings")], ["dns-resolvers", t("Resolvers")],
   ].filter(([id]) => view.querySelector("#" + id));
   const buttons = new Map();
-  const nav = el("nav", { class: "dns-nav", "aria-label": t("DNS page sections") }, ...items.map(([id, label]) => {
+  const nav = el("nav", { class: "dns-nav", "aria-label": t("DNS page sections") },
+    el("span", { class: "dns-nav-l", "aria-hidden": "true" }, t("Go to:")), ...items.map(([id, label]) => {
     const button = el("button", { class: "dns-nav-item", type: "button", onclick: () => dnsCheckOpenSection(id, {}) }, label);
     buttons.set(id, button);
     return button;
@@ -1930,6 +2471,14 @@ function dnsNativeCard(nat) {
       rows.length && !chain ? el("button", { class: "btn btn-sm", title: t("Show the uci/dnsmasq commands that would write this back to the router (not run automatically)"), onclick: () => openNativePlan(nat) }, t("Preview write-back")) : null,
       nd.strict_order ? el("span", { class: "pill muted" }, t("strict-order")) : null,
       el("span", { class: "pill ok" }, t("adopted") + " · " + (nat.platform || "")))));
+  // WayHop's own resolvers on a router without the proxy core: FakeIP for the lists that ask for it.
+  const fk = nat.fakeip || {};
+  if (fk.lists) {
+    card.appendChild(el("div", { class: "hint", style: "margin-bottom:8px" },
+      el("span", { class: "pill " + (fk.running && !fk.error ? "ok" : "err") }, "FakeIP"), " ",
+      fk.running ? t("{0} list(s), {1} name(s) mapped", fk.lists, fk.mappings || 0) : t("not running"),
+      fk.error ? " · " + fk.error : ""));
+  }
   if (chain && chain.editable) {
     card.appendChild(el("div", { class: "hint", style: "margin-bottom:8px" },
       t("The upstreams dnsmasq asks for your devices, strictly in this order. Bind one to a connection and its lookups stay inside that tunnel. Changes are reviewed first, tried, and put back if dnsmasq stops answering.")));
@@ -1978,7 +2527,7 @@ function dnsChainEditor(card, chain, serve) {
       el("option", { value: "" }, t("Provider, no tunnel")),
       r.iface && !r.via ? el("option", { value: "@" + r.iface }, t("{0} (not in the profile)", r.iface)) : null,
       eps.length ? el("optgroup", { label: t("Connections") }, ...eps.map(opt)) : null,
-      groups.length ? el("optgroup", { label: t("Failover groups: one row per member, in order") }, ...groups.map(opt)) : null);
+      groups.length ? el("optgroup", { label: t("Exit groups: one row per member, in order") }, ...groups.map(opt)) : null);
     sel.value = r.via || (r.iface ? "@" + r.iface : "");
     sel.onchange = () => {
       const v = sel.value;
@@ -2037,6 +2586,23 @@ function dnsChainEditor(card, chain, serve) {
   }
 }
 
+// dnsChainReadOnly lists a recommended chain the panel cannot write: each upstream in order and the
+// path it should leave by, and what to do with it instead. No inputs, no Apply.
+function dnsChainReadOnly(card, chain) {
+  const rows = chain.rows || [];
+  const via = (r) => r.via ? (((chain.vias || []).find(v => v.id === r.via) || {}).name || nameOf(r.via) || r.via)
+    : r.iface ? r.iface : t("Provider, no tunnel");
+  const list = el("ol", { class: "dns-chain dns-chain-ro" });
+  rows.forEach(r => list.appendChild(el("li", { class: "dns-row dns-chain-row" },
+    el("span", { style: "font-family:var(--mono)" }, (r.address || "?") + (r.port ? "#" + r.port : "")),
+    el("span", { class: "sub" }, " · " + t("leaves through {0}", via(r))))));
+  if (!rows.length) list.appendChild(el("li", { class: "hint" }, t("No upstreams detected.")));
+  card.appendChild(el("div", { class: "card-title", style: "margin:var(--sp-3) 0 var(--sp-2)" }, t("Recommended upstreams")));
+  card.appendChild(list);
+  card.appendChild(el("div", { class: "hint" },
+    t("To use them, enter these upstreams in this order in the router's own DNS settings, each through the connection named beside it.")));
+}
+
 // dnsChainReview shows what the write will do, in the daemon's words, before anything happens.
 async function dnsChainReview(rows, chain) {
   if (applyInFlight) { toast(t("Apply in progress — finish it first"), "err"); return; }
@@ -2080,7 +2646,8 @@ function dnsChainResult(back, rep, okText) {
 
 async function dnsChainRestore(chain) {
   if (applyInFlight) { toast(t("Apply in progress — finish it first"), "err"); return; }
-  if (!await modalConfirm(t("Put back the upstreams this router had before WayHop set them? dnsmasq restarts, so lookups pause for a second or two."))) return;
+  if (!await modalConfirm(t("Put back the upstreams this router had before WayHop set them? dnsmasq restarts, so lookups pause for a second or two."),
+    { danger: true, title: t("Restore the router's own upstreams?"), okLabel: t("Restore and restart dnsmasq") })) return;
   try {
     const rep = await api.post("/api/dns/native/chain/restore", { rev: chain.rev });
     dnsChainResult({ close() {} }, rep, t("The original upstreams are back."));
@@ -2116,9 +2683,9 @@ async function openDNSServer(idx) {
   try { presets = (await api.get("/api/dns/catalog")).presets || []; } catch (_) {}
 
   const presetSel = el("select", { id: "dnsm-preset" }, el("option", { value: "" }, t("— choose a provider —")),
-    ...presets.map((p, i) => el("option", { value: String(i), title: p.note || "" }, p.name)));
+    ...presets.map((p, i) => el("option", { value: String(i), title: p.note ? hcText(p.note) : "" }, hcText(p.name))));
   const tagIn = el("input", { id: "dnsm-tag", type: "text", value: cur.tag || "", placeholder: "dns_secure" });
-  const typeSel = el("select", { id: "dnsm-type" }, ...Object.entries(Object.assign({}, DNS_TYPE_LABEL, DNS_VPN_TYPES)).map(([x, l]) => el("option", { value: x }, l)));
+  const typeSel = el("select", { id: "dnsm-type" }, ...Object.entries(Object.assign({}, DNS_TYPE_LABEL, DNS_VPN_TYPES)).map(([x, l]) => el("option", { value: x }, t(l))));
   typeSel.value = cur.type || "https";
   const serverIn = el("input", { id: "dnsm-server", type: "text", value: cur.server || "", placeholder: "1.1.1.1" });
   const portIn = el("input", { id: "dnsm-port", type: "number", value: cur.server_port || "", placeholder: "443" });
@@ -2130,6 +2697,7 @@ async function openDNSServer(idx) {
   bootSel.value = cur.domain_resolver || "";
   const i4In = el("input", { id: "dnsm-i4", type: "text", value: cur.inet4_range || "198.18.0.0/15", placeholder: "198.18.0.0/15" });
   const i6In = el("input", { id: "dnsm-i6", type: "text", value: cur.inet6_range || "", placeholder: "fc00::/18" });
+  // Checkboxes, not switches: these wait for the dialog's Save (RULES F10).
   const enChk = el("input", { id: "dnsm-en", type: "checkbox" }); if (cur.enabled !== false) enChk.setAttribute("checked", "true");
 
   const rowServer = el("div", { class: "field" }, el("label", {}, t("Server (IP or hostname)")), serverIn);
@@ -2194,7 +2762,7 @@ async function openDNSServer(idx) {
     rowServer, rowPort, rowPath, rowDetour, rowBoot, rowI4, rowI6, rowVPN,
     el("label", { class: "check" }, enChk, el("span", {}, t("Enabled"))));
 
-  const saveBtn = el("button", { class: "btn btn-primary" }, t("Save"));
+  const saveBtn = el("button", { class: "btn btn-primary" }, editing ? t("Save") : t("Add"));
   const back = modal({
     title: editing ? t("Edit resolver") : t("Add resolver"),
     body,
@@ -2282,7 +2850,7 @@ function openDNSRule(idx) {
     el("div", { class: "field" }, el("label", {}, t("Query types (comma-separated, e.g. A,AAAA)")), qtIn),
     el("div", { class: "field" }, el("label", {}, t("Resolve via")), srvSel));
 
-  const saveBtn = el("button", { class: "btn btn-primary" }, t("Save"));
+  const saveBtn = el("button", { class: "btn btn-primary" }, editing ? t("Save") : t("Add"));
   const back = modal({
     title: editing ? t("Edit DNS rule") : t("Add DNS rule"),
     body,
@@ -2335,7 +2903,9 @@ async function previewDNS() {
 
 async function applyDNSSecureDefaults() {
   if (dnsState && dnsState.servers && dnsState.servers.length &&
-    !await modalConfirm(t("Replace the current DNS setup with the secure defaults (encrypted DoH via the tunnel + local, leak-proof)?"))) return;
+    !await modalConfirm(t("Replace the current DNS setup with the secure defaults (encrypted DoH via the tunnel + local, leak-proof)?"),
+      { danger: true, title: t("Replace the DNS setup?"), okLabel: t("Replace with secure defaults"),
+        dependents: dnsState.servers.map(x => x.tag).filter(Boolean), dependentsTitle: t("Resolvers that will be replaced:") })) return;
   try {
     const resp = await api.get("/api/dns?template=1");
     // Assign dnsState INSIDE the save chain (like openDNSServer/openDNSRule) so a background saveDNS()
@@ -2369,10 +2939,10 @@ async function runDNSLeak(body) {
       // did not run — the dns/ipv6 rows report exactly that on a host with nothing to read.
       const cls = c.status === "pass" ? "ok" : c.status === "warn" ? "warn" : c.status === "na" ? "muted" : "err";
       body.appendChild(el("div", { style: "display:flex;align-items:center;justify-content:space-between;gap:10px;padding:5px 0" },
-        el("span", {}, c.label || c.id),
-        el("span", { class: "pill " + cls, title: c.detail || "" }, c.summary || c.status)));
+        el("span", {}, hcText(c.label) || c.id),
+        el("span", { class: "pill " + cls, title: hcText(c.detail) || "" }, hcText(c.summary) || c.status)));
       // A check that did not run carries no advice worth acting on.
-      if (c.status !== "pass" && c.status !== "na" && c.fix) body.appendChild(el("div", { class: "hint" }, "→ " + c.fix));
+      if (c.status !== "pass" && c.status !== "na" && c.fix) body.appendChild(el("div", { class: "hint" }, "→ " + hcText(c.fix)));
     });
-  } catch (e) { body.textContent = ""; body.appendChild(el("div", { class: "hint" }, t("Leak test unavailable: ") + e.message)); }
+  } catch (e) { body.textContent = ""; body.appendChild(el("div", { class: "hint" }, t("Leak test unavailable: "), errNode(e.message))); }
 }

@@ -9,7 +9,7 @@
   /* Keenetic blue remains the only general-purpose accent. */
   --accent:#0099D8; --accent-solid:#007AB3; --accent-600:#006F9F; --accent-active:#005C87; --accent-light:#62C4EA;
   --accent-tint:rgba(0,153,216,.13); --accent-glow:rgba(0,153,216,.23);
-  --ok:#45C98A; --warn:#F0AE4E; --err:#FF6B6B;
+  --ok:#45C98A; --warn:#F0AE4E; --err:#FF7575;
   --ok-tint:rgba(69,201,138,.12); --warn-tint:rgba(240,174,78,.13); --err-tint:rgba(255,107,107,.12);
   --ink:#F1F5F9; --ink-2:#A7B3C3; --ink-3:#909DAE;
   --rx:#6FAFE8; --tx:#45C98A;
@@ -226,7 +226,7 @@ input[type=checkbox]:focus-visible, input[type=radio]:focus-visible, a:focus-vis
    fills the card. On Connections that read as one run-on string — "Live connections686 active · …" —
    with the summary's tail orphaned onto a second line. A gap costs nothing when there is room. */
 .card-head { display:flex; align-items:center; justify-content:space-between; gap:var(--sp-3); margin-bottom:var(--sp-4); }
-.card-title { font-size:var(--fs-caption); letter-spacing:var(--ls-caps); font-weight:700; color:var(--ink-2); text-transform:uppercase; }
+.card-title { font-size:var(--fs-lg); letter-spacing:var(--ls-tight); font-weight:600; color:var(--ink); text-transform:none; }
 .dots { color:var(--ink-3); letter-spacing:2px; cursor:grab; }
 /* Action-button cluster in a card-head (e.g. the failover group card): a spaced,
    right-aligned row. This bare .acts is NOT the .conn/.rlrow-scoped one, so it needs
@@ -258,6 +258,30 @@ input[type=checkbox]:focus-visible, input[type=radio]:focus-visible, a:focus-vis
 /* A switch that cannot act until another one is on. Reads as unavailable rather than as off: off is a
    state the operator chose, unavailable is one they have to fix somewhere else. */
 .toggle[aria-disabled="true"] { opacity:.45; cursor:not-allowed; }
+/* checkEl: the checkbox for an on/off that waits for Apply (routing lists, DNS switches). An 18px box
+   with a check; the ::before widens the hit area to 44px on touch without moving the layout. Like the
+   switch it replaces, a routing list's box doubles as its source light (green / red while on). */
+.cbx { width:18px; height:18px; border:2px solid var(--ink-3); border-radius:4px; position:relative; flex:none;
+  box-sizing:border-box; cursor:pointer; background:transparent; transition:background .15s, border-color .15s; }
+.cbx.on { background:var(--accent); border-color:var(--accent); }
+.cbx.on.src-ok { background:var(--ok); border-color:var(--ok); }
+.cbx.on.src-err { background:var(--err); border-color:var(--err); }
+.cbx.on::after { content:""; position:absolute; left:4px; top:0; width:5px; height:10px;
+  border:solid #fff; border-width:0 2px 2px 0; transform:rotate(45deg); }
+.cbx::before { content:""; position:absolute; inset:-6px; }
+.cbx:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+.cbx[aria-disabled="true"] { opacity:.45; cursor:not-allowed; }
+@media (pointer:coarse) { .cbx::before { inset:-13px; } }
+@media (prefers-reduced-motion: reduce) { .cbx { transition:none; } }
+/* "awaiting apply": saved, not applied yet. Quiet status text beside the name, not a button. */
+.pend-mark { display:inline-flex; align-items:center; gap:4px; margin-left:8px; font-size:var(--fs-caption);
+  font-weight:500; color:var(--warn); cursor:default; white-space:nowrap; }
+.pend-mark::before { content:""; width:6px; height:6px; border-radius:50%; background:currentColor; }
+.pend-mark[hidden] { display:none; }
+/* A routing row's name line is a no-wrap flex row: on a phone the marker went past the card edge.
+   While it shows, the line may wrap so the marker drops under the name instead. */
+.rl-list .name:has(.pend-mark:not([hidden])) { flex-wrap:wrap; row-gap:2px; }
+.rl-list .name .pend-mark { margin-left:0; }
 .conn .body { flex:1; min-width:0; }
 .conn .name { font-size:var(--fs-lg); font-weight:600; display:flex; align-items:center; gap:9px; min-width:0; word-break:break-word; }
 .conn .sub { display:flex; align-items:center; flex-wrap:wrap; gap:8px; font-size:var(--fs-small); color:var(--ink-2); margin-top:6px; }
@@ -274,6 +298,19 @@ input[type=checkbox]:focus-visible, input[type=radio]:focus-visible, a:focus-vis
    it is: the list is in the plan, in position order, matching not one address. */
 .rl-unfetched { color:var(--warn); }
 @media (max-width:560px) { .conn .preset-tags { min-width:0; } }
+/* Ready-list catalogue: the route and search ride above the list; the lists that need sing-box fold
+   into one row. A filter that hides everything says so (.filter-none, DNS and Diagnostics too). */
+.rl-cat-head { display:grid; grid-template-columns:1fr 1fr; gap:var(--sp-3); align-items:end;
+  position:sticky; top:0; z-index:1; background:var(--card); padding-bottom:var(--sp-2); }
+@media (max-width:560px) { .rl-cat-head { grid-template-columns:1fr; } }
+/* Wave 8 (C3B-R2): the catalogue picks several lists; the footer holds "Add selected (N)". */
+.rl-cat-row { align-items:center; }
+.rl-cat-pick { flex:0 0 auto; margin-right:var(--sp-2); }
+.rl-cat-foot { display:flex; align-items:center; justify-content:flex-end; flex-wrap:wrap; gap:8px; width:100%; }
+.rl-cat-via { margin-right:auto; min-width:0; overflow-wrap:anywhere; }
+.rl-cat-blocked { margin-top:var(--sp-3); border-top:1px solid var(--divider); padding-top:var(--sp-2); }
+.rl-cat-blocked > summary { cursor:pointer; font-weight:600; padding:var(--sp-2) 0; }
+.filter-none { margin-top:var(--sp-2); }
 /* inline "suggested fix" line under a down tunnel's cause (was a toast-only link) */
 .cause-fix { color:var(--ink-2); font-size:var(--fs-small); margin-top:3px; line-height:1.45; word-break:break-word; }
 /* live per-tunnel ↓/↑ throughput shown inline on the row, right-aligned in the name line —
@@ -338,6 +375,14 @@ details.form-adv > summary, details.import-adv > summary { cursor:pointer; color
 .dashboard-facts { display:flex; flex-wrap:wrap; gap:5px 14px; margin-top:7px;
   color:var(--ink-2); font-size:var(--fs-small); }
 .dashboard-facts span + span::before { content:"•"; margin-right:14px; color:var(--ink-3); }
+/* Health line in the dashboard hero (paintDashHealth): one linked status pill per part that can break.
+   Sentence case here: it is a short phrase with numbers, not a one-word state. */
+.dash-health { display:flex; flex-wrap:wrap; gap:6px 8px; margin-top:9px; }
+.dash-health[hidden] { display:none; }
+.dash-h-item { text-decoration:none; border-radius:var(--radius-pill); }
+.dash-h-item:hover .dash-h-pill { filter:brightness(1.12); }
+.dash-h-item:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+.pill.st.dash-h-pill { text-transform:none; letter-spacing:normal; font-size:var(--fs-small); white-space:normal; }
 .dashboard-hero-actions { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:8px; margin-left:auto; }
 .dashboard-hero-actions .btn { display:inline-flex; align-items:center; }
 /* Top talkers and Live connections stack, one under the other, at every width.
@@ -376,7 +421,7 @@ details.form-adv > summary, details.import-adv > summary { cursor:pointer; color
      this grid. Five 176px cards plus four 12px gaps need 928px, so all five fit there at about
      179.87px each. The 300px cap keeps wide screens compact and a partial final row centred. */
   flex:1 1 176px; max-width:300px; }
-.exit-tile .exit-name { font-size:var(--fs-small); color:var(--ink-2); text-transform:uppercase; letter-spacing:.4px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.exit-tile .exit-name { font-size:var(--fs-small); color:var(--ink-2); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 /* Fixed row heights so every tile is the SAME height regardless of which fields are present (a flag,
    a provider name…) — the grid row no longer "floats" with content. */
 .exit-tile .exit-mid { display:flex; align-items:center; gap:7px; margin-top:7px; min-height:22px; }
@@ -407,6 +452,14 @@ details.form-adv > summary, details.import-adv > summary { cursor:pointer; color
 .exit-tile .exit-rate { display:flex; align-items:center; gap:7px; margin-top:9px; font-size:var(--fs-small); color:var(--ink); }
 .exit-tile .exit-rate .dot { display:inline-block; width:8px; height:8px; border-radius:50%; flex:none; }
 .exit-tile .exit-rate-v { font-weight:600; font-variant-numeric:tabular-nums; }
+/* D3-01/D3-05 (wave 8A): the swatch is the exit's graph line (a short bar, not a status dot); a down exit
+   says so in the error colour where the speed would be; the whole tile opens the connection. */
+.exit-tile .exit-swatch { display:inline-block; width:12px; height:3px; border-radius:2px; flex:none; }
+.exit-tile .exit-rate-down { color:var(--err); }
+.exit-tile .exit-rate-down .exit-rate-v { font-weight:500; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+a.exit-tile { display:block; color:inherit; text-decoration:none; cursor:pointer; }
+a.exit-tile:hover { border-color:var(--accent); }
+a.exit-tile:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
 /* Health ring: a quiet 1px hairline (muted toward the card, not full-saturation) so "up/down" reads
    without shouting — green when the exit's endpoint is up, red when it's down. Inset = no layout shift;
    derived from --ok/--err via color-mix so it retints correctly in the light theme too. */
@@ -608,10 +661,11 @@ input[type=checkbox], input[type=radio] { accent-color:var(--accent); }
   background:var(--warn-tint); color:var(--ink); font-size:13px; line-height:1.45; }
 .dirty-badge { font-size:var(--fs-small); color:var(--warn); margin-right:12px; white-space:nowrap; }
 .dirty-badge::before { content:"● "; }
-/* Settings — restart-needed tag + ports grid */
-.tag-restart { display:inline-block; margin-left:8px; padding:1px 7px; border-radius:var(--radius-sm);
-  background:var(--warn-tint); color:var(--warn); font-size:var(--fs-caption); font-weight:600; letter-spacing:.3px;
-  text-transform:none; vertical-align:middle; }
+/* Settings — restart-needed caption + ports grid. The caption is status text under the field, not a
+   pill: no fill, no border, no hover, default cursor, caption grey (RULES S8/D1, review B-S3). */
+.restart-note { display:flex; align-items:center; gap:5px; margin-top:4px; font-size:var(--fs-caption);
+  color:var(--ink-3); cursor:default; user-select:text; }
+.restart-note-i { font-size:1em; line-height:1; }
 .kv-grid { display:grid; grid-template-columns:repeat(4,1fr); gap:12px; }
 @media (max-width:680px){ .kv-grid { grid-template-columns:repeat(2,1fr); } }
 
@@ -658,6 +712,10 @@ input[type=checkbox], input[type=radio] { accent-color:var(--accent); }
 .toast.ok { border-left:3px solid var(--ok); }
 .toast.err { border-left:3px solid var(--err); }
 .toast.info { border-left:3px solid var(--accent); }
+/* errNode: a raw daemon error said in plain words, the raw text folded under "Details" (wave 7). */
+.err-raw { margin-top:6px; font-size:12px; color:var(--ink-2); }
+.err-raw > summary { cursor:pointer; }
+.err-raw > code { display:block; margin-top:4px; white-space:pre-wrap; overflow-wrap:anywhere; max-height:160px; overflow:auto; }
 @keyframes slidein { from { opacity:0; transform:translateY(8px);} to {opacity:1; transform:none;} }
 
 /* Empty states: a centered column. Backward-compatible — a single text child still
@@ -722,7 +780,7 @@ input[type=checkbox], input[type=radio] { accent-color:var(--accent); }
    375). So the horizontal scroller is kept exactly where it earns its place, and above that the table is
    an ordinary block whose heading can stick to the viewport. */
 .rltable { display:flex; flex-direction:column; }
-@media (max-width:1240px) { .rltable { overflow-x:auto; } }
+/* (No horizontal scroller on .rltable: the compact layout starts at 980px, above where the grid stops fitting, and a scroller would clip the row menus.) */
 /* The fixed-column grid rows have a ~700px min-content width (46px + 180 + 150 + 150 + actions);
    above lets the table scroll horizontally instead of overflowing the page on tablet widths (761–950px)
    where the content column is narrower than that minimum. */
@@ -761,8 +819,14 @@ input[type=checkbox], input[type=radio] { accent-color:var(--accent); }
    "Direct (no…" on every row at 1440px, a regression introduced by a fix and caught only by sweeping
    widths afterwards. The fr ratio is what buys the wide-screen improvement; the minimum is what the
    narrow screens actually run on, and the two have to be reasoned about separately. */
+/* Stage 3 (UI review): the "Download via" column and the move/edit/delete cluster left the row (edit
+   dialog and the row's "…" menu), so six tracks remain: # · switch · list · route via · matched · "…".
+   Minimums 28+46+170+176+96+44 = 560px + five 12px gaps + 8px padding = 628px, so the full grid fits
+   down to about a 900px viewport; the compact layout below takes over at 980px. */
+/* Wave 8 (C3B-R1): a 28px selection track leads, so the row is select · # · on · list · route · matched · "…";
+   the minimum grows by 40px (28 + one gap) and the full grid still fits above the 980px breakpoint. */
 .rlhead, .rlrow { display:grid;
-  grid-template-columns:28px 46px minmax(170px,1.6fr) minmax(176px,1.53fr) minmax(176px,0.70fr) minmax(96px,0.68fr) minmax(184px,0.89fr);
+  grid-template-columns:28px 28px 46px minmax(170px,1.6fr) minmax(176px,1.53fr) minmax(96px,0.68fr) 44px;
   gap:12px; align-items:center; padding-left:4px; padding-right:4px; }
 .rlhead { padding-top:4px; padding-bottom:10px; font-size:var(--fs-caption); text-transform:uppercase; letter-spacing:.6px; color:var(--ink-3); border-bottom:1px solid var(--divider); }
 .rlrow { padding-top:14px; padding-bottom:14px; border-bottom:1px solid var(--divider); }
@@ -803,14 +867,14 @@ input[type=checkbox], input[type=radio] { accent-color:var(--accent); }
    "Direv" for "Direct", and Delete was chopped to "lete" and thrown onto its own line. `grid-column:3`
    is what stacks them into the real columns, and the `::before` labels are what replaces the
    column names now that the header is gone. Keep this set in step with the 760px block below. */
-@media (max-width:1280px) {
+@media (max-width:980px) {
   .rlhead { display:none; }
-  .rlrow { grid-template-columns:28px 46px minmax(0,1fr) minmax(0,1fr); row-gap:8px; }
-  .rl-list, .rl-traffic, .rlrow .acts { grid-column:3 / -1; }
-  .rl-list + .rl-cell { grid-column:3; }
-  .rl-list + .rl-cell + .rl-cell { grid-column:4; }
+  .rlrow { grid-template-columns:28px 28px 46px minmax(0,1fr) minmax(0,1fr) 44px; row-gap:8px; }
+  .rl-list { grid-column:4 / 6; }
+  .rlrow .acts { grid-column:6; grid-row:1; }
+  .rl-list + .rl-cell { grid-column:4; }
+  .rl-traffic { grid-column:4 / -1; }
   .rl-cell::before { content:attr(data-col); display:block; font-size:var(--fs-caption); text-transform:uppercase; letter-spacing:.5px; color:var(--ink-3); margin-bottom:3px; }
-  .rlrow .acts { justify-content:flex-start; }
 }
 .rl-list { min-width:0; }
 .rl-list .name { font-size:var(--fs-lg); font-weight:600; display:flex; align-items:center; gap:9px; }
@@ -963,12 +1027,11 @@ input[type=checkbox], input[type=radio] { accent-color:var(--accent); }
 /* narrow screens: hide the header, stack each row, and label the dropdowns inline */
 @media (max-width:760px) {
   .rlhead { display:none; }
-  .rlrow { grid-template-columns:28px 46px minmax(0,1fr); row-gap:8px; }
-  .rl-list { grid-column:3; }
-  .rl-list + .rl-cell, .rl-list + .rl-cell + .rl-cell, .rl-traffic, .rlrow .acts { grid-column:1 / -1; }
-  .rlrow .acts { flex-wrap:wrap; }
+  .rlrow { grid-template-columns:28px 28px 46px minmax(0,1fr) 44px; row-gap:8px; }
+  .rl-list { grid-column:4; }
+  .rlrow .acts { grid-column:5; grid-row:1; }
+  .rl-list + .rl-cell, .rl-traffic { grid-column:1 / -1; }
   .rl-cell::before { content:attr(data-col); display:block; font-size:var(--fs-caption); text-transform:uppercase; letter-spacing:.5px; color:var(--ink-3); margin-bottom:3px; }
-  .rlrow .acts { justify-content:flex-start; }
 }
 
 /* ---------- light theme ---------- */
@@ -982,9 +1045,9 @@ input[type=checkbox], input[type=radio] { accent-color:var(--accent); }
   /* The navigation remains a stable dark landmark in either content theme. */
   --sidebar-bg:#1A2634; --sidebar-ink:#F4F7FA; --sidebar-muted:#A4B0C0;
   --sidebar-hover:#243345; --sidebar-active:rgba(0,153,216,.18);
-  --accent:#0074A7; --accent-solid:#007AB3; --accent-600:#006E9F; --accent-active:#005C87; --accent-light:#006F9F;
+  --accent:#0074A7; --accent-solid:#007AB3; --accent-600:#006E9F; --accent-active:#005C87; --accent-light:#006E9E;
   --accent-tint:rgba(0,127,184,.10); --accent-glow:rgba(0,127,184,.17);
-  --ok:#177D4B; --warn:#955800; --err:#C43C3C;
+  --ok:#177D4B; --warn:#955800; --err:#BC3838;
   --ok-tint:rgba(24,133,80,.10); --warn-tint:rgba(166,99,0,.10); --err-tint:rgba(198,61,61,.09);
   --ink:#172331; --ink-2:#566579; --ink-3:#5A687A;
   --rx:#2E6FAE; --tx:#188550;
@@ -1065,6 +1128,16 @@ input[type=checkbox], input[type=radio] { accent-color:var(--accent); }
     border-top:1px solid var(--divider); font-size:15px; font-weight:600;
     height:calc(52px + env(safe-area-inset-bottom, 0px)); padding-bottom:env(safe-area-inset-bottom, 0px); }
   .topbar #applybtn[hidden] { display:none; }
+  /* The Settings save bar sits on top of this fixed Apply bar rather than under it. */
+  body:has(.topbar #applybtn:not([hidden])) .savebar { bottom:calc(52px + env(safe-area-inset-bottom, 0px)); }
+  body:has(.topbar #applybtn:not([hidden])) .savebar-spacer { height:calc(52px + env(safe-area-inset-bottom, 0px)); }
+  /* One bottom bar, not two (C3B-S8, B-A9): while the Settings save bar is up, the global "Review &
+     Apply · N" folds back into the header as a compact button and the save bar takes the bottom edge. */
+  body:has(.savebar:not([hidden])) .topbar #applybtn:not([hidden]) { position:static; height:auto; min-height:44px;
+    padding:6px 12px; border:1px solid transparent; border-radius:var(--radius-sm); font-size:13px; flex:0 0 auto; }
+  body:has(.savebar:not([hidden])) .savebar { bottom:0; }
+  body:has(.savebar:not([hidden])) .savebar-spacer { height:0; }
+  body:has(.savebar:not([hidden])) .content { padding-bottom:20px; }
 
   /* content fills width; reserve bottom space only while the action is present */
   .content { padding:16px 14px 20px; }
@@ -1138,7 +1211,7 @@ input[type=checkbox], input[type=radio] { accent-color:var(--accent); }
 [dir="rtl"] .ymax { right:auto; left:2px; }
 [dir="rtl"] .stats .sep { margin-left:0; margin-right:8px; }
 [dir="rtl"] .legend .dot { margin-right:0; margin-left:7px; }
-[dir="rtl"] .tag-ok, [dir="rtl"] .tag-restart { margin-left:0; margin-right:8px; }
+[dir="rtl"] .tag-ok { margin-left:0; margin-right:8px; }
 [dir="rtl"] .opt-details { padding-left:0; padding-right:16px; }
 [dir="rtl"] .toggle::after { left:auto; right:2px; }
 [dir="rtl"] .toggle.on::after { left:auto; right:16px; }
@@ -1230,9 +1303,9 @@ input[type=checkbox], input[type=radio] { accent-color:var(--accent); }
 .cs-obj { font-weight:600; }
 .cs-field { color:var(--ink-2); }
 
-/* Action badge: icon + word. The border keeps it distinguishable when colours are overridden. */
-.cs-badge { display:inline-flex; align-items:center; gap:4px; padding:2px 8px; font-size:12px;
-  border-radius:var(--radius-sm); border:1px solid currentColor; }
+/* Action badge: icon + word as plain coloured text. A bordered badge beside the real Undo button read
+   as a button (review cycle 2, B-A3); forced-colours mode below still gets a border. */
+.cs-badge { display:inline-flex; align-items:center; gap:4px; font-size:12px; font-weight:600; }
 .cs-added { color:var(--ok); }
 .cs-removed { color:var(--err); }
 .cs-modified { color:var(--accent); }
@@ -1248,9 +1321,24 @@ input[type=checkbox], input[type=radio] { accent-color:var(--accent); }
 .cs-secret { margin-left:4px; }
 .cs-impact { margin-top:4px; }
 .cs-flags { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; }
+/* A warning is a sentence under the row, not a lozenge (B-A5). */
+.cs-warning { margin-top:4px; font-size:12.5px; color:var(--warn); }
+/* A row that cannot be undone alone says why where its Undo would be. */
+.cs-undo-blocked { max-width:220px; font-size:12px; }
+/* What applying restarts, said once above the list (H-03). */
+.cs-restart { padding:9px 12px; margin:8px 0; border:1px solid var(--divider); border-left:3px solid var(--accent);
+  border-radius:var(--radius-sm); }
+.cs-restart .hint { margin-top:2px; }
 .cs-footer { display:flex; flex-wrap:wrap; gap:8px; justify-content:flex-end; }
+/* Wave 8 (C3B-A3): one row, discard at the left, the primary last. */
+.cs-footer-row { flex-wrap:nowrap; align-items:center; width:100%; }
+.cs-footer-row .cs-discard { margin-right:auto; }
+@media (max-width:560px) { .cs-footer-row { flex-wrap:wrap; } .cs-footer-row .cs-discard { margin-right:0; } }
+.cs-risk { color:var(--warn); font-size:var(--fs-small); font-weight:600; }
+.cs-group-impact { margin:-4px 0 6px; }
 
 @media (max-width:560px) {
+  .cs-undo-blocked { max-width:none; }
   .cs-row { flex-direction:column; }            /* undo button drops below the text on a phone */
   .cs-row > .btn { align-self:flex-start; }
 }
@@ -1480,11 +1568,14 @@ body[data-health-stale] [data-health] { opacity:.55; }
    different KIND of row, and a solid green dot said it was a working exit. A ring in the accent
    colour reads as "available, not adopted", and leaves filled dots meaning health and nothing else;
    .idle is the same ring for a tunnel that is not currently up. */
-.insp-dot.native { background:transparent; box-shadow:inset 0 0 0 2px var(--accent); }
+.insp-dot.native { background:transparent; box-shadow:inset 0 0 0 2px var(--ink-3); }
 .insp-dot.native.idle { box-shadow:inset 0 0 0 2px var(--ink-3); opacity:.55; }
 .insp-row.native .insp-row-n { color:var(--ink-2); }
 .insp-row-n { flex:1 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
   font-size:var(--fs-control); }
+/* C3-11 (wave 8A): the name keeps room for a few words before the state note takes the rest. */
+.insp-row-n { min-width:min(9em, 55%); }
+.insp-row-m { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 /* The last speed measurement beside a latency: dimmed once too old to elect by, dotted under when
    the latest attempt failed (the reason is the title). */
 .tp-note { white-space:nowrap; }
@@ -1494,6 +1585,55 @@ body[data-health-stale] [data-health] { opacity:.55; }
 .insp-row.tp .insp-row-m { flex:1 0 100%; text-align:right; }
 .insp-row-m { flex:0 0 auto; font-size:var(--fs-caption); color:var(--ink-3);
   font-variant-numeric:tabular-nums; }
+/* Connections list (wave 6, A-06/A-10): a checkbox beside each row, the row itself still the button
+   that opens the detail. The wrapper carries the divider and the "open" tint so the two read as one. */
+.insp-item { display:flex; align-items:stretch; border-bottom:1px solid var(--divider); min-width:0; }
+.insp-item[hidden] { display:none; }
+.insp-item:last-of-type { border-bottom:0; }
+.insp-item > .insp-row { flex:1 1 auto; border-bottom:0; padding-left:var(--sp-2); }
+.insp-item:has(.insp-row.sel) { background:var(--accent-tint); box-shadow:inset 3px 0 0 var(--accent); }
+.insp-item .insp-row.sel { background:transparent; border-left-color:transparent; }
+.insp-pick { display:flex; align-items:center; padding:0 0 0 var(--sp-3); cursor:pointer; flex:0 0 auto; }
+span.insp-pick { cursor:default; width:calc(var(--sp-3) + 16px); }
+.insp-pick-cb { width:16px; height:16px; margin:0; accent-color:var(--accent); cursor:pointer; }
+.insp-list-all { display:flex; align-items:center; gap:var(--sp-2); }
+.conn-shown { text-transform:none; letter-spacing:0; }
+.conn-none { padding:var(--sp-3); }
+.conn-none[hidden] { display:none; }
+.conn-top { position:sticky; top:var(--topbar-h); z-index:3; background:var(--bg); padding-bottom:var(--sp-2);
+  display:flex; flex-direction:column; gap:var(--sp-2); }
+@media (max-width:760px) { .conn-top { position:static; } } /* a phone keeps its height for the rows */
+.conn-tools { display:flex; gap:var(--sp-3); align-items:center; flex-wrap:wrap; }
+.conn-search { flex:1 1 240px; min-width:0; }
+.conn-chip-n { font-variant-numeric:tabular-nums; opacity:.8; }
+.conn-chip.on .conn-chip-n { opacity:1; }
+.conn-chip-warn:not(.on) { border-color:var(--warn); color:var(--warn); }
+.conn-bulk { display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:8px 12px;
+  border:1px solid var(--accent); border-radius:var(--radius-sm); background:var(--accent-tint); }
+.conn-bulk[hidden] { display:none; }
+.conn-bulk-n { font-weight:600; margin-right:4px; }
+.insp-panel.insp-batch > :not(.conn-batch-note) { opacity:.45; }
+.conn-batch-note { margin-bottom:var(--sp-2); }
+/* C3-12 (wave 8A): on a phone the batch bar is pinned to the bottom edge, above the fixed Apply bar
+   when that is up, so "Cancel" never scrolls away with the list. */
+@media (max-width:760px){
+  .conn-bulk:not([hidden]) { position:fixed; left:8px; right:8px; z-index:44; background:var(--card);
+    box-shadow:var(--shadow); bottom:calc(8px + env(safe-area-inset-bottom, 0px)); }
+  body:has(.topbar #applybtn:not([hidden])) .conn-bulk:not([hidden]) { bottom:calc(60px + env(safe-area-inset-bottom, 0px)); }
+  body:has(.conn-bulk:not([hidden])) .inspector { padding-bottom:120px; }
+}
+/* After adding a connection: its next step, inside its own detail (A-07), not a dialog over it. */
+.conn-next { border:1px solid var(--accent); background:var(--accent-tint); border-radius:var(--radius-sm);
+  padding:10px 12px; margin-bottom:var(--sp-3); }
+.conn-next-t { font-weight:600; margin-bottom:2px; }
+.conn-next-acts { display:flex; gap:8px; flex-wrap:wrap; margin-top:8px; }
+/* Subscription import: the selection line and the import button under the list they act on (A-08). */
+.sub-sel { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin:4px 0 8px; }
+.sub-host { color:var(--ink-3); font:var(--fs-caption) var(--mono); }
+.sub-go { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-top:10px; }
+.sub-done { display:flex; flex-direction:column; gap:12px; }
+.sub-step { border:1px solid var(--divider); border-radius:var(--radius-sm); padding:10px 12px; }
+.sub-step-row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-top:6px; }
 
 /* Sticky, so the answer stays beside the index. The comment above claims neither pane scrolls the other
    off the screen; measured at 38 exits that was not true — at scrollY 699 the panel was entirely gone and
@@ -1587,7 +1727,8 @@ body[data-health-stale] [data-health] { opacity:.55; }
 .fo-hop.now.guess { background:var(--warn-tint); border-color:var(--warn); }
 .fo-hop.now.guess .fo-hop-r { color:var(--warn); }
 .fo-hop.dead { opacity:.5; }
-.fo-hop.dead .fo-hop-n { text-decoration:line-through; }
+/* G3-02 (wave 8A): no strike-through: it read as "removed by you"; the red state word says it. */
+.fo-hop.dead .fo-hop-n { text-decoration:none; }
 .fo-hop.end { background:transparent; border-style:dashed; }
 .fo-hop.end.thin { border-color:var(--err); }
 .fo-hop.end.thin .fo-hop-r { color:var(--err); }
@@ -1599,8 +1740,13 @@ body[data-health-stale] [data-health] { opacity:.55; }
 .fo-g-order { margin-top:var(--sp-2); }
 .fo-g-stopped { border-color:var(--warn); background:var(--warn-tint); }
 .fo-g-stopped.err { border-color:var(--err); background:var(--err-tint, var(--warn-tint)); }
-.fo-chain.rows { flex-direction:column; gap:0; margin-top:var(--sp-2); }
-.fo-chain.rows .fo-hop { display:grid; grid-template-columns:2.4em 8px 7.5em minmax(0,1fr) minmax(5em,max-content);
+/* Columns: #position · role pill · name · delay, declared once on the chain; each row is a subgrid. */
+.fo-chain.rows { display:grid; grid-template-columns:2.4em max-content minmax(0,1fr) max-content;
+  column-gap:var(--sp-2); row-gap:0; margin-top:var(--sp-2); }
+.fo-chain.rows > *, .fo-chain.rows .fo-hop-more > * { grid-column:1 / -1; }
+.fo-chain.rows .fo-hop-more { display:grid; grid-template-columns:subgrid; }
+.fo-chain.rows .fo-hop-more::details-content { display:contents; }
+.fo-chain.rows .fo-hop { display:grid; grid-template-columns:subgrid;
   align-items:baseline; gap:var(--sp-2); padding:8px var(--sp-3);
   border:1px solid var(--divider); border-bottom:0; border-radius:0; }
 .fo-chain.rows .fo-hop:first-child { border-radius:var(--radius-sm) var(--radius-sm) 0 0; }
@@ -1613,9 +1759,29 @@ body[data-health-stale] [data-health] { opacity:.55; }
 .fo-chain.rows .fo-hop-more { border:1px solid var(--divider); border-top:0; padding:6px var(--sp-3); }
 /* The dot sits on the text baseline like the numbers beside it, not on its own line. */
 .fo-chain.rows .fo-hop > .insp-dot { align-self:center; }
+.fo-chain.rows .fo-hop-dot-gap { display:none; }
+.fo-chain.rows .fo-hop > .fo-hop-p { grid-column:1; grid-row:1; }
+.fo-chain.rows .fo-hop > .fo-hop-r { grid-column:2; grid-row:1; }
+.fo-chain.rows .fo-hop > .fo-hop-n { grid-column:3; grid-row:1; }
+.fo-chain.rows .fo-hop > .fo-hop-l { grid-column:4; grid-row:1; }
+.fo-chain.rows .fo-hop > .pill.fo-hop-r { align-self:center; justify-self:start; }
+/* Narrow (a phone, or a narrow card): line 1 = position, pill, name with all the remaining width;
+   line 2 = the delay/speed/age meta. */
 @container (max-width:520px) {
-  .fo-chain.rows .fo-hop { grid-template-columns:2.4em 8px minmax(0,1fr) minmax(5em,max-content); }
-  .fo-chain.rows .fo-hop-r { grid-column:3 / -1; grid-row:2; }
+  .fo-chain.rows { grid-template-columns:auto max-content minmax(0,1fr); }
+  .fo-chain.rows .fo-hop { row-gap:2px; }
+  .fo-chain.rows .fo-hop-p:empty { display:none; }
+  .fo-chain.rows .fo-hop > .fo-hop-l { grid-column:1 / -1; grid-row:2; text-align:left; white-space:normal; }
+  /* The name and the end-row sentence wrap rather than cut: on a phone the whole name stays readable. */
+  .fo-chain.rows .fo-hop-n { white-space:normal; overflow-wrap:anywhere; }
+}
+@media (max-width:560px) {
+  .fo-chain.rows { grid-template-columns:auto max-content minmax(0,1fr); }
+  .fo-chain.rows .fo-hop { row-gap:2px; }
+  .fo-chain.rows .fo-hop-p:empty { display:none; }
+  .fo-chain.rows .fo-hop > .fo-hop-l { grid-column:1 / -1; grid-row:2; text-align:left; white-space:normal; }
+  /* The name and the end-row sentence wrap rather than cut: on a phone the whole name stays readable. */
+  .fo-chain.rows .fo-hop-n { white-space:normal; overflow-wrap:anywhere; }
 }
 
 .fo-bands { display:flex; flex-direction:column; gap:var(--sp-3); }
@@ -1752,11 +1918,18 @@ body[data-health-stale] [data-health] { opacity:.55; }
 .upd-verdict.warn { border-left-color:var(--warn); } .upd-verdict.warn .upd-verdict-w { color:var(--warn); }
 .upd-verdict.err { border-left-color:var(--err); } .upd-verdict.err .upd-verdict-w { color:var(--err); }
 .upd-verdict.muted { border-left-color:var(--divider-strong); }
+.upd-verdict-act { margin-top:var(--sp-2); }
 
 /* Install target — the facts an operator needs BEFORE pressing Install: the path, the device behind
    it, and how much room is left. Quiet by default (it is context, not an alarm); only the
    little-room-on-internal-flash case raises its voice, because that is the one that bricks routers. */
 .upd-target { padding:10px var(--sp-4); margin-bottom:var(--sp-4); }
+/* Storage card folded under the table (updStorageFold). */
+details.upd-storage { margin:var(--sp-4) 0; }
+details.upd-storage > summary { display:flex; align-items:baseline; flex-wrap:wrap; gap:4px var(--sp-3); cursor:pointer;
+  padding:var(--sp-2) 0; list-style-position:inside; }
+.upd-storage-t { font-size:var(--fs-lg); font-weight:600; color:var(--ink); }
+details.upd-storage > .upd-target { margin-top:var(--sp-2); }
 .upd-target-line { display:flex; flex-direction:column; gap:6px; }
 .upd-target-main { display:flex; align-items:center; gap:8px; flex-wrap:wrap; min-width:0; }
 .upd-target-where code { font-size:var(--fs-small); }
@@ -1780,11 +1953,12 @@ body[data-health-stale] [data-health] { opacity:.55; }
 .upd-name { display:flex; flex-direction:column; min-width:0; }
 .upd-n { font-size:var(--fs-control); font-weight:600; overflow:hidden; text-overflow:ellipsis;
   white-space:nowrap; }
-.upd-r { font-size:var(--fs-caption); color:var(--ink-3); }
+.upd-r { font-size:var(--fs-caption); color:var(--ink-3); min-width:0; overflow:hidden;
+  text-overflow:ellipsis; white-space:nowrap; }
 .upd-inst, .upd-latest { font-size:var(--fs-control); font-variant-numeric:tabular-nums;
   min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .upd-state { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
-.upd-unchecked { font-style:italic; }
+.upd-unchecked { font-style:normal; }
 .upd-acts { display:flex; gap:6px; justify-content:flex-end; }
 .upd-acts .btn { white-space:nowrap; }
 .upd-detail:empty { display:none; }
@@ -1792,6 +1966,12 @@ body[data-health-stale] [data-health] { opacity:.55; }
 .upd-err { color:var(--err); }
 .upd-pick { display:flex; gap:10px; align-items:center; flex-wrap:wrap; max-width:420px; }
 .upd-auto { align-items:center; gap:var(--sp-3); }
+/* The switch stays on its label's line at every width (C5-16): the phone rule that stacks
+   .row-between put it alone between this hint and the next label, where it read as the next one's. */
+.row-between.upd-auto { flex-direction:row; align-items:flex-start; }
+.upd-auto > div:first-child { flex:1; min-width:0; }
+.upd-auto > .toggle { flex-shrink:0; }
+.upd-comp-auto .upd-auto { margin-top:var(--sp-3); }
 .upd-pkg-note { max-width:72ch; }
 .upd-remedy { display:flex; flex-direction:column; gap:2px; max-width:72ch;
   padding:9px 11px; border:1px solid var(--warn); border-radius:var(--radius-sm);
@@ -1835,6 +2015,8 @@ body[data-health-stale] [data-health] { opacity:.55; }
 .ask-err { color:var(--err); }
 .ask-verdict { font-size:var(--fs-control); font-weight:600; }
 .ask-verdict.ok { color:var(--ok); } .ask-verdict.err { color:var(--err); }
+.ask-verdict.warn { color:var(--warn); } .ask-verdict.muted { color:var(--ink-2); font-weight:500; }
+.ask-verdict:not(:empty) { margin-bottom:var(--sp-2); }
 
 /* One cell per probe, oldest left. Deliberately not stretched to a wall clock: the
    monitor stores outcomes, not timestamps, and spacing them by time would invent
@@ -1879,7 +2061,21 @@ body[data-health-stale] [data-health] { opacity:.55; }
   .block-head .side::-webkit-scrollbar, .sx-facets::-webkit-scrollbar { display:none; }
   .block-head .side:not(:has(.dns-filter)) > *, .sx-facets > * { flex:none; }
   .block-head .side > .btn-primary { order:-1; }
+  /* C5-26 (C4B-S1): the page's own actions wrap instead of hiding past the edge, where the last one
+     ("Check updates", "+ Add list") read as cut off. Only the filter chips stay a sideways scroll,
+     and a fade at the right edge says there is more. */
+  .block-head .side:not(:has(.dns-filter)) { flex-wrap:wrap; overflow-x:visible; }
+  .block-head .side:not(:has(.dns-filter)) > * { flex:0 1 auto; max-width:100%; }
+  .block-head .side .btn { white-space:normal; }
+  .sx-facets { -webkit-mask-image:linear-gradient(to right, #000 calc(100% - 28px), transparent);
+    mask-image:linear-gradient(to right, #000 calc(100% - 28px), transparent); padding-right:24px; }
 }
+/* The filter chips are the page's only pill-shaped buttons: a funnel glyph, a full border and a check
+   when pressed. The row status words below them (.sx-chip) are borderless caption text, so a filter
+   cannot be confused with a status and a status never looks pressable (review B-S3, RULES D1). */
+.sx-facet { border-radius:var(--radius-pill); }
+/* On/off filters, not dropdowns (C3B-S6): no caret; a pressed one shows a check mark (and aria-pressed). */
+.sx-facet.on::before { content:"✓"; margin-right:4px; font-size:.9em; }
 .sx-facet.on { background:var(--accent-tint); border-color:var(--accent); color:var(--accent-light); }
 .sx-count { margin-bottom:var(--sp-3); }
 /* The list used to scroll inside itself so the search field and the facet toggles stayed put. That put a
@@ -1900,9 +2096,13 @@ body[data-health-stale] [data-health] { opacity:.55; }
 .sx-row.group { align-items:start; padding:8px var(--sp-3); }
 .sx-where { font-size:var(--fs-caption); color:var(--ink-3); }
 .sx-chips { display:flex; gap:5px; flex-wrap:wrap; }
-.sx-chip { font-size:var(--fs-caption); padding:1px 7px; border-radius:var(--radius-pill);
-  border:1px solid var(--divider-strong); color:var(--ink-2); }
-.sx-chip.warn { border-color:var(--warn); color:var(--warn); }
+.sx-chip { font-size:var(--fs-caption); color:var(--ink-3); cursor:default; }
+.sx-chip + .sx-chip::before { content:"· "; color:var(--ink-3); }
+.sx-chip.warn { color:var(--warn); }
+/* The restart caption under a row's control, and a checkbox row without the .check box around it:
+   the row's name already says what it is, so the box only made it look like a button (B-S5). */
+.sx-ctl .restart-note { margin-top:2px; }
+.sx-ctl label.check { background:none; border:0; padding:4px 0; }
 .sx-ctl { min-width:0; }
 /* The moved fields keep their own markup; they just no longer need their card's spacing. */
 .sx-ctl .field { margin:0; }
@@ -2039,7 +2239,7 @@ svg.ico { display:block; }
    broke it onto two lines. One line, sized off the tile as .exit-ip is, the unit scaling with it. */
 .sys-tile[data-sys="thru"] { container-type:inline-size; }
 .sys-tile[data-sys="thru"] .sys-v { white-space:nowrap; font-size:clamp(12px,11cqw,var(--fs-stat)); }
-.sys-tile[data-sys="thru"] .sys-v small { font-size:.68em; }
+.sys-tile[data-sys="thru"] .sys-v small { font-size:max(var(--fs-caption), .68em); }
 /* A status chip must keep its natural width: squeezed to 55px by a flex parent, a pill reading just
    "Down" wrapped onto two lines. flex:none stops the squeeze; max-width and overflow-wrap above still
    handle the opposite case, a pill carrying a long URL. */
@@ -2175,16 +2375,26 @@ svg.ico { display:block; }
 .dns-check-section:first-child { margin-top:0; padding-top:0; border-top:0; }
 .dns-check-heading { margin:0 0 var(--sp-2); font-size:var(--fs-lg); line-height:1.3; }
 .dns-check-subheading { margin:var(--sp-4) 0 var(--sp-2); font-size:var(--fs-control); color:var(--ink-2); }
-.dns-check-ladder { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:var(--sp-2); margin:var(--sp-3) 0; }
-.dns-check-rung { min-width:0; padding:var(--sp-3); border:1px solid var(--divider); border-top-width:3px;
-  border-radius:var(--radius-sm); background:var(--card-2); }
-.dns-check-rung.current { border-color:var(--accent); box-shadow:0 0 0 1px var(--accent); }
-.dns-check-rung.current.err { border-color:var(--err); box-shadow:0 0 0 1px var(--err); }
-.dns-check-rung.current.warn { border-color:var(--warn); box-shadow:0 0 0 1px var(--warn); }
-.dns-check-rung.current.ok { border-color:var(--ok); box-shadow:0 0 0 1px var(--ok); }
-.dns-check-rung.unknown { border-style:dashed; background:transparent; }
-.dns-check-rung-title { margin-bottom:var(--sp-1); font-size:var(--fs-control); font-weight:650; overflow-wrap:anywhere; }
-.dns-check-rung .pill { margin-top:var(--sp-2); background:transparent; border:1px solid currentColor; }
+/* A scale, not four cards (C3B-D3): one coloured bar per level, the current one marked. Nothing here
+   is a control, so nothing has a border box that reads as a selectable radio card. */
+.dns-check-ladder { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:2px; margin:var(--sp-3) 0; }
+.dns-check-rung { min-width:0; padding:var(--sp-2) var(--sp-2) 0 0; border:0; border-top:4px solid var(--divider);
+  border-radius:0; background:transparent; color:var(--ink-2); }
+.dns-check-rung.err { border-top-color:color-mix(in srgb, var(--err) 45%, transparent); }
+.dns-check-rung.warn { border-top-color:color-mix(in srgb, var(--warn) 45%, transparent); }
+.dns-check-rung.ok { border-top-color:color-mix(in srgb, var(--ok) 45%, transparent); }
+.dns-check-rung.current { color:var(--ink); }
+.dns-check-rung.current.err { border-top-color:var(--err); }
+.dns-check-rung.current.warn { border-top-color:var(--warn); }
+.dns-check-rung.current.ok { border-top-color:var(--ok); }
+.dns-check-rung.unknown { border-top-style:dashed; }
+.dns-check-rung-title { margin-bottom:var(--sp-1); font-size:var(--fs-control); font-weight:600; overflow-wrap:anywhere; }
+.dns-check-rung.current .dns-check-rung-title { font-weight:700; }
+.dns-rung-mark { display:block; margin-top:var(--sp-1); font-size:var(--fs-sm, 12px); font-weight:650; }
+.dns-check-rung.current.err .dns-rung-mark { color:var(--err); }
+.dns-check-rung.current.warn .dns-rung-mark { color:var(--warn); }
+.dns-check-rung.current.ok .dns-rung-mark { color:var(--ok); }
+.dns-top-fix { display:flex; align-items:center; flex-wrap:wrap; gap:var(--sp-2) var(--sp-3); margin-top:var(--sp-2); }
 .dns-check-exposure { color:var(--ink-2); font-size:var(--fs-control); }
 .dns-check-table { width:100%; margin-top:var(--sp-2); border-collapse:collapse; table-layout:fixed; }
 .dns-check-table th, .dns-check-table td { padding:var(--sp-2); border-bottom:1px solid var(--divider);
@@ -2204,7 +2414,7 @@ svg.ico { display:block; }
 .dns-check-option.recommended { border-left:3px solid var(--accent); }
 .dns-check-option-main { min-width:0; }
 .dns-check-option-title { margin-bottom:var(--sp-1); font-weight:650; }
-.dns-check-option > .acts { flex:0 0 auto; }
+.dns-check-option > .acts { flex:0 0 auto; display:flex; flex-wrap:wrap; gap:var(--sp-2); }
 .dns-check-action-note:empty { display:none; }
 .dns-check-controls { display:flex; align-items:flex-end; gap:var(--sp-3); flex-wrap:wrap; margin:var(--sp-3) 0; }
 .dns-check-controls > .check { flex:1 1 100%; }
@@ -2221,8 +2431,39 @@ svg.ico { display:block; }
 .dns-nav::-webkit-scrollbar { display:none; }
 .dns-nav-item { flex:none; min-height:32px; padding:0 var(--sp-3); border:0; border-radius:999px; background:none; color:var(--ink-2);
   font:inherit; font-size:var(--fs-small); font-weight:600; cursor:pointer; transition:background var(--t) linear, color var(--t) linear; }
-.dns-nav-item:hover { background:var(--card-2); color:var(--ink); }
-.dns-nav-item[aria-current] { background:var(--accent-tint); color:var(--ink); }
+/* An anchor bar, not tabs (every section stays on the page): plain links, the section in view underlined. */
+.dns-nav { align-items:center; }
+.dns-nav-l { flex:none; color:var(--ink-3); font-size:var(--fs-small); padding-right:var(--sp-1); }
+.dns-nav-item { border-radius:var(--radius-sm); padding:0 var(--sp-2); color:var(--accent-light); font-weight:500;
+  text-decoration:underline; text-decoration-color:transparent; text-underline-offset:4px; }
+.dns-nav-item:hover { background:none; color:var(--ink); text-decoration-color:currentColor; }
+.dns-nav-item:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
+.dns-nav-item[aria-current] { background:none; color:var(--ink); text-decoration-color:var(--accent); }
+/* DNS "Query path" (stage 3, dnsPathSection): one card, a step diagram, the parts nested without frames. */
+.dns-steps { list-style:none; margin:0 0 var(--sp-3); padding:0; display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:var(--sp-2); }
+.dns-step { position:relative; display:flex; flex-direction:column; gap:2px; padding:8px 10px; min-width:0;
+  border:1px solid var(--divider); border-radius:var(--radius-sm); background:var(--card-2); }
+.dns-step + .dns-step::before { content:"→"; position:absolute; left:-13px; top:50%; transform:translateY(-50%); color:var(--ink-3); font-size:12px; }
+.dns-step.warn { border-color:var(--warn); background:var(--warn-tint); }
+.dns-step.ok { border-color:var(--ok); }
+.dns-step-k { font-size:var(--fs-caption); text-transform:uppercase; letter-spacing:var(--ls-caps); color:var(--ink-3); }
+.dns-step-v { font-size:var(--fs-small); color:var(--ink); overflow-wrap:anywhere; }
+@media (max-width:640px) {
+  .dns-steps { grid-template-columns:1fr; gap:14px; }
+  .dns-step + .dns-step::before { content:"↓"; left:50%; top:-14px; transform:translateX(-50%); }
+}
+.dns-path .dns-path-plane { margin-bottom:var(--sp-3); }
+.dns-path .card.dns-path-sub { border:0; box-shadow:none; background:none; padding:0; margin:var(--sp-4) 0 0; }
+.dns-path .card.dns-path-sub > .card-head .card-title { font-size:var(--fs-body); }
+.dns-path-own { margin-top:var(--sp-4); border-top:1px solid var(--divider); padding-top:var(--sp-2); }
+.dns-path-own > summary { cursor:pointer; color:var(--ink-2); font-size:var(--fs-small); padding:4px 0; }
+.dns-path-own .qp > .card-head .card-title { display:none; }
+/* The DNS answer at the top of the privacy check (dnsCheckTop). */
+.dns-top { padding-bottom:var(--sp-3); margin-bottom:var(--sp-3); border-bottom:1px solid var(--divider); }
+.dns-top-head { display:flex; align-items:center; flex-wrap:wrap; gap:var(--sp-2) var(--sp-3); }
+.dns-top-t { font-size:var(--fs-body); color:var(--ink); min-width:0; overflow-wrap:anywhere; }
+.dns-top-warn { margin:var(--sp-2) 0 0; padding:10px 12px 10px 28px; border:1px solid var(--warn); border-left-width:3px;
+  border-radius:var(--radius-sm); background:var(--warn-tint); color:var(--ink); display:grid; gap:4px; }
 .dns-nav ~ [id^="dns-"] { scroll-margin-top:calc(var(--topbar-h) + 60px); }
 @media (max-width:760px) {
   .dns-nav { position:static; margin:0 0 var(--sp-3); padding:0; box-shadow:none; background:none; }
@@ -2250,7 +2491,7 @@ svg.ico { display:block; }
 .dns-fold-sum { display:inline-flex; align-items:center; gap:var(--sp-1); flex-wrap:wrap; min-width:0; color:var(--ink-3); font-size:var(--fs-small); overflow-wrap:anywhere; }
 .dns-fold-body { padding:0 0 var(--sp-4) var(--sp-4); }
 @media (prefers-reduced-motion:reduce) { .dns-fold-chev { transition:none; } }
-.dns-check-target { animation:dns-check-highlight 1.8s ease-out; }
+.dns-check-target, .diag-target { animation:dns-check-highlight 1.8s ease-out; }
 @keyframes dns-check-highlight { 0%,45% { box-shadow:0 0 0 4px var(--accent-glow); } 100% { box-shadow:none; } }
 @media (max-width:760px) {
   .dns-check-ladder { grid-template-columns:minmax(0,1fr); }
@@ -2417,3 +2658,422 @@ svg.ico { display:block; }
 .rl-fast-log { max-height:260px; overflow:auto; margin-top:6px; font-size:var(--fs-small); line-height:1.6; }
 .dashrl-fast:empty { display:none; }
 .dashrl-fast { margin-bottom:8px; }
+
+/* ---------- Path to server (underlay failover): page-connections.js ufPathSection / ufPathLine ----------
+   A compact metro line: Router -> via connection (with the alternatives as pills) -> server.
+   Horizontal on a wide card, vertical under 760px. Connectors flow (dashed, animated) while the leg
+   carries traffic, and are static under prefers-reduced-motion. Theme tokens only, so light follows. */
+.insp-path { margin-top:var(--sp-4); padding-top:var(--sp-3); border-top:1px solid var(--divider); min-width:0; }
+.insp-path-h { display:flex; align-items:center; justify-content:space-between; gap:10px; margin-bottom:10px; }
+.insp-path-note { margin-top:8px; }
+.insp-path-acts { display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; }
+.uf-line { display:grid; align-items:start;
+  grid-template-columns:auto minmax(18px,1fr) minmax(170px,360px) minmax(18px,1fr) auto; }
+.uf-station { display:flex; flex-direction:column; align-items:center; gap:6px; min-width:72px; max-width:150px; }
+.uf-dot { width:36px; height:36px; border-radius:50%; display:grid; place-items:center; flex:none;
+  background:var(--card-2); border:2px solid var(--divider-strong); }
+.uf-dot svg { width:18px; height:18px; stroke:var(--ink-2); fill:none; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; }
+.uf-station.ok .uf-dot { border-color:var(--ok); }
+.uf-station.err .uf-dot { border-color:var(--err); }
+.uf-st-n { font-weight:600; font-size:var(--fs-control); text-align:center; overflow-wrap:anywhere; }
+.uf-st-s { color:var(--ink-3); font-size:var(--fs-small); text-align:center; overflow-wrap:anywhere; }
+.uf-hop { background:var(--card-2); border:1.5px solid var(--divider-strong); border-radius:var(--radius);
+  padding:8px 10px; min-width:0; transition:border-color .2s, box-shadow .2s; }
+.uf-hop.active { border-color:var(--ok); box-shadow:0 0 0 3px var(--ok-tint); }
+.uf-hop.warn, .uf-hop.direct { border-style:dashed; border-color:var(--warn); }
+.uf-hop.direct { border-color:var(--divider-strong); }
+.uf-hop.fail { border:1.5px dashed var(--err); }
+.uf-hop.fail .uf-t b { color:var(--err); }
+.uf-k { color:var(--ink-3); font-size:var(--fs-caption); text-transform:uppercase; letter-spacing:var(--ls-caps); margin-bottom:4px; }
+.uf-t { display:flex; align-items:center; gap:8px; min-width:0; }
+.uf-t b { font-size:var(--fs-control); min-width:0; overflow-wrap:anywhere; }
+.uf-lat { margin-left:auto; flex:none; font:600 var(--fs-small) var(--mono); padding:2px 7px; border-radius:var(--radius-pill);
+  background:var(--ok-tint); color:var(--ok); }
+.uf-lat.mid { background:var(--warn-tint); color:var(--warn); }
+.uf-lat.none { background:transparent; color:var(--ink-3); }
+.uf-alts { display:flex; gap:6px; flex-wrap:wrap; margin-top:8px; }
+.uf-alt { display:inline-flex; align-items:center; gap:5px; font:inherit; font-size:var(--fs-caption); color:var(--ink-2);
+  background:transparent; padding:2px 8px 2px 6px; min-height:24px; border-radius:var(--radius-pill);
+  border:1px solid var(--divider); cursor:pointer; transition:border-color var(--t), background var(--t); }
+.uf-alt:hover:not(.on):not(:disabled) { border-color:var(--accent); background:var(--accent-tint); color:var(--ink); }
+.uf-alt:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+.uf-alt:disabled { cursor:default; }
+.uf-alt.on { cursor:default; color:var(--ink); border-color:var(--ok); }
+.uf-alt i { width:8px; height:8px; border-radius:50%; border:1.5px solid var(--ink-3); flex:none; }
+.uf-alt.on i { background:var(--ok); border-color:var(--ok); }
+.uf-alt.bad { color:var(--err); }
+.uf-alt.bad i { background:var(--err); border-color:var(--err); }
+.uf-alt.q i { background:var(--warn); border-color:var(--warn); }
+.uf-alt.d { border-style:dashed; }
+.uf-alt.d.on { border-color:var(--warn); color:var(--warn); }
+.uf-alt.d.on i { background:var(--warn); border-color:var(--warn); }
+.uf-alt small { font-family:var(--mono); color:var(--ink-3); }
+/* Connectors between stations: a dashed line that flows towards the server. */
+.uf-conn { height:36px; display:flex; align-items:center; padding:0 4px; }
+.uf-conn span { --c:var(--ok); display:block; width:100%; height:3px; border-radius:2px;
+  background:repeating-linear-gradient(90deg,var(--c) 0 6px,transparent 6px 13px); background-size:13px 100%;
+  animation:uf-flow 1s linear infinite; }
+.uf-conn.off span, .uf-conn.err span { animation:none; background:repeating-linear-gradient(90deg,var(--c) 0 2px,transparent 2px 8px); }
+.uf-conn.off span { --c:var(--divider-strong); }
+.uf-conn.err span { --c:var(--err); }
+@keyframes uf-flow { to { background-position:13px 0; } }
+@keyframes uf-flowv { to { background-position:0 13px; } }
+/* Switch history (Diagnostics only). */
+.uf-hist { margin-top:12px; border-top:1px solid var(--divider); padding-top:10px; display:grid; gap:6px;
+  font-size:var(--fs-small); color:var(--ink-2); }
+.uf-h-row { display:flex; align-items:baseline; gap:10px; min-width:0; }
+.uf-h-row time { font-family:var(--mono); color:var(--ink-3); min-width:44px; flex:none; }
+.uf-h-k { width:7px; height:7px; border-radius:50%; flex:none; background:var(--warn); align-self:center; }
+.uf-h-k.err { background:var(--err); }
+.uf-h-k.ok { background:var(--ok); }
+.uf-h-x { min-width:0; overflow-wrap:anywhere; }
+@media (prefers-reduced-motion: reduce) { .uf-conn span { animation:none; } .uf-hop { transition:none; } }
+@media (max-width:760px) {
+  .uf-line { grid-template-columns:1fr; justify-items:stretch; }
+  .uf-station { flex-direction:row; justify-content:flex-start; gap:12px; max-width:none; min-width:0; }
+  .uf-st-n, .uf-st-s { text-align:left; }
+  .uf-conn { height:24px; padding:0 0 0 17px; }
+  .uf-conn span { width:3px; height:100%; background:repeating-linear-gradient(180deg,var(--c) 0 6px,transparent 6px 13px);
+    background-size:100% 13px; animation-name:uf-flowv; }
+  .uf-conn.off span, .uf-conn.err span { background:repeating-linear-gradient(180deg,var(--c) 0 2px,transparent 2px 8px); }
+}
+/* Small technical names under a display name (interface or server). */
+.uf-ndm, .insp-row-sub { display:block; font:var(--fs-caption) var(--mono); color:var(--ink-3); overflow:hidden; text-overflow:ellipsis; }
+.uf-ed-n .uf-ndm { display:inline; margin-left:6px; }
+
+/* "Path to server" dialog (page-connections.js ufPathForm / openPathEditor). */
+.uf-ed-radio { display:flex; gap:8px; flex-wrap:wrap; margin:4px 0 12px; }
+.uf-ed-radio label { display:flex; align-items:center; gap:8px; padding:8px 12px; cursor:pointer;
+  border:1px solid var(--divider-strong); border-radius:var(--radius-sm); }
+.uf-ed-radio label.on { border-color:var(--accent); background:var(--accent-tint); }
+.uf-ed-via { display:grid; gap:8px; }
+.uf-ed-list { display:grid; gap:6px; }
+.uf-ed-row { display:flex; align-items:center; gap:8px; padding:6px 8px; min-width:0;
+  background:var(--card-2); border:1px solid var(--divider); border-radius:var(--radius-sm); }
+.uf-ed-row.dragging { opacity:.5; border-style:dashed; border-color:var(--accent); }
+.uf-ed-grip { cursor:grab; color:var(--ink-3); user-select:none; }
+.uf-ed-i { font:600 var(--fs-small) var(--mono); color:var(--ink-3); min-width:1.2em; text-align:right; }
+.uf-ed-row:first-child .uf-ed-i { color:var(--ok); }
+.uf-ed-n { flex:1 1 auto; min-width:0; overflow-wrap:anywhere; }
+.uf-ed-ms { font-family:var(--mono); color:var(--ink-3); flex:none; }
+.uf-ed-miss { font-size:var(--fs-caption); color:var(--err); }
+.uf-ed-ord { display:inline-flex; gap:4px; flex:none; }
+.uf-ed-ord .btn { padding:1px 8px; line-height:1.2; min-height:26px; }
+.uf-ed-add { display:flex; gap:8px; }
+.uf-ed-add select { flex:1 1 auto; min-width:0; }
+.uf-ed-via .check.disabled { opacity:.6; }
+.uf-ed-adv > summary { cursor:pointer; color:var(--ink-2); font-size:var(--fs-small); }
+.uf-ed-nums { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:10px; }
+.uf-ed-now { font-size:var(--fs-small); color:var(--ink-2); background:var(--card-2); border:1px solid var(--divider);
+  border-radius:var(--radius-sm); padding:8px 10px; margin-bottom:10px; overflow-wrap:anywhere; }
+.uf-ed-now b { color:var(--ink); font-weight:600; }
+.uf-ed-now .btn { margin-top:6px; }
+.uf-ed-warn { color:var(--warn); margin-top:4px; }
+.uf-ed-line { display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-top:12px; font-size:var(--fs-control); }
+.uf-ed-k { color:var(--ink-2); }
+
+/* Tunnel test result (app.js ufDiagView), on the connection card and in Diagnostics. */
+.uf-diag { margin-top:12px; padding:12px; border:1px solid var(--divider); border-radius:var(--radius-sm); background:var(--card-2);
+  display:grid; gap:8px; min-width:0; font-size:var(--fs-small); }
+.uf-diag-err { color:var(--err); }
+.uf-diag-v { display:flex; align-items:center; gap:10px; flex-wrap:wrap; font-size:var(--fs-control); color:var(--ink); }
+.uf-diag-v .pill { text-transform:uppercase; font-size:var(--fs-caption); letter-spacing:var(--ls-caps); font-weight:600; padding:3px 9px; }
+.uf-diag-kv { display:grid; grid-template-columns:max-content minmax(0,1fr); gap:6px 14px; align-items:center; }
+.uf-diag-k { color:var(--ink-3); }
+.uf-diag-x { color:var(--ink); min-width:0; overflow-wrap:anywhere; }
+.uf-steps, .uf-cnts { display:flex; flex-wrap:wrap; gap:6px; }
+.uf-step { display:inline-flex; align-items:baseline; gap:5px; padding:2px 8px; border-radius:var(--radius-pill);
+  border:1px solid var(--ok); color:var(--ok); background:var(--ok-tint); }
+.uf-step b { font:600 var(--fs-small) var(--mono); }
+.uf-step small { font-size:var(--fs-caption); }
+.uf-step.lost { border-color:var(--err); color:var(--err); background:var(--err-tint); }
+.uf-step.part, .uf-step.frag { border-color:var(--warn); color:var(--warn); background:var(--warn-tint); }
+.uf-step.frag { border-style:dashed; }
+.uf-cnt { font-family:var(--mono); color:var(--ink-2); }
+.uf-bad { color:var(--err); font-weight:600; }
+/* Diagnostics: "Paths to servers" card (page-diagnostics.js diagCascadesCard). */
+.uf-dg { display:grid; gap:14px; }
+.uf-dg-t + .uf-dg-t { border-top:1px solid var(--divider); padding-top:14px; }
+.uf-dg-h { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:6px; }
+.uf-dg-acts { margin-left:auto; display:flex; gap:8px; flex-wrap:wrap; }
+@media (max-width:480px) {
+  .uf-diag-kv { grid-template-columns:1fr; gap:2px; }
+  .uf-diag-k { margin-top:6px; }
+  .uf-dg-acts { margin-left:0; }
+  .uf-ed-row { flex-wrap:wrap; }
+  .uf-ed-ord { margin-left:auto; }
+}
+
+/* Exit group cards (app.js foChainCard): plain-word mode, "Now:" line, "?" help, More menu. */
+.fo-mode { text-transform:none; }
+.fo-g-q { font-weight:700; border-radius:50%; }
+.fo-g-help { margin-top:6px; }
+.fo-g-now { margin-top:6px; font-size:var(--fs-control); color:var(--ink-2); }
+.fo-more { position:relative; }
+.fo-more.down .fo-more-list { bottom:auto; top:calc(100% + 4px); }
+/* Routing (stage 3): the selection bar shows only while lists are ticked; "select all" sits in the header. */
+.rl-bulk { display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin-bottom:10px; padding:8px 12px;
+  border:1px solid var(--accent); border-radius:var(--radius-sm); background:var(--accent-tint); }
+.rl-bulk[hidden] { display:none; }
+/* Wave 6: the count leads the batch bar; it sticks under the topbar so the actions stay in reach while a
+   long list scrolls (RULES T3, M5), and the state chips carry their counts. */
+.rl-bulk { position:sticky; top:var(--topbar-h); z-index:3; }
+.rl-bulk-n { font-weight:600; margin-right:4px; }
+.rl-chip-n { opacity:.75; font-variant-numeric:tabular-nums; }
+/* DNS rules on the query path reuse the same batch bar; the box sits before the match text. */
+.qp-bulk { margin:var(--sp-2) 0; }
+.qp-bulk .rl-bulk { margin:6px 0 0; }
+.qp-selall { display:inline-flex; align-items:center; gap:6px; cursor:pointer; }
+.qp-sel { margin-right:8px; vertical-align:middle; }
+.dns-fast-sort { display:inline-flex; align-items:center; gap:6px; margin-left:auto; }
+.rl-head-list { display:flex; align-items:center; gap:8px; }
+.rl-more { min-width:36px; font-weight:700; letter-spacing:1px; }
+details.rl-how { margin-top:6px; }
+/* Connections detail (stage 3): the interface name and the last speed test, small and muted. */
+.insp-title .insp-tech { display:block; font:var(--fs-caption) var(--mono); color:var(--ink-3); font-weight:400; margin-top:2px; }
+.insp-tp { font-size:var(--fs-small); color:var(--ink-3); margin-top:4px; }
+details.rl-how > summary { cursor:pointer; }
+.fo-more-list { position:absolute; right:0; bottom:calc(100% + 4px); z-index:20; display:grid; gap:4px; min-width:200px;
+  padding:6px; background:var(--card); border:1px solid var(--divider-strong); border-radius:var(--radius-sm); box-shadow:var(--shadow-elevated); }
+.fo-more-list .btn { justify-content:flex-start; text-align:left; width:100%; }
+.fo-empty { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
+
+
+/* ---------- Shared components (app.js: statusPill, emptyBlock, addButton, foldList, asSwitch) ---------- */
+/* One title rule: a card or section title is sentence case at one size and weight; ALL CAPS stays
+   only on small field labels and column headers. */
+.insp-deps-t, .fo-log-t, .sx-section { font-size:var(--fs-lg); font-weight:600; color:var(--ink);
+  letter-spacing:var(--ls-tight); text-transform:none; }
+/* Status pill (UI_SPEC 5): dot + word on a tinted background. ok / warn / err / muted (not checked) / info. */
+.pill.st { font-size:var(--fs-caption); font-weight:600; letter-spacing:var(--ls-caps); text-transform:uppercase;
+  padding:3px 9px; gap:6px; white-space:nowrap; font-style:normal; }
+.pill.info { color:var(--accent-light); background:var(--accent-tint); }
+.pill.st.muted .dot { background:transparent; box-shadow:inset 0 0 0 1.5px currentColor; }
+/* Empty state: one sentence, an optional hint, an optional primary action. */
+.empty-block { display:flex; flex-direction:column; align-items:flex-start; gap:var(--sp-2); padding:var(--sp-3) 0; text-align:left; }
+.empty.empty-block { align-items:center; text-align:center; padding:var(--sp-5) var(--sp-3); }
+.empty-t { font-size:var(--fs-body); color:var(--ink-2); }
+.empty-h { font-size:var(--fs-small); color:var(--ink-3); max-width:60ch; }
+/* Warning block (warnBlock): one sentence on the warn tint and the action that fixes it. */
+.warn-block { display:flex; align-items:center; flex-wrap:wrap; gap:var(--sp-2) var(--sp-3); margin:var(--sp-2) 0;
+  padding:10px 12px; border:1px solid var(--warn); border-left-width:3px; border-radius:var(--radius-sm);
+  background:var(--warn-tint); color:var(--ink); }
+.warn-block.err { border-color:var(--err); background:var(--err-tint); }
+.warn-block-t { flex:1 1 220px; min-width:0; overflow-wrap:anywhere; font-size:var(--fs-body); line-height:1.45; }
+.warn-block > .btn { flex:none; }
+.fo-e-used .chip .pill.st.fo-chip-pill { padding:1px 7px; }
+/* Diagnostics verdict (diagVerdictCard): the answer, the problems as links, the full-check line. */
+.diag-v-head { display:flex; align-items:center; flex-wrap:wrap; gap:var(--sp-2) var(--sp-3); }
+.diag-v-list { list-style:none; margin:var(--sp-3) 0 0; padding:0; display:grid; gap:6px; }
+.diag-v-list[hidden] { display:none; }
+.diag-v-list li.diag-v-more { display:block; }
+.diag-v-more .diag-v-list { margin-top:6px; }
+.diag-v-list li { display:flex; align-items:baseline; gap:var(--sp-2); min-width:0; }
+.diag-v-list li > .pill { flex:none; }
+.diag-v-link { color:var(--ink); overflow-wrap:anywhere; text-align:left; }
+a.diag-v-link { text-decoration:underline; text-decoration-color:var(--divider-strong); text-underline-offset:3px; }
+.linkbtn { background:none; border:0; padding:0; font:inherit; cursor:pointer; text-decoration:underline;
+  text-decoration-color:var(--divider-strong); text-underline-offset:3px; }
+.linkbtn:focus-visible, a.diag-v-link:focus-visible { outline:2px solid var(--accent); outline-offset:2px; border-radius:2px; }
+.uf-ndm-i { font:var(--fs-caption) var(--mono); color:var(--ink-3); }
+.diag-v-ctl { display:flex; align-items:center; flex-wrap:wrap; gap:var(--sp-2) var(--sp-3); }
+.diag-v-run { display:flex; align-items:center; flex-wrap:wrap; gap:var(--sp-2) var(--sp-3); margin-top:var(--sp-3); }
+details.diag-tech { margin-top:var(--sp-2); }
+details.diag-tech > summary { cursor:pointer; }
+/* Settings: the unsaved-changes bar (sticky to the window bottom, only while dirty), the folded
+   "Advanced" section of the index, and the danger zone at the end. */
+.savebar { position:sticky; bottom:0; z-index:20; display:flex; align-items:center; justify-content:space-between;
+  flex-wrap:wrap; gap:var(--sp-2) var(--sp-3); margin-top:var(--sp-4); padding:10px var(--sp-4);
+  background:var(--card); border:1px solid var(--divider); border-top:2px solid var(--warn);
+  border-radius:var(--radius) var(--radius) 0 0; box-shadow:0 -6px 18px rgba(0,0,0,.22); }
+.savebar[hidden] { display:none; }
+.savebar-l, .savebar-r { display:flex; align-items:center; gap:var(--sp-2); flex-wrap:wrap; }
+.savebar .dirty-badge { margin-right:0; font-weight:600; }
+/* Which changed settings need a restart, said once at the save point (RULES S8). */
+.savebar-restart { font-size:var(--fs-small); color:var(--ink-2); }
+.savebar-restart::before { content:"↻ "; color:var(--ink-3); }
+.savebar-restart[hidden] { display:none; }
+.savebar-hidden { font-size:var(--fs-small); color:var(--warn); display:inline-flex; align-items:center; gap:4px; }
+.sx-empty { display:flex; align-items:center; flex-wrap:wrap; gap:var(--sp-2); padding:var(--sp-4) 0; color:var(--ink-2); }
+/* Saved, waiting only for the restart: the bar is a notice, not an unsaved-changes warning. */
+.savebar.savebar-pending { border-top-color:var(--accent); }
+/* Room for the phone's fixed Apply bar under the sticky save bar, so at the end of the page the bar
+   sits below the danger zone instead of over its Restart button (B-S4). */
+.savebar-spacer { height:0; }
+.ui-port-hint.upd-err { color:var(--err); }
+.ui-port-warn { color:var(--warn); margin-top:4px; }
+@media (max-width:560px) { .savebar-r { width:100%; } .savebar-r .btn { flex:1 1 0; } }
+details.sx-adv > summary.sx-section { cursor:pointer; display:list-item; }
+.danger-zone { margin-top:var(--sp-5); border-color:var(--err); }
+.danger-zone-t { font-size:var(--fs-lg); font-weight:600; color:var(--err); margin-bottom:var(--sp-2); }
+.danger-row { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:var(--sp-2) var(--sp-4);
+  padding:var(--sp-3) 0; border-top:1px solid var(--divider); }
+.danger-row > div { flex:1 1 260px; min-width:0; }
+.danger-row-t { font-weight:600; color:var(--ink); margin-bottom:2px; }
+/* B-S11: outlined, so the danger actions read as buttons, not as red link text. */
+.danger-zone .btn-danger { border-color:var(--err); }
+/* "Show all N" fold. */
+.fold-more > summary { cursor:pointer; margin:6px 0; }
+/* On/off checkbox drawn as a switch (asSwitch). */
+input[type=checkbox].sw { appearance:none; -webkit-appearance:none; position:relative; flex:none; width:36px; height:20px;
+  margin:0; border-radius:var(--radius-pill); background:var(--divider-strong); cursor:pointer;
+  transition:background var(--t); vertical-align:middle; }
+input[type=checkbox].sw::before { content:""; position:absolute; top:2px; left:2px; width:16px; height:16px; border-radius:50%;
+  background:#fff; box-shadow:0 1px 2px rgba(0,0,0,.3); transition:transform var(--t); }
+input[type=checkbox].sw:checked { background:var(--accent); }
+input[type=checkbox].sw:checked::before { transform:translateX(16px); }
+input[type=checkbox].sw:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+input[type=checkbox].sw:disabled { opacity:.5; cursor:default; }
+@media (prefers-reduced-motion: reduce) { input[type=checkbox].sw, input[type=checkbox].sw::before { transition:none; } }
+/* Numbers line up in columns everywhere; nothing renders below the caption size. */
+body { font-variant-numeric:tabular-nums; }
+small { font-size:max(var(--fs-caption), .8em); }
+/* A status pill that was given no dot element still shows one, so every state reads dot + word. */
+.pill.st:not(:has(> .dot))::before { content:""; width:6px; height:6px; border-radius:50%; background:currentColor; flex:none; }
+.pill.st.muted:not(:has(> .dot))::before { background:transparent; box-shadow:inset 0 0 0 1.5px currentColor; }
+/* Wave 1 shared components (app.js): destructive confirm, inline field errors, disabled-with-reason. */
+.modal-danger .btn-danger { background:var(--err); border-color:var(--err); color:var(--bg); font-weight:600; }
+.modal-danger .btn-danger:hover { filter:brightness(1.08); background:var(--err); }
+.confirm-deps { margin:0 0 12px; padding:10px 12px; border-left:3px solid var(--warn); background:var(--warn-tint); border-radius:6px; }
+.confirm-deps-t { font-weight:600; margin-bottom:4px; }
+.confirm-deps ul { margin:0; padding-left:18px; }
+.confirm-deps li { margin:2px 0; overflow-wrap:anywhere; }
+.field-err { color:var(--err); font-size:var(--fs-caption, 12px); margin-top:4px; overflow-wrap:anywhere; }
+input.is-invalid, select.is-invalid, textarea.is-invalid { border-color:var(--err); box-shadow:0 0 0 1px var(--err); }
+.why-off-wrap { display:inline-flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.why-off { color:var(--ink-2); font-size:var(--fs-caption, 12px); }
+.why-off-fix { font-size:var(--fs-caption, 12px); }
+.fo-more-list [role=menuitem]:focus-visible { outline:2px solid var(--accent-solid); outline-offset:-2px; }
+.btn-link { background:none; border:0; padding:0; font:inherit; color:var(--accent-light); cursor:pointer; text-decoration:underline; text-underline-offset:2px; }
+
+/* Wave 2 (A): the action next to a connection's problem; a warning said at the point of choice. */
+.insp-fix { display:flex; gap:8px; flex-wrap:wrap; margin-top:6px; }
+.field-warn { color:var(--warn); }
+
+/* Wave 3: touch sizes on a coarse pointer (a phone or tablet finger). Every control a finger presses
+   is at least 44px tall; checkboxes and radios are 20px with the whole row as their target; switches
+   are 44x24. Scoped to (pointer: coarse) so a desktop mouse keeps the dense layout. */
+@media (pointer: coarse) {
+  .btn, .btn-sm, .btn-icon, .tab, [role="tab"], [role="menuitem"], .nav-item, .ord-btn,
+  .dns-nav-item, .dns-fast-name, .dns-fast-chevron, .dns-fast-filter, .dns-fast-use, .dns-fast-more,
+  .sx-facet, .uf-alt, .insp-row, .card-head[role="button"], select {
+    min-height:44px;
+  }
+  .ask-row .btn { min-height:44px; }
+  .btn-sm { padding-top:10px; padding-bottom:10px; }
+  .ord-btn, .btn-icon, .dns-fast-chevron { min-width:44px; }
+  /* Disclosure rows and the links that sit on their own line act as buttons too. */
+  summary { min-height:44px; padding-block:12px; box-sizing:border-box; }
+  .dash-h-item, .diag-v-link, .why-off-fix {
+    display:inline-flex; align-items:center; min-height:44px;
+  }
+  /* Checkboxes and radios: a 20px box, and the label row around it is the 44px target. */
+  input[type=checkbox]:not(.sw):not(.nav-toggle), input[type=radio] { width:20px; height:20px; flex:none; }
+  .check, label:has(> input[type=checkbox]:not(.nav-toggle)), label:has(> input[type=radio]) { min-height:44px; }
+  /* Switches: 44x24, knob 20px. */
+  .toggle { width:44px; height:24px; margin-top:0; }
+  .toggle::after { width:20px; height:20px; }
+  .toggle.on::after { left:22px; }
+  input[type=checkbox].sw { width:44px; height:24px; }
+  input[type=checkbox].sw::before { width:20px; height:20px; }
+  input[type=checkbox].sw:checked::before { transform:translateX(20px); }
+  /* Wave 7, measured at 390px with touch emulation: the row pickers (Connections, Routing) were 32px
+     and 20px wide, the routing "…" 36px, and a link-button inside a group card fell back to inline
+     (38px tall). The pickers grow their hit area into the row's padding without moving the row. */
+  .insp-pick { min-width:44px; justify-content:center; padding:0; }
+  .rl-pick { display:inline-flex; align-items:center; justify-content:center; min-width:44px; min-height:44px; margin:-12px -4px -12px -12px; }
+  .rl-pick > input { margin-right:0 !important; }
+  .rl-more { min-width:44px; }
+  a.btn { display:inline-flex; align-items:center; }
+}
+.rl-pick { display:inline-flex; align-items:center; cursor:pointer; }
+.rl-selcell, .rl-head-sel { display:flex; align-items:center; justify-content:center; min-width:0; }
+
+/* Wave 4 A: health chips that link to the item, the item's highlight on arrival, group check line,
+   toast action. */
+.dash-h-item { display:inline-flex; align-items:center; gap:2px; cursor:pointer; }
+.dash-h-chev { color:var(--ink-2); font-size:1.05em; line-height:1; padding:0 4px 0 1px; }
+.dash-h-item:hover .dash-h-chev { color:var(--ink); }
+.dash-h-link { color:var(--accent); margin-left:4px; }
+.dash-h-link:hover { text-decoration:underline; }
+@keyframes flash-target { 0%,40% { box-shadow:0 0 0 3px var(--accent-glow), 0 0 0 1px var(--accent) inset; } 100% { box-shadow:none; } }
+.flash-target { animation:flash-target 2.4s ease-out 1; }
+.fo-g-check { margin:6px 0 2px; }
+.fo-g-check.busy::before { content:"…"; margin-right:4px; }
+.fo-g-check.err { color:var(--err); }
+.fo-hop-l .btn-link { margin-left:6px; }
+.toast .toast-act { margin-left:12px; }
+
+/* Safe Test countdown: tabular digits so the banner does not jitter every second. */
+.fs-clock { font-variant-numeric:tabular-nums; }
+
+/* Wave 8 part B (C3B-A2): review rows link to their objects; the way back to the review floats. */
+.linklike { background:none; border:0; padding:0; margin:0; font:inherit; color:var(--accent); cursor:pointer;
+  text-align:start; text-decoration:underline; text-underline-offset:2px; }
+.linklike:hover { color:var(--accent-light); }
+.linklike:focus-visible { outline:2px solid var(--accent); outline-offset:2px; border-radius:2px; }
+.cs-obj.linklike { font-weight:600; }
+.review-return { position:fixed; right:16px; bottom:16px; z-index:60; display:flex; gap:4px; align-items:center;
+  padding:6px; background:var(--card); border:1px solid var(--divider); border-radius:var(--radius-sm);
+  box-shadow:0 6px 24px rgba(0,0,0,.35); }
+@media (max-width:760px) {
+  .review-return { left:12px; right:12px; bottom:calc(60px + env(safe-area-inset-bottom, 0px)); justify-content:space-between; }
+}
+/* S3-04 (wave 8A): the server set-up steps above the dialog body. */
+.wiz-steps { display:flex; gap:var(--sp-3); flex-wrap:wrap; list-style:none; margin:0 0 var(--sp-3); padding:0;
+  font-size:var(--fs-small); color:var(--ink-3); }
+.wiz-steps li.on { color:var(--ink); font-weight:600; }
+.wiz-steps li.done { color:var(--ink-2); }
+.proto-more { margin-top:4px; font-size:var(--fs-small); }
+/* G3-05 (wave 8A): the group type as three radio cards; the probe settings folded. */
+.fo-type-cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:8px; margin-bottom:6px; }
+.fo-type-card { display:flex; gap:8px; align-items:flex-start; padding:8px 10px; border:1px solid var(--divider);
+  border-radius:var(--radius-sm); cursor:pointer; }
+.fo-type-card:has(input:checked) { border-color:var(--accent); background:var(--accent-tint); }
+.fo-type-card input { margin-top:3px; }
+.fo-probe { margin:0 0 12px; }
+.fo-probe > summary { cursor:pointer; font-weight:600; margin-bottom:8px; }
+/* Diagnostics: checks folded under their cause (C4B-G1); a reduced-motion target keeps a still ring (C4B-D1). */
+.diag-cause-rows { margin:0 0 8px 30px; }
+.diag-cause-rows > summary { cursor:pointer; min-height:24px; padding:4px 0; color:var(--ink-3); font-size:var(--fs-small); }
+@media (prefers-reduced-motion:reduce) { .dns-check-target { outline:2px solid var(--accent); outline-offset:2px; } }
+
+/* Feed status and source updates (wave 9, C4B-U1/U2/U5): a feed list's own line under its count, and
+   the review's "Source updates" section with its own apply action. */
+.rl-feedline { margin-top:3px; }
+.rl-feedline .rl-feed-err { color:var(--err); word-break:break-word; }
+.rl-feedline .rl-feed-held { color:var(--warn); }
+.cs-sources-foot { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-top:8px; }
+
+/* Wave 9 (C4B-H1, C4B-S1): on a phone the global routing switch took its own header row on every page.
+   It stays on Dashboard and Settings, and anywhere while routing is off (the amber banner also offers
+   "Switch on"); elsewhere the header is one row again. Settings' filter chips stop being sticky on a
+   phone, so header + chips + save bar no longer take a third of the screen while editing. */
+@media (max-width:760px) {
+  body:not([data-page="dashboard"]):not([data-page="settings"]) .routing-switch:not(.off) { display:none; }
+  .routing-switch .rs-label { display:none; }
+  .sx-top { position:static; }
+}
+/* C4B-R1: the "On" heading ran into "List" ("ON LIST"): centred over its box, with room before the list name. */
+.rlhead .rl-head-on { text-align:center; padding-right:10px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.rlhead .rl-head-list { padding-left:6px; }
+/* C4B-A3: on a phone the Safe Test banner scrolled away and the only bar left invited another Apply.
+   While a test runs the banner itself is the bottom bar (countdown, Keep, Roll back), the Apply bar steps
+   aside, and the page keeps room for it. */
+@media (max-width:760px) {
+  body:has(#failsafe-banner[style*="block"]) #failsafe-banner { position:fixed; left:0; right:0; bottom:0; z-index:46;
+    padding:6px 8px calc(6px + env(safe-area-inset-bottom, 0px)); background:var(--bg); box-shadow:0 -2px 10px rgba(0,0,0,.25); }
+  body:has(#failsafe-banner[style*="block"]) #failsafe-banner .fs-detail { display:none; }
+  body:has(#failsafe-banner[style*="block"]) .topbar #applybtn { display:none; }
+  body:has(#failsafe-banner[style*="block"]) .content { padding-bottom:130px; }
+  /* C5-19: toasts sit above the test bar, never over its countdown and Keep. */
+  body:has(#failsafe-banner[style*="block"]) .toasts { bottom:calc(var(--fs-bar-h, 120px) + 10px); }
+}
+/* Settings › Automation (wave 9, A4-05): one row per thing WayHop does by itself. */
+.auto-list { display:flex; flex-direction:column; }
+.auto-row { display:flex; align-items:center; gap:12px; padding:9px 0; border-top:1px solid var(--divider); }
+.auto-row:first-child { border-top:0; }
+.auto-main { flex:1; min-width:0; }
+.auto-name { font-weight:600; }
+.auto-acts { display:flex; align-items:center; gap:8px; flex:none; }
+@media (max-width:760px) { .auto-row { flex-wrap:wrap; } .auto-acts { width:100%; justify-content:flex-end; } }

@@ -7,7 +7,7 @@ import (
 )
 
 // TestGroupInterruptOnSwitch: the opt-in InterruptOnSwitch flag emits sing-box's
-// interrupt_exist_connections on both urltest/fallback and selector groups, and is a byte-identical
+// interrupt_exist_connections on urltest, fallback (a daemon-driven selector) and selector groups, and is a byte-identical
 // no-op when unset (default).
 func TestGroupInterruptOnSwitch(t *testing.T) {
 	// Default (unset): the key must be ABSENT — existing profiles render identically.
@@ -22,7 +22,7 @@ func TestGroupInterruptOnSwitch(t *testing.T) {
 		wantTyp string
 	}{
 		{"urltest", model.GroupURLTest, "urltest"},
-		{"fallback", model.GroupFallback, "urltest"},
+		{"fallback", model.GroupFallback, "selector"}, // driven in order by the daemon (coreorder.go)
 		{"selector", model.GroupSelector, "selector"},
 	}
 	for _, c := range cases {

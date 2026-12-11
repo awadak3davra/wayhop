@@ -3,6 +3,134 @@
 All notable changes to WayHop are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.6.0] — 2026-12-09
+
+### Upgrade note
+- **Going back to 0.5.x is not a binary swap.** A 0.5.x build does not know FakeIP or WayHop's own
+  DNS forwarder: it replays the FakeIP rules with no resolver behind them and drops both settings on
+  its first save. Before installing an older build, turn FakeIP off on every list and the native
+  resolver off, Apply & Save on 0.6.0, then swap the binary.
+
+### Added
+- **KeeneticOS without sing-box.** In fast routing mode the proxy core now starts only when something
+  needs it. WayHop's own DNS forwarder serves DoH, DoT and plain resolvers (direct, or through a
+  native tunnel or group), so encrypted DNS alone no longer keeps sing-box running. Review & Apply
+  says when an Apply stops a core nothing needs any more. On OpenWrt a fast plan that pins nothing to
+  the core runs without it as well.
+- **FakeIP for a routing list** (KeeneticOS fast mode, the list editor's Advanced section). Each name
+  gets an address of its own from 198.18.0.0/15, resolved through the list's own tunnel, so sites that
+  share a CDN address with a listed name no longer follow it into the tunnel. Only the LAN's bridges
+  reach the translation; WAN, second uplinks and tunnels are refused, and a flood of random names
+  cannot evict mappings in use.
+- **Path to server: a native tunnel over other tunnels** (KeeneticOS). A WireGuard or AmneziaWG
+  connection can name an ordered list of carrier tunnels. When its path fails twice WayHop moves the
+  peer to the next working carrier, uses the direct path only when no carrier works and never behind
+  a kill switch, retries the preferred carrier on a timer and reports each switch in the journal and
+  the Telegram bot. Shown as "Path to server" on the connection card.
+- **Routing lists update themselves.** A list whose downloaded source changed is applied on its own
+  (on for catalogue lists, off for custom ones), on top of what is in service and without touching
+  other pending edits, then checked for 60 seconds and put back if connectivity drops. An update is
+  held for review when it changes more than a quarter of the list, shrinks it below half, covers your
+  network, the router, its gateway or a server, comes during a Safe Test, or comes within 6 hours of
+  the previous one. On sing-box routers the downloaded part of a list lives in its own rule-set file,
+  so an update goes in without restarting the core.
+- **Component updates.** A daily check for each component, and an optional install inside a window
+  (04:00-05:00 router time by default) with a health check and a return to the previous build. It
+  never runs during a Safe Test or an Apply; sing-box is offered for review, never installed by itself.
+- **DNS: optional daily switch to the fastest encrypted resolver** with the same filtering (it must be
+  20% faster), staged for Review & Apply, and a warning when the default resolver fails three
+  measurements in a row while others answer.
+- **Subscriptions** remember which entries they brought; a refresh can remove servers the provider
+  dropped (kept while a list or group uses them), filter by name or regular expression, and shows
+  the provider's traffic and expiry lines instead of importing them. New servers join the group chosen
+  at import.
+- **Imports:** vless, trojan and vmess links with the XHTTP transport (used on the sing-box-extended
+  core; kept switched off with the reason on vanilla sing-box), and hysteria2 `fm=` (salamander and
+  packet-size masks). A switch to block QUIC so browsers fall back to TCP.
+- **The sing-box-extended fork** is recognised, updated from its own releases and never replaced by
+  upstream without a confirm. Installs are sized by the real binary, about half the space they asked
+  for before.
+- **Panel:** search, state filters with counts, multi-select and batch actions with undo on
+  Connections and Routing; deleting a list can be undone for 10 seconds; keyboard navigation in the
+  connections list ("/" searches, arrows move, Delete deletes the selection); an Automation block in
+  Settings; Telegram alerts for component updates and for changes left unapplied for a day.
+
+### Changed
+- **Safe Test is commit-confirmed.** When the test window ends without Keep & Save the router rolls
+  back, healthy or not. The banner counts down and offers Extend (up to three windows) and Roll back
+  now, and stays on every page and after a reload.
+- **Review & Apply lists every saved but unapplied change**, DNS settings included, each with its own
+  Undo; the header button shows how many there are. A new WayHop build that would generate a
+  different configuration shows one "WayHop update" row, and one Apply puts it in use. An Apply leaves
+  a core whose configuration did not change running.
+- **Exit groups keep their choice.** A fastest group no longer flips between two near-equal exits on
+  every Apply and restart; the current member is left only after a set number of failed checks
+  (default 3) or at once when its link is down. "In order" groups on the sing-box core now keep the
+  operator's order instead of picking the fastest, return to the first member after 5 minutes and
+  write each switch to the journal.
+- **"Failover" is now "Exit groups"**, and a tunnel's own underlay moved to "Path to server" on its
+  connection card. Every page answers its main question on the first screen; an exit's state is worded
+  the same everywhere (switched off by you, not working and why, checking, working), and a list whose
+  exit cannot work turns the Dashboard amber.
+- **The panel loads less.** Each page's strings load with the page, and every file URL carries the
+  build, so a new build never runs with a stale script or dictionary. The Russian translation is
+  complete.
+
+### Security
+- **A client without a session can no longer run the router out of memory.** Requests for files the
+  panel does not have each left an entry behind, up to a megabyte a request. Nothing is kept for a
+  missing file, request headers are limited to 32 KiB, and the panel holds at most 64 connections
+  from one address and 512 in all.
+- **A stalled login no longer blocks everyone else's.** A connection that sent half a login and
+  stopped held the lock that logins, the first-run setup and the password change share.
+- **The request log cannot be written into from outside.** A percent-encoded newline in a request
+  path started a log line of the sender's choosing; paths are logged escaped and cut at 256 bytes.
+- **A Settings save checks the paths it changes.** The core config must stay a `.json` file inside
+  WayHop's own directory, and the core binary must be a sing-box executable: the daemon writes the
+  one and runs the other as root, and any path was accepted. The data directory is no longer
+  changed from the panel.
+
+### Fixed
+- **Imports refuse what is not a connection.** A sing-box config's outbound with no server was
+  stored and then failed every Apply until it was deleted by hand. Share links, Clash lists and
+  sing-box configs now refuse an entry with no server, with `0.0.0.0` or a bare number for one (a
+  provider's "Expires" and "Traffic" lines), or with no uuid or password, each with its reason.
+- **A password with a colon is kept whole** in `trojan://` and `anytls://` links. A VMess port that
+  is not a number is an error instead of 443. One unreadable entry of a Clash list no longer
+  discards the list. TCP with an HTTP header (`headerType=http`) imports as the http transport.
+- **A subscription refresh says what it left out.** A scheduled refresh that imported something
+  said nothing about the lines it refused; the count and the first reason are in the log and on the
+  Settings card. A download that breaks off is an error in the manual import too.
+- **A config imported from another router keeps this router's panel address and paths.** The other
+  router's listen address was stored, and the daemon could not start on it. A Settings save refuses
+  a panel address the router does not hold.
+- **"Update WayHop" installs only a newer release**, and a release candidate is older than its
+  release (a build on `-rc1` was told it was up to date when the release came out).
+- **An engine update that the core does not start with is rolled back.** The previous binary is
+  kept until the core has restarted and is put back if it does not.
+- **A group steered by the router's own routing table** no longer moves to a member that the last
+  probe found dead when a probe cycle runs out of time, and the core's own election of such a group
+  is no longer logged, or alerted, as a switch.
+- **Telegram bot:** one chat that Telegram is rate-limiting no longer holds back the other chats'
+  alerts (its own arrive as a summary afterwards); a group cannot occupy every handler; in a group
+  only an owner changes the alert switches, the language and the mute; settings presses no longer
+  rewrite the config file each time; an Apply started from Telegram survives a restart of the bot.
+- **Scheduled backups are written when something changed**, not every interval, and `keep_n` is
+  bounded at 100. A backup restore that fails part-way puts the profile back, and a restore writes
+  the lists' contents at once.
+- **An Apply no longer fails when a downloaded list crosses a size step.** A kernel set is sized from
+  its member count, and a feed that grew or shrank past a power of two made the whole Apply fail on
+  KeeneticOS; such a set is now rebuilt under a temporary name and swapped in.
+- **A tunnel that did not come back after a power cut is reported as down**, and its recovery is told.
+  Only connections added or switched on while the daemon runs keep the quiet first reading.
+- **Connections WayHop created for its own endpoints** on KeeneticOS are no longer listed as the
+  router's tunnels on the Connections page and cannot be adopted as exits.
+- **Health, exit probes, speed tests, diagnostics, Review and the Telegram bot** read the plane the
+  router actually runs: on a router without a core they no longer report sing-box results, and a
+  group the kernel carries is measured through its member in use.
+- **Component update state survives a reboot on OpenWrt**, and an update made by an earlier build is
+  no longer announced again. Settings no longer counts as changed while it loads.
+
 ## [0.5.12] — 2026-11-26
 
 ### Fixed

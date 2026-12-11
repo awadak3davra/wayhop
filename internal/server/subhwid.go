@@ -149,6 +149,9 @@ func subscriptionRedirect(req *http.Request, via []*http.Request) error {
 	return nil
 }
 
+// subscriptionMaxBytes caps a subscription download; a larger answer is refused, never cut.
+const subscriptionMaxBytes = 8 << 20
+
 // subscriptionStatusError is the error for a subscription fetch answered with a status other than
 // 200. A 404 to a fetch that sent no HWID says what it most likely is: Remnawave with its device limit
 // on answers 404 to exactly that, and "404 Not Found" alone reads as a wrong URL.

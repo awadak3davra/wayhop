@@ -30,7 +30,12 @@ var ctflushLocal = ownAddrs
 // plane: Apply, rollback, routing off and on, boot after a restart). It runs once the new plane is
 // live, and ctflush judges each flow by what that plane does with its next packet. Logged.
 func (s *Server) flushStaleFlows(prev, cur *pbr.Plan) {
-	if s.config().Demo || !ctflush.Changed(prev, cur) {
+	if s.config().Demo {
+		return
+	}
+	// An elected table that keeps its member is no move, whatever device each plan seeds it with.
+	prev = s.asElectedPlan(prev, cur)
+	if !ctflush.Changed(prev, cur) {
 		return
 	}
 	t, err := ctflushOpen()

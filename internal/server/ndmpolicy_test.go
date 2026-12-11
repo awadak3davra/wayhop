@@ -204,8 +204,8 @@ func TestHandleKeeneticPolicies(t *testing.T) {
 	if rec.Code != http.StatusOK || !reflect.DeepEqual(out, want) {
 		t.Fatalf("keenetic: %d %s", rec.Code, rec.Body)
 	}
-	if rec, _ := get(&Server{cfg: &config.Config{}, platformOf: func() platform.Platform { return platform.OpenWrt }}); rec.Code != http.StatusUnprocessableEntity {
-		t.Fatalf("off KeeneticOS: %d", rec.Code)
+	if rec, out := get(&Server{cfg: &config.Config{}, platformOf: func() platform.Platform { return platform.OpenWrt }}); rec.Code != http.StatusOK || out == nil || len(out) != 0 {
+		t.Fatalf("off KeeneticOS: %d %s", rec.Code, rec.Body)
 	}
 	if rec, _ := get(&Server{cfg: &config.Config{}, platformOf: keenetic,
 		keeneticPolicyReader: func(context.Context) (string, error) { return "", errExecutionCaptureUnavailable }}); rec.Code != http.StatusServiceUnavailable {

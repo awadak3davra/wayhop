@@ -677,14 +677,14 @@ else
   # often 16 MB total. Offer it only where the earlier free-space probe leaves real room; below that
   # a silent auto-install is how an installer fills someone's flash and takes the router down.
   if [ -n "$PKG" ] && [ -n "$avail_kb" ] && [ "$avail_kb" -ge 25000 ] &&
-     ask "Install sing-box via $PKG (needed to Apply proxy configs) ?" y; then
+     ask "Install sing-box via $PKG now (only needed for VLESS, Hysteria2, Trojan and other proxy protocols) ?" n; then
     run sh -c "$PMINST sing-box" || warn "$PMINST sing-box failed -- install it later"
     if [ -x "$SB" ]; then ok "sing-box: $SB"
     elif command -v sing-box >/dev/null 2>&1; then SB="$(command -v sing-box)"; ok "sing-box: $SB"; fi
   elif [ -n "$PKG" ] && [ -n "$avail_kb" ] && [ "$avail_kb" -lt 25000 ]; then
     info "sing-box: not auto-installed -- only $((avail_kb/1024)) MB free on the overlay"
   fi
-  [ -x "$SB" ] || warn "sing-box not found -- the UI starts, but you cannot Apply a proxy config until it exists at $SB ($PMINST sing-box, or drop the $ARCH build from github.com/SagerNet/sing-box/releases)"
+  [ -x "$SB" ] || info "sing-box: not installed -- not needed for WireGuard/AmneziaWG tunnels in routing mode fast; the Components page installs it when a proxy connection needs it ($PMINST sing-box)"
 fi
 # Version compatibility: WayHop supports sing-box 1.12.x-1.14.x (CI validates every protocol on
 # each). Older than 1.12 lacks features WayHop generates; 1.15+ is untested and may change the schema.

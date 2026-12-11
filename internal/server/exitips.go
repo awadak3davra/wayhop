@@ -193,7 +193,11 @@ func discoveredPeerIPs(ctx context.Context) map[string]string {
 // for a kernel tunnel that records none, its live peer address — is used instead.
 func (s *Server) resolveExitIP(ctx context.Context, e *model.Endpoint, f *exitFacts) (string, bool) {
 	iface := f.link(e)
-	if iface != "" && s.coreUp() {
+	// The bound probe needs no core; it was gated on one being up, so a core-free plane (KeeneticOS
+	// native, OpenWrt fast) showed each tunnel's configured server instead of its real exit.
+	// The applied plan decides, not the saved profile: an endpoint added but not applied yet does not
+	// start a core on this router.
+	if iface != "" && (s.coreUp() || s.coreFreeDatapath() || !s.datapathRequiresCore(s.config(), s.store.Profile())) {
 		if ip := probeEgressIP(ctx, iface, f.wan(ctx)); ip != "" {
 			return ip, true
 		}

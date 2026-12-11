@@ -128,6 +128,11 @@ try {
 // The chunk count is still called out separately: a missing route chunk is the failure this gate was
 // written for, and it would otherwise be one number among twenty-eight.
 const chunkCount = want.filter((f) => /^page-.*\.js$/.test(f)).length;
-const langCount = want.filter((f) => f.startsWith('i18n/')).length;
+// A language is an initial file (i18n/<lang>.js) plus one file per page (i18n/<lang>/page-*.js, loaded
+// with that chunk); both are walked above, and both are counted here so a missing page dictionary
+// shows as a smaller number rather than hiding inside the total.
+const langCount = want.filter((f) => /^i18n\/[^/]+\.js$/.test(f)).length;
+const langPageCount = want.filter((f) => /^i18n\/[^/]+\/page-.*\.js$/.test(f)).length;
 console.log(`target serves this tree's build (${want.length} assets byte-identical, ` +
-  `${chunkCount} route chunk(s) reachable, ${langCount} language file(s) compared; ${commitNote})`);
+  `${chunkCount} route chunk(s) reachable, ${langCount} language file(s) and ${langPageCount} page ` +
+  `dictionaries compared; ${commitNote})`);

@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/netip"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -129,6 +130,10 @@ type Zone struct {
 	// daemon fills the zone only from content of that source, so an edited, unapplied source never
 	// reaches the installed plane.
 	RemoteSource string `json:"remote_source,omitempty"`
+	// FakeIP says the zone's names are answered with FakeIP addresses (fast DNS plane, KeeneticOS):
+	// dnsmasq forwards them to WayHop's FakeIP resolver instead of filling the set itself, and the
+	// resolver puts each synthetic address into the zone's dynamic set.
+	FakeIP bool `json:"fake_ip,omitempty"`
 	// Routed: a large list of the fast DNS plane routed by a table of its own instead of nft sets
 	// (routed.go). Its static prefixes move from V4/V6 to RouteV4/RouteV6; RemoteRouted says its remote
 	// prefixes are routes too (no rlist sets). A direct one is routed by the main table: dropped.
@@ -286,6 +291,13 @@ type Options struct {
 	Offload        string
 	OffloadDevices []string
 
+	// ElectedMembers is, per GROUP egress tag, the member the runtime elector holds the group's table
+	// on (Apply passes it for latency-type groups only). When that member's device is one of the
+	// group's devices it becomes the egress's seed device instead of the first member's, so a table
+	// re-seeded by this plan keeps the elected exit instead of flipping to the first member and back.
+	// Any other value is ignored. nil: the first member, as before.
+	ElectedMembers map[string]string
+
 	// CollectDomainZones, when true, makes Compile gather a list/rule's domain entries into
 	// Zone.Domains (for the Keenetic dnsmasq-ipset plane) instead of warning-and-dropping them.
 	// Default false → the OpenWrt nft path is byte-identical (domains stay warnings).
@@ -318,8 +330,10 @@ type Options struct {
 	// Nil (OpenWrt, whose native interfaces carry the derived wr_* name on purpose) leaves every
 	// device as derived, so the plan is byte-identical.
 	//
-	// It only RENAMES a device (see KernelDevice): an endpoint KernelIface does not route stays
-	// unrouted, so the kernel/proxy partition the generator shares with Compile does not move.
+	// It RENAMES a device (see KernelDevice), with one addition: a plain WireGuard endpoint (engine
+	// sing-box) that the router names a device for is kernel-routed through it, because KeeneticOS
+	// creates such an endpoint natively and runs no core for it. Any other endpoint KernelIface does not
+	// route stays unrouted.
 	Devices map[string]string
 
 	// ListEgresses gives every routing list in "fastest" mode (model.FastestActive, two or more
@@ -404,11 +418,16 @@ func (o *Options) withDefaults() {
 func KernelIface(e *model.Endpoint) string { return kernelIface(e) }
 
 // KernelDevice is KernelIface with the router's own device names applied (see Options.Devices):
-// the device an endpoint's kernel-routed traffic actually leaves through. It is "" exactly when
-// KernelIface is "", so it can rename a device but never make a proxy endpoint kernel-routed.
+// the device an endpoint's kernel-routed traffic actually leaves through. A device the router names
+// for an endpoint wins even when KernelIface derives none: KeeneticOS creates a plain WireGuard
+// endpoint (engine sing-box, what an imported .conf becomes) natively as nwgN, and taking it for a
+// proxy gave its lists no zone while no core ran either, so their traffic left by the WAN (OPUS-D22).
+// Only the KeeneticOS native plan fills devices, so elsewhere the kernel/proxy partition is as before.
 func KernelDevice(e *model.Endpoint, devices map[string]string) string {
 	derived := kernelIface(e)
-	if derived == "" {
+	if derived == "" && e.Protocol != model.ProtoWireGuard {
+		// Never a proxy: a device entry for a VLESS or any other core-only protocol is a mistake, and
+		// routing it into a table would send its traffic down a device that does not carry it.
 		return ""
 	}
 	if device := devices[e.ID]; device != "" {
@@ -540,6 +559,8 @@ func Compile(p *model.Profile, opt Options) (*Plan, []Warning, error) {
 	remoteFor := ""
 	// remoteSrc is that list's source URL, recorded with it (Zone.RemoteSource).
 	remoteSrc := ""
+	// fakeIPFor is read by addZone: the list being added answers its names with FakeIP addresses.
+	fakeIPFor := false
 	// coreOutbound reports an outbound only the core can carry (fast DNS plane): a proxy endpoint or
 	// plugin, or a group none of whose members, nested groups included, has a kernel device.
 	coreOutbound := func(tag string) bool {
@@ -767,6 +788,11 @@ func Compile(p *model.Profile, opt Options) (*Plan, []Warning, error) {
 			z.NDMPolicy = policy // routed by NDM: no WayHop egress, mark or table is allocated for it
 		} else {
 			usedEgress[egTag] = struct{}{}
+		}
+		// FakeIP needs one set per list (an unscoped zone: a device-scoped list compiles into two),
+		// a WayHop mark for the DNAT to match and a device to resolve through (not an NDM policy).
+		if collect && fakeIPFor && len(domains) > 0 && src == nil && !negate && z.NDMPolicy == "" {
+			z.FakeIP = true
 		}
 		// Source-scoped zone (Phase C): the source matchers narrow this zone so its mark is set
 		// ONLY for the matching source. source_ip_cidr → SrcV4/SrcV6; mac/iface/port pass through
@@ -1004,6 +1030,7 @@ func Compile(p *model.Profile, opt Options) (*Plan, []Warning, error) {
 				continue
 			}
 			base := "list_" + nftName(rl.ID)
+			fakeIPFor = rl.FakeIP && k == EgressInterface
 			switch scopeKind {
 			case "only":
 				// Separate MAC / IP source zones so they OR (see the scopeMembers comment).
@@ -1022,6 +1049,7 @@ func Compile(p *model.Profile, opt Options) (*Plan, []Warning, error) {
 			default:
 				addZone(base, egTag, cidrList, nil, false, rl.ID)
 			}
+			fakeIPFor = false
 		}
 	}
 
@@ -1032,7 +1060,7 @@ func Compile(p *model.Profile, opt Options) (*Plan, []Warning, error) {
 		e := &p.Endpoints[i]
 		// Only ENABLED kernel endpoints (a disabled one is never emitted/used, and
 		// generator.endpointBypass also skips it — keep the two in sync).
-		if !e.Enabled || kernelIface(e) == "" {
+		if !e.Enabled || device(e) == "" {
 			continue
 		}
 		if e.Server != "" {
@@ -1099,6 +1127,9 @@ func Compile(p *model.Profile, opt Options) (*Plan, []Warning, error) {
 				devs = listDevices[id]
 			} else if g := p.GroupByID(tag); g != nil {
 				devs = groupDevices(p, g, device, map[string]bool{})
+				if d := electedDevice(p, opt.ElectedMembers[tag], device); d != "" && slices.Contains(devs, d) {
+					eg.Iface = d
+				}
 			}
 			if eg.Ifaces = (Egress{Ifaces: devs}).Devices(); len(eg.Ifaces) == 1 && eg.Ifaces[0] == ifc {
 				eg.Ifaces = nil
@@ -1578,6 +1609,17 @@ func groupDevices(p *model.Profile, g *model.Group, device func(*model.Endpoint)
 	return out
 }
 
+// electedDevice is the kernel device of endpoint id (Options.ElectedMembers), "" when there is none.
+func electedDevice(p *model.Profile, id string, device func(*model.Endpoint) string) string {
+	if id == "" {
+		return ""
+	}
+	if e := p.EndpointByID(id); e != nil && e.Enabled {
+		return device(e)
+	}
+	return ""
+}
+
 // killSwitchedNameSets lists what a kill switch covers that only the core can match
 // (Plan.GuardNameSets): lists with names or a rule-set nobody has fetched, rules with name, geo or
 // port matchers. In the profile's order.
@@ -1617,7 +1659,7 @@ func killSwitchedNameSets(p *model.Profile, listFailClosed map[string]bool) []Gu
 				Direct: p.GroupByID(rl.Outbound) == nil, Shared: open[rl.Outbound]}
 			if ns.Shared {
 				// The tags generator.routingFrom gives the list's rule-sets.
-				ns.RuleSets = []string{"rs-" + rl.ID, "rsm-" + rl.ID}
+				ns.RuleSets = []string{"rs-" + rl.ID, "rsm-" + rl.ID, "rsf-" + rl.ID} // rsf-: the downloaded feed's file
 			}
 			out = append(out, ns)
 		}

@@ -195,10 +195,18 @@ func IpsetRestoreRemovals(previous, target string) string {
 	for _, e := range restoreAdds(target) {
 		keep[e] = true
 	}
+	// Only sets the target creates: a set it dropped is the retirement's to destroy, and after a
+	// reboot it may not exist at all, when a del against it fails the whole restore.
+	created := map[string]bool{}
+	for _, line := range strings.Split(target, "\n") {
+		if f := strings.Fields(line); len(f) >= 2 && f[0] == "create" {
+			created[f[1]] = true
+		}
+	}
 	var b strings.Builder
 	seen := map[string]bool{}
 	for _, e := range restoreAdds(previous) {
-		if keep[e] || seen[e] {
+		if keep[e] || seen[e] || !created[strings.Fields(e)[0]] {
 			continue
 		}
 		seen[e] = true

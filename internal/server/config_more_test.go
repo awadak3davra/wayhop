@@ -61,13 +61,13 @@ func TestApplyConfigFields_CopiesEveryExportedField(t *testing.T) {
 		Listen: ":9999", DataDir: "/x", Demo: true, Gateway: true,
 		GatewayMTU: 1280, GatewayAddr: "172.31.3.1/30", RoutingMode: "fast",
 		Offload: "sw", OffloadDevices: []string{"wan", "br-lan"}, KillSwitchBackstopMax: 1234, KillSwitchBootHoldLift: 900,
-		ExperimentalHandoff: true, FastDNSEnforce: new(bool),
+		ExperimentalHandoff: true, FastDNSEnforce: new(bool), NativeResolver: new(bool),
 		Throughput: config.Throughput{Scheduled: true, ScheduleHours: 8, MaxBytes: 50_000_000, MaxDurationSec: 30,
 			MonthlyBudgetMB: 4096, WANIdleKbps: 2048, Sources: []string{"https://example.com/file"}, CustomURL: "https://example.net/file", TelegramChannel: "https://t.me/s/example"},
 		// RuleSetDetour IS copied by applyConfigFields; unset here, its coverage would be the same
 		// nil-equals-nil the zero-value guard below rejects. Copied-and-untested is a weaker
 		// failure than uncopied, and equally invisible.
-		RuleSetDetour: "wg0", CoreRestart: "04:30", NativeFirewallZone: "vpn",
+		RuleSetDetour: "wg0", BlockQUIC: true, CoreRestart: "04:30", NativeFirewallZone: "vpn",
 		CoreOverride:   `{"log":{"level":"info"}}`,
 		Ports:          config.Ports{UI: 1, Clash: 2, DNS: 3, Mixed: 4},
 		Clash:          config.Clash{Controller: "127.0.0.1:9090", Secret: "s"},
@@ -85,6 +85,7 @@ func TestApplyConfigFields_CopiesEveryExportedField(t *testing.T) {
 		IgnoredDrift:   []string{"ep1"},
 		Telegram:       config.Telegram{Enabled: true, Token: "123456:abcdefghijklmnopqrstuvwxyz"},
 		TelegramBridge: config.TelegramBridge{Enabled: true, Port: 2443, Secret: "0123456789abcdef0123456789abcdef"},
+		DNSAutoFastest: &config.DNSAutoFastest{Enabled: true, LastTo: "Google"},
 	}
 	dst := &config.Config{}
 
@@ -140,6 +141,14 @@ func TestApplyConfigFields_CopiesEveryExportedField(t *testing.T) {
 			// bulk copy would store the mask as the secret and break every client's link.
 			if !reflect.DeepEqual(gotDst, config.TelegramBridge{}) {
 				t.Errorf("TelegramBridge must NOT be copied (its own endpoint), got %+v", gotDst)
+			}
+			continue
+		}
+		if f.Name == "DNSAutoFastest" {
+			// Written by PUT /api/dns/fast/auto and by the switch it stages (dnsauto.go); a Settings
+			// save sending back an older copy must not undo either.
+			if dst.DNSAutoFastest != nil {
+				t.Errorf("DNSAutoFastest must NOT be copied (its own endpoint), got %+v", dst.DNSAutoFastest)
 			}
 			continue
 		}
@@ -302,7 +311,7 @@ func TestConfigImport_UnredactsAndValidates(t *testing.T) {
 	}
 
 	// An invalid backup is rejected (fail-closed).
-	bad := `{"listen":":8088","ports":{"ui":0,"clash":9090,"dns":5353,"mixed":7890}}`
+	bad := `{"listen":":8088","ports":{"ui":8088,"clash":70000,"dns":5353,"mixed":7890}}`
 	if w := opshandlers_post(s.handleConfigImport, "/api/config/import", bad); w.Code != http.StatusBadRequest {
 		t.Fatalf("invalid import should be 400, got %d", w.Code)
 	}

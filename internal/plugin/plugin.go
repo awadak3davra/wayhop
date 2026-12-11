@@ -865,6 +865,23 @@ func (m *Manager) StopAll() {
 // StopByBin stops every supervised plugin proc launched from engine binary binName, so that binary
 // can be removed/updated without leaving an orphaned process. Returns the count stopped. This is the
 // plugin-side of the updater's stop-before-mutate (mirrors core.Stop for sing-box). No-op for "".
+// RunningByBin is the connections running binName now, by id: what an install of that binary
+// restarts, and so what has to run again after it.
+func (m *Manager) RunningByBin(binName string) map[string]bool {
+	out := map[string]bool{}
+	if binName == "" {
+		return out
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, p := range m.procs {
+		if p.binName == binName && p.running {
+			out[id] = true
+		}
+	}
+	return out
+}
+
 func (m *Manager) StopByBin(binName string) int {
 	if binName == "" {
 		return 0
@@ -899,9 +916,7 @@ func writeConfigIfChanged(path string, data []byte) error {
 		atomicfile.NoteSkip(path, len(data))
 		return nil
 	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		return err
-	}
-	atomicfile.Note(path, len(data))
-	return nil
+	// Replaced, never truncated in place: a kill or a full flash during the write left the engine
+	// without the known-good config its next start needs.
+	return atomicfile.Write(path, data, 0o600)
 }

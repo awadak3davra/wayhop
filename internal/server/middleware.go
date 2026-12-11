@@ -101,8 +101,17 @@ func computeUIETag(ui fs.FS) string {
 	return fmt.Sprintf(`W/"wr-%x"`, h.Sum64())
 }
 
+// logPathMax is how much of a request's path the request log prints. The longest path the panel
+// itself asks for is far shorter, and an unauthenticated 404 for a path of many kilobytes went into
+// the router's log whole.
+const logPathMax = 256
+
 // logRequests logs only mutating requests and errors — never the high-frequency
 // GET polls (traffic/health), which would otherwise flood the router's logread.
+//
+// The path is logged in its escaped form. The decoded one carries whatever bytes the client
+// percent-encoded, and this wrapper runs before authentication: "/api/x%0a<a line>" wrote a line of
+// the caller's choosing into the router's log, and "%1b[" put terminal escapes there.
 func logRequests(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
@@ -110,7 +119,11 @@ func logRequests(next http.Handler) http.Handler {
 		next.ServeHTTP(sw, r)
 		mutating := r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions
 		if mutating || sw.status >= 400 {
-			log.Printf("%s %s %d (%s)", r.Method, r.URL.Path, sw.status, time.Since(start).Round(time.Millisecond))
+			logged := r.URL.EscapedPath()
+			if len(logged) > logPathMax {
+				logged = logged[:logPathMax] + "..."
+			}
+			log.Printf("%s %s %d (%s)", r.Method, logged, sw.status, time.Since(start).Round(time.Millisecond))
 		}
 	})
 }

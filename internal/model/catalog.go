@@ -172,9 +172,14 @@ func RoutingPresets() []RoutingPreset {
 		// Per-service — pick a tunnel per service.
 		srs("svc-discord", "Discord", "https://github.com/itdoginfo/allow-domains/releases/latest/download/discord.srs", "domain", service, "Discord domains.", "proxy"),
 		srs("svc-discord-voice", "Discord voice IPs", "https://github.com/legiz-ru/sb-rule-sets/raw/main/discord-voice-ip-list.srs", "ip", service, "Discord voice server IPs.", "proxy"),
-		srs("svc-telegram", "Telegram", "https://github.com/itdoginfo/allow-domains/releases/latest/download/telegram.srs", "domain", service, "Telegram domains.", "proxy"),
+		// Telegram and YouTube: the text files itdoginfo compiles into telegram.srs and youtube.srs, as for
+		// svc-ai below. As .srs they sat in the "needs sing-box" fold on a Keenetic that routes domains
+		// through its own resolver (UI review cycle 2), although nothing about them needs the core.
+		domains("svc-telegram", "Telegram", "https://raw.githubusercontent.com/itdoginfo/allow-domains/main/Services/telegram.lst",
+			service, "Telegram domains. Resolver-carried, no proxy core needed.", "proxy"),
 		srs("svc-telegram-calls", "Telegram calls (voice IPs)", "https://raw.githubusercontent.com/vernette/rulesets/master/srs/telegram-voice-chats.srs", "ip", service, "Telegram voice/call server IPs — calls use raw UDP IPs the Telegram domain list misses, so add this too to keep calls on the tunnel.", "proxy"),
-		srs("svc-youtube", "YouTube", "https://github.com/itdoginfo/allow-domains/releases/latest/download/youtube.srs", "domain", service, "YouTube domains.", "proxy"),
+		domains("svc-youtube", "YouTube", "https://raw.githubusercontent.com/itdoginfo/allow-domains/main/Services/youtube.lst",
+			service, "YouTube domains. Resolver-carried, no proxy core needed.", "proxy"),
 		srs("svc-meta", "Meta (IG/FB/WA)", "https://github.com/itdoginfo/allow-domains/releases/latest/download/meta.srs", "domain", service, "Instagram / Facebook / WhatsApp.", "proxy"),
 		srs("svc-twitter", "Twitter / X", "https://github.com/itdoginfo/allow-domains/releases/latest/download/twitter.srs", "domain", service, "Twitter / X domains.", "proxy"),
 		srs("svc-tiktok", "TikTok", "https://github.com/itdoginfo/allow-domains/releases/latest/download/tiktok.srs", "domain", service, "TikTok domains.", "proxy"),
@@ -234,4 +239,24 @@ func RoutingPresets() []RoutingPreset {
 		}
 	}
 	return presets
+}
+
+// IsCatalogFeed reports whether every feed a list downloads is one the ready-made catalogue offers:
+// such a list's updates go into service by themselves unless the user turned that off
+// (RoutingList.FeedAutoApply). A list with no feed is not one; a list that mixes a catalogue feed
+// with one typed in is not either, since the typed one is nobody's curated source.
+func IsCatalogFeed(rl RoutingList) bool {
+	if rl.CIDRSource == "" && rl.DomainSource == "" {
+		return false
+	}
+	cidrs, names := map[string]bool{}, map[string]bool{}
+	for _, p := range RoutingPresets() {
+		if p.CIDRSource != "" {
+			cidrs[p.CIDRSource] = true
+		}
+		if p.DomainSource != "" {
+			names[p.DomainSource] = true
+		}
+	}
+	return (rl.CIDRSource == "" || cidrs[rl.CIDRSource]) && (rl.DomainSource == "" || names[rl.DomainSource])
 }

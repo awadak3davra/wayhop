@@ -1,4 +1,4 @@
 {
-  "note": "UI strings deliberately left in English until the wording settles. check-i18n.mjs fails for any untranslated string that is NOT listed here, and also fails when an entry here is no longer used by the UI, so the list cannot rot into a permanent exemption. Newest batch: the Components section (formerly Updater), which is being reworked around what a component UNLOCKS and where it lands — translating that copy before the wording settles would mean translating it twice.",
+  "note": "UI strings deliberately left in English until the wording settles. check-i18n.mjs fails for any untranslated string that is NOT listed here, and also fails when an entry here is no longer used by the UI, so the list cannot rot into a permanent exemption. Empty since 0.6.0: every string is translated.",
   "pending": []
 }

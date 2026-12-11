@@ -33,6 +33,9 @@ type materializeInput struct {
 	// ndmPolicies is KeeneticOS's access policies by name → mark as this Apply captured them (the demo's
 	// in demo): the core routes a list sent to one by a `direct` outbound carrying that mark.
 	ndmPolicies map[string]uint32
+	// ruleSetDir is where the core reads the routing lists' downloaded feeds from (generator
+	// Options.RuleSetDir); "" means coreRuleSetDir.
+	ruleSetDir string
 }
 
 // materializeError names a materialization failure for the operator: what could not be built and,
@@ -84,6 +87,9 @@ func materialize(in materializeInput) (executionMaterializationV1, []string, err
 	var warnings []string
 	if in.generate == nil {
 		in.generate = generator.Generate
+	}
+	if in.ruleSetDir == "" {
+		in.ruleSetDir = coreRuleSetDir
 	}
 	desired := in.desired
 	host := in.host
@@ -220,6 +226,7 @@ func materialize(in materializeInput) (executionMaterializationV1, []string, err
 	mode := desiredRoutingMode(desired.Config)
 	coreAction := ExecutionEnsurePresent
 	var coreConfig []byte
+	var ruleSets []executionRuleSetFileV1 // the local rule-set files coreConfig reads
 	var plugins []executionPluginSpecV1
 	keeneticNative := nativeMaterialization != nil && nativeMaterialization.Delta.Reconcile.Target != nil &&
 		nativeMaterialization.Delta.Reconcile.Target.Platform == platform.Keenetic
@@ -280,6 +287,7 @@ func materialize(in materializeInput) (executionMaterializationV1, []string, err
 			compat := executionKeeneticCompatibilityOptions(desired)
 			compat.CoreVersion = executionCoreVersion(host.Host)
 			compat.NDMPolicies = in.ndmPolicies
+			compat.RuleSetDir = in.ruleSetDir
 			genProfile := profile
 			if mode == "hybrid" || mode == "fast" {
 				genProfile.RoutingLists = withoutKernelCarriedFeeds(profile.RoutingLists, kernelPlan)
@@ -302,6 +310,7 @@ func materialize(in materializeInput) (executionMaterializationV1, []string, err
 				return executionMaterializationV1{}, nil, newMaterializeError("core", "the generated config has no TUN inbound to bind to wrtun0", "")
 			}
 			generator.FitTUNToCore(result.Config, compat.CoreVersion) // the bind above set gvisor again
+			ruleSets = executionRuleSets(result.RuleSetFiles)
 			coreConfig, err = json.MarshalIndent(result.Config, "", "  ")
 			if err != nil {
 				return executionMaterializationV1{}, nil, newMaterializeError("core", "the sing-box config could not be encoded: "+err.Error(), "")
@@ -335,6 +344,7 @@ func materialize(in materializeInput) (executionMaterializationV1, []string, err
 		}
 		opts.CoreVersion = executionCoreVersion(host.Host)
 		opts.NDMPolicies = in.ndmPolicies
+		opts.RuleSetDir = in.ruleSetDir
 		if gotPlatform == platform.OpenWrt && (mode == "hybrid" || mode == "fast") && opts.TunEnabled {
 			// The kill-switch guard passes traffic by the TUN's device name, so the name is stated;
 			// and a kill switch over names has the core carry IPv6 too.
@@ -348,6 +358,7 @@ func materialize(in materializeInput) (executionMaterializationV1, []string, err
 		if result == nil || result.Config == nil {
 			return executionMaterializationV1{}, nil, newMaterializeError("core", "the sing-box config could not be generated", "")
 		}
+		ruleSets = executionRuleSets(result.RuleSetFiles)
 		coreConfig, err = json.MarshalIndent(result.Config, "", "  ")
 		if err != nil {
 			return executionMaterializationV1{}, nil, newMaterializeError("core", "the sing-box config could not be encoded: "+err.Error(), "")
@@ -368,6 +379,10 @@ func materialize(in materializeInput) (executionMaterializationV1, []string, err
 	if desired.Config.Demo {
 		coreAction = ExecutionDemoNoop
 	} else if !keeneticNative && !coreEndpoint && generator.DatapathNativeOnly(&profile, mode) {
+		coreAction = ExecutionEnsureAbsent
+	} else if !keeneticNative && !coreEndpoint && gotPlatform == platform.OpenWrt && openwrtFastCoreFree(kernelPlan, &profile, mode) &&
+		!telegramNeedsCore(desired.Config) {
+		// The fast plane pins nothing to the core: it has no TUN and carries nothing (FastPlaneCoreFree).
 		coreAction = ExecutionEnsureAbsent
 	}
 
@@ -429,6 +444,11 @@ func materialize(in materializeInput) (executionMaterializationV1, []string, err
 		if port := servedDNSPort(in.desired.Config, in.desired.Profile); port > 0 {
 			ipsetOptions.KillSwitchDNS = fmt.Sprintf("127.0.0.1#%d", port)
 		}
+		// FakeIP lists (fast mode only: their sets are the resolver-fed wd_ sets): dnsmasq sends their
+		// names to WayHop's FakeIP resolver, and the hook puts the runtime's mappings back.
+		if mode == "fast" && kernelPlan.HasFakeIPZone() {
+			ipsetOptions.FakeIPDNS, ipsetOptions.FakeIPState = FakeIPDNS, fakeIPState
+		}
 		if err := keeneticKillSwitchRefusal(kernelPlan, ipsetOptions, in.desired.Config); err != nil {
 			return executionMaterializationV1{}, nil, err
 		}
@@ -486,13 +506,17 @@ func materialize(in materializeInput) (executionMaterializationV1, []string, err
 		bindKernelRetire(&kernelArtifact, in.previous)
 	}
 
+	if coreAction == ExecutionEnsureAbsent {
+		ruleSets = nil // no core reads them
+	}
 	m := executionMaterializationV1{
 		SchemaVersion: ExecutionSnapshotSchemaV1,
 		Backend:       backend,
 		Core: executionCoreArtifactV1{
 			Action: coreAction, BinaryPath: desired.Config.SingBox.Bin,
 			ConfigPath: desired.Config.SingBox.Config, HostIdentity: host.Host.Core,
-			Config: append([]byte(nil), coreConfig...),
+			Config:   append([]byte(nil), coreConfig...),
+			RuleSets: ruleSets,
 		},
 		Kernel:           kernelArtifact,
 		PluginAction:     pluginAction,

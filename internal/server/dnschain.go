@@ -145,11 +145,11 @@ type chainRowView struct {
 // chainVias lists what a row can be bound to: enabled endpoints with a kernel link, and groups with at
 // least one such member. A proxy outbound is missing on purpose: sing-box carries it, so dnsmasq has no
 // interface to bind to.
-func chainVias(p *model.Profile) []chainVia {
+func chainVias(p *model.Profile, devices map[string]string) []chainVia {
 	out := []chainVia{}
 	for i := range p.Endpoints {
 		e := &p.Endpoints[i]
-		if iface := pbr.KernelIface(e); iface != "" && e.Enabled {
+		if iface := pbr.KernelDevice(e, devices); iface != "" && e.Enabled {
 			out = append(out, chainVia{ID: e.ID, Name: e.Name, Kind: "endpoint", Ifaces: []string{iface}})
 		}
 	}
@@ -158,7 +158,7 @@ func chainVias(p *model.Profile) []chainVia {
 		ifaces := []string{}
 		for _, id := range g.Members {
 			if e := p.EndpointByID(id); e != nil && e.Enabled {
-				if iface := pbr.KernelIface(e); iface != "" {
+				if iface := pbr.KernelDevice(e, devices); iface != "" {
 					ifaces = append(ifaces, iface)
 				}
 			}
@@ -173,7 +173,9 @@ func chainVias(p *model.Profile) []chainVia {
 // chainViewOf is the `chain` member of GET /api/dns/native.
 func (s *Server) chainViewOf(nd nativedns.NativeDNS, p *model.Profile) map[string]any {
 	host := s.chainHost()
-	view := map[string]any{"editable": false, "managed": host.Managed(), "vias": chainVias(p), "rows": []chainRowView{}}
+	// The router's own devices: a tunnel NDM creates lives on nwgN, not on the derived wr_* name.
+	devices := s.appliedKernelDevices()
+	view := map[string]any{"editable": false, "managed": host.Managed(), "vias": chainVias(p, devices), "rows": []chainRowView{}}
 	if host.Usable != nil {
 		if err := host.Usable(); err != nil {
 			view["reason"] = err.Error()
@@ -184,7 +186,7 @@ func (s *Server) chainViewOf(nd nativedns.NativeDNS, p *model.Profile) map[strin
 	view["rev"] = host.Rev()
 	byIface := map[string]string{}
 	for i := range p.Endpoints {
-		if iface := pbr.KernelIface(&p.Endpoints[i]); iface != "" && p.Endpoints[i].Enabled {
+		if iface := pbr.KernelDevice(&p.Endpoints[i], devices); iface != "" && p.Endpoints[i].Enabled {
 			byIface[iface] = p.Endpoints[i].ID
 		}
 	}
@@ -224,7 +226,7 @@ type chainRowReq struct {
 
 // expandChainRows turns the page's rows into the lines to write. See the top of this file for what a
 // via becomes. An identical line twice is one line.
-func expandChainRows(p *model.Profile, reqs []chainRowReq) ([]nativedns.ChainRow, error) {
+func expandChainRows(p *model.Profile, reqs []chainRowReq, devices map[string]string) ([]nativedns.ChainRow, error) {
 	var rows []nativedns.ChainRow
 	seen := map[nativedns.ChainRow]bool{}
 	add := func(r nativedns.ChainRow) {
@@ -241,7 +243,7 @@ func expandChainRows(p *model.Profile, reqs []chainRowReq) ([]nativedns.ChainRow
 			continue
 		}
 		if e := p.EndpointByID(req.Via); e != nil {
-			iface := pbr.KernelIface(e)
+			iface := pbr.KernelDevice(e, devices)
 			switch {
 			case !e.Enabled:
 				return nil, fmt.Errorf("upstream %d: %s is switched off", i+1, e.Name)
@@ -263,7 +265,7 @@ func expandChainRows(p *model.Profile, reqs []chainRowReq) ([]nativedns.ChainRow
 				continue
 			}
 			if e := p.EndpointByID(id); e != nil && e.Enabled {
-				if iface := pbr.KernelIface(e); iface != "" {
+				if iface := pbr.KernelDevice(e, devices); iface != "" {
 					r := base
 					r.Iface = iface
 					add(r)
@@ -339,7 +341,7 @@ func (s *Server) chainBody(w http.ResponseWriter, r *http.Request) (string, []na
 		return "", nil, false
 	}
 	p := s.store.Profile()
-	rows, err := expandChainRows(&p, body.Rows)
+	rows, err := expandChainRows(&p, body.Rows, s.appliedKernelDevices())
 	if err == nil {
 		err = nativedns.ValidateChain(rows)
 	}
@@ -438,6 +440,7 @@ func (s *Server) NativeDNSChainGuardLoop(ctx context.Context) {
 			return
 		case <-t.C:
 			s.chainGuardTick(ctx, seen)
+			s.dnsAutoTick() // the Encrypted DNS card's opt-in daily switch (dnsauto.go)
 		}
 	}
 }

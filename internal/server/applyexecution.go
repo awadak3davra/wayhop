@@ -70,6 +70,19 @@ type executionCoreArtifactV1 struct {
 	ConfigPath   string                 `json:"config_path"`
 	HostIdentity CoreRunnableIdentityV1 `json:"host_identity"`
 	Config       []byte                 `json:"config"`
+	// RuleSets are the local rule-set files Config reads: the routing lists' downloaded feeds, kept
+	// out of Config so a feed update changes a file the core reloads by itself, not the config it has
+	// to be restarted for (coreruleset.go). Written before every start of the core. omitempty: an
+	// artifact without them encodes byte-identically to one recorded before the field existed.
+	RuleSets []executionRuleSetFileV1 `json:"rule_sets,omitempty"`
+}
+
+// executionRuleSetFileV1 is one local rule-set file of the core artifact: the tag Config names it by,
+// the path Config reads it from, and its exact content.
+type executionRuleSetFileV1 struct {
+	Tag     string `json:"tag"`
+	Path    string `json:"path"`
+	Content []byte `json:"content"`
 }
 
 type executionKernelArtifactV1 struct {
@@ -138,6 +151,10 @@ type executionKernelIpsetArtifactV1 struct {
 	// reason as WANIface; empty in an artifact recorded before them, which re-renders as it was.
 	LANIfaces     []string `json:"lan_ifaces,omitempty"`
 	KillSwitchDNS string   `json:"killswitch_dns,omitempty"`
+	// FakeIPDNS is WayHop's FakeIP resolver the FakeIP lists' names are sent to, and FakeIPState the
+	// runtime's program the hook sources after a rebuild; both empty without a FakeIP list.
+	FakeIPDNS   string `json:"fakeip_dns,omitempty"`
+	FakeIPState string `json:"fakeip_state,omitempty"`
 	// HandoffIface is the overlap hand-off TUN the program routes into ("" without one).
 	HandoffIface string `json:"handoff_iface,omitempty"`
 	// BackstopPref is the priority the backstop's rules were rendered at, derived from the router's
@@ -459,6 +476,7 @@ func executionGeneratorOptions(
 		TunMTU:     desired.Config.GatewayMTU, TunAddr: desired.Config.GatewayAddr,
 		CacheFile:     path.Join(path.Dir(desired.Config.SingBox.Config), "cache.db"),
 		RuleSetDetour: desired.Config.RuleSetDetour,
+		BlockQUIC:     desired.Config.BlockQUIC,
 		CoreOverride:  desired.Config.CoreOverride,
 	}
 	switch mode {
@@ -511,6 +529,7 @@ func executionKeeneticCompatibilityOptions(desired DesiredSnapshot) generator.Op
 		TunMTU:     desired.Config.GatewayMTU, TunAddr: desired.Config.GatewayAddr,
 		CacheFile:     path.Join(path.Dir(desired.Config.SingBox.Config), "cache.db"),
 		RuleSetDetour: desired.Config.RuleSetDetour,
+		BlockQUIC:     desired.Config.BlockQUIC,
 		CoreOverride:  desired.Config.CoreOverride,
 	}
 }

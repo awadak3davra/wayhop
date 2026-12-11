@@ -52,7 +52,7 @@ func keeneticKernelDevices(plan *nativeplan.Plan) (map[string]string, error) {
 // every device as pbr derives it. A recorded plan that cannot name a device names none: Apply refuses
 // to materialize such a plan, so only a damaged record can hold one.
 func (s *Server) appliedKernelDevices() map[string]string {
-	base := s.appliedBaseline()
+	base := s.runningBaseline()
 	if base == nil {
 		return nil
 	}
@@ -61,6 +61,17 @@ func (s *Server) appliedKernelDevices() map[string]string {
 		return nil
 	}
 	return devices
+}
+
+// runningBaseline is the record of the plane the router runs: supervisedBaseline (after a rollback that
+// failed past its kernel step that is the committed plan, while the record's Live still names the tested
+// one), else appliedBaseline when the supervised plane is unknown. Readers that bind, elect or flush by
+// what the router runs use it; Review and the changeset describe the applied record and keep theirs.
+func (s *Server) runningBaseline() *appliedRevision {
+	if base := s.supervisedBaseline(); base != nil {
+		return base
+	}
+	return s.appliedBaseline()
 }
 
 // kernelDeviceOf is the device a single endpoint's traffic leaves through on this router now: the

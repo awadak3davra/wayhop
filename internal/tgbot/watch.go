@@ -158,6 +158,14 @@ func (w *watcher) step(now time.Time, p Pulse, log EventLog, status func() Statu
 	var switchAlerts []Alert
 	var ups []upEvent
 	for _, e := range w.newEvents(log.Events) {
+		// A carried tunnel's carrier event is its own news, told in its own words; it never opens or
+		// closes an exit's incident.
+		if e.Underlay != "" {
+			if !quiet {
+				switchAlerts = append(switchAlerts, underlayAlert(e))
+			}
+			continue
+		}
 		switch e.Kind {
 		case "down":
 			w.downAt[e.ID] = e.At
@@ -182,6 +190,24 @@ func (w *watcher) step(now time.Time, p Pulse, log EventLog, status func() Statu
 			}
 		case "switch":
 			switchAlerts = append(switchAlerts, groupSwitch(e, snap.status()))
+		case "list_update":
+			// Held or put back is told at once; one that went in waits for the daily summary.
+			if e.From != "applied" {
+				switchAlerts = append(switchAlerts, listUpdateAlert(e))
+			}
+		case "component_update":
+			// The same rule for a component: held or rolled back at once, the rest in the summary.
+			if e.From == "held" || e.From == "rolled_back" {
+				switchAlerts = append(switchAlerts, componentUpdateAlert(e))
+			}
+		case "pending_changes":
+			switchAlerts = append(switchAlerts, pendingChangesAlert(e))
+		case "dns_resolver_fail":
+			// Told once per streak by the daemon (server/dnsauto.go); filed with the exits, since a
+			// resolver that stopped answering is the DNS plane's way out failing.
+			if !quiet {
+				switchAlerts = append(switchAlerts, dnsResolverFailAlert(e))
+			}
 		}
 	}
 	out = append(out, exitsDown(downs, snap)...)
@@ -351,6 +377,9 @@ func (w *watcher) apply(now time.Time, p Pulse) []Alert {
 			out = append(out, applyClosedRollbackFailed(now, rollbackErrorText(f), f.Window))
 		case f.Phase == "committed":
 			out = append(out, applyClosed(now, "al.apply.kept", SevInfo, true))
+		case f.Phase == "rolled_back" && f.Reason == "timeout":
+			// The keep window ended without Keep (commit confirmed): expected, not an outage.
+			out = append(out, applyClosed(now, "al.apply.expired", SevWarning, true))
 		case f.Phase == "rolled_back" && (autoRollback || w.prev.FailSafe.Phase == "degraded" || (f.Checked && !f.CheckOK)):
 			// The fail-safe rolled back because the connection was lost: loud. Its window usually closes a
 			// tick after the rollback, on the check that passed with the previous configuration back, so the
@@ -566,7 +595,10 @@ func exitDown(e Event, s Status) Alert {
 // manyDown is a burst of failures in one message: the exits with their causes, and what the burst
 // left each group with. It opens every exit's incident, so each recovery replies to it.
 func manyDown(evs []Event, s Status) Alert {
-	type item struct{ name, cause string }
+	type item struct {
+		name string
+		ex   Exit // its cause is told in the alert's language (causeIn), as a single exit's is
+	}
 	down := map[string]bool{}
 	var items []item
 	var incidents []string
@@ -576,7 +608,7 @@ func manyDown(evs []Event, s Status) Alert {
 		}
 		down[e.ID] = true
 		ex, _ := s.ExitByID(e.ID)
-		items = append(items, item{eventName(e), ex.Cause})
+		items = append(items, item{eventName(e), ex})
 		incidents = append(incidents, "exit:"+e.ID)
 	}
 	moves := groupMoves(s, down)
@@ -584,13 +616,14 @@ func manyDown(evs []Event, s Status) Alert {
 		var b strings.Builder
 		b.WriteString(T(lang, "al.down.many", len(items)))
 		for i, it := range items {
+			cause, _ := causeIn(lang, it.ex)
 			if i == manyLines {
 				b.WriteString("\n" + T(lang, "digest.more", len(items)-manyLines))
 				break
 			}
 			b.WriteString("\n• <b>" + esc(it.name) + "</b>")
-			if it.cause != "" {
-				b.WriteString(" · <i>" + esc(truncate(it.cause, 60)) + "</i>")
+			if cause != "" {
+				b.WriteString(" · <i>" + esc(truncate(cause, 60)) + "</i>")
 			}
 		}
 		writeMoves(&b, lang, moves)
@@ -661,6 +694,102 @@ func exitUp(e Event, was time.Duration) Alert {
 	})
 	a.Incident, a.Resolves = "exit:"+e.ID, true
 	return a
+}
+
+// listUpdateAlert tells a routing list's feed update that did not go in by itself: held for review,
+// or put back after connectivity was lost.
+func listUpdateAlert(e Event) Alert {
+	name := e.Name
+	if name == "" {
+		name = e.ID
+	}
+	key := "al.list.held"
+	if e.From == "reverted" {
+		key = "al.list.reverted"
+	}
+	return simpleAlert(KindLists, SevWarning, e.At, func(lang string) string {
+		return T(lang, key, esc(name), esc(e.To), esc(e.Detail))
+	})
+}
+
+// componentUpdateAlert tells a component update that did not go in by itself: held (a Safe Test was
+// running, the install failed) or rolled back after the check that followed it.
+func componentUpdateAlert(e Event) Alert {
+	name := eventName(e)
+	key, sev := "al.comp.held", SevInfo
+	if e.From == "rolled_back" {
+		key, sev = "al.comp.rolled", SevWarning
+	}
+	return simpleAlert(KindComponents, sev, e.At, func(lang string) string {
+		return T(lang, key, esc(name), esc(e.To), esc(e.Detail))
+	})
+}
+
+// pendingChangesAlert is the reminder that saved changes have waited unapplied for a day.
+func pendingChangesAlert(e Event) Alert {
+	return simpleAlert(KindPending, SevInfo, e.At, func(lang string) string {
+		return T(lang, "al.pending", esc(e.To))
+	})
+}
+
+// dnsResolverFailAlert tells that the default encrypted resolver failed several measurements in a
+// row while the others answered (C4B-U9).
+func dnsResolverFailAlert(e Event) Alert {
+	return simpleAlert(KindExits, SevWarning, e.At, func(lang string) string {
+		return T(lang, "al.dns_fail", esc(e.Name), esc(e.Detail))
+	})
+}
+
+// underlayAlert tells a carried tunnel's carrier event: «CA-house: RU 1 stopped answering, moved to
+// NL-AWG in 71 s». Filed under the switches, so a chat that turned switch news off does not get it.
+func underlayAlert(e Event) Alert {
+	name := eventName(e)
+	from, to := e.From, e.To
+	if from == "" {
+		from = "—"
+	}
+	if to == "" {
+		to = "—"
+	}
+	took := time.Duration(e.TookS) * time.Second
+	sev := SevInfo
+	switch {
+	case e.Underlay == "down":
+		sev = SevWarning
+	case e.Underlay == "direct" && e.Kind != "up":
+		sev = SevWarning
+	}
+	return simpleAlert(KindSwitches, sev, e.At, func(lang string) string {
+		n, f, t := esc(name), esc(ulName(lang, from)), esc(ulName(lang, to))
+		switch {
+		case e.Kind == "up":
+			return T(lang, "al.ul.up", n, t)
+		case e.Underlay == "switch":
+			return T(lang, "al.ul.switch", n, f, t, Duration(lang, took))
+		case e.Underlay == "direct":
+			return T(lang, "al.ul.direct", n, f, Duration(lang, took))
+		case e.Underlay == "down":
+			return T(lang, "al.ul.down", n, f)
+		case e.Underlay == "back":
+			return T(lang, "al.ul.back", n, t, f)
+		case e.Underlay == "fail":
+			return T(lang, "al.ul.fail", n, f, t)
+		case e.Underlay == "manual":
+			return T(lang, "al.ul.manual", n, f, t)
+		}
+		return T(lang, "al.switch", n, f, t)
+	})
+}
+
+// ulDirect is the daemon's reserved name of the direct path in a carrier event (underlay.DirectToken).
+const ulDirect = "@direct"
+
+// ulName translates the reserved name of the direct path; any other carrier name is shown as is.
+func ulName(lang, name string) string {
+	if name == ulDirect {
+		return T(lang, "ul.direct")
+	}
+	return name
 }
 
 func groupSwitch(e Event, s Status) Alert {

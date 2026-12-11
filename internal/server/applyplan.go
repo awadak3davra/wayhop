@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -63,6 +64,18 @@ type PlanFinding struct {
 	// has no page for the object. Only set where an action genuinely exists; nil means "read the
 	// remedy", which is every other finding.
 	Fix *FindingFix `json:"fix,omitempty"`
+	// Args fill {0}, {1}… in Detail and Remedy. A finding whose prose names a value (the missing
+	// field) writes it this way, so the panel can translate the sentence and the value apart: a
+	// sentence composed here reached the Russian panel in English (review cycle 2, H-01).
+	Args []string `json:"args,omitempty"`
+}
+
+// fillArgs puts args into a {0}, {1}… template.
+func fillArgs(tpl string, args []string) string {
+	for i, a := range args {
+		tpl = strings.ReplaceAll(tpl, "{"+strconv.Itoa(i)+"}", a)
+	}
+	return tpl
 }
 
 // FindingFix is the one action that resolves a finding, named so the panel can offer a button
@@ -92,6 +105,11 @@ type Finding struct {
 	// Remedy are shown. Offering an action for a different member than the one described would be a
 	// button that does something other than what the text above it says.
 	Fix *FindingFix `json:"fix,omitempty"`
+	// DetailTpl and RemedyTpl are Detail and Remedy before Args were filled in, present only when the
+	// finding has Args: the panel translates the template and the args, then fills them itself.
+	DetailTpl string   `json:"detail_tpl,omitempty"`
+	RemedyTpl string   `json:"remedy_tpl,omitempty"`
+	Args      []string `json:"args,omitempty"`
 }
 
 // hard reports whether the finding refuses Apply outright.
@@ -111,6 +129,16 @@ type planChanges struct {
 	BySubsystem       map[changeset.Subsystem][]changeset.Change `json:"by_subsystem"`
 	Changes           []changeset.Change                         `json:"changes"`
 	Reason            string                                     `json:"reason,omitempty"`
+	// FeedCount is how many of Count are feed updates (rows with Source "external"): what the
+	// internet changed, not the user. The header says them apart ("3 + 1 update").
+	FeedCount int `json:"feed_count"`
+	// FeedUpdates describes each list whose downloaded feed differs from the applied one, for the
+	// review's own "Source updates" section (feedauto.go). Filled where the review is shown, not on
+	// the /api/state poll.
+	FeedUpdates []feedUpdateView `json:"feed_updates,omitempty"`
+	// EngineUpdate is set when this WayHop build generates another configuration for the applied
+	// state; Changes then carries its one row (engineupdate.go).
+	EngineUpdate *engineUpdateView `json:"engine_update,omitempty"`
 }
 
 type planWindow struct {
@@ -263,6 +291,7 @@ func (s *Server) runtimeFacts(ctx context.Context) platform.RuntimeFacts {
 		rt.NativeDNSRead = true
 	}
 	rt.NativeDNSWrite = false
+	rt.NativeResolver = platform.Detect() == platform.Keenetic && keeneticNativeResolver(c)
 
 	rt.IPv6Routable = hasRoutableIPv6()
 	return rt
@@ -323,6 +352,7 @@ func (s *Server) buildPlan(ctx context.Context, refresh bool) (Plan, error) {
 	plan.Findings = foldFindings(raw, s.isAcked)
 	plan.Verdict = planVerdict(plan.Findings)
 	plan.Changes = s.planChanges(desired, base)
+	plan.Changes.FeedUpdates = s.feedUpdates(desired.Profile, base)
 	plan.Window = s.planWindow()
 	plan.Platform = s.planPlatform()
 	return plan, nil
@@ -459,6 +489,21 @@ func (s *Server) rawFindings(ctx context.Context, desired DesiredSnapshot, capse
 	raw = append(raw, evaluatePlanFindings(capset, s.preflightFor(cfg, prof, s.planCapabilities(capset), s.offloadObservation(ctx).State))...)
 	// The core is required by this datapath but cannot run: nothing else in the plan matters then.
 	coreRuns := s.datapathRequiresCore(cfg, prof)
+	if f, ok := coreStopsFinding(coreRuns, s.appliedCoreRuns()); ok {
+		raw = append(raw, f)
+	}
+	// Block QUIC is a core route rule: a plan that runs no core has nowhere to apply it, and saying
+	// nothing would let the operator believe QUIC is blocked.
+	if cfg.BlockQUIC && !coreRuns {
+		raw = append(raw, PlanFinding{
+			ID: "routing.block_quic.no_core", Setting: "block_quic", Item: "Block QUIC through tunnels",
+			Requested: "on", Effective: "not applied",
+			Severity: platform.SeverityDegraded, Reason: platform.ReasonFeatureWouldBeDropped, Blocks: platform.BlocksNothing,
+			Detail: "This configuration runs no sing-box core: the router routes every tunnel itself, so there is no core " +
+				"rule to reject QUIC with, and QUIC goes through the tunnels as before.",
+			Remedy: "Nothing to do unless QUIC through a tunnel is a problem; the setting takes effect once a connection needs the core.",
+		})
+	}
 	if coreRuns && !capset.Usable(platform.CapEngineSingbox) {
 		c := capset.Get(platform.CapEngineSingbox)
 		raw = append(raw, PlanFinding{
@@ -472,7 +517,9 @@ func (s *Server) rawFindings(ctx context.Context, desired DesiredSnapshot, capse
 	raw = append(raw, s.dnsPortFindings(cfg, prof)...)
 	raw = append(raw, s.dnsPlaneFindings(cfg, prof)...)
 	raw = append(raw, tlsFragmentFindings(&prof, desiredRoutingMode(cfg))...)
-	raw = append(raw, coreInlineSizeFindings(&prof, desiredRoutingMode(cfg))...)
+	if coreRuns { // a core-free plane (OpenWrt fast, all kernel-routable) holds no lists in a core
+		raw = append(raw, coreInlineSizeFindings(&prof, desiredRoutingMode(cfg))...)
+	}
 	raw = append(raw, coreOverrideFindings(cfg.CoreOverride, coreRuns, generator.DaemonUse{
 		ClashAddr: desired.Inputs.ClashAddr, ClashSecret: cfg.Clash.Secret, Probe: cfg.Ports.Probe() > 0,
 	})...)
@@ -519,6 +566,7 @@ func (s *Server) keeneticRoutePlanes(prof model.Profile) keenetic.RoutePlanes {
 	return keenetic.RoutePlanes{
 		DomainsViaDNSMasq: keeneticKernelPlaneCarriesLists(mode) && keeneticDomainsViaDNSMasq(),
 		ListsViaIpset:     keeneticKernelPlaneCarriesLists(mode),
+		NativeResolver:    keeneticNativeResolver(s.config()),
 		Userspace: nativeplan.UserspaceDevices(
 			nativeplan.KeeneticUserspace(&prof, s.capabilitySet(context.Background(), false))),
 		Foreign: keeneticForeignDevices(prof),
@@ -559,7 +607,29 @@ func (s *Server) datapathRequiresCore(cfg config.Config, prof model.Profile) boo
 	if s.detectedPlatform() == platform.Keenetic && !cfg.Demo {
 		return keenetic.PlanRequiresCore(&prof, s.keeneticRoutePlanes(prof))
 	}
-	return !generator.DatapathNativeOnly(&prof, desiredRoutingMode(cfg))
+	mode := desiredRoutingMode(cfg)
+	if generator.DatapathNativeOnly(&prof, mode) {
+		return false
+	}
+	if s.detectedPlatform() == platform.OpenWrt && !cfg.Demo && mode == "fast" && generator.FastPlaneCoreFree(&prof) &&
+		!telegramNeedsCore(cfg) {
+		plan, _, err := pbr.Compile(&prof, s.pbrCompileOptions(cfg))
+		return err != nil || !openwrtFastCoreFree(plan, &prof, mode)
+	}
+	return true
+}
+
+// telegramNeedsCore: the bot sends through the core's local proxy port (the only way out for an exit
+// with no kernel interface), so stopping the core would cut the router's alert channel (OPUS-D32).
+func telegramNeedsCore(cfg config.Config) bool {
+	return cfg.Telegram.Enabled && cfg.Telegram.Via == viaLocalProxy
+}
+
+// openwrtFastCoreFree reports an OpenWrt fast plan that needs no core: the fast DNS plane carries the
+// lists' names, nothing is pinned to the core (so it would run without a TUN), and the profile asks
+// nothing else of it (generator.FastPlaneCoreFree).
+func openwrtFastCoreFree(plan *pbr.Plan, prof *model.Profile, mode string) bool {
+	return mode == "fast" && plan != nil && plan.FastDNS && !plan.CorePin && generator.FastPlaneCoreFree(prof)
 }
 
 // unfetchedFeedFindings names a routing list whose feed has never been fetched. Such a list holds
@@ -875,8 +945,9 @@ func (s *Server) endpointFindings(prof model.Profile, capset platform.Capability
 				ID: "endpoint.credential", Setting: "credential", Item: name(e),
 				Severity: platform.SeverityDegraded, Reason: platform.ReasonSavedValueIncompat,
 				Blocks: platform.BlocksFeature,
-				Detail: "This connection has no " + field + ", so the server will refuse it. Everything else keeps working; this exit will not come up.",
-				Remedy: "Open the connection and fill in the " + field + ", or switch it off until you have one.",
+				Detail: "This connection has no {0}, so the server will refuse it. Everything else keeps working; this exit will not come up.",
+				Remedy: "Open the connection and fill in the {0}, or switch it off until you have one.",
+				Args:   []string{field},
 			})
 		}
 		out = append(out, pinFindings(&e, name(e), coreVer)...)
@@ -887,6 +958,17 @@ func (s *Server) endpointFindings(prof model.Profile, capset platform.Capability
 				Blocks: platform.BlocksFeature,
 				Detail: "This connection uses gecko obfuscation, which sing-box carries from 1.14; this router's core is older, so it is applied without it and will not reach its server. Everything else keeps working.",
 				Remedy: "Update sing-box to 1.14 or newer on the Components page, or switch this connection off.",
+			})
+		}
+		// XHTTP enabled another way than the save (a restored backup, the API) on a core without it: the
+		// outbound goes out without its transport and cannot reach its server.
+		if generator.XHTTPNeedsExtended(&e, coreVer) {
+			out = append(out, PlanFinding{
+				ID: "endpoint.xhttp.core", Setting: "transport", Item: name(e),
+				Severity: platform.SeverityDegraded, Reason: platform.ReasonBinaryTooOld,
+				Blocks: platform.BlocksFeature,
+				Detail: generator.XHTTPNeedsExtendedReason(coreVer) + ". It is applied without XHTTP and will not reach its server. Everything else keeps working.",
+				Remedy: "Install sing-box-extended on the Components page, or switch this connection off.",
 			})
 		}
 		// QUIC tuning an older core refuses at decode is left out of the shared config: the connection
@@ -1236,6 +1318,70 @@ func planVerdict(findings []Finding) string {
 }
 
 // planChanges diffs the saved state against the applied baseline.
+// coreRestartsToDatapath corrects what a list or rule change restarts on a router that runs no proxy
+// core: the differ names the core for anything routing, but with the core absent from the applied
+// revision those changes land in the kernel sets and routes. The review said "restarts the proxy core
+// (sing-box)" on a Keenetic that has no sing-box (seen live 05.12).
+func coreRestartsToDatapath(changes []changeset.Change, base *appliedRevision) {
+	if base == nil || !base.Materialization.known() || base.Materialization.Core.Action == ExecutionEnsurePresent {
+		return
+	}
+	for i := range changes {
+		c := &changes[i]
+		if c.Source == "external" && c.Subsystem == changeset.SubRouting {
+			// A downloaded-feed row with no core: the kernel sets are swapped make-before-break, so
+			// nothing restarts and no connection pauses (review cycle 5, C5-08).
+			c.Restarts, c.RequiresServiceRestart, c.MayInterrupt = "", false, false
+			continue
+		}
+		if c.Restarts != changeset.RestartsCore {
+			continue
+		}
+		switch c.Subsystem {
+		case changeset.SubRouting, changeset.SubDeviceRules, changeset.SubGroups:
+			c.Restarts = changeset.RestartsDatapath
+		}
+	}
+}
+
+// feedRowsReloadInPlace corrects what a downloaded-feed row restarts where the applied core reads that
+// list's downloaded entries from its rule-set file (coreruleset.go): the core reloads the file by
+// itself and keeps running, whether the update goes in on its own, by "Apply source updates only" or
+// with an Apply (coreStep leaves a core running on an unchanged config alone). An IP feed counts only
+// when the file carries the list's prefixes (in hybrid and fast mode the kernel may carry them, and the
+// TUN's exclusions in the config move with them), and a feed that empties removes the file from the
+// config, which restarts the core as before.
+func feedRowsReloadInPlace(changes []changeset.Change, base *appliedRevision, desired model.Profile) {
+	if base == nil || !base.Materialization.known() || base.Materialization.Core.Action != ExecutionEnsurePresent {
+		return
+	}
+	files := map[string][]byte{}
+	for _, f := range base.Materialization.Core.RuleSets {
+		files[f.Tag] = f.Content
+	}
+	for i := range changes {
+		c := &changes[i]
+		if c.Source != "external" || c.ObjectType != "routing_list" || c.Restarts != changeset.RestartsCore {
+			continue
+		}
+		content, ok := files["rsf-"+c.ID]
+		d := desired.RoutingListByID(c.ID)
+		if !ok || d == nil {
+			continue
+		}
+		var inFile bool
+		switch c.Field {
+		case "IP feed":
+			inFile = len(d.CIDRCache) > 0 && bytes.Contains(content, []byte(`"ip_cidr"`))
+		case "Name feed":
+			inFile = len(d.DomainCache) > 0
+		}
+		if inFile {
+			c.RequiresServiceRestart, c.Restarts = false, ""
+		}
+	}
+}
+
 func (s *Server) planChanges(desired DesiredSnapshot, base *appliedRevision) planChanges {
 	if base == nil || base.Desired == nil {
 		out := planChanges{
@@ -1249,15 +1395,32 @@ func (s *Server) planChanges(desired DesiredSnapshot, base *appliedRevision) pla
 		return out
 	}
 	cs := changeset.Diff(base.Rev, desired.DesiredRev, base.Desired.Profile, desired.Profile, base.Desired.Config, desired.Config)
+	coreRestartsToDatapath(cs.Changes, base)
+	feedRowsReloadInPlace(cs.Changes, base, desired.Profile)
 	changes := cs.Changes
 	if changes == nil {
 		changes = []changeset.Change{}
+	}
+	feeds := 0
+	for _, c := range changes {
+		if c.Source == "external" {
+			feeds++
+		}
+	}
+	// The WayHop update row: only over the committed revision (a Test runs this build's output, and
+	// engineUpdate says nil while one is open).
+	var engine *engineUpdateView
+	if sameRevision(base, s.committedRevision()) {
+		if engine = s.engineUpdate(); engine != nil {
+			cs.Changes = append(changes, engineChange(engine))
+			changes = cs.Changes
+		}
 	}
 	return planChanges{
 		BaselineAvailable: true, BaselineRev: base.Rev,
 		Pending: cs.Count() > 0 || base.Rev != desired.DesiredRev,
 		Count:   cs.Count(), MayInterrupt: cs.MayInterrupt(), RequiresApply: cs.RequiresApply(),
-		BySubsystem: cs.BySubsystem(), Changes: changes,
+		BySubsystem: cs.BySubsystem(), Changes: changes, FeedCount: feeds, EngineUpdate: engine,
 	}
 }
 
@@ -1309,6 +1472,13 @@ func foldFindings(raw []PlanFinding, acked func(id string) bool) []Finding {
 	type key struct{ id, severity, blocks string }
 	order := make([]key, 0, len(raw))
 	groups := make(map[key]*Finding, len(raw))
+	// argsOf: per group, each item's own args. One finding class can name a different value per object
+	// (Reality DE lacks its UUID, Hysteria2 JP its password); the group's sentence used to carry the
+	// first object's value for all of them (H3-01).
+	type itemArgs struct {
+		item, args string
+	}
+	argsOf := make(map[key][]itemArgs, len(raw))
 	for _, f := range raw {
 		severity := normalizeSeverity(f.Severity)
 		blocks := normalizeBlocks(f.Blocks)
@@ -1320,6 +1490,9 @@ func foldFindings(raw []PlanFinding, acked func(id string) bool) []Finding {
 		if item == "" && f.Setting != "" && f.Setting != f.ID {
 			item = f.Setting
 		}
+		if len(f.Args) > 0 {
+			argsOf[k] = append(argsOf[k], itemArgs{item, strings.Join(f.Args, ", ")})
+		}
 		if g := groups[k]; g != nil {
 			g.Count++
 			if item != "" && len(g.Items) < planFindingItems && !containsString(g.Items, item) {
@@ -1328,8 +1501,18 @@ func foldFindings(raw []PlanFinding, acked func(id string) bool) []Finding {
 			continue
 		}
 		code, title, detail, remedy := findingTemplate(f)
+		var detailTpl, remedyTpl string
 		if f.Detail != "" {
 			detail = f.Detail
+		}
+		if len(f.Args) > 0 {
+			if strings.Contains(detail, "{0}") {
+				detailTpl, detail = detail, fillArgs(detail, f.Args)
+			}
+			if f.Remedy != "" && strings.Contains(f.Remedy, "{0}") {
+				remedyTpl = f.Remedy
+				f.Remedy = fillArgs(f.Remedy, f.Args)
+			}
 		}
 		if f.Requested != "" && f.Effective != "" && f.Requested != f.Effective {
 			detail = strings.TrimSpace(detail + " Requested: " + f.Requested + "; effective: " + f.Effective + ".")
@@ -1346,7 +1529,11 @@ func foldFindings(raw []PlanFinding, acked func(id string) bool) []Finding {
 			// blocker.
 			AckRequired: blocks == platform.BlocksFeature && severity != platform.SeverityPrivacy,
 			Title:       title, Detail: detail, Remedy: remedy, Count: 1, Items: []string{},
-			Fix: f.Fix,
+			Fix:       f.Fix,
+			DetailTpl: detailTpl, RemedyTpl: remedyTpl,
+		}
+		if detailTpl != "" || remedyTpl != "" {
+			g.Args = f.Args
 		}
 		if item != "" {
 			g.Items = append(g.Items, item)
@@ -1357,7 +1544,34 @@ func foldFindings(raw []PlanFinding, acked func(id string) bool) []Finding {
 	}
 	out := make([]Finding, 0, len(order))
 	for _, k := range order {
-		out = append(out, *groups[k])
+		g := groups[k]
+		if ia := argsOf[k]; len(ia) > 1 && g.DetailTpl != "" {
+			differ := false
+			for _, x := range ia[1:] {
+				if x.args != ia[0].args {
+					differ = true
+				}
+			}
+			if differ {
+				// One value per object, named beside it: "Reality DE: UUID; Hysteria2 JP: password".
+				parts := make([]string, 0, len(ia))
+				for _, x := range ia {
+					if x.item != "" {
+						parts = append(parts, x.item+": "+x.args)
+					} else {
+						parts = append(parts, x.args)
+					}
+				}
+				g.Args = []string{strings.Join(parts, "; ")}
+				g.DetailTpl = perItemDetail(g.ID, g.DetailTpl)
+				g.Detail = fillArgs(g.DetailTpl, g.Args)
+				if g.RemedyTpl != "" {
+					g.RemedyTpl = perItemRemedy(g.ID, g.RemedyTpl)
+					g.Remedy = fillArgs(g.RemedyTpl, g.Args)
+				}
+			}
+		}
+		out = append(out, *g)
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		ri, rj := findingRank(out[i]), findingRank(out[j])
@@ -1367,6 +1581,22 @@ func foldFindings(raw []PlanFinding, acked func(id string) bool) []Finding {
 		return out[i].ID < out[j].ID
 	})
 	return out
+}
+
+// perItemDetail / perItemRemedy are a finding's sentences for a group whose objects each miss a
+// different value; {0} is then "object: value; object: value".
+func perItemDetail(id, tpl string) string {
+	if id == "endpoint.credential" {
+		return "These connections each lack what their server checks ({0}), so the server will refuse them. Everything else keeps working; these exits will not come up."
+	}
+	return strings.ReplaceAll(tpl, "{0}", "{0} (per item)")
+}
+
+func perItemRemedy(id, tpl string) string {
+	if id == "endpoint.credential" {
+		return "Open each connection and fill in the missing value ({0}), or switch it off until you have one."
+	}
+	return strings.ReplaceAll(tpl, "{0}", "{0} (per item)")
 }
 
 func findingRank(f Finding) int {
@@ -1538,6 +1768,10 @@ func findingTemplate(f PlanFinding) (code, title, detail, remedy string) {
 		return "DNS_SERVE_CLIENTS_NOT_WIRED", "Devices do not ask WayHop's resolver",
 			"WayHop answers on the address shown, but it does not change dnsmasq on OpenWrt, so devices keep the router's own upstreams.",
 			"In DHCP and DNS, forward to the address shown and ignore the resolv file, or switch answering devices off."
+	case f.ID == "dns.serve_clients.still_forwarded":
+		return "DNS_SERVE_CLIENTS_STILL_FORWARDED", "dnsmasq still forwards to WayHop's resolver",
+			"Answering devices is being switched off, but OpenWrt's dnsmasq forwards to the address shown and ignores its own upstreams, so after this Apply every lookup in the house would fail.",
+			"In DHCP and DNS, remove the forward to the address shown and use the resolv file again, then apply; or keep answering devices on."
 	case f.ID == "endpoint.credential":
 		return "Connection has no credential", "Connection cannot authenticate",
 			"An enabled connection is missing the secret its protocol authenticates with.",
@@ -1897,6 +2131,14 @@ func (s *Server) preflightFor(c config.Config, prof model.Profile, caps platform
 	// a hard privacy failure. The audit reads the DNS plane as the core will be generated for this
 	// mode and platform (dnsPlaneTUN): without TUN the generator drops fakeip servers.
 	plane := dnsaudit.Plane{TUN: dnsPlaneTUN(in.RoutingMode, platform.Platform(caps.Platform))}
+	if platform.Platform(caps.Platform) == platform.Keenetic {
+		// A core-free KeeneticOS plan has no TUN (it runs no core at all): fakeip servers are not the
+		// resolver that answers, and taking the first one for the default hid direct lookups.
+		if !keenetic.PlanRequiresCore(&prof, s.keeneticRoutePlanes(prof)) {
+			plane.TUN = false
+		}
+		plane.FakeIPLists = s.fakeIPListsOf(c, prof)
+	}
 	for _, a := range dnsaudit.DetectAsymmetric(prof, plane) {
 		out = append(out, dnsPathUnsupported(a))
 	}
@@ -2165,6 +2407,12 @@ func (s *Server) kernelPlaneFindings(cfg *config.Config, prof *model.Profile, nd
 
 	opts := s.pbrCompileOptions(*cfg)
 	opts.NDMPolicies = ndmPolicies
+	if s.detectedPlatform() == platform.Keenetic {
+		// The devices NDM gives its tunnels, as Apply compiles with them: a plain WireGuard endpoint is
+		// kernel-routed through its nwgN, and without the map Review called its list "not routed" (fast)
+		// or "carried by sing-box" (hybrid, where no core runs for it).
+		opts.Devices = s.reviewKeeneticDevices(prof)
+	}
 	plan, warns, err := pbr.Compile(prof, opts)
 	if err != nil {
 		return nil

@@ -581,3 +581,26 @@ func TestBootAlert(t *testing.T) {
 		}
 	}
 }
+
+// A keep window that ended without Keep rolls back (commit confirmed). The fail-safe's own rollback
+// leaves the window pending on rolled_back, which reads as a lost connection unless the reason says
+// it was the timeout: then it is the expected end of an unconfirmed Test, not an outage.
+func TestWatcherTimeoutRollbackIsNotAnOutage(t *testing.T) {
+	w := newWatcher()
+	w.step(testNow, Pulse{}, EventLog{}, sampleStatus)
+	w.step(testNow.Add(5*time.Second), Pulse{FailSafe: FailSafePulse{Pending: true, Live: true, Phase: "armed", Checked: true, CheckOK: true}}, EventLog{}, sampleStatus)
+	w.step(testNow.Add(180*time.Second), Pulse{FailSafe: FailSafePulse{Pending: true, Phase: "rolled_back", Reason: "timeout", Checked: true, CheckOK: true}}, EventLog{}, sampleStatus)
+	got := w.step(testNow.Add(195*time.Second), Pulse{FailSafe: FailSafePulse{Phase: "rolled_back", Reason: "timeout", Checked: true, CheckOK: true}}, EventLog{}, sampleStatus)
+	var closed *Alert
+	for i := range got {
+		if got[i].Resolves {
+			closed = &got[i]
+		}
+	}
+	if closed == nil || closed.Sev == SevCritical {
+		t.Fatalf("timeout rollback: %+v", got)
+	}
+	if text, _ := rendered(*closed, "ru", roleOwner); !strings.Contains(text, "Тест истёк") {
+		t.Fatalf("timeout rollback text %q", text)
+	}
+}

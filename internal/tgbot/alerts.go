@@ -15,6 +15,12 @@ const (
 	KindBoot     = "boot"     // the router or the daemon came back
 	KindSystem   = "system"   // RAM or storage almost full
 	KindUpdates  = "updates"  // a new WayHop release
+	KindLists    = "lists"    // a routing list's feed update: held or reverted at once, applied in the summary
+	// KindComponents is a component update (C4B-U7): held or rolled back at once; available or
+	// installed by itself in the summary.
+	KindComponents = "components"
+	// KindPending is the one reminder that saved changes have waited unapplied for a day (C4B-U6).
+	KindPending = "pending"
 
 	// KindDigest is the daily summary. It has its own switch (the time it arrives at), so it is not
 	// among the alert kinds the panel toggles.
@@ -25,7 +31,7 @@ const (
 )
 
 // AlertKinds lists every kind, in the order the panel shows them.
-var AlertKinds = []string{KindExits, KindSwitches, KindUplink, KindCore, KindApply, KindBoot, KindSystem, KindUpdates}
+var AlertKinds = []string{KindExits, KindSwitches, KindUplink, KindCore, KindApply, KindBoot, KindSystem, KindUpdates, KindLists, KindComponents, KindPending}
 
 // Severity decides how an alert is delivered.
 type Severity int

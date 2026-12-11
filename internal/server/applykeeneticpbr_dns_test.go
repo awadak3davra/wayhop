@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -179,7 +180,7 @@ func TestKeeneticPBRHook_FilterRebuildRestoresOnlyTheRefusals(t *testing.T) {
 	for _, table := range []string{"nat", "mangle"} {
 		calls := runKeeneticHook(t, sh, dir, hook, table, "iptables")
 		if countCalls(calls, "-j REJECT") != 2*refusals || countCalls(calls, "-t nat -A PREROUTING -i br0", "-j REDIRECT") != 2 ||
-			countCalls(calls, "iptables-restore --noflush") != 1 || countCalls(calls, "-t mangle -F WR_PREROUTING") != 0 {
+			countCalls(calls, "iptables-restore --noflush") != 1 || slices.Contains(calls, "iptables -w -t mangle -F WR_PREROUTING") {
 			t.Errorf("a %s rebuild did not re-run the whole program: %q", table, calls)
 		}
 	}

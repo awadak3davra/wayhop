@@ -81,8 +81,13 @@ func (s *Server) StartApply(ctx context.Context, startupConfigPath string) {
 		}
 	}
 	s.discardLiveOnBoot(s.bootLive != nil)
+	if base := s.appliedBaseline(); base != nil && base.Materialization.Core.Action == ExecutionEnsurePresent {
+		// The rule-set files the applied core reads, for any start before converge writes them.
+		s.noteCoreRuleSets(base.Materialization.Core.RuleSets)
+	}
 	if s.monitor != nil {
 		s.monitor.SetNativeInterfaceResolver(s.currentNativeInterfaceBindings)
+		s.monitor.SetKernelGroupResolver(s.selfSwitchingGroups)
 	}
 	s.removeStaleCoreTemps()
 	s.reapStrayCore()
@@ -97,6 +102,8 @@ func (s *Server) StartApply(ctx context.Context, startupConfigPath string) {
 		cancel()
 		go s.killSwitchMirrorLoop(ctx)
 		s.convergeOnBoot(ctx)
+		// Does this build generate the committed configuration differently? Once, after boot settled.
+		s.enableEngineCheck(ctx)
 		s.reconcileLoop(ctx)
 	}()
 	// The routing lists' own failover. Started after boot convergence has had its turn, in its own
@@ -104,6 +111,10 @@ func (s *Server) StartApply(ctx context.Context, startupConfigPath string) {
 	// serialized behind the 30-second reconcile pass, which is where a dead tunnel would otherwise
 	// wait out its first minute. See listfailover.go for why nothing else does this today.
 	go s.listFailoverLoop(ctx)
+	// The core's "in order" groups: selectors the daemon moves in order (coreorder.go).
+	go s.coreOrderLoop(ctx)
+	// Carried tunnels' carrier failover (underlay.go): KeeneticOS only, idle without a carrier.
+	go s.underlayLoop(ctx)
 	go s.coreRestartLoop(ctx)
 	// The addresses of kill-switched names on the nft plane, on a faster timer than the reconcile
 	// pass (killswitchlearn.go). Idle wherever there is no such plan.
@@ -499,7 +510,7 @@ func (s *Server) reconcileKernelPlane(ctx context.Context) {
 // known=false means no native plan is applied, or the record cannot name a device; callers then keep
 // the profile-derived behavior.
 func (s *Server) currentNativeInterfaceBindings() (map[string]string, bool) {
-	base := s.appliedBaseline()
+	base := s.runningBaseline() // the devices the router runs, not a tested record being undone
 	if base == nil {
 		return nil, false
 	}

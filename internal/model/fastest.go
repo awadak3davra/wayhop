@@ -177,6 +177,33 @@ func ListCandidates(p *Profile, rl RoutingList) []string {
 	return out
 }
 
+// EndpointKillSwitch reports whether a kill switch covers the endpoint: it is a member of a group
+// with KillSwitch on, directly or through nested groups (the same reach ListKillSwitch has).
+func EndpointKillSwitch(p *Profile, id string) bool {
+	if p == nil || id == "" {
+		return false
+	}
+	var holds func(g *Group, seen map[string]bool) bool
+	holds = func(g *Group, seen map[string]bool) bool {
+		if g == nil || seen[g.ID] {
+			return false
+		}
+		seen[g.ID] = true
+		for _, m := range g.Members {
+			if m == id || holds(p.GroupByID(m), seen) {
+				return true
+			}
+		}
+		return false
+	}
+	for i := range p.Groups {
+		if p.Groups[i].KillSwitch && holds(&p.Groups[i], map[string]bool{}) {
+			return true
+		}
+	}
+	return false
+}
+
 // ListKillSwitch reports whether a kill switch covers the list's tunnels: one of its candidates (or
 // its Outbound when it names none) is a group with KillSwitch on, directly or through nested groups.
 // The list's own egress then inherits it: its traffic must never leave by the provider.

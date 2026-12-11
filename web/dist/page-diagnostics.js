@@ -22,6 +22,29 @@ const HC_BACKEND = ["time", "ipv6", "dns", "offload", "pbr_kernel", "endpoint_re
 // lists them from the start, so a row that is still running shows as checking, not as nothing, and
 // "Checking… n/m" cannot reach m while one is still out (QA-040).
 HC_LABEL.services = L("Services through each exit");
+// The daemon names a row by its result (internal/server/healthtitle.go): a warn or fail is titled by
+// the problem, a row that did not run by its topic. Those titles reach the page as data and are put
+// through t() at render, so they are listed here to be seen by the translation gate.
+const HC_SERVER_TITLES = [L("Router clock is off"), L("Router clock"), L("Some VPN servers are unreachable"), L("VPN servers are unreachable"), L("VPN servers"),
+  L("Connection-tracking table is filling up"), L("Connection-tracking table"), L("Router storage is low"), L("Router storage"),
+  L("Some LAN clients bypass the router's DNS"), L("LAN clients and the router's DNS"),
+  L("Failover groups are shallower than they look"), L("Failover group depth"),
+  L("IPv6 does not work where it is routed"), L("IPv6 where it is routed"),
+  L("Some routing lists are not in force"), L("Routing lists"), L("Source-routing interfaces are missing"), L("Source-routing interfaces"),
+  L("WayHop's KeeneticOS tunnels were changed"), L("WayHop's KeeneticOS tunnels"),
+  L("WAN uplink differs from the applied plane"), L("WAN uplink"),
+  L("sing-box build lacks support for your endpoints"), L("sing-box build"),
+  L("Subscription auto-refresh has problems"), L("Subscription auto-refresh")];
+// diagRowTitle is hcLabel with the title matched to the value (C4B-G1): "Some routing lists are not in
+// force" over "2 of 2 configured lists match nothing" said "some" for all of them. A summary that opens
+// with "N of N" takes the all-of-them title.
+const DIAG_ALL_TITLE = { lists_in_force: L("No routing list works"), endpoint_reach: L("VPN servers are unreachable") };
+function diagRowTitle(id, r) {
+  const own = hcLabel(id, r);
+  if (!r || (r.status !== "warn" && r.status !== "fail") || !DIAG_ALL_TITLE[id]) return own;
+  const m = /^(\d+) of (\d+)\b/.exec(String(r.summary || ""));
+  return m && +m[1] > 0 && m[1] === m[2] ? DIAG_ALL_TITLE[id] : own;
+}
 function batteryIds(res) {
   const ids = hcIds(res);
   for (const id of Object.keys(CHECKS)) if (!ids.includes(id)) ids.push(id);
@@ -53,6 +76,15 @@ function nativeSupportCard() {
 // re-run the whole battery on a CPU-light router. Reuses the exact same thunk /
 // backend path and writes back through the same results+paint cycle, guarded by
 // the run's abort token so a concurrent full re-run can't be clobbered.
+// hcDiagOf picks a tunnel-test result out of a backend check: nested as `diag`, or the /diag fields
+// on the check itself. null for every other check.
+function hcDiagOf(c) {
+  if (!c) return null;
+  if (c.diag && typeof c.diag === "object") return c.diag;
+  if (c.cascade && c.cascade.diag && typeof c.cascade.diag === "object") return c.cascade.diag;
+  return c.steps || c.loss || c.counters ? c : null;
+}
+
 async function recheckOne(id) {
   const h = state.hbat; if (!h || h.running) return;
   const abort = h.abort;
@@ -60,8 +92,66 @@ async function recheckOne(id) {
   const settle = (r) => { if (state.hbat && state.hbat.abort === abort) { state.hbat.results[id] = r; if (state.hbat.busy) delete state.hbat.busy[id]; paintBattery(); } };
   try {
     if (CHECKS[id]) { settle(await withHealthCheckDeadline(CHECKS[id])); }
-    else { const d = await withHealthCheckDeadline(() => api.get("/api/healthcheck")); const c = (d.checks || []).find(x => x.id === id); settle(c ? { status: c.status, summary: c.summary, detail: c.detail, fix: c.fix } : { status: "na", summary: t("this router does not report that check") }); }
+    else { const d = await withHealthCheckDeadline(() => api.get("/api/healthcheck")); const c = (d.checks || []).find(x => x.id === id); settle(c ? { status: c.status, summary: c.summary, detail: c.detail, fix: c.fix, label: c.label, diag: hcDiagOf(c) } : { status: "na", summary: t("this router does not report that check") }); }
   } catch (e) { settle({ status: "warn", summary: t("check failed"), detail: e.message }); }
+}
+
+// diagRerunFailed runs again, read-only, only the checks the last full check found failing or
+// worth a look (C4B-U8). app.js fires "wh:after-fix" after an Apply, a Keep & Save, a component install
+// and a connection change; the results live in state.hbat, so this runs whether or not the
+// Diagnostics page is on screen, and the page shows the fresh answer when it is opened. It never
+// toasts: the result is one line in the full-check card ("After the last change: fixed 6 of 8 · 2 left").
+let diagRerunBusy = false;
+const diagIsProblem = r => !!r && (r.status === "fail" || r.status === "warn");
+async function diagRerunFailed() {
+  const h = state.hbat;
+  if (!h || h.running || diagRerunBusy) return;
+  const failed = Object.keys(h.results || {}).filter(id => diagIsProblem(h.results[id]) && !(h.busy || {})[id]);
+  if (!failed.length) return;
+  diagRerunBusy = true;
+  const abort = h.abort;
+  const mine = () => state.hbat === h && h.abort === abort && !h.running;
+  h.busy = h.busy || {};
+  failed.forEach(id => { h.busy[id] = true; });
+  h.rerun = { total: failed.length, fixed: 0, left: failed.length, running: true };
+  paintBattery();
+  const settle = (id, r) => { if (!mine()) return; h.results[id] = r; delete h.busy[id]; paintBattery(); };
+  const tasks = failed.filter(id => CHECKS[id]).map(id => async () => {
+    try { settle(id, await withHealthCheckDeadline(CHECKS[id])); }
+    catch (e) { settle(id, { status: "warn", summary: t("check failed"), detail: e.message }); }
+  });
+  const remote = failed.filter(id => !CHECKS[id]);
+  if (remote.length) tasks.push(async () => {
+    try {
+      const d = await withHealthCheckDeadline(() => api.get("/api/healthcheck"));
+      const by = new Map((d.checks || []).map(c => [c.id, c]));
+      remote.forEach(id => {
+        const c = by.get(id);
+        settle(id, c ? { status: c.status, summary: c.summary, detail: c.detail, fix: c.fix, label: c.label, diag: hcDiagOf(c) }
+          : { status: "na", summary: t("this router does not report that check") });
+      });
+    } catch (e) { remote.forEach(id => settle(id, { status: "warn", summary: t("check failed"), detail: e.message })); }
+  });
+  try { await runPool(tasks, 3); }
+  finally {
+    diagRerunBusy = false;
+    if (mine()) {
+      failed.forEach(id => { delete h.busy[id]; });
+      const left = failed.filter(id => diagIsProblem(h.results[id])).length;
+      h.rerun = { total: failed.length, fixed: failed.length - left, left, running: false };
+      paintBattery();
+    } else if (state.hbat === h && h.busy) failed.forEach(id => { delete h.busy[id]; });
+  }
+}
+// One listener for the life of the page (the chunk loads once, the guard covers a reload of it). The
+// short wait lets the router settle after an Apply; a burst of events runs the checks once.
+if (typeof window !== "undefined" && !window.__whDiagAfterFix) {
+  window.__whDiagAfterFix = true;
+  let timer = 0;
+  window.addEventListener("wh:after-fix", () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => { diagRerunFailed(); }, 3000);
+  });
 }
 
 // A remote target can accept TCP and then never finish the probe. Without a deadline one such
@@ -97,7 +187,7 @@ async function chkCore() {
   // init-managed core WayHop didn't spawn (its process handle nil ⇒ w.alive false) still reads UP
   // instead of a false "down". A native-only profile needs no proxy engine at all.
   const running = w.alive || sb.running;
-  const d = "restarts " + (w.restarts || 0) + (w.last_restart ? " · last " + new Date(w.last_restart).toLocaleString("en-GB") : "") + (w.last_error ? "\nlast error: " + w.last_error : "");
+  const d = t("restarts: {0}", w.restarts || 0) + (w.last_restart ? " · " + t("last: {0}", new Date(w.last_restart).toLocaleString(lang())) : "") + (w.last_error ? "\n" + t("last error: {0}", w.last_error) : "");
   if (isNativeOnly(h)) return { status: "pass", summary: t("not required"), detail: t("Native-only mode — sing-box not required") };
   if (running) return { status: w.restarts ? "warn" : "pass", summary: w.restarts ? t("running (crashed {0}× since boot)", w.restarts) : t("sing-box running"), detail: d, fix: w.restarts ? t("The core has crash-restarted — check Log analysis below for the cause.") : "" };
   if (!sb.available) return { status: "warn", summary: t("sing-box absent"), detail: d };
@@ -111,6 +201,9 @@ async function chkInternet() {
   const d = rows.map(x => (x.reachable ? "✓ " : "✗ ") + (x.name || x.egress) + (x.reachable ? " · " + x.latency_ms + " ms" : " · " + (x.err || "unreachable"))).join("\n");
   if (!wan) return { status: "na", summary: t("no probe came back, so nothing was tested"), detail: d };
   if (!wan.reachable) return { status: "fail", summary: t("no internet on the router"), detail: d, fix: t("The router itself can't reach the internet. Check the cable/modem and your ISP — this isn't a VPN problem.") };
+  // The WAN being up while no tunnel reaches out is not "the internet works" for a VPN router: the row
+  // said pass over "0/4 tunnels reach out". It is a warning, and its title says which half failed.
+  if (tun.length && !up) return { status: "warn", summary: t("online · WAN {0} ms · {1}/{2} tunnels reach out", wan.latency_ms, up, tun.length), detail: d, fix: t("The router is online but no tunnel reaches the internet. Open Connections to check them."), deep: "connections" };
   return { status: "pass", summary: t("online · WAN {0} ms · {1}/{2} tunnels reach out", wan.latency_ms, up, tun.length), detail: d };
 }
 async function chkTunnels() {
@@ -127,11 +220,11 @@ async function chkTunnels() {
 async function chkExit() {
   const x = await api.get("/api/exit-ip");
   if (!x.available || !x.ip) return { status: "na", summary: t("no exit IP to report"), detail: t("No exit IP — sing-box may be off, or general traffic uses the WAN by design (split-tunnel).") };
-  const flag = x.cc ? ccFlag(x.cc) + " " + (x.country || x.cc) : "";
+  const flag = x.cc ? ccFlag(x.cc) + " " + countryName(x.cc, x.country) : "";
   const asn = x.asn || x.isp || "";
   const summary = t("exit IP {0}", x.ip) + (flag ? " · " + flag : "") + (asn ? " · " + asn : "");
   let detail = t("Traffic exits from {0}", x.ip) + (x.cached ? " " + t("(cached)") : "");
-  if (x.country || x.cc) detail += "\n" + t("Country: {0}", (x.country || "") + (x.cc ? " (" + x.cc + ")" : ""));
+  if (x.country || x.cc) detail += "\n" + t("Country: {0}", countryName(x.cc, x.country) + (x.cc ? " (" + x.cc + ")" : ""));
   if (x.asn) detail += "\n" + t("AS: {0}", x.asn);
   if (x.isp && x.isp !== x.asn) detail += "\n" + t("ISP: {0}", x.isp);
   if ("hosting" in x) detail += "\n" + t("Type: {0}", x.hosting ? t("Datacenter / hosting (expected for a VPN exit)") : t("Residential"));
@@ -221,7 +314,7 @@ async function chkLog() {
   };
 }
 
-function humanDur(sec) { sec = +sec || 0; const d = Math.floor(sec / 86400), h = Math.floor(sec % 86400 / 3600), m = Math.floor(sec % 3600 / 60); return d ? d + "d " + h + "h" : h ? h + "h " + m + "m" : m + "m"; }
+function humanDur(sec) { return fmtDur(sec); }
 // ccFlag turns a 2-letter ISO country code into its regional-indicator emoji flag.
 function ccFlag(cc) { if (!cc || !/^[A-Za-z]{2}$/.test(cc)) return ""; cc = cc.toUpperCase(); return String.fromCodePoint(...[...cc].map(c => 0x1F1E6 + c.charCodeAt(0) - 65)); }
 
@@ -247,9 +340,9 @@ function buildReport(h, mask) {
     + " (" + ranIDs.length + " checked"
     + (done.length - ranIDs.length ? ", " + (done.length - ranIDs.length) + " not checked here" : "")
     + ")\n";
-  done.forEach(id => out += "- [" + res[id].status.toUpperCase() + "] " + hcLabel(id, res[id]) + " — " + (res[id].summary || "") + "\n");
+  done.forEach(id => out += "- [" + res[id].status.toUpperCase() + "] " + diagRowTitle(id, res[id]) + " — " + (res[id].summary || "") + "\n");
   const det = done.filter(id => res[id].status !== "pass" && res[id].status !== "na" && (res[id].detail || res[id].fix));
-  if (det.length) { out += "\n### Details\n"; det.forEach(id => { const r = res[id]; out += "\n**" + hcLabel(id, r) + "** (" + r.status + ")\n"; if (r.fix) out += "Fix: " + r.fix + "\n"; if (r.detail) out += "```\n" + r.detail + "\n```\n"; }); }
+  if (det.length) { out += "\n### Details\n"; det.forEach(id => { const r = res[id]; out += "\n**" + diagRowTitle(id, r) + "** (" + r.status + ")\n"; if (r.fix) out += "Fix: " + r.fix + "\n"; if (r.detail) out += "```\n" + r.detail + "\n```\n"; }); }
   // Lists in fastest mode: list and tunnel names with the RTT, never the lists' probe targets (they
   // would name what the operator routes).
   const fast = fastestLines(state.fastestInfo);
@@ -327,7 +420,7 @@ function groupPageCards(view, groups) {
   groups.forEach(g => {
     const list = by.get(g.key);
     if (!list || !list.length) return;
-    view.appendChild(el('div', { class: 'page-group' },
+    view.appendChild(el('div', { class: 'page-group', 'data-group-key': g.key },
       el('div', { class: 'page-group-title' }, g.title),
       g.hint ? el('div', { class: 'page-group-hint' }, g.hint) : null));
     emit(list);
@@ -355,7 +448,8 @@ function diagFilterBox(view) {
   const inp = el("input", { type: "search", placeholder: label, "aria-label": label });
   const apply = () => {
     const q = inp.value.trim().toLowerCase();
-    view.querySelectorAll(".card").forEach(card => {
+    view.querySelectorAll(".card:not(.diag-verdict)").forEach(card => {
+      if (card.id === "hbat" && !state.hbat) return; // the full-check rows stay hidden until a run
       const rows = [...card.querySelectorAll(".health-row")];
       if (!q) {
         card.hidden = false;
@@ -388,23 +482,33 @@ function diagFilterBox(view) {
     });
     const adv = view.querySelector(".diag-adv");
     if (adv) adv.hidden = !!q && ![...adv.querySelectorAll(".card")].some(c => !c.hidden);
+    // A query that hid every card left a blank page under the box, which reads as broken.
+    none.hidden = !q || [...view.querySelectorAll(".card:not(.diag-verdict)")].some(c => !c.hidden && !c.closest("[hidden]"));
   };
+  const none = el("div", { class: "hint filter-none", role: "status", hidden: "" }, t("Nothing found"));
   inp.addEventListener("input", apply);
-  return el("div", { class: "field diag-filter" }, inp);
+  return el("div", { class: "field diag-filter" }, inp, none);
 }
 
 async function renderDiagnostics(view) {
   view.appendChild(el("div", { class: "block-head" },
     el("div", {},
       el("div", { class: "desc" }, "Confirm everything is working, test reachability through each exit, and analyze engine logs for known errors."))));
-  view.appendChild(diagFilterBox(view));
   try { await loadProfile(); } catch (_) {} // ensure the egress dropdown lists current tunnels
+
+  // The page's answer first ("Everything's working" / "N problems", each problem a link), then the
+  // one input that asks the router anything, then the filter; the grouped cards follow.
+  view.appendChild(diagVerdictCard());
+  const ask = askCard();
+  ask.removeAttribute("data-group"); // stays second instead of moving under "Checks and tools"
+  view.appendChild(ask);
+  view.appendChild(diagFilterBox(view));
 
   // One input in front, the specific tools behind a disclosure. The tools are unchanged and none of
   // them moved out of reach — they are simply no longer the first thing you have to choose between.
   // What the router is doing comes BEFORE the tools that ask it questions: most visits end here.
   view.appendChild(diagNowCard());
-  view.appendChild(askCard());
+  view.appendChild(diagCascadesCard());
   view.appendChild(flightRecorderCard());
 
   const battery = healthBatteryCard(); // one-click "Run all checks" battery + verdict + copy report
@@ -414,6 +518,8 @@ async function renderDiagnostics(view) {
 
   // Everything below is built into this container and disclosed together at the end.
   const tools = el("div", { class: "diag-tools" });
+  const rlists = (state.profile && state.profile.routing_lists) || [];
+  if (rlists.length) view.appendChild(listMemoryCard(rlists)); // kernel memory per routing list
   const nativeCard = nativeSupportCard(); // read-only: what this router can carry natively
   nativeCard.setAttribute("data-group", "reports");
   view.appendChild(nativeCard);
@@ -472,11 +578,11 @@ async function renderDiagnostics(view) {
     const iface = diagIface();
     const proxy = egress.value && egress.value !== "direct" && !iface;
     if (proxy) {
-      btnRow.appendChild(el("button", { class: "btn btn-primary btn-sm", onclick: () => runDiagReach(target.value, egress.value, ndOut) }, "Reachability"));
+      btnRow.appendChild(el("button", { class: "btn btn-primary btn-sm", type: "button", "aria-label": t("Reachability"), title: t("Reachability"), onclick: () => runDiagReach(target.value, egress.value, ndOut) }, "Reachability"));
       btnRow.appendChild(el("span", { class: "hint" }, "ICMP can't traverse a proxy — this GETs the target through it."));
     } else {
       [["Ping", "ping"], ["Traceroute", "traceroute"], ["Resolve (DNS)", "dns"], ["Full", "all"]].forEach(([lbl, tool]) =>
-        btnRow.appendChild(el("button", { class: "btn btn-sm" + (tool === "all" ? " btn-primary" : ""), onclick: () => runDiagStream(tool, target.value, egress.value, ndOut) }, lbl)));
+        btnRow.appendChild(el("button", { class: "btn btn-sm" + (tool === "all" ? " btn-primary" : ""), type: "button", "aria-label": t(lbl), title: t(lbl), onclick: () => runDiagStream(tool, target.value, egress.value, ndOut) }, lbl)));
       if (iface) btnRow.appendChild(el("span", { class: "hint" }, t("↳ bound to {0}", iface)));
     }
   }
@@ -513,7 +619,7 @@ async function renderDiagnostics(view) {
     try {
       const r = await api.get("/api/diagnostics/trace?domain=" + encodeURIComponent(d));
       traceOut.innerHTML = ""; renderTraceResult(traceOut, r);
-    } catch (e) { traceOut.innerHTML = ""; traceOut.appendChild(el("div", { class: "hint", style: "color:var(--err)" }, e.message)); }
+    } catch (e) { traceOut.innerHTML = ""; traceOut.appendChild(el("div", { class: "hint", style: "color:var(--err)" }, errNode(e.message))); }
   }
   traceIn.addEventListener("keydown", e => { if (e.key === "Enter") runTrace(); });
   tools.appendChild(el("div", { class: "card" },
@@ -529,20 +635,26 @@ async function renderDiagnostics(view) {
   // took. Read-only visibility (the foundation for "add this as a routing rule"). Load-on-demand (a
   // full conntrack scan), like Log analysis's Load button.
   const destOut = el("div", { style: "margin-top:12px" });
+  // Until the first scan the empty block below carries the one Scan button; the header button appears once
+  // there is a result to scan again, so the card never shows two identical Scan controls.
+  const scanBtn = el("button", { class: "btn btn-sm", type: "button", onclick: scanDests }, t("Scan"));
+  const destHead = el("div", { class: "row-between", style: "margin-bottom:8px" },
+    el("div", { class: "card-title" }, t("What each device is reaching")));
   async function scanDests() {
+    if (!scanBtn.isConnected) destHead.appendChild(scanBtn);
     destOut.innerHTML = ""; destOut.appendChild(el("div", { class: "hint" }, t("scanning…")));
     try {
       const r = await api.get("/api/clients/destinations");
       destOut.innerHTML = ""; renderClientDests(destOut, r);
-    } catch (e) { destOut.innerHTML = ""; destOut.appendChild(el("div", { class: "hint", style: "color:var(--err)" }, e.message)); }
+    } catch (e) { destOut.innerHTML = ""; destOut.appendChild(el("div", { class: "hint", style: "color:var(--err)" }, errNode(e.message))); }
   }
   view.appendChild(el("div", { class: "card", "data-group": "reports" },
-    el("div", { class: "row-between", style: "margin-bottom:8px" },
-      el("div", { class: "card-title" }, t("What each device is reaching")),
-      el("button", { class: "btn btn-sm", onclick: scanDests }, t("Scan"))),
+    destHead,
     el("div", { class: "hint", style: "margin-bottom:4px" },
       t("Per device on your network: the external services it recently contacted and which exit each took (WAN or a tunnel).")),
     destOut));
+  // Until the first scan the card says so, with the one action that fills it.
+  destOut.appendChild(emptyBlock(t("Not scanned yet."), { label: t("Scan"), onclick: scanDests }));
 
   // Log analysis — paste a log (or load sing-box's) -> known-error cards.
   const ta = el("textarea", { placeholder: "Paste engine log lines (sing-box / Xray / WireGuard…) to find known errors.", style: "min-height:110px;font-family:ui-monospace,Consolas,monospace;font-size:12px" });
@@ -552,12 +664,16 @@ async function renderDiagnostics(view) {
     try {
       const r = live ? await api.get("/api/diagnostics") : await api.post("/api/diagnostics", { text: ta.value });
       logOut.innerHTML = ""; renderDiagResult(logOut, r);
-    } catch (e) { logOut.innerHTML = ""; logOut.appendChild(el("div", { class: "hint", style: "color:var(--err)" }, e.message)); }
+    } catch (e) { logOut.innerHTML = ""; logOut.appendChild(el("div", { class: "hint", style: "color:var(--err)" }, errNode(e.message))); }
   }
   tools.appendChild(el("div", { class: "card" },
     el("div", { class: "row-between", style: "margin-bottom:10px" },
       el("div", { class: "card-title" }, "Log analysis"),
-      el("button", { class: "btn btn-sm", onclick: () => analyze(true) }, "Load sing-box log")),
+      // Without sing-box on the router there is no log to load: disabled, saying so, with the install.
+      (state.health && state.health.singbox && state.health.singbox.available === false)
+        ? disabledWithReason(el("button", { class: "btn btn-sm", type: "button" }, "Load sing-box log"),
+          t("sing-box is not installed, so it has no log."), { label: t("Install it on Components"), href: "#updater" })
+        : el("button", { class: "btn btn-sm", onclick: () => analyze(true) }, "Load sing-box log")),
     el("div", { class: "field" }, el("label", {}, "Analyze log text"), ta),
     el("button", { class: "btn btn-sm", onclick: () => analyze(false) }, "Analyze"),
     logOut));
@@ -574,11 +690,16 @@ async function renderDiagnostics(view) {
       hint: 'What the device already knows, without running a test.' },
   ]);
 
-  view.appendChild(el("details", { class: "diag-adv" },
+  // The tools fold sits under "Checks and tools", the heading it belongs to (C3B-G2, B-G3): at the
+  // end of the page that heading stood over nothing, directly above "What this router reports".
+  const toolsFold = el("details", { class: "diag-adv" },
     el("summary", { class: "hint" }, t("One tool at a time — speedtest, ping, traceroute, DNS, domain trace, log analysis")),
     el("div", { class: "hint diag-adv-note" },
       t("Ask the router above covers these. Reach for one directly when you already know which question you are asking.")),
-    tools));
+    tools);
+  const reportsHead = view.querySelector(':scope > .page-group[data-group-key="reports"]');
+  if (reportsHead && view.querySelector(':scope > .page-group[data-group-key="tools"]')) view.insertBefore(toolsFold, reportsHead);
+  else view.appendChild(toolsFold);
 }
 
 
@@ -612,7 +733,7 @@ function tunnelSpeedCard() {
             const c = (st.sources || {})[x];
             if (!c) return el("td", { class: "hint" }, "—");
             if (c.mbps) return el("td", { title: fmtClock(c.at) }, t("{0} Mbit/s", tpMbps(c.mbps)));
-            return el("td", { class: "hint", title: c.error || "" }, c.status && c.status !== 200 ? "HTTP " + c.status : c.status === 200 ? t("no usable sample") : t("no answer"));
+            return el("td", { class: "hint", title: hcText(c.error) || "" }, c.status && c.status !== 200 ? "HTTP " + c.status : c.status === 200 ? t("no usable sample") : t("no answer"));
           }),
           el("td", { style: "white-space:nowrap" }, tpSpan(id) || el("span", { class: "hint" }, "—"))));
       });
@@ -646,7 +767,7 @@ async function runSpeedtest(btn, out) {
   if (out) { out.textContent = t("running…"); out.style.color = "var(--ink-2)"; }
   try {
     const r = await api.post("/api/speedtest", { bytes: 10000000 });
-    const txt = "↓ " + r.down_mbps + " Mbps" + (r.up_mbps ? "   ↑ " + r.up_mbps + " Mbps" : "") + "   ·   " + (r.latency_ms >= 0 ? r.latency_ms : "?") + " ms (" + (r.via ?? "?") + ")";
+    const txt = "↓ " + t("{0} Mbit/s", r.down_mbps) + (r.up_mbps ? "   ↑ " + t("{0} Mbit/s", r.up_mbps) : "") + "   ·   " + t("{0} ms", r.latency_ms >= 0 ? r.latency_ms : "?") + " (" + (r.via ? exitLabel(r.via) : "?") + ")";
     speedResults["__global"] = { text: txt, ts: Date.now(), ok: true };
     if (out) { out.textContent = txt; out.style.color = "var(--ok)"; }
   } catch (e) { speedResults["__global"] = { text: t("failed: {0}", e.message), ts: Date.now(), ok: false }; if (out) { out.textContent = t("failed: {0}", e.message); out.style.color = "var(--err)"; } toast(t("Speedtest: {0}", e.message), "err"); }
@@ -670,7 +791,7 @@ async function loadNativeCaps() {
     const b = body(); if (!b) return;
     b.innerHTML = "";
     b.appendChild(el("div", { class: "card-title", style: "margin-bottom:var(--sp-2)" }, "Native support"));
-    b.appendChild(el("div", { class: "hint", style: "color:var(--ink-2)" }, t("Unavailable") + " — " + e.message));
+    b.appendChild(el("div", { class: "hint", style: "color:var(--ink-2)" }, t("Unavailable") + " — ", errNode(e.message)));
     return;
   }
   if (stale()) return;
@@ -701,18 +822,18 @@ async function loadNativeCaps() {
       let pill;
       if (native[proto]) {
         // kernel/firmware-native — carried without sing-box.
-        pill = el("span", { class: "pill ok", title: t("Carried by the kernel / firmware — no sing-box needed") },
+        pill = el("span", { class: "pill st ok", title: t("Carried by the kernel / firmware — no sing-box needed") },
           el("span", { class: "dot" }), t("NATIVE"));
       } else if (installable[proto]) {
         // native possible once the package is installed — actionable below in
         // "Recommended installs"; the pill flags it so the per-protocol row is consistent.
-        pill = el("span", { class: "pill warn", title: t("Native once this package is installed") },
+        pill = el("span", { class: "pill st warn", title: t("Native once this package is installed") },
           el("span", { class: "dot" }), t("install") + ": " + installable[proto]);
       } else if (sbSet.has(proto)) {
         // only reachable via the sing-box core.
-        pill = el("span", { class: "pill muted", title: t("Carried by the sing-box core") }, t("via sing-box"));
+        pill = el("span", { class: "pill st muted", title: t("Carried by the sing-box core") }, t("via sing-box"));
       } else {
-        pill = el("span", { class: "pill muted" }, "—");
+        pill = el("span", { class: "pill st muted" }, "—");
       }
       rows.appendChild(el("div", { class: "row-between", style: "gap:var(--sp-3);align-items:center" },
         el("span", { style: "font-size:var(--fs-control);font-weight:500" }, proto), pill));
@@ -810,8 +931,8 @@ async function loadNativeCaps() {
         // as the fallback identity for a host that reports one and no name.
         const parts = [v.iface, v.type, v.name || v.public_key].filter(Boolean);
         const statusPill = v.active
-          ? el("span", { class: "pill ok", title: t("Tunnel has a recent handshake") }, el("span", { class: "dot" }), t("active"))
-          : el("span", { class: "pill muted", title: t("Configured but no recent handshake") }, t("idle"));
+          ? el("span", { class: "pill st ok", title: t("Tunnel has a recent handshake") }, el("span", { class: "dot" }), t("active"))
+          : el("span", { class: "pill st muted", title: t("Configured but no recent handshake") }, t("idle"));
         // Adopt button: disabled-looking "Adopted" once an external endpoint exists
         // for this iface; otherwise a btn-sm that adopts + refreshes the card.
         // Both states name their interface. The live test router has awg0 AND awg1 adopted, which put
@@ -861,36 +982,42 @@ async function loadNativeCaps() {
   // field is present this falls back to the existing present/absent pill, unchanged.
   const sbNativeOnly = !!d.native_only || isNativeOnly(state.health);
   const sbPill = d.singbox_present
-    ? el("span", { class: "pill ok" }, el("span", { class: "dot" }), t("present"))
+    ? el("span", { class: "pill st ok" }, el("span", { class: "dot" }), t("present"))
     : sbNativeOnly
-      ? el("span", { class: "pill ok", title: t("Every endpoint is kernel-native and traffic is routed by the kernel plane in fast mode, so the sing-box core is intentionally not running.") }, el("span", { class: "dot" }), t("not required"))
-      : el("span", { class: "pill warn" }, el("span", { class: "dot" }), t("absent"));
+      ? el("span", { class: "pill st ok", title: t("Every endpoint is kernel-native and traffic is routed by the kernel plane in fast mode, so the sing-box core is intentionally not running.") }, el("span", { class: "dot" }), t("not required"))
+      : el("span", { class: "pill st warn" }, el("span", { class: "dot" }), t("absent"));
   b.appendChild(el("div", { class: "row-between", style: "gap:var(--sp-3);align-items:center;margin-top:var(--sp-3);border-top:1px solid var(--divider);padding-top:var(--sp-3)" },
     el("span", { class: "hint" }, "sing-box"), sbPill));
   if (sbNativeOnly && !d.singbox_present)
     b.appendChild(el("div", { class: "hint", style: "color:var(--ok);margin-top:var(--sp-2)" }, t("Native-only mode — sing-box not required")));
 }
 
+// healthBatteryCard holds the rows of the full check. The verdict, the run button and the report
+// controls moved to the page verdict on top (diagVerdictCard, stage 3): two cards both asking "is
+// everything working?" was the same answer twice. Hidden until a full check has run.
 function healthBatteryCard() {
-  const card = el("div", { class: "card", id: "hbat" });
-  const runBtn = el("button", { class: "btn btn-primary", id: "hbat-run", style: "padding:9px 20px", onclick: () => runHealthBattery() }, "Run all checks");
-  const copyBtn = el("button", { class: "btn btn-sm", id: "hbat-copy", onclick: () => copyReport() }, "Copy report");
+  const card = el("div", { class: "card", id: "hbat", hidden: state.hbat ? null : "" });
+  card.appendChild(el("div", { class: "card-title" }, t("Full check results")));
+  card.appendChild(el("div", { id: "hbat-verdict", class: "hint", style: "margin-top:4px" }));
+  card.appendChild(el("div", { id: "hbat-rows", class: "health-rows", style: "margin-top:12px" }));
+  return card;
+}
+
+// diagRunControls: run the full check, copy its report (IPs masked by default). Built once with the
+// verdict card; paintBattery and paintDiagVerdict only change their state.
+function diagRunControls() {
+  const runBtn = el("button", { class: "btn btn-primary btn-sm", id: "hbat-run", type: "button",
+    onclick: () => { runHealthBattery(); diagOpenCheck(""); } }, t("Run the full check"));
+  const copyBtn = el("button", { class: "btn btn-sm", id: "hbat-copy", type: "button", onclick: () => copyReport() }, "Copy report");
   loadFastestInfo(); // the report's fastest-list summary, read ahead so the copy stays synchronous
-  copyBtn.disabled = true;
+  copyBtn.disabled = !(state.hbat && !state.hbat.running);
   // Mask toggle (default ON): the report carries exit IP + ISP/ASN once geo is in,
   // so scrub public IPs / keys / tokens before it lands on a clipboard or support chat.
   const maskCb = el("input", { type: "checkbox", id: "hbat-mask", style: "margin:0" });
   maskCb.checked = localStorage.getItem("wr_mask_report") !== "0";
   maskCb.onchange = () => localStorage.setItem("wr_mask_report", maskCb.checked ? "1" : "0");
   const maskLbl = el("label", { class: "hint", style: "display:flex;gap:5px;align-items:center;cursor:pointer;user-select:none", title: "Hide public IPs, keys and tokens in the copied report" }, maskCb, t("Mask IPs"));
-  card.appendChild(el("div", { class: "row-between", style: "align-items:flex-start" },
-    el("div", {},
-      el("div", { class: "card-title", style: "font-size:17px" }, "Is everything working?"),
-      el("div", { class: "hint", style: "margin-top:3px" }, "One click runs every check.")),
-    el("div", { style: "display:flex;gap:10px;align-items:center;flex-wrap:wrap;justify-content:flex-end" }, maskLbl, copyBtn, runBtn)));
-  card.appendChild(el("div", { id: "hbat-verdict", style: "margin-top:14px" }));
-  card.appendChild(el("div", { id: "hbat-rows", class: "health-rows", style: "margin-top:12px" }));
-  return card;
+  return el("div", { class: "diag-v-ctl" }, runBtn, copyBtn, maskLbl);
 }
 
 async function runHealthBattery() {
@@ -906,7 +1033,7 @@ async function runHealthBattery() {
       // The server's LABEL is kept. Dropping it was half of why rows the daemon computes never
       // reached the screen: an id absent from HC_LABEL had nothing to be called, so the fixed list
       // below looked like the only safe thing to render.
-      try { const d = await withHealthCheckDeadline(() => api.get("/api/healthcheck")); (d.checks || []).forEach(c => set(c.id, { status: c.status, summary: c.summary, detail: c.detail, fix: c.fix, label: c.label })); }
+      try { const d = await withHealthCheckDeadline(() => api.get("/api/healthcheck")); (d.checks || []).forEach(c => set(c.id, { status: c.status, summary: c.summary, detail: c.detail, fix: c.fix, label: c.label, diag: hcDiagOf(c) })); }
       catch (e) { HC_BACKEND.forEach(id => set(id, { status: "warn", summary: t("unavailable"), detail: e.message })); }
     });
     await runPool(tasks, 3);
@@ -931,37 +1058,87 @@ function paintBattery() {
   const ran = done.filter(r => r.status !== "na");
   const skipped = done.length - ran.length;
   const worst = ran.reduce((a, r) => r.status === "fail" ? "fail" : (r.status === "warn" && a !== "fail") ? "warn" : a, "pass");
+  const card0 = document.getElementById("hbat");
+  if (card0) card0.hidden = false;
   const vb = document.getElementById("hbat-verdict");
   if (vb) {
     vb.innerHTML = "";
-    if (h.running) { const ids = batteryIds(res); vb.appendChild(el("div", { class: "hero-pill hero-warn" }, el("span", { class: "spin" }), t("Checking… {0}/{1}", ids.filter(id => res[id]).length, ids.length))); }
+    if (h.running) { const ids = batteryIds(res); vb.appendChild(el("div", {}, el("span", { class: "spin" }), " ", t("Checking… {0}/{1}", ids.filter(id => res[id]).length, ids.length))); }
     else if (done.length) {
       const fails = ran.filter(r => r.status === "fail").length, warns = ran.filter(r => r.status === "warn").length;
-      const cls = worst === "fail" ? "hero-err" : worst === "warn" ? "hero-warn" : "hero-ok";
       // "Everything's working" over a run where six checks never ran is the claim this counts away
       // from. With nothing left to run it stays exactly as short as it was.
       const txt = !ran.length ? t("Nothing could be checked here")
         : worst === "fail" ? t("Something is broken") + (fails > 1 ? " (" + fails + ")" : "")
           : worst === "warn" ? warns + " " + (warns > 1 ? t("things to look at") : t("thing to look at"))
             : t("Everything's working");
-      vb.appendChild(el("div", { class: "hero-pill " + cls }, txt));
+      // The big verdict is the page's, on top; this card states the run's own result in one line.
       const tally = ran.length ? t("{0} checked", ran.length) : "";
-      const line = [tally, skipped ? t("{0} not checked here", skipped) : "", t("Checked") + " " + timeAgo(h.ranAt)]
+      const line = [txt, tally, skipped ? t("{0} not checked here", skipped) : "", t("Checked") + " " + timeAgo(h.ranAt)]
         .filter(Boolean).join(" · ");
-      vb.appendChild(el("div", { class: "hint", style: "margin-top:8px" }, line));
+      vb.appendChild(el("div", {}, line));
+    }
+    // After a fix the failed checks run again by themselves (C4B-U8); this line says so while they
+    // run and what came of it after.
+    const rr = h.rerun;
+    if (rr && !h.running) {
+      vb.appendChild(el("div", { role: "status" }, rr.running
+        ? [el("span", { class: "spin" }), " ", tn("{0} result is from before the last change; checking it again…|{0} results are from before the last change; checking them again…", rr.total)]
+        : t("After the last change: fixed {0} of {1} · {2} left", rr.fixed, rr.total, rr.left)));
     }
   }
+  paintDiagVerdict(); // the page verdict counts the full check's failures too
   const cb = document.getElementById("hbat-copy"); if (cb) cb.disabled = h.running || !done.length;
   const rb = document.getElementById("hbat-run"); if (rb) rb.disabled = h.running;
   const wrap = document.getElementById("hbat-rows");
   if (wrap) {
     wrap.innerHTML = "";
     h.open = h.open || {};
-    batteryIds(res).forEach(id => wrap.appendChild(healthRowEl(id, res[id], h.running, (h.busy || {})[id], h.open)));
+    // While running the rows keep their places (they fill in as results arrive); a finished run puts
+    // problems first, so a fail is never below a screen of green rows.
+    // Rows that will fold under their cause (below) start closed, unlike a lone fail.
+    const coreRows = !h.running && diagCoreMissing() ? Object.keys(res).filter(id => DIAG_CORE_IDS.has(id) && diagIsProblem(res[id])) : [];
+    if (coreRows.length > 1) coreRows.forEach(id => { if (!(id in h.open)) h.open[id] = false; });
+    const ids = batteryIds(res);
+    if (!h.running) ids.sort((a, b) => hcRank(res[a]) - hcRank(res[b])); // stable: designed order within a band
+    ids.forEach(id => wrap.appendChild(healthRowEl(id, res[id], h.running, (h.busy || {})[id], h.open)));
+    // One cause, one row (C4B-G1): with sing-box missing, the checks that fail only because of it sit
+    // under the cause, folded, instead of eight rows each restating it. The rows above were appended
+    // one per id, in order, so the n-th child is ids[n].
+    const caused = !h.running && diagCoreMissing() ? ids.filter(id => DIAG_CORE_IDS.has(id) && diagIsProblem(res[id])) : [];
+    if (caused.length > 1) {
+      const inGroup = new Set(caused), rows = [...wrap.children];
+      wrap.replaceChildren(diagCauseBlock(caused, h), ...rows.filter((_, i) => !inGroup.has(ids[i])));
+    }
   }
 }
 
+// diagCauseBlock is the missing core as one row with its one action, and the checks it explains in a
+// fold under it. Each of them keeps its own result, but its fix names the cause: a server or port fix
+// on "VPN servers are unreachable" sent the operator after the wrong thing.
+const DIAG_CAUSE_KEY = "__cause_core";
+function diagCauseBlock(ids, h) {
+  const res = h.results;
+  ids.forEach(id => { if (!(id in h.open)) h.open[id] = false; });
+  const det = el("details", { class: "diag-cause-rows", open: h.open[DIAG_CAUSE_KEY] ? "" : null },
+    el("summary", {}, tn("Show the {0} check it explains|Show the {0} checks it explains", ids.length)),
+    ...ids.map(id => healthRowEl(id, Object.assign({}, res[id], {
+      fix: t("This check fails because sing-box is not installed. Install it on Components, then check again."),
+    }), false, (h.busy || {})[id], h.open)));
+  det.addEventListener("toggle", () => { h.open[DIAG_CAUSE_KEY] = det.open; });
+  return el("div", { class: "diag-cause-block" },
+    el("div", { class: "health-row" },
+      statusPill("err", t("fail")),
+      el("span", { class: "lbl" }, t("sing-box is not installed")),
+      el("span", { class: "res" }, tn("{0} check fails because of it|{0} checks fail because of it", ids.length)),
+      // The page's primary for this is in the verdict card above; this one is a plain button.
+      el("a", { class: "btn btn-sm", href: "#updater", "aria-label": t("Install sing-box") }, t("Install sing-box"))),
+    det);
+}
+
 function healthRowEl(id, r, running, busy, open) {
+  // Every name below is the title matched to the row's value (diagRowTitle, C4B-G1).
+  const hcLabel = typeof diagRowTitle === "function" ? diagRowTitle : globalThis.hcLabel;
   const chipCls = busy || (!r && running) ? "muted" : !r ? "muted"
     : r.status === "na" ? "muted" : r.status === "pass" ? "ok" : r.status === "warn" ? "warn" : "err";
   const chipInner = busy || (!r && running) ? el("span", { class: "spin" }) : !r ? el("span", { class: "dot", style: "opacity:.3" }) : el("span", { class: "dot" });
@@ -970,25 +1147,30 @@ function healthRowEl(id, r, running, busy, open) {
   const chip = el("span", { class: "pill " + chipCls, role: "img", "aria-label": chipLabel }, chipInner);
   // r.summary/detail/fix may be server-provided (backend checks) — translate them here too.
   // Client-side chk* strings are already localized, so t() is a no-op pass-through for those.
-  const res = el("span", { class: "res" }, busy ? t("checking…") : !r && running ? t("checking…") : !r ? "—" : (r.summary ? t(r.summary) : ""));
+  const res = el("span", { class: "res" }, busy ? t("checking…") : !r && running ? t("checking…") : !r ? "—" : (r.summary ? hcText(r.summary) : ""));
   // per-row re-check: re-run just this check after a fix, without the whole battery
-  const recheck = el("button", { class: "btn-icon", title: t("Re-check"), "aria-label": t("Re-check"), onclick: (e) => { e.stopPropagation(); recheckOne(id); } }, "↻");
+  const recheck = el("button", { class: "btn-icon", title: t("Re-check"), "aria-label": t("Check again: {0}", hcText(hcLabel(id, r))), onclick: (e) => { e.stopPropagation(); recheckOne(id); } }, "↻");
   recheck.disabled = !!(running || busy);
   // The daemon names its own checks; HC_LABEL only overrides the ones the page words differently.
   // Falling straight through to the raw id put `dns-bypass` on screen as "dns-bypass".
-  const head = el("div", { class: "health-row" }, chip, el("span", { class: "lbl" }, t(hcLabel(id, r))), res, recheck);
-  const expandable = r && !busy && ((r.status !== "pass" && r.status !== "na") || r.detail || r.kb || r.fix);
+  const head = el("div", { class: "health-row" }, chip, el("span", { class: "lbl" }, hcText(hcLabel(id, r))), res, recheck);
+  const expandable = r && !busy && ((r.status !== "pass" && r.status !== "na") || r.detail || r.kb || r.fix || r.diag);
   if (!expandable) return head;
   const isOpen = open && id in open ? open[id] : r.status === "fail";
   const chev = el("span", { class: "hint", style: "margin:0 2px" }, isOpen ? "▴" : "▾");
   head.insertBefore(chev, recheck);
   head.style.cursor = "pointer";
   const body = el("div", { class: "health-body", style: "padding:4px 0 10px 30px;display:" + (isOpen ? "" : "none") });
-  if (r.fix) body.appendChild(el("div", { style: "background:var(--card-2);border-radius:8px;padding:10px 12px;line-height:1.55;white-space:pre-wrap" }, el("b", {}, t("Fix") + ": "), t(r.fix)));
-  if (r.deep && HC_DEEP[r.deep]) body.appendChild(el("button", { class: "btn btn-sm", style: "margin-top:8px", onclick: () => { location.hash = HC_DEEP[r.deep][0]; } }, HC_DEEP[r.deep][1]));
+  if (r.fix) body.appendChild(el("div", { style: "background:var(--card-2);border-radius:8px;padding:10px 12px;line-height:1.55;white-space:pre-wrap" }, el("b", {}, t("Fix") + ": "), hcText(r.fix)));
+  // The button goes where the fix text points (C3B-G1): a check that fails for want of sing-box
+  // says "install sing-box on Components", so its button opens Components, not Connections.
+  const deep = r.status !== "pass" && typeof diagCoreMissing === "function" && DIAG_CORE_IDS.has(id) && diagCoreMissing() ? "updater" : r.deep;
+  if (deep && HC_DEEP[deep]) body.appendChild(el("button", { class: "btn btn-sm", style: "margin-top:8px", onclick: () => { location.hash = HC_DEEP[deep][0]; } }, t(HC_DEEP[deep][1])));
   if (r.kb) r.kb.forEach(e => body.appendChild(kbCard(e)));
-  if (r.detail) body.appendChild(el("details", { style: "margin-top:8px" }, el("summary", { class: "hint", style: "cursor:pointer" }, t("Show details")), mono(t(r.detail))));
-  body.appendChild(el("button", { class: "btn btn-sm", style: "margin-top:8px", "aria-label": t("Copy") + " " + t(hcLabel(id, r)), onclick: () => copyText("[" + r.status.toUpperCase() + "] " + t(hcLabel(id, r)) + " — " + (r.summary || "") + (r.detail ? "\n" + r.detail : "")) }, t("Copy")));
+  // A cascade check carries the same measurements as a tunnel test (app.js ufDiagView).
+  if (r.diag) body.appendChild(ufDiagView(r.diag));
+  if (r.detail) body.appendChild(el("details", { style: "margin-top:8px" }, el("summary", { class: "hint", style: "cursor:pointer" }, t("Show details")), mono(hcText(r.detail))));
+  body.appendChild(el("button", { class: "btn btn-sm", style: "margin-top:8px", "aria-label": t("Copy") + " " + hcText(hcLabel(id, r)), onclick: () => copyText("[" + r.status.toUpperCase() + "] " + hcText(hcLabel(id, r)) + " — " + (r.summary || "") + (r.detail ? "\n" + r.detail : "")) }, t("Copy")));
   if (open) open[id] = isOpen;
   const toggle = () => {
     const showing = body.style.display !== "none";
@@ -1002,11 +1184,251 @@ function healthRowEl(id, r, running, busy, open) {
   // (nested interactives). Expose the toggle on the chevron instead — role=button + tabindex +
   // Enter/Space (like the IPTV expander). stopPropagation so a chevron click doesn't also fire head.onclick.
   chev.setAttribute("aria-expanded", isOpen ? "true" : "false");
-  a11yClick(chev, (ev) => { if (ev && ev.stopPropagation) ev.stopPropagation(); toggle(); }, t(hcLabel(id, r)));
+  a11yClick(chev, (ev) => { if (ev && ev.stopPropagation) ev.stopPropagation(); toggle(); }, t("Details: {0}", hcText(hcLabel(id, r))));
   return el("div", {}, head, body);
 }
 
-function timeAgo(ms) { const s = Math.round((Date.now() - ms) / 1000); return s < 60 ? t("just now") : s < 3600 ? t("{0} min ago", Math.floor(s / 60)) : t("{0}h ago", Math.floor(s / 3600)); }
+// RL_MEM_COLOURS gives each list a stable slot colour so the bar and the per-row figures below it
+// name the same thing. Position-based rather than hashed: the row order IS the match order, so the
+// bar reads left to right the way the list does top to bottom.
+const RL_MEM_COLOURS = ["var(--accent)", "var(--ok)", "var(--warn)", "#a78bfa", "#22d3ee", "#f472b6", "#facc15", "#94a3b8"];
+
+// listMemoryCard shows what the routing lists cost in kernel memory: one bar segmented per list, and
+// a figure per list beneath it.
+//
+// The numbers come from the kernel's own accounting (`ipset list -t`, one call), not from an estimate
+// derived from entry counts — a hash set's footprint depends on its sizing, not only on how much is
+// in it. A list the kernel holds no set for is ABSENT rather than zero: on a router where the plane
+// is not installed nothing is measured, and "costs nothing" would be a different claim.
+// Moved from Routing (UI review stage 3): a cost report belongs with what the router reports.
+function listMemoryCard(lists) {
+  const card = el("div", { class: "card rl-mem", "data-group": "reports" });
+  card.appendChild(el("div", { class: "card-title", style: "margin-bottom:8px" }, t("Kernel memory used by routing lists")));
+  const body = el("div", {}, el("div", { class: "hint" }, t("measuring…")));
+  card.appendChild(body);
+  api.get("/api/pbr/lists/memory").then(r => {
+    body.innerHTML = "";
+    if (!r || !r.measured) {
+      body.appendChild(el("div", { class: "hint" }, r && r.reason === "nft"
+        ? t("Not measured: nftables does not report how much memory its sets use.")
+        : t("Not measured: the kernel routing plane is not installed on this router, so these lists hold no kernel sets.")));
+      return;
+    }
+    const byID = new Map((r.lists || []).map(e => [e.id, e]));
+    const shown = lists.map((rl, i) => ({ rl, i, bytes: (byID.get(rl.id) || {}).bytes || 0 }))
+      .filter(x => x.bytes > 0);
+    if (!shown.length) {
+      body.appendChild(el("div", { class: "hint" },
+        t("No kernel sets yet — apply the routing plane and these lists will appear here with what they cost.")));
+      return;
+    }
+    const total = shown.reduce((n, x) => n + x.bytes, 0);
+    const bar = el("div", { class: "rl-mem-bar", role: "img",
+      "aria-label": tn("{0} list holding {1} of kernel memory|{0} lists holding {1} of kernel memory", shown.length, fmtBytes(total)) });
+    shown.forEach(x => {
+      // Percent of the total, floored at a visible sliver: a list costing 800 bytes next to one
+      // costing half a megabyte would otherwise be an invisible segment with a legend entry.
+      const pct = Math.max(1.5, (x.bytes * 100) / total);
+      bar.appendChild(el("span", { class: "rl-mem-seg",
+        style: "width:" + pct.toFixed(2) + "%;background:" + RL_MEM_COLOURS[x.i % RL_MEM_COLOURS.length],
+        title: (x.rl.name || x.rl.id) + " — " + fmtBytes(x.bytes) }));
+    });
+    body.appendChild(bar);
+    const legend = el("div", { class: "rl-mem-legend" });
+    shown.sort((a, b) => b.bytes - a.bytes).forEach(x => {
+      legend.appendChild(el("div", { class: "rl-mem-item" },
+        el("span", { class: "rl-mem-dot", style: "background:" + RL_MEM_COLOURS[x.i % RL_MEM_COLOURS.length] }),
+        el("span", { class: "rl-mem-name" }, x.rl.name || x.rl.id),
+        el("span", { class: "rl-mem-size" }, fmtBytes(x.bytes))));
+    });
+    body.appendChild(legend);
+    body.appendChild(el("div", { class: "hint" },
+      t("{0} in total. This is kernel memory, held for as long as the lists are applied.", fmtBytes(total))));
+  }).catch(e => {
+    body.innerHTML = "";
+    body.appendChild(el("div", { class: "hint" }, errNode(t("Could not read kernel memory: {0}", e.message))));
+  });
+  return card;
+}
+
+function timeAgo(ms) { return fmtAgo(ms); }
+
+/* ---------- the verdict: "is everything working?" answered before anything is run ----------
+ * Built from what the router already reports (exits, routing lists, paths to servers, the kernel
+ * lists, the engine) plus the last full check when one ran. Each problem links to where it is fixed;
+ * a check from the full run scrolls to its row and opens it. */
+let diagLive = null;
+function diagVerdictCard() {
+  diagLive = null;
+  const card = el("div", { class: "card diag-verdict", id: "diag-verdict" },
+    el("div", { class: "diag-v-head", id: "diag-v-head" }),
+    el("ul", { class: "diag-v-list", id: "diag-v-list" }),
+    el("div", { class: "diag-v-run" }, el("span", { class: "hint", id: "diag-v-run" }), diagRunControls()));
+  const load = async () => {
+    const get = p => api.get(p).catch(() => null);
+    const [health, lists, under, pbr] = await Promise.all([get("/api/health"), get("/api/routing/status"), get("/api/underlay"), get("/api/pbr/status")]);
+    diagLive = { health, lists, under, pbr };
+    paintDiagVerdict();
+  };
+  load();
+  onPageRepaint(paintDiagVerdict); // exits' health is live: repaint with the health tick
+  // Live like the recorder: re-read on a slow timer, retired when the page is left.
+  const iv = setInterval(() => { if (!card.isConnected) { clearInterval(iv); return; } load(); }, 30000);
+  return card;
+}
+
+// One root cause, one problem (C3B-G1, RULES X2/X5): with sing-box missing, every check that only fails
+// because of it folds under "sing-box is not installed", with the install as its action. DIAG_CORE_IDS
+// are the full-check rows that cannot pass without the core.
+const DIAG_CORE_IDS = new Set(["core", "tunnels", "endpoint_reach", "internet", "censored", "exit", "services", "native_only", "singbox-build"]);
+function diagCoreMissing() {
+  const h = (diagLive && diagLive.health) || state.health || {};
+  return !!(h.singbox && h.singbox.available === false) && !isNativeOnly(h);
+}
+// diagNeedsCore: an exit that cannot run without sing-box (the engines the router runs itself can).
+function diagNeedsCore(e) { return !!e && (!e.engine || e.engine === "singbox"); }
+function diagGroupByCause(out) {
+  if (!diagCoreMissing()) return out;
+  const caused = out.filter(p => p.cause === "core");
+  if (!caused.length) return out;
+  const rest = out.filter(p => p.cause !== "core");
+  return [{ kind: "err", group: caused, text: t("sing-box is not installed"),
+    sub: tn("{0} check fails because of it|{0} checks fail because of it", caused.length),
+    action: { label: t("Install sing-box"), href: "#updater" } }, ...rest];
+}
+
+// diagProblems lists what is wrong now: kind err (broken) or warn (look at it), the text, and where
+// to go (href) or which full-check row to open (row).
+function diagProblems() {
+  const out = [];
+  const L = diagLive || {};
+  const prof = state.profile || {};
+  const h = L.health || state.health || {};
+  const eps = (prof.endpoints || []).filter(e => e.enabled);
+  if (!h.demo && eps.length && !(h.singbox && h.singbox.running) && !isNativeOnly(h)) {
+    out.push({ kind: "err", text: t("The proxy engine is not running"), href: "#dashboard", cause: "core" });
+  }
+  eps.filter(e => (healthMap[e.id] || {}).state === "down").forEach(e =>
+    out.push({ kind: "err", text: t("{0} does not answer", ufShort(e.name || e.id)), href: "#connections", item: diagExitSel(e.id),
+      cause: diagNeedsCore(e) ? "core" : "" }));
+  (Array.isArray(L.lists) ? L.lists : []).forEach(s => {
+    const rl = (prof.routing_lists || []).find(x => x.id === s.id);
+    if (rl && rl.enabled !== false && !s.ok) out.push({ kind: "err", text: t("List {0} cannot reach its sites", rl.name || rl.id), href: "#routing", item: diagListSel(rl.id) });
+  });
+  ((L.under && L.under.tunnels) || []).forEach(u => {
+    const n = ufShort(u.name || u.id);
+    if (u.state === "down") out.push({ kind: "err", text: t("{0} has no path to its server", n), href: "#connections", item: diagExitSel(u.id) });
+    else if (u.state === "fallback") out.push({ kind: "warn", text: t("{0} reaches its server over a backup path", n), href: "#connections", item: diagExitSel(u.id) });
+    else if (u.state === "direct") out.push({ kind: "warn", text: t("{0} reaches its server directly through the provider: every tunnel set to carry it failed", n), href: "#connections", item: diagExitSel(u.id) });
+  });
+  if (L.pbr && L.pbr.installed && L.pbr.stale) out.push({ kind: "warn", text: t("Routing lists in the router are out of date, press Apply"), href: "#routing" });
+  const hb = state.hbat;
+  if (hb && !hb.running) {
+    hcIds(hb.results).forEach(id => {
+      const r = hb.results[id];
+      if (!r || (r.status !== "fail" && r.status !== "warn")) return;
+      out.push({ kind: r.status === "fail" ? "err" : "warn", text: hcText(diagRowTitle(id, r)) + (r.summary ? ": " + hcText(r.summary) : ""), row: id,
+        cause: DIAG_CORE_IDS.has(id) ? "core" : "" });
+    });
+  }
+  return diagGroupByCause(out);
+}
+
+// diagExitSel and diagListSel name the row that shows a connection or exit group (Connections) and a
+// routing list (Routing). The pages own the markup; these only read the ids they already put on rows.
+function diagExitSel(id) { return id ? { sel: "[data-exit-row=\"" + CSS.escape(String(id)) + "\"]", pick: true } : null; }
+function diagListSel(id) { return id ? { sel: "[data-rlframe=\"" + CSS.escape(String(id)) + "\"]" } : null; }
+
+// diagGoTo opens the page that holds a failing item and brings that item into view (UI review cycle 2,
+// B-G1): the problem links used to land at the top of Connections, leaving the operator to find
+// "Hysteria2 JP" among the rest. The page renders on its own after the hash changes; this waits for
+// the row (up to a few seconds on a slow router), selects it where the page is master-detail, scrolls
+// to it and marks it for a moment. A row that never appears leaves the page open, as before.
+function diagGoTo(href, item) {
+  if (location.hash !== href) location.hash = href;
+  const until = Date.now() + 5000;
+  const reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const mark = () => {
+    const row = document.querySelector(item.sel);
+    if (!row) return;
+    row.scrollIntoView({ block: "center", behavior: reduce ? "auto" : "smooth" });
+    row.classList.remove("diag-target");
+    void row.offsetWidth; // restart the animation when the same row is opened twice
+    row.classList.add("diag-target");
+    if (typeof row.focus === "function") row.focus({ preventScroll: true });
+    setTimeout(() => row.classList.remove("diag-target"), 2000);
+  };
+  const tick = () => {
+    const row = document.querySelector(item.sel);
+    if (!row) { if (Date.now() < until) setTimeout(tick, 150); return; }
+    // Selecting may redraw the list, so the row is looked up again before it is marked.
+    if (item.pick && !row.classList.contains("sel")) { row.click(); setTimeout(mark, 120); } else mark();
+  };
+  setTimeout(tick, 0);
+}
+
+function diagOpenCheck(id) {
+  if (id && state.hbat) {
+    state.hbat.open = state.hbat.open || {}; state.hbat.open[id] = true;
+    if (DIAG_CORE_IDS.has(id)) state.hbat.open[DIAG_CAUSE_KEY] = true; // a row folded under its cause opens with it
+    paintBattery();
+  }
+  const card = document.getElementById("hbat");
+  if (!card) return;
+  card.hidden = false;
+  const reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  card.scrollIntoView({ behavior: reduce ? "auto" : "smooth", block: "start" });
+}
+
+function paintDiagVerdict() {
+  const head = document.getElementById("diag-v-head");
+  if (!head) return;
+  const list = document.getElementById("diag-v-list"), run = document.getElementById("diag-v-run");
+  if (!diagLive) {
+    head.replaceChildren(el("div", { class: "hero-pill hero-muted" }, el("span", { class: "spin" }), t("Checking…")));
+    return;
+  }
+  const P = diagProblems();
+  const errs = P.filter(p => p.kind === "err").length, warns = P.length - errs;
+  // Named by aria-label as well as text: a link inside a closed fold has no rendered text, and an
+  // audit that reads innerText saw "-> #connections" with no name (C4B-G2).
+  const probLink = p => p.href ? el("a", { href: p.href, class: "diag-v-link", "aria-label": p.text, onclick: p.item ? (ev) => { ev.preventDefault(); diagGoTo(p.href, p.item); } : null }, p.text)
+    : el("button", { type: "button", class: "linkbtn diag-v-link", "aria-label": p.text, onclick: () => diagOpenCheck(p.row) }, p.text);
+  const word = !P.length ? "✓ " + t("Everything's working")
+    : errs ? tn("{0} problem|{0} problems", errs) + (warns ? " · " + tn("{0} thing to look at|{0} things to look at", warns) : "")
+      : tn("{0} thing to look at|{0} things to look at", warns);
+  head.replaceChildren(
+    el("div", { class: "hero-pill " + (errs ? "hero-err" : warns ? "hero-warn" : "hero-ok") }, word),
+    el("div", { class: "hint" }, state.hbat && !state.hbat.running
+      ? t("From what the router reports right now and the last full check.") : t("From what the router reports right now.")));
+  // Broken first; the first five shown, the rest under "Show all N".
+  P.sort((a, b) => (a.kind === "err" ? 0 : 1) - (b.kind === "err" ? 0 : 1));
+  const items = P.map(p => p.group
+    // The cause, what it breaks, the one action, and the checks it explains behind a fold.
+    ? el("li", { class: "diag-v-cause" },
+      statusPill(p.kind, t("fail")),
+      el("span", { class: "diag-v-link" }, p.text),
+      el("span", { class: "hint" }, " · " + p.sub),
+      el("a", { class: "btn btn-primary btn-sm", href: p.action.href, "aria-label": p.action.label }, p.action.label),
+      el("details", { class: "diag-v-caused" }, el("summary", { class: "hint" }, t("Show the checks")),
+        el("ul", { class: "diag-v-list" }, ...p.group.map(c => el("li", {}, probLink(c))))))
+    : el("li", {},
+      statusPill(p.kind, p.kind === "err" ? t("fail") : t("warning")),
+      probLink(p)));
+  const wasOpen = !!list.querySelector("details[open]");
+  list.replaceChildren(...items.slice(0, 5));
+  if (items.length > 5) {
+    const more = el("details", { class: "fold-more", open: wasOpen ? "" : null },
+      el("summary", { class: "hint" }, t("Show all {0}", items.length)), el("ul", { class: "diag-v-list" }, ...items.slice(5)));
+    list.appendChild(el("li", { class: "diag-v-more" }, more));
+  }
+  list.hidden = !P.length;
+  const hb = state.hbat;
+  const go = document.getElementById("hbat-run");
+  if (go) go.disabled = !!(hb && hb.running);
+  run.textContent = !hb ? t("The full check has not run yet.")
+    : hb.running ? t("The full check is running…") : t("Full check: {0}", fmtAgo(hb.ranAt));
+}
 
 function copyReport() {
   const h = state.hbat; if (!h) return;
@@ -1098,17 +1520,18 @@ function flightRecorderCard() {
       const ordered = [...windows].sort((a, b) => pct(a) - pct(b));
       const frMore = ordered.length > FR_VISIBLE
         ? el("details", { class: "fr-more" },
-            el("summary", { class: "hint" }, t("Show all {0} exits", ordered.length)))
+            el("summary", { class: "hint" }, t("Show all {0}", ordered.length)))
         : null;
       ordered.forEach((w, wi) => {
         const ok = w.samples.filter(Boolean).length;
         const row = el("div", { class: "fr-row" },
-          el("span", { class: "fr-name" }, w.name || w.id),
+          el("span", { class: "fr-name", title: w.name || w.id }, ufShort(w.name || w.id)),
           el("span", { class: "fr-band" }, ...w.samples.map((s, i) =>
             el("span", { class: "fr-cell " + (s ? "ok" : "bad"),
               title: (s ? t("probe {0}: answered") : t("probe {0}: no answer")).replace("{0}", String(i + 1)) }))),
           el("span", { class: "fr-pct" }, Math.round(ok / w.samples.length * 100) + "%"),
-          w.full ? null : el("span", { class: "fr-partial", title: t("The window is not full yet") }, t("partial")));
+          // Not "partial" beside "100%": say how many probes the share is out of while the window fills.
+          w.full ? null : el("span", { class: "fr-partial", title: t("The window is not full yet") }, tn("{0} probe so far|{0} probes so far", w.samples.length)));
         if (frMore && wi >= FR_VISIBLE) frMore.appendChild(row); else body.appendChild(row);
       });
       if (frMore) body.appendChild(frMore);
@@ -1141,13 +1564,15 @@ function flightRecorderCard() {
       const EV_VISIBLE = 6;
       const evMore = evs.events.length > EV_VISIBLE
         ? el("details", { class: "fr-ev-more" },
-            el("summary", { class: "hint" }, t("Show all {0} events", evs.events.length)))
+            el("summary", { class: "hint" }, t("Show all {0}", evs.events.length)))
         : null;
       evs.events.forEach((ev, ei) => {
         const ico = ev.kind === "down" ? "▼" : ev.kind === "up" ? "▲" : "⇄";
-        const text = ev.kind === "switch" ? t("{0} switched to {1}", ev.name || ev.id, ev.to || "?")
-          : ev.kind === "up" ? t("{0} came back", ev.name || ev.id)
-            : t("{0} went down", ev.name || ev.id);
+        const evName = ufShort(ev.name || ev.id);
+        const text = (typeof listUpdateEventText === "function" && listUpdateEventText(ev, evName))
+          || (ev.kind === "switch" ? t("{0} switched to {1}", evName, targetLabel(ev.to))
+            : ev.kind === "up" ? t("{0} came back", evName)
+              : downEventText(ev, evName));
         const row = el("div", { class: "fo-log-row " + ev.kind },
           el("span", { class: "fo-log-i", "aria-hidden": "true" }, ico),
           el("span", { class: "fo-log-x" }, text),
@@ -1211,11 +1636,11 @@ function renderDiagResult(out, r) {
 
 function kbCard(e) {
   return el("div", { class: "card" },
-    el("div", { class: "name", style: "font-size:15px" }, e.title, el("span", { class: "badge", style: "margin-left:8px" }, e.engine),
+    el("div", { class: "name", style: "font-size:15px" }, t(e.title), el("span", { class: "badge", style: "margin-left:8px" }, e.engine),
       (e.count > 1 ? el("span", { class: "badge", style: "margin-left:6px", title: t("matched {0} log lines", e.count) }, "×" + e.count) : null)),
-    el("div", { class: "sub", style: "margin-top:8px;line-height:1.55" }, e.explanation),
-    el("div", { style: "margin-top:10px;line-height:1.55" }, el("b", {}, "Fix: "), e.fix),
-    (e.sources && e.sources.length) ? el("div", { class: "hint", style: "margin-top:10px" }, "Sources: ",
+    el("div", { class: "sub", style: "margin-top:8px;line-height:1.55" }, hcText(e.explanation)),
+    el("div", { style: "margin-top:10px;line-height:1.55" }, el("b", {}, t("Fix") + ": "), hcText(e.fix)),
+    (e.sources && e.sources.length) ? el("div", { class: "hint", style: "margin-top:10px" }, t("Sources") + ": ",
       ...e.sources.map(s => el("a", { href: s, target: "_blank", rel: "noopener", style: "margin-right:12px" }, srcLabel(s)))) : null);
 }
 
@@ -1255,26 +1680,32 @@ function diagNowCard() {
       get("/api/health"), get("/api/pbr/status"), get("/api/state"), get("/api/routing/traffic"),
     ]);
     const rows = el("div", {});
+    // Plain words on the rows; the engineering terms and raw values wait under "Technical details".
+    const tech = [];
 
     // 1. Which plane carries traffic. The one fact every other line depends on.
     const sb = (health && health.singbox) || {};
-    rows.appendChild(row(t("Datapath"),
-      sb.native_only ? t("kernel plane only") : (sb.running ? t("kernel plane + sing-box") : t("sing-box expected but not running")),
-      sb.native_only ? t("sing-box is not installed and is not needed here") : ""));
+    rows.appendChild(row(t("How traffic is carried"),
+      sb.native_only ? t("by the router's own tunnels") : (sb.running ? t("by the router's tunnels and sing-box") : t("sing-box should be running but is not")),
+      sb.native_only ? (sb.available ? t("sing-box is installed but not needed here") : t("sing-box is not installed and is not needed here")) : ""));
+    tech.push([t("Datapath"), sb.native_only ? t("kernel plane only") : (sb.running ? t("kernel plane + sing-box") : t("sing-box expected but not running"))]);
 
     // 2. Where unmatched traffic goes — the question behind "why is this site slow/blocked".
     const def = (state.profile.rules || []).find(r => r.default && !r.disabled);
     const defTarget = def ? (def.outbound || "direct") : "direct";
-    rows.appendChild(row(t("Everything not matched"),
+    rows.appendChild(row(t("Other traffic"),
       defTarget === "direct" ? t("goes out through the provider") : t("goes through {0}", nameOf(defTarget) || defTarget),
       def ? "" : t("no default rule — the provider carries it")));
 
     // 3. The kernel policy plane, and what it has actually matched since it was installed. Counters,
     // not presence: a zone that has matched nothing is a rule nobody is using.
     if (pbrSt) {
-      rows.appendChild(row(t("Kernel policy plane"),
-        pbrSt.installed && !pbrSt.stale ? t("active · {0} zones", pbrSt.zones) : (pbrSt.installed ? t("stale") : t("not applied")),
-        pbrSt.verified ? t("verified against the live kernel") : t("not verified since the last apply")));
+      rows.appendChild(row(t("Routing lists in the router"),
+        pbrSt.installed && !pbrSt.stale ? t("in force") : (pbrSt.installed ? t("out of date, press Apply") : t("not in force yet, press Apply")),
+        pbrSt.verified ? t("checked against the router") : t("not checked since the last Apply")));
+      tech.push([t("Kernel policy plane"),
+        (pbrSt.installed && !pbrSt.stale ? t("active · {0} zones", pbrSt.zones) : (pbrSt.installed ? t("stale") : t("not applied"))) + " · " +
+        (pbrSt.verified ? t("verified against the live kernel") : t("not verified since the last apply"))]);
     }
     // Per list, the kernel's packets where it matched some, else the core's connections, each under
     // its own unit (QA-113). Decided once for the page, a hybrid router's idle kernel lists hid a
@@ -1301,8 +1732,145 @@ function diagNowCard() {
       rows.appendChild(row(t("Configuration"), t("changes are staged but not applied"),
         t("what you see above is the running state, not the saved one")));
     }
+    const techBox = el("details", { class: "diag-tech" }, el("summary", { class: "hint" }, t("Technical details")));
+    tech.forEach(([k, v]) => techBox.appendChild(row(k, v)));
+    rows.appendChild(techBox);
     body.replaceChildren(rows);
   };
   load();
   return card;
 }
+
+// diagCascadesCard: per carried tunnel, what the router does now (GET /api/underlay/observe) and a
+// "Test tunnel" action (POST /diag, rendered by app.js ufDiagView).
+// Absent when no tunnel has a carrier.
+function diagCascadesCard() {
+  const card = el("div", { class: "card", "data-group": "reports", hidden: "" });
+  const body = el("div", { class: "uf-dg" });
+  card.append(el("div", { class: "card-head" },
+    el("div", { class: "card-title" }, t("Paths to servers")),
+    el("div", { class: "hint" }, t("Tunnels that reach their server through other connections: what the router does with each right now, and every switch."))), body);
+  (async () => {
+    let d = null;
+    try { d = await api.get("/api/underlay"); } catch (_) { return; }
+    const tunnels = (d && d.tunnels) || [];
+    if (!tunnels.length) return;
+    tunnels.forEach(u => body.appendChild(diagCascadeRow(u)));
+    card.hidden = false;
+  })();
+  return card;
+}
+
+function diagCascadeRow(u) {
+  const rows = el("div", { class: "diag-now" }, el("div", { class: "hint" }, t("reading…")));
+  const row = (label, value, note) => el("div", { class: "diag-now-row" },
+    el("span", { class: "diag-now-k" }, label), el("span", { class: "diag-now-v" }, value),
+    note ? el("span", { class: "diag-now-n" }, note) : null);
+  const out = el("div", {});
+  const test = el("button", { class: "btn btn-sm", type: "button", "aria-label": t("Test tunnel {0}", u.name || u.id) }, t("Test tunnel"));
+  test.addEventListener("click", async () => {
+    if (test.disabled) return;
+    test.disabled = true; test.textContent = t("Testing…");
+    out.replaceChildren(el("div", { class: "uf-diag hint" }, t("Testing the tunnel, up to a minute…")));
+    try {
+      const r = await ufDiagRun(u.id);
+      out.replaceChildren(ufDiagView(r, { carrierName: obs && obs.via && obs.via === r.carrier ? obs.via_name : "" }));
+    }
+    catch (e) { out.replaceChildren(el("div", { class: "uf-diag hint uf-diag-err" }, errNode(e.message))); }
+    test.disabled = false; test.textContent = t("Test tunnel");
+  });
+  let obs = null; // the router's view; it also names the carrier in a test result
+  api.get("/api/underlay/observe?endpoint=" + encodeURIComponent(u.id)).then(o => {
+    obs = o;
+    // Short name, the interface small after it (the panel's one naming rule: no " (native)").
+    const via = o.via ? (o.via_name && o.via_name !== o.via
+      ? el("span", {}, ufShort(o.via_name), " ", el("small", { class: "uf-ndm-i" }, o.via)) : o.via) : t("none, direct through the provider");
+    const src = o.probe_source === "configured" ? t("set by hand") : o.probe_source === "allow-ips" ? t("from allowed IPs")
+      : o.probe_source === "prefix" ? t("from the tunnel address") : "";
+    const agree = o.agree
+      ? el("span", { class: "pill st ok" }, el("span", { class: "dot" }), t("agree"))
+      : el("span", { class: "pill st err" }, el("span", { class: "dot" }), t("disagree"));
+    rows.replaceChildren(
+      row(t("Via connection on the router"), via),
+      row(t("Host route device"), o.route_dev || "—"),
+      row(t("Via connection and route"), agree, o.agree ? "" : t("the tunnel connects via one interface while its server route uses another")),
+      row(t("Probe through the tunnel"), u.tunnel_ms > 0 ? t("answers in {0} ms", u.tunnel_ms) : t("no answer"),
+        o.probe ? o.probe + (src ? " · " + src : "") : ""));
+  }, () => rows.replaceChildren(el("div", { class: "hint" }, t("The router's view of this tunnel could not be read."))));
+  return el("div", { class: "uf-dg-t" },
+    el("div", { class: "uf-dg-h" }, el("b", { title: u.name || u.id }, ufShort(u.name || u.id)),
+      el("span", { class: "uf-dg-acts" }, test,
+        el("a", { href: "#connections", class: "btn btn-sm btn-ghost", "aria-label": t("Open {0} in Connections", u.name || u.id) }, t("Open in Connections")))),
+    rows, diagHistory(u), out);
+}
+
+// diagHistory is the full switch history of one tunnel (newest first), the only place it is listed
+// in full; the connection card shows the last switch.
+function diagHistory(u) {
+  const H = u.history || [];
+  // The history lives in the daemon's memory, so a restart starts it empty: said here, so an empty
+  // list after a restart is not read as "it never switched" (wave 7).
+  if (!H.length) return el("div", { class: "hint" }, t("No switches since the daemon started."));
+  const box = el("div", { class: "uf-hist" },
+    el("div", { class: "hint" }, t("Switch history since the daemon started.")));
+  H.forEach(h => {
+    const kcls = h.kind === "fail" || h.kind === "down" ? "err" : h.kind === "back" || h.kind === "manual" ? "ok" : "warn";
+    box.appendChild(el("div", { class: "uf-h-row" },
+      el("time", { datetime: h.at ? new Date(h.at).toISOString() : null }, ufClock(h.at)),
+      el("span", { class: "uf-h-k " + kcls, "aria-hidden": "true" }),
+      el("span", { class: "uf-h-x" }, ufHistText(h))));
+  });
+  return box;
+}
+
+// Titles of the known-issue patterns (internal/kb/kb.go), which kbCard passes through t(); listed
+// for the i18n gate. The explanations and fixes go through hcText(): their dictionary entries are
+// kept complete by internal/kb's TestEveryEntryHasARussianText rather than listed here (~20 KB).
+const KB_TITLES = [
+  L("TUN interface already exists"),
+  L("TUN interface rejected (invalid argument)"),
+  L("WireGuard outbound route conflict"),
+  L("sing-box failed to start"),
+  L("Shadowsocks password/cipher mismatch"),
+  L("VMess UUID / authentication rejected"),
+  L("Trojan password rejected"),
+  L("System clock is wrong"),
+  L("Server TLS certificate is not trusted"),
+  L("TUIC UUID/password rejected"),
+  L("QUIC/UDP path blocked (Hysteria2 / TUIC)"),
+  L("Reality rejected the connection"),
+  L("Reality key / SNI verification failed"),
+  L("Connection / latency test timed out"),
+  L("User / UUID not recognized"),
+  L("WireGuard handshake never completed"),
+  L("Handshake from an unknown peer"),
+  L("AmneziaWG junk-packet parameters mismatch"),
+  L("AmneziaWG packet-type / header mismatch"),
+  L("TLS certificate verification failed"),
+  L("Hysteria2 authentication failed"),
+  L("SSH server's host key is not the pinned one"),
+  L("SSH login refused"),
+  L("SSH server refuses port forwarding"),
+  L("Provisioned inbound port already in use"),
+  L("VMess inbound: client UUID rejected"),
+  L("Trojan inbound: client password rejected"),
+  L("Shadowsocks inbound: PSK/password mismatch"),
+  L("Hysteria2 inbound: client authentication failed"),
+  L("TUIC v5 inbound: UUID/password rejected"),
+  L("Client rejected the server's self-signed TLS certificate"),
+  L("QUIC/UDP inbound unreachable (Hysteria2/TUIC)"),
+  L("DNS resolution failed"),
+  L("Connection refused"),
+  L("Failover group can't reach its test target"),
+  L("Connection timed out"),
+  L("Permission denied"),
+  L("sing-box rejected the config (parse error)"),
+  L("A protocol key or short-id is malformed"),
+  L("Connection reset by peer (likely DPI / blocking)"),
+  L("Network is unreachable (often IPv6 with no IPv6 route)"),
+  L("TLS handshake timed out or was dropped"),
+  L("awg-quick can't apply DNS (resolvconf missing)"),
+  L("AmneziaWG route/address already exists"),
+  L("WayHop's local proxy / Clash-API port is already in use"),
+  L("Out of file descriptors (open-files limit)"),
+];

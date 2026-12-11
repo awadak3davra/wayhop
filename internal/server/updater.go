@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"wayhop/internal/config"
 	"wayhop/internal/model"
 
 	"wayhop/internal/platform"
@@ -56,7 +57,7 @@ func (s *Server) handleUpdaterEngines(w http.ResponseWriter, r *http.Request) {
 	// Read the profile once, for the same reason: coreDependents walks endpoints and DNS servers, and
 	// that answer is identical for every engine in the list.
 	prof := s.store.Profile()
-	coreUsers := coreDependents(prof, caps)
+	coreUsers := coreDependentsWith(prof, caps, platform.Detect() == platform.Keenetic && keeneticNativeResolver(s.config()))
 	if len(coreUsers) == 0 && routesThroughCore(prof, s.datapathRequiresCore(s.config(), prof)) {
 		coreUsers = []string{"routing"}
 	}
@@ -121,15 +122,26 @@ func (s *Server) handleUpdaterVersions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rels, err := s.updater.List(ctx, *e, 15)
+	// Versions come from the line the installed build belongs to: the sing-box-extended fork lists
+	// the fork's releases, never upstream's as its "updates" (public issue #1). The other line is
+	// listed apart, as a switch the install path makes the operator confirm.
+	inst := s.updater.Installed(*e)
+	line := updater.LineEngine(*e, inst.Variant)
+	rels, err := s.updater.List(ctx, line, 15)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, s.releaseSourceUnreachable("could not reach the release source (try a mirror in config): ", err))
 		return
 	}
-	tags := make([]string, 0, len(rels))
-	for _, rl := range rels {
-		tags = append(tags, rl.Tag)
+	if line.Repo != e.Repo {
+		resp := map[string]any{"latest": updater.LatestStable(rels), "versions": releaseTags(rels),
+			"installed": inst.RawVersion, "installed_label": inst.Label, "variant": inst.Variant, "variant_repo": line.Repo}
+		if up, uerr := s.updater.List(ctx, *e, 15); uerr == nil {
+			resp["switch_versions"], resp["switch_label"] = releaseTags(up), updater.VariantName("")
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return
 	}
+	tags := releaseTags(rels)
 	// "latest" must be the newest STABLE release: GitHub returns newest-first, but the top entry can
 	// be a prerelease (e.g. a sing-box 1.14.0-alpha that outranks the 1.12.x line the panel targets),
 	// which must never be surfaced as the recommended version. LatestStable skips prereleases.
@@ -137,9 +149,20 @@ func (s *Server) handleUpdaterVersions(w http.ResponseWriter, r *http.Request) {
 	resp := map[string]any{
 		"latest":    latest,
 		"versions":  tags,
-		"installed": s.updater.Installed(*e).Version,
+		"installed": inst.Version,
+	}
+	if inst.Label != "" {
+		resp["installed_label"] = inst.Label
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func releaseTags(rels []updater.Release) []string {
+	tags := make([]string, 0, len(rels))
+	for _, rl := range rels {
+		tags = append(tags, rl.Tag)
+	}
+	return tags
 }
 
 // handleUpdaterFit answers what an install would cost and whether it fits — before it runs.
@@ -171,7 +194,7 @@ func (s *Server) handleUpdaterFit(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 	if tag == "" {
-		rels, err := s.updater.List(ctx, *e, 15)
+		rels, err := s.updater.List(ctx, updater.LineEngine(*e, s.updater.Installed(*e).Variant), 15)
 		if err != nil {
 			writeErr(w, http.StatusBadGateway, s.releaseSourceUnreachable("could not reach the release source: ", err))
 			return
@@ -267,6 +290,9 @@ func (s *Server) handleUpdaterInstall(w http.ResponseWriter, r *http.Request) {
 	}
 	var body struct {
 		Version string `json:"version"`
+		// ReplaceVariant is the operator's yes to replacing the installed sing-box line with the other
+		// (upstream over the sing-box-extended fork, or back): asked, never assumed.
+		ReplaceVariant bool `json:"replace_variant"`
 	}
 	_ = decodeJSONBody(r.Body, &body)
 	if body.Version == "" {
@@ -275,8 +301,19 @@ func (s *Server) handleUpdaterInstall(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 180*time.Second)
 	defer cancel()
-	tag, err := s.updater.Install(ctx, *e, body.Version)
+	// One engine install at a time, from the download to the commit or the rollback below: the
+	// binary an install replaces is kept under one name, and a second install running through the
+	// middle of the first would drop that copy or leave its own in its place.
+	s.engineInstallMu.Lock()
+	defer s.engineInstallMu.Unlock()
+	tag, err := s.updater.InstallWith(ctx, *e, body.Version, updater.InstallOptions{ReplaceVariant: body.ReplaceVariant})
 	if err != nil {
+		// A line switch is a question, answered like needs_stop: nothing was downloaded, no last_error.
+		var vs *updater.VariantSwitchError
+		if errors.As(err, &vs) {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "variant_switch": true})
+			return
+		}
 		// A native-PM policy refusal is a 409 (permanent state: "use opkg/apk"), NOT an install
 		// failure — don't persist it as last_error, which nothing could ever clear for a PM-owned
 		// engine (both clearing paths, a successful install or uninstall, are refused forever).
@@ -316,10 +353,32 @@ func (s *Server) handleUpdaterInstall(w http.ResponseWriter, r *http.Request) {
 				reloaded = true
 			} else {
 				reloadErr = err.Error()
+				// The core was carrying traffic and does not start on the new binary (a release that
+				// refuses the present config, say). The binary it ran on is put back and started
+				// again: reported as an install that happened, this left routing down on a core
+				// that could not start, with the working binary gone.
+				if rolled, rerr := s.updater.EngineRollback(*e); rerr != nil {
+					log.Printf("updater: %s %s did not start (%s) and the previous binary could not be put back: %v", e.ID, tag, reloadErr, rerr)
+				} else if rolled {
+					back := "and is running again"
+					if err := s.singbox.Reload(); err != nil {
+						back = "but it did not start either: " + err.Error()
+					}
+					s.applyMu.Unlock()
+					msg := fmt.Sprintf("%s %s was downloaded but the core did not start with it (%s). The previous binary was put back %s.", e.ID, tag, reloadErr, back)
+					log.Printf("updater: %s", msg)
+					s.setUpdErr(e.ID, msg)
+					s.forgetCapabilities()
+					writeErr(w, http.StatusBadGateway, msg)
+					return
+				}
 			}
 		}
 		s.applyMu.Unlock()
 	}
+	// Nothing below puts the old binary back: the core runs on the new one, was not running, or
+	// this is an engine whose start nobody watches here.
+	s.updater.EngineCommit(*e)
 	// The core was ABSENT and the applied plan expects one: start it the same way a restart does.
 	//
 	// Without this, reinstalling a removed sing-box is a dead end: the binary is back but the core
@@ -345,19 +404,12 @@ func (s *Server) handleUpdaterInstall(w http.ResponseWriter, r *http.Request) {
 	// relaunches procs that died, and nothing is pending after an install (a binary is neither profile
 	// nor config), so without this it waited for a daemon restart while Health kept saying "install
 	// it". A running one is restarted onto the new file, as the package-manager path does.
-	if e.ID != "sing-box" && s.plugins != nil {
-		s.applyMu.Lock()
-		if n := s.plugins.StopByBin(e.BinName); n > 0 {
-			s.plugins.Sync(s.plugins.Specs())
+	if e.ID != "sing-box" {
+		if n := s.restartEngineUsers(*e); n > 0 {
 			resp["restarted"] = n
 		}
-		s.applyMu.Unlock()
 	}
-	// The Telegram bridge is a service, not a connection: StopByBin stopped it above and nothing in
-	// Sync starts it again, so its own sync does (and starts one that was waiting for the binary).
-	if e.ID == tgBridgeEngineID {
-		s.syncTelegramBridge()
-	}
+	s.compNoteManual(e.ID, tag)
 	if reloadErr != "" {
 		// The install succeeded but the core didn't come back on this reload — surface it instead of
 		// reporting a bare success, and log it. Reload re-asserts desired=true, so the watchdog retries.
@@ -509,7 +561,7 @@ func (s *Server) selfStatus(parent context.Context) map[string]any {
 		"current":     version.Version,
 		"repo":        repo,
 		"arch":        s.updater.Arch,
-		"auto_update": c.Updater.AutoUpdate,
+		"auto_update": c.Updater.ComponentAuto(compSelfID),
 	}
 	out["package_manager"] = string(s.updater.PMKind())
 	s.selfUpdateReport(out)
@@ -579,6 +631,16 @@ func (s *Server) handleSelfUpdate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, code, out)
 }
 
+// notAnUpdate says why installing release tag over the running version would not be an update, or ""
+// when it would be one or the two cannot be compared (a tag with no version in it is left to the
+// install, as before).
+func notAnUpdate(running, tag string) string {
+	if newer, decided := updater.Compare(running, tag); decided && !newer {
+		return fmt.Sprintf("the newest release is %s and this is %s: nothing to update", tag, running)
+	}
+	return ""
+}
+
 // selfInstall is the self-update itself, for the Components page and the Telegram bot. An error
 // comes back as {"error": ...} with its status, like writeErr writes it.
 func (s *Server) selfInstall(parent context.Context, tag string) (int, map[string]any) {
@@ -590,7 +652,8 @@ func (s *Server) selfInstall(parent context.Context, tag string) (int, map[strin
 	}
 	ctx, cancel := context.WithTimeout(parent, 180*time.Second)
 	defer cancel()
-	if tag == "" {
+	latestChosen := tag == ""
+	if latestChosen {
 		rel, err := s.updater.SelfLatest(ctx, repo)
 		if err != nil {
 			return fail(http.StatusBadGateway, err.Error())
@@ -605,6 +668,16 @@ func (s *Server) selfInstall(parent context.Context, tag string) (int, map[strin
 	// now drives itself rather than sending the operator to SSH.
 	if st := s.updater.SelfPackageStatus(ctx, exe); st.Managed || !st.OwnershipKnown {
 		return s.selfInstallPM(ctx, exe, st)
+	}
+	// "Update" with no version named means the newest release, and is an update only if that release
+	// is newer than what runs. The release list may come through a mirror when GitHub is slow, and a
+	// build ahead of the newest stable release (a release candidate) has nothing newer to take: both
+	// ended in an older release being installed, checksum and all. A named version is the operator's
+	// own choice and is installed as asked.
+	if latestChosen {
+		if why := notAnUpdate(version.Version, tag); why != "" {
+			return fail(http.StatusConflict, why)
+		}
 	}
 	// The binary swap and a router Apply must never overlap. The currently running process remains
 	// valid if restart fails, but no Apply may begin under one executable identity and finish after
@@ -624,6 +697,25 @@ func (s *Server) selfInstall(parent context.Context, tag string) (int, map[strin
 	return http.StatusOK, out
 }
 
+// selfAutoRefusal says why WayHop may not update itself here (a package owns it, or ownership could
+// not be checked), as a status and a message; 0 when it may.
+func (s *Server) selfAutoRefusal(parent context.Context) (int, string) {
+	exe, err := os.Executable()
+	if err != nil {
+		return 0, ""
+	}
+	ctx, cancel := context.WithTimeout(parent, 8*time.Second)
+	pkg := s.updater.SelfPackageStatus(ctx, exe)
+	cancel()
+	if pkg.Managed {
+		return http.StatusConflict, "WayHop is managed by " + string(pkg.Manager) + "; automatic updates must use that package channel"
+	}
+	if !pkg.OwnershipKnown {
+		return http.StatusServiceUnavailable, "could not verify WayHop package ownership; retry when the package manager is idle"
+	}
+	return 0, ""
+}
+
 // handleSelfAuto toggles background auto-update of WayHop itself.
 func (s *Server) handleSelfAuto(w http.ResponseWriter, r *http.Request) {
 	var body struct {
@@ -634,27 +726,28 @@ func (s *Server) handleSelfAuto(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if body.Enabled {
-		if exe, err := os.Executable(); err == nil {
-			ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
-			pkg := s.updater.SelfPackageStatus(ctx, exe)
-			cancel()
-			if pkg.Managed {
-				writeErr(w, http.StatusConflict, "WayHop is managed by "+string(pkg.Manager)+
-					"; automatic updates must use that package channel")
-				return
-			}
-			if !pkg.OwnershipKnown {
-				writeErr(w, http.StatusServiceUnavailable, "could not verify WayHop package ownership; retry when the package manager is idle")
-				return
-			}
+		if code, msg := s.selfAutoRefusal(r.Context()); code != 0 {
+			writeErr(w, code, msg)
+			return
 		}
 	}
 	s.cfgMu.Lock()
-	prev := s.cfg.Updater.AutoUpdate
+	prev := s.cfg.Updater
 	s.cfg.Updater.AutoUpdate = body.Enabled
+	// The component setting is what the updater reads (compupdate.go); a fresh map, so a config
+	// snapshot taken before this write keeps the old one.
+	comps := make(map[string]config.ComponentUpdate, len(prev.Components)+1)
+	for k, v := range prev.Components {
+		comps[k] = v
+	}
+	cu := comps[compSelfID]
+	on := body.Enabled
+	cu.Auto = &on
+	comps[compSelfID] = cu
+	s.cfg.Updater.Components = comps
 	err := s.cfg.Save()
 	if err != nil {
-		s.cfg.Updater.AutoUpdate = prev // roll back in-memory on a failed Save: keep memory == disk
+		s.cfg.Updater = prev // roll back in-memory on a failed Save: keep memory == disk
 	}
 	s.cfgMu.Unlock()
 	if err != nil {
@@ -662,41 +755,6 @@ func (s *Server) handleSelfAuto(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"auto_update": body.Enabled})
-}
-
-// AutoUpdateLoop periodically (daily) checks for a newer WayHop release and, when
-// Updater.AutoUpdate is enabled, installs it and restarts. Off by default; the first
-// check is delayed so a crash-looping bad release can't hammer updates on boot.
-func (s *Server) AutoUpdateLoop(ctx context.Context) {
-	t := time.NewTimer(15 * time.Minute)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-			t.Reset(24 * time.Hour)
-		}
-		c := s.config()
-		if !c.Updater.AutoUpdate {
-			continue
-		}
-		repo := c.Updater.SelfRepo
-		if repo == "" {
-			repo = updater.DefaultSelfRepo
-		}
-		cctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
-		rel, err := s.updater.SelfLatest(cctx, repo)
-		if err != nil || !updater.Newer(version.Version, rel.Tag) {
-			cancel()
-			continue
-		}
-		restarting := s.autoInstall(cctx, repo, rel.Tag)
-		cancel()
-		if restarting {
-			return // being restarted
-		}
-	}
 }
 
 // autoInstall is one unattended install of tag, the newer release the loop found; it reports whether
@@ -707,23 +765,32 @@ func (s *Server) AutoUpdateLoop(ctx context.Context) {
 // would stop for 90 s and a whole binary would be written to the flash, only to be rolled back again.
 // A newer release, or an install from the panel, may try again.
 func (s *Server) autoInstall(ctx context.Context, repo, tag string) (restarting bool) {
+	restarting, _ = s.autoInstallWhy(ctx, repo, tag)
+	return restarting
+}
+
+// autoInstallWhy is autoInstall that also says why nothing was restarted onto tag ("" when it was).
+func (s *Server) autoInstallWhy(ctx context.Context, repo, tag string) (restarting bool, why string) {
 	if etc := s.updateDir(); etc != "" {
 		if r, ok := updatetx.ReadResult(etc); ok && sameRelease(r.To, tag) && (r.Result == "rolled_back" || r.Result == "failed") {
 			log.Printf("auto-update: not installing %s again: %s", tag, r.Reason)
-			return false
+			return false, compHoldRolled
 		}
 	}
 	exe, err := os.Executable()
 	if err != nil {
-		return false
+		return false, "cannot locate the running binary: " + err.Error()
 	}
 	installed, restarting, note, err := s.selfSwapAndJudge(ctx, repo, tag, exe, "auto-update")
 	if err != nil {
 		log.Printf("auto-update: %v", err)
-		return false
+		return false, "the install failed: " + err.Error()
 	}
 	log.Printf("auto-update: installed wayhop %s, restarting=%v %s", installed, restarting, note)
-	return restarting
+	if !restarting {
+		return false, note
+	}
+	return true, ""
 }
 
 // sameRelease reports whether a result's "to" names the release tag. Not every writer records the

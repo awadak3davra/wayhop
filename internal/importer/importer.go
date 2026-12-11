@@ -189,6 +189,9 @@ func finalize(e *model.Endpoint, err error) (*model.Endpoint, error) {
 	if e.Engine != model.EngineExternal && strings.ContainsRune(e.Server, ':') && net.ParseIP(e.Server) == nil {
 		return nil, fmt.Errorf("wrap an IPv6 address in brackets, e.g. [2001:db8::1]:443")
 	}
+	if p := importProblem(e); p != "" {
+		return nil, errors.New(p + " in the link")
+	}
 	if e.ID == "" {
 		e.ID = genID(e)
 	}
@@ -225,8 +228,10 @@ var (
 	// disable_chrome_parrot) and no bandwidth, so those stay as the form or a sing-box config set them.
 	// Its pinSHA256 lands in the TLS block now; the param an older WayHop kept it in goes with the link.
 	hysteria2LinkFields = sourceFields{params: []string{"password", "hop_ports", "obfs", "obfs_password",
+		"obfs_min_packet_size", "obfs_max_packet_size",
 		model.ParamVerifyCertName, model.ParamFinalMask, model.ParamLegacyPin}, tls: quicLinkTLSFields, pins: true}
 	hysteria2RealmLinkFields = sourceFields{params: []string{"password", "realm", "realm_stun", "obfs", "obfs_password",
+		"obfs_min_packet_size", "obfs_max_packet_size",
 		model.ParamVerifyCertName, model.ParamFinalMask, model.ParamLegacyPin}, tls: quicLinkTLSFields, pins: true}
 	tuicLinkFields = sourceFields{params: []string{"uuid", "password", "congestion_control", "udp_relay_mode", "heartbeat",
 		"zero_rtt_handshake", "udp_over_stream", model.ParamVerifyCertName, model.ParamFinalMask}, tls: quicLinkTLSFields, pins: true}
@@ -289,7 +294,7 @@ func parseTrojan(u *url.URL) (*model.Endpoint, error) {
 		Server:   u.Hostname(),
 		Port:     atoiDefault(u.Port(), 443),
 		Name:     fragmentName(u),
-		Params:   map[string]any{"password": u.User.Username()},
+		Params:   map[string]any{"password": userinfoSecret(u)},
 	}
 	q := u.Query()
 	t, err := transportFromQuery(q)
@@ -318,7 +323,7 @@ func parseAnyTLS(u *url.URL) (*model.Endpoint, error) {
 		Server:   u.Hostname(),
 		Port:     atoiDefault(u.Port(), 443),
 		Name:     fragmentName(u),
-		Params:   map[string]any{"password": u.User.Username()},
+		Params:   map[string]any{"password": userinfoSecret(u)},
 	}
 	q := u.Query()
 	e.TLS = tlsFromQuery(q, true, e.Server)
@@ -371,6 +376,15 @@ func hysteria2Query(e *model.Endpoint, q url.Values, rawQuery, sniFallback strin
 		if op := q.Get("obfs-password"); op != "" {
 			e.Params["obfs_password"] = op
 		}
+		// gecko's packet size bounds, as v2rayN writes them (Hysteria2Fmt.ToHy2UriQuery: minPacketSize
+		// and maxPacketSize beside obfs=gecko; the official URI scheme has no names for them yet).
+		if strings.EqualFold(obfs, "gecko") {
+			for k, param := range map[string]string{"minPacketSize": "obfs_min_packet_size", "maxPacketSize": "obfs_max_packet_size"} {
+				if n := atoiDefault(q.Get(k), 0); n > 0 && n <= 2048 {
+					e.Params[param] = n
+				}
+			}
+		}
 	}
 	// Hysteria2 always runs over QUIC+TLS. ech= is Hysteria's own (app/v2.10.0): a base64
 	// ECHConfigList.
@@ -388,8 +402,13 @@ func hysteria2Query(e *model.Endpoint, q url.Values, rawQuery, sniFallback strin
 	if err := linkPins(e, q); err != nil {
 		return fmt.Errorf("hysteria2: %w", err)
 	}
-	// fm= is Xray's finalmask (v2rayN reads it here too), not Hysteria's own obfs= above.
-	if err := linkFinalMask(e, linkQueryValue(rawQuery, "fm")); err != nil {
+	// fm= is Xray's finalmask (v2rayN reads it here too). Its salamander mask is Hysteria's own obfs
+	// (hysteria2FinalMask); the rest is read as on every other link.
+	fm, err := hysteria2FinalMask(e, linkQueryValue(rawQuery, "fm"))
+	if err != nil {
+		return fmt.Errorf("hysteria2: %w", err)
+	}
+	if err := linkFinalMask(e, fm); err != nil {
 		return fmt.Errorf("hysteria2: %w", err)
 	}
 	return nil
@@ -483,6 +502,21 @@ func parseTUIC(u *url.URL) (*model.Endpoint, error) {
 	return e, nil
 }
 
+// vmessPort reads the "port" of a vmess JSON body: 443 when it is absent, the number when it is one
+// (as a JSON number or a string), and an error for anything else. Falling back to 443 for a value
+// that is not a number stored a connection to a port the link never named.
+func vmessPort(v any) (int, error) {
+	s := strings.TrimSpace(asString(v))
+	if s == "" {
+		return 443, nil
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return 0, fmt.Errorf("vmess: port %q is not a number", s)
+	}
+	return n, nil
+}
+
 func parseVMess(raw string) (*model.Endpoint, error) {
 	body := strings.TrimPrefix(raw, "vmess://")
 	dec := decodeB64(body)
@@ -493,6 +527,10 @@ func parseVMess(raw string) (*model.Endpoint, error) {
 	if err := json.Unmarshal([]byte(dec), &m); err != nil {
 		return nil, fmt.Errorf("vmess: %w", err)
 	}
+	port, err := vmessPort(m["port"])
+	if err != nil {
+		return nil, err
+	}
 	e := &model.Endpoint{
 		Engine:   model.EngineSingBox,
 		Protocol: model.ProtoVMess,
@@ -500,7 +538,7 @@ func parseVMess(raw string) (*model.Endpoint, error) {
 		// host path (SS/WireGuard go through splitHostPort) so the stored Server is a bare address —
 		// else the generator double-brackets it and sing-box rejects the outbound.
 		Server: strings.TrimSuffix(strings.TrimPrefix(asString(m["add"]), "["), "]"),
-		Port:   asInt(m["port"], 443),
+		Port:   port,
 		Name:   asString(m["ps"]),
 		Params: map[string]any{
 			"uuid":     asString(m["id"]),
@@ -520,6 +558,16 @@ func parseVMess(raw string) (*model.Endpoint, error) {
 		}
 		e.Transport = t
 	case "tcp", "raw", "none":
+		// "type":"http" beside TCP is the HTTP header (see transportFromQuery).
+		if strings.EqualFold(strings.TrimSpace(asString(m["type"])), "http") {
+			e.Transport = &model.Transport{Type: "http", Path: asString(m["path"]), Host: firstScalar(m["host"])}
+		}
+	case "xhttp", "splithttp":
+		t, err := xhttpTransport(firstScalar(m["host"]), asString(m["path"]), asString(m["mode"]), vmessXHTTPExtra(m))
+		if err != nil {
+			return nil, fmt.Errorf("vmess: %w", err)
+		}
+		e.Transport = t
 	default:
 		// xhttp / kcp / quic: importing it as raw TCP made an endpoint the server cannot accept.
 		return nil, fmt.Errorf("vmess: %w", unsupportedTransport(net))
@@ -870,11 +918,64 @@ func transportFromQuery(q url.Values) (*model.Transport, error) {
 		return &model.Transport{Type: "http", Path: q.Get("path"), Host: q.Get("host")}, nil
 	case "httpupgrade":
 		return &model.Transport{Type: "httpupgrade", Path: q.Get("path"), Host: q.Get("host")}, nil
+	case "xhttp", "splithttp":
+		// Xray's XHTTP as v2rayN writes it (BaseFmt): host=, path=, mode= and extra=, the rest of the
+		// settings as JSON. Only sing-box-extended can carry it (model/xhttp.go); the save and the
+		// subscription refresh store it disabled on any other core (server gateEndpoint).
+		return xhttpTransport(q.Get("host"), q.Get("path"), q.Get("mode"), q.Get("extra"))
 	case "", "tcp", "raw", "none":
+		// TCP with an HTTP header (Xray's headerType=http): the client opens with an HTTP/1.1
+		// request line before the stream. That is sing-box's "http" transport without TLS. Read as
+		// raw TCP, the link imported and never connected: the server waits for the request.
+		if strings.EqualFold(strings.TrimSpace(q.Get("headerType")), "http") {
+			return &model.Transport{Type: "http", Path: q.Get("path"), Host: q.Get("host")}, nil
+		}
 		return nil, nil // raw TCP ("raw" is Xray's current name for it)
 	default:
 		return nil, unsupportedTransport(typ)
 	}
+}
+
+// xhttpTransport is an XHTTP transport from a link's fields, refused when Xray or the fork would
+// refuse it (model.XHTTPProblem): one bad value there stops the fork's whole shared config.
+func xhttpTransport(host, path, mode, extra string) (*model.Transport, error) {
+	t := &model.Transport{Type: model.TransportXHTTP, Host: host, Path: path,
+		Mode: strings.ToLower(strings.TrimSpace(mode)), Extra: strings.TrimSpace(extra)}
+	if p := model.XHTTPProblem(t); p != "" {
+		return nil, fmt.Errorf("transport xhttp: %s", p)
+	}
+	return t, nil
+}
+
+// vmessXHTTPExtra is a VMess JSON's XHTTP settings as one extra: its "extra" (a string of JSON or an
+// object), else the settings 3x-ui spreads into the JSON itself (genVmessLink copies buildXhttpExtra's
+// keys into it).
+func vmessXHTTPExtra(m map[string]any) string {
+	switch v := m["extra"].(type) {
+	case string:
+		return v
+	case map[string]any:
+		if b, err := json.Marshal(v); err == nil {
+			return string(b)
+		}
+	}
+	spread := map[string]any{}
+	for _, k := range []string{"xPaddingBytes", "xPaddingObfsMode", "xPaddingKey", "xPaddingHeader", "xPaddingPlacement",
+		"xPaddingMethod", "uplinkHTTPMethod", "sessionIDPlacement", "sessionIDKey", "sessionIDTable", "sessionIDLength",
+		"seqPlacement", "seqKey", "uplinkDataPlacement", "uplinkDataKey", "uplinkChunkSize", "noGRPCHeader",
+		"scMaxEachPostBytes", "scMinPostsIntervalMs", "xmux", "headers", "downloadSettings"} {
+		if v, ok := m[k]; ok {
+			spread[k] = v
+		}
+	}
+	if len(spread) == 0 {
+		return ""
+	}
+	b, err := json.Marshal(spread)
+	if err != nil {
+		return ""
+	}
+	return string(b)
 }
 
 // hy2PortList is the Hysteria 2 "multi-port" syntax: ports and ranges joined by commas.

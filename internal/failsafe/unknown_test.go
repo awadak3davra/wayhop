@@ -26,10 +26,10 @@ func unknownMgr(t *testing.T) *Manager {
 	return m
 }
 
-func TestTickHealth_UnknownNeverRollsBackOrReboots(t *testing.T) {
+func TestTickHealth_UnknownNeverEscalatesOnItsOwn(t *testing.T) {
 	m := unknownMgr(t)
-	// Two full minutes of "cannot measure" — well past both the rollback and the reboot deadline.
-	for now := int64(1000); now <= 120_000; now += 1000 {
+	// "Cannot measure" all through the keep window, well past the rollback deadline: nothing escalates.
+	for now := int64(1000); now < 60_000; now += 1000 {
 		if act := m.tickHealth(now, HealthUnknown); act != ActNone {
 			t.Fatalf("an unmeasurable probe produced %v at t=%dms — it must never escalate", act, now)
 		}
@@ -40,21 +40,32 @@ func TestTickHealth_UnknownNeverRollsBackOrReboots(t *testing.T) {
 	if !m.pending {
 		t.Error("the window must stay open: nothing was established either way")
 	}
+	// The keep window's end rolls back unconfirmed (commit confirmed), whatever the probe knows; blind
+	// time after it still never reaches a reboot.
+	if act := m.tickHealth(60_000, HealthUnknown); act != ActRollback {
+		t.Fatalf("the end of an unconfirmed window must roll back, got %v", act)
+	}
+	for now := int64(61_000); now <= 180_000; now += 1000 {
+		if act := m.tickHealth(now, HealthUnknown); act != ActNone {
+			t.Fatalf("blind time after the rollback produced %v at t=%dms", act, now)
+		}
+	}
 }
 
-// Unknown must not COMPLETE the window either. Passing the keep deadline blind is not evidence the
-// configuration works, and marking it live would be the same error in the opposite direction.
+// Unknown must not COMPLETE the window either: passing the keep deadline blind is no evidence the
+// configuration works. Without Keep the window rolls back (it used to stay pending until a measurement
+// marked it live).
 func TestTickHealth_UnknownDoesNotCompleteTheKeepWindow(t *testing.T) {
 	m := unknownMgr(t)
-	if act := m.tickHealth(70_000, HealthUnknown); act != ActNone {
-		t.Fatalf("blind past the deadline should not complete the window, got %v", act)
+	if act := m.tickHealth(70_000, HealthUnknown); act != ActRollback {
+		t.Fatalf("blind past the deadline must roll back unconfirmed, got %v", act)
 	}
-	if !m.pending {
-		t.Error("the window must still be pending")
+	if !m.pending || m.phase != "rolled_back" || m.reason != ReasonTimeout {
+		t.Errorf("window = pending %v phase %q reason %q, want pending rolled_back by timeout", m.pending, m.phase, m.reason)
 	}
-	// A real measurement afterwards still decides it.
+	// A real measurement afterwards closes it on the rollback.
 	if act := m.tick(71_000, true); act != ActDone {
-		t.Errorf("a genuine success after the deadline should complete the window, got %v", act)
+		t.Errorf("a genuine success after the rollback should close the window, got %v", act)
 	}
 }
 

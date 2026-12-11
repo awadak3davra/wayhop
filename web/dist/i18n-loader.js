@@ -23,7 +23,9 @@
       document.write(
         '<script src="i18n/' +
           encodeURIComponent(language) +
-          '.js"><\/script>'
+          '.js?v=' +
+          encodeURIComponent(window.WR_I18N_VERSION || "") +
+          '"><\/script>'
       );
     }
   } catch (_) {

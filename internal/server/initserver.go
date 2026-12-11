@@ -132,8 +132,13 @@ func (s *Server) handleServerCheck(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
+	// Ping and the port probe run side by side: one after the other, a dead host took the ping
+	// timeout plus the 8 s connect (about 12 s) to say so, and the panel sat on "Checking…" for all of
+	// it. Together the answer comes as soon as the slower of the two gives up.
+	portCh := make(chan bool, 1)
+	go func() { portCh <- netdiag.DialPort(b.Host, b.Port, 8*time.Second) }()
 	ping := netdiag.Ping(ctx, b.Host, 2)
-	portOpen := netdiag.DialPort(b.Host, b.Port, 8*time.Second)
+	portOpen := <-portCh
 	writeJSON(w, http.StatusOK, map[string]any{
 		"reachable": ping.Ok || portOpen,
 		"ping_ok":   ping.Ok,
