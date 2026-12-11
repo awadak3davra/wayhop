@@ -55,6 +55,22 @@ installer takes a backup before it swaps the binary.
 
 </details>
 
+## What's new in 0.6.1
+
+A fix release after a review loop over 0.6.0, security first. The highlights:
+
+- **Security.** The subscription download guard also refuses LAN neighbours, one LAN host can no
+  longer use up the panel's connection budget, and the change review masks AmneziaWG 3 keys and URL
+  credentials.
+- **Failover.** A group of groups now fails over in the kernel plane, a clock set back no longer
+  stalls the cycles, and an all-down list no longer rides a re-seeded dead tunnel.
+- **Safer installs and rollbacks.** An engine's old binary stays until the new one is in place, Safe
+  Test windows survive clock steps, and uninstall puts dnsmasq back as it was.
+- **Newer components.** Built with Go 1.27.5; the AmneziaWG userspace engine is amneziawg-go
+  v3.1.20261116; CI checks sing-box 1.14.9.
+
+Everything else is in the [changelog](CHANGELOG.md).
+
 ## What makes it different
 
 - **Apply is reversible by default.** A plain Apply is live until reboot; nothing is committed to
@@ -217,7 +233,7 @@ It finishes with something like:
 
 ```
   == Done ==
-  + version:  wayhop 0.5.x (abc1234, 2026-07-25T00:00:00Z)
+  + version:  wayhop 0.6.x (abc1234, 2026-12-11T00:00:00Z)
   + UI is up (HTTP 200 on :8088)
   open  ->  http://198.51.100.1:8088
 ```

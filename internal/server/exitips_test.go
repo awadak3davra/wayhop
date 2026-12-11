@@ -319,3 +319,24 @@ func TestExitIPs_DemoSynthetic(t *testing.T) {
 		}
 	}
 }
+
+// A demo exit renamed on the Connections page shows its new name on the dashboard's exit tile too;
+// an exit the profile no longer names keeps its seeded name.
+func TestDemoExitTilesNamed_FollowTheProfilesNames(t *testing.T) {
+	p := DemoProfile()
+	for i := range p.Endpoints {
+		if p.Endpoints[i].ID == "vless-de" {
+			p.Endpoints[i].Name = "Pretzel Pipeline"
+		}
+	}
+	got := map[string]string{}
+	for _, tile := range demoExitTilesNamed(p) {
+		got[tile.ID] = tile.Name
+	}
+	if got["vless-de"] != "Pretzel Pipeline" {
+		t.Fatalf("renamed exit's tile = %q, want the profile's name", got["vless-de"])
+	}
+	if got["hy2-jp"] != "Hysteria2 JP" {
+		t.Fatalf("untouched exit's tile = %q, want its seeded name", got["hy2-jp"])
+	}
+}

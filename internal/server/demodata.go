@@ -100,6 +100,20 @@ func demoExitTiles() []exitTile {
 	}
 }
 
+// demoExitTilesNamed is demoExitTiles under the names the profile gives its exits now: a demo exit
+// renamed on the Connections page kept its seeded name on the dashboard, so the two pages disagreed.
+func demoExitTilesNamed(p model.Profile) []exitTile {
+	tiles := demoExitTiles()
+	for i := range tiles {
+		for _, e := range p.Endpoints {
+			if e.ID == tiles[i].ID && e.Name != "" {
+				tiles[i].Name = e.Name
+			}
+		}
+	}
+	return tiles
+}
+
 // demoOutboundRates gives the two proxy exits (no kernel interface) a live throughput, the same way
 // the Clash-derived sampler would on a real router. Keyed by endpoint id = sing-box outbound tag.
 func demoOutboundRates(t time.Time) map[string]float64 {

@@ -51,7 +51,7 @@ func (s *Server) handleExitIPs(w http.ResponseWriter, r *http.Request) {
 	if s.config().Demo {
 		// No real exits or geo off-router; serve the synthetic grid (documentation IPs only) so the
 		// dashboard renders. Skips the live probe + geo network calls the real path would make.
-		writeJSON(w, http.StatusOK, map[string]any{"available": true, "exits": demoExitTiles()})
+		writeJSON(w, http.StatusOK, map[string]any{"available": true, "exits": demoExitTilesNamed(s.store.Profile())})
 		return
 	}
 	s.exitTiles.mu.Lock()
