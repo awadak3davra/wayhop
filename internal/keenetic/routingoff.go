@@ -60,6 +60,7 @@ func RoutingOffPriorities(plan *Plan, observed map[string]int) (map[string]int, 
 		return ifaces[i] < ifaces[j]
 	})
 	out := make(map[string]int, len(ifaces))
+	release, _ := releaseRecords(plan)
 	next := floor - 1
 	for _, iface := range ifaces {
 		if _, present := observed[iface]; !present {
@@ -67,8 +68,17 @@ func RoutingOffPriorities(plan *Plan, observed map[string]int) (map[string]int, 
 			// route there, and `interface X` for a name NDM does not know would create one.
 			continue
 		}
-		if was, known := plan.GlobalPriorityWas[iface]; known && was > 0 && was < ceiling {
-			out[iface] = was
+		// The number the plan gives it back on any other release: its own block's for an interface
+		// the plan created, else the router's own where the plan holds it (releaseRecords). Decided
+		// from GlobalPriorityWas alone, an adopted tunnel went to the bottom after the second Apply
+		// with the same default exit, below a backup link, while an Apply to `direct` from the same
+		// plan put its own number back.
+		own, known := release[iface]
+		if block, created, set := blockGlobalPriority(plan.Interfaces, iface); created && set {
+			own, known = block, true
+		}
+		if known && own > 0 && own < ceiling {
+			out[iface] = own
 			continue
 		}
 		if next < 1 {

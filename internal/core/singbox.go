@@ -182,6 +182,20 @@ const (
 	asciiESC = 0x1b
 )
 
+// courtesyWriter passes the core's output on to the daemon's own stdout and reports every write as
+// taken. A writer that fails stops os/exec's copier, which closes the pipe the core writes to, and
+// the core dies of SIGPIPE at its next log line. With the daemon's stdout first in line and its
+// error passed up, one failed write there (a terminal that hung up, a log reader that died) did
+// that on every start: the core down for good, restarted by the watchdog into the same death, and
+// nothing in the panel's log, which stood behind the failed writer. The copy on stdout is a
+// courtesy; the panel's log and the core's life do not depend on it.
+type courtesyWriter struct{ w io.Writer }
+
+func (c courtesyWriter) Write(p []byte) (int, error) {
+	_, _ = c.w.Write(p)
+	return len(p), nil
+}
+
 func (a *ansiStripWriter) Write(p []byte) (int, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -382,7 +396,7 @@ func (s *SingBox) startLocked() error {
 	dieWithDaemon(cmd) // Linux: the core does not outlive a daemon that dies uncleanly
 	// One writer value for both streams: os/exec then shares a single pipe and a
 	// single copier goroutine for stdout and stderr, so the strip state stays linear.
-	mw := &ansiStripWriter{w: io.MultiWriter(os.Stdout, s.log)}
+	mw := &ansiStripWriter{w: io.MultiWriter(s.log, courtesyWriter{os.Stdout})}
 	cmd.Stdout = mw
 	cmd.Stderr = mw
 	if err := cmd.Start(); err != nil {

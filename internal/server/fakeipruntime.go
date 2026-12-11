@@ -129,6 +129,17 @@ func (r *fakeIPRuntime) takeNewMappingLocked(now time.Time) bool {
 	return true
 }
 
+// refundNewMappingLocked gives back the token of a name that ended without the work the budget is
+// for: it does not exist, it has no public address, the pool refused it. Kept spent, such names were
+// the cheapest way to switch FakeIP off for the whole LAN: some twenty queries a second for names
+// that do not exist under any listed suffix held the bucket empty, and every other client's first
+// query for a new name was refused for as long as that went on.
+func (r *fakeIPRuntime) refundNewMappingLocked() {
+	if r.newTokens < fakeIPNewBurst {
+		r.newTokens++
+	}
+}
+
 func (r *fakeIPRuntime) kickChan() chan struct{} {
 	r.kickOnce.Do(func() { r.kick = make(chan struct{}, 1) })
 	return r.kick
@@ -266,7 +277,8 @@ func (s *Server) reconcileFakeIP(ctx context.Context, force bool) bool {
 	}
 	if r.pool == nil {
 		pool, err := fakeip.New(fakeip.Config{Prefix: netip.MustParsePrefix(pbr.FakeIPPrefix), OnEvict: r.evictLater, Start: fakeIPRandomStart(),
-			MinEvictAge: 2 * fakeIPAnswerTTL * time.Second}) // clients may cache an answer for its TTL
+			MinEvictAge: 2 * fakeIPAnswerTTL * time.Second, // clients may cache an answer for its TTL
+			Parent:      r.suffixOfLocked})
 		if err != nil {
 			r.err = err.Error()
 			return true
@@ -356,17 +368,28 @@ func (s *Server) fakeIPHandle(ctx context.Context, query []byte) ([]byte, bool) 
 		return rcodeReply(query, 1), true
 	}
 	r := &s.fakeIP
-	r.mu.Lock()
+	// The lock is let go by one deferred call, whatever part of the function holds it: the caller
+	// (dnsfwd) recovers a panic, and a lock left held would stop every FakeIP answer and, through the
+	// reconcile that waits for it with the Apply lock in hand, every Apply.
+	locked := false
+	lock := func() { r.mu.Lock(); locked = true }
+	unlock := func() { locked = false; r.mu.Unlock() }
+	defer func() {
+		if locked {
+			unlock()
+		}
+	}()
+	lock()
 	zone, ok := r.zoneForLocked(name)
 	if !ok || r.pool == nil {
-		r.mu.Unlock()
+		unlock()
 		return rcodeReply(query, 5), true
 	}
 	res := r.resolverLocked(zone.device)
 	switch qtype {
 	case 1: // A, below
 	case 28, 64, 65, 255: // AAAA, SVCB, HTTPS, ANY: their address hints would bypass the list's IPv4 routing
-		r.mu.Unlock()
+		unlock()
 		reply, _, err := fakeip.Answer(query, netip.Addr{}, fakeIPAnswerTTL)
 		if err != nil {
 			return rcodeReply(query, 2), true
@@ -374,7 +397,7 @@ func (s *Server) fakeIPHandle(ctx context.Context, query []byte) ([]byte, bool) 
 		return reply, true
 	default:
 		// Anything else is answered as it is, through the list's device.
-		r.mu.Unlock()
+		unlock()
 		if res == nil {
 			return rcodeReply(query, 2), true
 		}
@@ -387,14 +410,23 @@ func (s *Server) fakeIPHandle(ctx context.Context, query []byte) ([]byte, bool) 
 	// A new name costs a lookup through the tunnel, a kernel program and a rewrite of the hook's files,
 	// all under r.mu: one client asking random names under a wildcard suffix stalls every other answer.
 	// New mappings are budgeted; a known name is always answered.
-	if _, known := r.pool.ByName(name); !known && !r.takeNewMappingLocked(time.Now()) {
-		r.mu.Unlock()
-		return rcodeReply(query, 2), true
+	// charged: this query took a token. It is given back unless the query gets as far as the kernel
+	// program (refundNewMappingLocked).
+	charged := false
+	if _, known := r.pool.ByName(name); !known {
+		if !r.takeNewMappingLocked(time.Now()) {
+			unlock()
+			return rcodeReply(query, 2), true
+		}
+		charged = true
 	}
 	e, created, _ := r.pool.Assign(name, zone.name)
 	r.flushEvictedLocked(ctx)
 	need := e.Fake.IsValid() && (created || len(e.Real) == 0 || time.Since(r.realAt[e.Name]) > fakeIPRealMaxAge)
-	r.mu.Unlock()
+	if charged && !e.Fake.IsValid() {
+		r.refundNewMappingLocked() // a name the pool does not take, or a pool with no room
+	}
+	unlock()
 	if !e.Fake.IsValid() {
 		return rcodeReply(query, 2), true
 	}
@@ -405,8 +437,13 @@ func (s *Server) fakeIPHandle(ctx context.Context, query []byte) ([]byte, bool) 
 		real, rcode = resolveReal(ctx, res, e.Name)
 	}
 
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	lock()
+	programmed := false
+	defer func() {
+		if charged && !programmed {
+			r.refundNewMappingLocked()
+		}
+	}()
 	if r.pool == nil {
 		return rcodeReply(query, 2), true
 	}
@@ -434,6 +471,7 @@ func (s *Server) fakeIPHandle(ctx context.Context, query []byte) ([]byte, bool) 
 	if len(e.Real) == 0 {
 		return rcodeReply(query, 2), true
 	}
+	programmed = true // from here the kernel program runs: the work the token pays for
 	if err := r.installLocked(ctx, zone, e); err != nil {
 		log.Printf("fakeip: %s: %v", e.Name, err)
 		r.err = "kernel: " + err.Error()
@@ -449,6 +487,17 @@ func (s *Server) fakeIPHandle(ctx context.Context, query []byte) ([]byte, bool) 
 		return rcodeReply(query, 2), true
 	}
 	return reply, true
+}
+
+// suffixOfLocked is the listed suffix a name falls under: the share it counts in when the pool is full
+// (fakeip.Config.Parent). The pool asks from Assign and Load, both of which run under r.mu.
+func (r *fakeIPRuntime) suffixOfLocked(name string) string {
+	for _, s := range r.suffixes {
+		if name == s.suffix || strings.HasSuffix(name, "."+s.suffix) {
+			return s.suffix
+		}
+	}
+	return ""
 }
 
 func (r *fakeIPRuntime) zoneForLocked(name string) (fakeIPZone, bool) {

@@ -201,10 +201,19 @@ func splitSubscription(text string, eps []model.Endpoint, errs []string, f subFi
 // keeps it, also one a delete would quietly prune (a group with other members, a list with other
 // tunnels) and those in the daemon config (component downloads, the bot, rule-set downloads).
 func endpointInUse(p *model.Profile, c config.Config, id string) string {
+	return endpointInUseOutside(p, c, id, "")
+}
+
+// endpointInUseOutside is endpointInUse that does not count membership of the group named: the
+// subscription's own target group, whose members the refresh adds by itself (mergeSubscription).
+func endpointInUseOutside(p *model.Profile, c config.Config, id, group string) string {
 	if id == "" {
 		return ""
 	}
 	for _, g := range p.Groups {
+		if group != "" && g.ID == group {
+			continue
+		}
 		for _, m := range g.Members {
 			if m == id {
 				return "group " + g.Name

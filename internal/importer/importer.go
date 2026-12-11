@@ -380,7 +380,7 @@ func hysteria2Query(e *model.Endpoint, q url.Values, rawQuery, sniFallback strin
 		// and maxPacketSize beside obfs=gecko; the official URI scheme has no names for them yet).
 		if strings.EqualFold(obfs, "gecko") {
 			for k, param := range map[string]string{"minPacketSize": "obfs_min_packet_size", "maxPacketSize": "obfs_max_packet_size"} {
-				if n := atoiDefault(q.Get(k), 0); n > 0 && n <= 2048 {
+				if n := atoiDefault(q.Get(k), 0); n > 0 && n <= model.GeckoPacketSizeMax {
 					e.Params[param] = n
 				}
 			}

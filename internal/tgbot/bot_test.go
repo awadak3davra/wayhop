@@ -658,7 +658,7 @@ func TestLateCommandsAreNotRunAndTheSenderIsTold(t *testing.T) {
 // The age of a command is read on the clock of the server that delivered it.
 func TestPollUpdatesReportsTheServersTime(t *testing.T) {
 	f := newFakeAPI(t)
-	_, at, err := f.client().pollUpdates(context.Background(), 0, 0)
+	_, at, err := f.client().pollUpdates(context.Background(), 0, 0, updatesPerPoll)
 	if err != nil {
 		t.Fatal(err)
 	}

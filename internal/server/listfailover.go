@@ -169,6 +169,7 @@ func (s *Server) listFailoverTick(ctx context.Context) {
 	ifaceOf := kernelIfaceByEndpoint(profile, s.appliedKernelDevices())
 	units := kernelUnitsFrom(plan, profile, ifaceOf)
 	markDownLinks(units, io.up) // a group incumbent whose link is down dies at once, any other after two cycles
+	groupKeys := failover.ProbeKeys(units)
 	// A fastest list's unit is handed in on every tick (the elector forgets a unit it is not given)
 	// but decides only on its own measurement cycle (fresh).
 	now := time.Now().UnixMilli()
@@ -176,7 +177,7 @@ func (s *Server) listFailoverTick(ctx context.Context) {
 	s.attachThroughput(units) // the last successful samples, for the units that elect by them
 	routes := &kernelTableRoutes{s: s, ctx: ctx, io: io, live: live}
 	elector := s.kernelElector()
-	evs := elector.Tick(units, s.fastestMerge(probes), s.monitor, routes, now)
+	evs := elector.Tick(units, s.fastestMerge(probes, groupKeys), s.monitor, routes, now)
 	decided = true
 	s.onFastestEvents(units, evs, plan, profile)
 	if len(fresh) > 0 {
@@ -195,11 +196,12 @@ func (s *Server) listFailoverTick(ctx context.Context) {
 		// The event names exits, as every other switch does: a chat that read "nwg3 -> nwg5" could not
 		// tell which connection that was. A device no member owns keeps its name.
 		from, to := orNone(ev.FromIface), ev.ToIface
-		if g := profile.GroupByID(u.Group); g != nil {
-			if m := memberOnLink(*g, ifaceOf, ev.FromIface); m != "" {
+		if profile.GroupByID(u.Group) != nil {
+			exits := model.Group{Members: u.Candidates} // the unit's own candidates: nested members too
+			if m := memberOnLink(exits, ifaceOf, ev.FromIface); m != "" {
 				from = m
 			}
-			if m := memberOnLink(*g, ifaceOf, ev.ToIface); m != "" {
+			if m := memberOnLink(exits, ifaceOf, ev.ToIface); m != "" {
 				to = m
 			}
 		}
@@ -508,7 +510,7 @@ func (s *Server) kernelElectableMembers() map[string][]string {
 			continue
 		}
 		members := make([]string, 0, len(group.Members))
-		for _, id := range group.Members {
+		for _, id := range kernelGroupMembers(&profile, group) {
 			if ifaceOf[id] != "" {
 				members = append(members, id)
 			}
@@ -620,11 +622,58 @@ func (s *Server) listFailoverTargetsFrom(plan *pbr.Plan, profile *model.Profile,
 }
 
 // listFailoverTable is a routing table this loop owns: a group egress's table, with the group and the
-// link the applied plan pinned it to.
+// link the applied plan pinned it to. Group's Members are the exits the kernel reaches through it
+// (kernelGroupMembers): a member that is itself a group is replaced by that group's own members.
 type listFailoverTable struct {
 	Group model.Group
 	Table int
 	Iface string
+}
+
+// kernelGroupMembers is a group's exits as the kernel plane reaches them: its members in the
+// operator's order, a member that is itself a group replaced in place by that group's own members,
+// each once. A group with no group among its members is returned as it is written.
+//
+// The compiler resolves a group this way (pbr descends into nested groups, a validated feature), so a
+// table can be pinned to the device of a member one level down. The elector saw the direct members
+// only: with [inner(awg1, nwg1), nwg5] the pinned awg1 belonged to no candidate, the table was moved
+// to nwg5 on the first tick with everything alive and never came back; with [inner] alone nothing
+// owned the table at all, and a dead tunnel stayed in it.
+func kernelGroupMembers(p *model.Profile, g *model.Group) []string {
+	if p == nil || g == nil {
+		return nil
+	}
+	return flatGroupMembers(p.Groups, g)
+}
+
+// flatGroupMembers is kernelGroupMembers over the groups alone: a member is opened when it names one.
+func flatGroupMembers(groups []model.Group, g *model.Group) []string {
+	byID := make(map[string]*model.Group, len(groups))
+	for i := range groups {
+		byID[groups[i].ID] = &groups[i]
+	}
+	var out []string
+	seen, open := map[string]bool{}, map[string]bool{}
+	var walk func(*model.Group)
+	walk = func(grp *model.Group) {
+		if open[grp.ID] {
+			return // a cycle: Validate refuses one, and this must not hang on a profile that has it
+		}
+		open[grp.ID] = true
+		for _, m := range grp.Members {
+			if sub := byID[m]; sub != nil {
+				walk(sub)
+				continue
+			}
+			if !seen[m] {
+				seen[m] = true
+				out = append(out, m)
+			}
+		}
+		delete(open, grp.ID)
+	}
+	walk(g)
+	return out
 }
 
 // listFailoverTables is what this loop CAN re-point, whatever health says: each interface egress of
@@ -643,9 +692,11 @@ func listFailoverTables(plan *pbr.Plan, profile *model.Profile, ifaceOf map[stri
 		if group == nil {
 			continue // an endpoint egress has one interface and nothing to elect between
 		}
-		for _, id := range group.Members {
+		flat := *group
+		flat.Members = kernelGroupMembers(profile, group)
+		for _, id := range flat.Members {
 			if ifaceOf[id] != "" {
-				out = append(out, listFailoverTable{Group: *group, Table: egress.Table, Iface: egress.Iface})
+				out = append(out, listFailoverTable{Group: flat, Table: egress.Table, Iface: egress.Iface})
 				break
 			}
 		}

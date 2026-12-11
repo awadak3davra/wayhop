@@ -101,6 +101,9 @@ type Server struct {
 	// sbConfigPath mirrors s.cfg.SingBox.Config for readers that cannot take cfgMu (stateDir runs on
 	// paths that may already hold it). Written under cfgMu by noteSingBoxPath after every s.cfg write.
 	sbConfigPath atomic.Pointer[string]
+	// dataDirPath mirrors s.cfg.DataDir the same way, for the one reader that needs it under the
+	// apply-state lock (legacyAppliedSnapshotPath).
+	dataDirPath atomic.Pointer[string]
 	// coreRuleSets is the set of rule-set files last installed for the core (coreruleset.go): what
 	// the supervisor's pre-start hook puts back before any start. nil until the first is known.
 	coreRuleSets atomic.Pointer[[]executionRuleSetFileV1]

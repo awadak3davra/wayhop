@@ -638,3 +638,27 @@ func TestOpenIncidentsForgetTheOldestButNeverTheApply(t *testing.T) {
 		t.Fatalf("%d open after a reopen", len(o.open[1]))
 	}
 }
+
+// An alerts-only chat has no buttons to press (deliverTo keeps that rule); its summary of held alerts
+// carried a Status button all the same, which in a channel every subscriber could see and press.
+func TestHeldSummaryHasNoButtonForAnAlertsOnlyChat(t *testing.T) {
+	for _, tt := range []struct {
+		role string
+		want bool
+	}{{roleAlerts, false}, {roleViewer, true}, {roleOwner, true}} {
+		chat := config.TelegramChat{ID: -4242, Name: "Chat", Role: tt.role, Lang: "en"}
+		h := newHarness(t, owner, chat)
+		down, up := downUp()
+		h.bot.out.hold(chat.ID, down)
+		h.bot.out.hold(chat.ID, up)
+		h.bot.flushHeld(context.Background())
+		calls := h.sendsTo(chat.ID)
+		if len(calls) != 1 {
+			t.Fatalf("%s: %d messages, want the one summary", tt.role, len(calls))
+		}
+		_, has := calls[0].Params["reply_markup"]
+		if has != tt.want {
+			t.Errorf("%s: summary has a keyboard = %v, want %v", tt.role, has, tt.want)
+		}
+	}
+}

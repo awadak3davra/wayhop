@@ -124,12 +124,16 @@ func publicIPv4(s string) bool {
 		!a.IsUnspecified() && !netip.MustParsePrefix("100.64.0.0/10").Contains(a)
 }
 
+// errUnderlayTunnelGone: the tunnel left the profile (or stopped being a WireGuard-family one). Unlike
+// an unreadable router it does not pass with time, so nothing waits for it.
+var errUnderlayTunnelGone = errors.New("is gone")
+
 func (k *keeneticUnderlay) readFacts(ctx context.Context) (*underlayFacts, error) {
 	p := k.s.store.Profile()
 	e := p.EndpointByID(k.tunnel)
 	// Any WG-family tunnel can be observed and tested; only a carried one has paths.
 	if e == nil || !e.IsWGFamily() {
-		return nil, fmt.Errorf("underlay: tunnel %q is gone", k.tunnel)
+		return nil, fmt.Errorf("underlay: tunnel %q: %w", k.tunnel, errUnderlayTunnelGone)
 	}
 	var paths []string
 	if e.Carrier != nil {
@@ -499,8 +503,20 @@ func (k *keeneticUnderlay) ReleaseWAN(ctx context.Context) error {
 	if k.hold != nil {
 		server, port = k.hold.server, k.hold.port
 		_, _ = k.runIptables(ctx, k.hold.del...) // already gone is fine: the sweep below decides
-	} else if f, err := k.facts(ctx); err == nil {
-		server, port = f.server, f.port
+	} else {
+		f, err := k.facts(ctx)
+		switch {
+		case err == nil:
+			server, port = f.server, f.port
+		case errors.Is(err, errUnderlayTunnelGone):
+			return nil // its machine is being closed: nothing to wait for
+		default:
+			// A daemon killed inside a hold leaves the rule behind, and at a start the router is often
+			// not readable yet (the running-config times out, the NDM name is not known before the
+			// baseline loads). "Nothing to release" here would end the machine's retries and leave that
+			// rule dropping the server's replies on every other carrier for good.
+			return fmt.Errorf("no way yet to look for one an earlier run left: %w", err)
+		}
 	}
 	if server == "" || port == 0 {
 		return nil // nothing this tunnel could have inserted

@@ -8,7 +8,12 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 )
+
+// procDir is where the kernel lists the processes. A variable for the tests: reading every process's
+// exe takes root, so they point it at a directory of their own making.
+var procDir = "/proc"
 
 // exeInUse reports whether any process runs from path's inode. known=false when /proc could not be
 // read in full (a process we may not inspect could be the one), which the caller treats as "held".
@@ -17,7 +22,7 @@ func exeInUse(path string) (inUse, known bool) {
 	if err != nil {
 		return false, false
 	}
-	ents, err := os.ReadDir("/proc")
+	ents, err := os.ReadDir(procDir)
 	if err != nil {
 		return false, false
 	}
@@ -26,7 +31,7 @@ func exeInUse(path string) (inUse, known bool) {
 		if _, err := strconv.Atoi(d.Name()); err != nil {
 			continue
 		}
-		fi, err := os.Stat(filepath.Join("/proc", d.Name(), "exe"))
+		fi, err := os.Stat(filepath.Join(procDir, d.Name(), "exe"))
 		if err != nil {
 			if os.IsPermission(err) {
 				known = false
@@ -38,6 +43,25 @@ func exeInUse(path string) (inUse, known bool) {
 		}
 	}
 	return false, known
+}
+
+// sameFileSystem reports whether two existing paths are on one file system, so that what is written
+// under one is taken from the room of the other.
+func sameFileSystem(a, b string) (same, known bool) {
+	fa, err := os.Stat(a)
+	if err != nil {
+		return false, false
+	}
+	fb, err := os.Stat(b)
+	if err != nil {
+		return false, false
+	}
+	sa, ok1 := fa.Sys().(*syscall.Stat_t)
+	sb, ok2 := fb.Sys().(*syscall.Stat_t)
+	if !ok1 || !ok2 {
+		return false, false
+	}
+	return sa.Dev == sb.Dev, true
 }
 
 // onOverlayLower reports whether path is a file of an overlay mount's read-only lower layer (the

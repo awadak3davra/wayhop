@@ -1,6 +1,10 @@
 package server
 
-import "testing"
+import (
+	"net"
+	"strings"
+	"testing"
+)
 
 // TestBlockInternalDial pins the subscription-fetch SSRF guard's exact behaviour:
 // it must REJECT a dial to any loopback / private / link-local / unspecified address
@@ -9,6 +13,7 @@ import "testing"
 // public addresses. The dial-time check runs on the already-resolved IP, so it also
 // covers redirects + DNS-rebinding — a regression here is a real SSRF hole.
 func TestBlockInternalDial(t *testing.T) {
+	withLocalAddrs(t) // the classes alone: nothing of the host this test runs on
 	reject := []struct{ name, addr string }{
 		{"loopback v4", "127.0.0.1:80"},
 		{"loopback v6", "[::1]:80"},
@@ -65,5 +70,60 @@ func TestBlockInternalDialRefusesTheRoutersOwnAddresses(t *testing.T) {
 		if err := blockInternalDial("tcp", addr, nil); err != nil {
 			t.Errorf("%s is not a local address: got %v", addr, err)
 		}
+	}
+}
+
+// A LAN on the provider's delegated IPv6 prefix, or on public IPv4 space, has devices on global
+// addresses. The class predicate passes them and they are not the router's own, yet the router
+// reaches them from inside, past the WAN firewall: a feed or subscription that redirects to one
+// would make the router request a LAN device's page for it. Every refusal carries the text the
+// panel translates.
+func TestBlockInternalDialRefusesNetworksTheRouterIsOn(t *testing.T) {
+	withLocalAddrs(t, "2001:db8:1::1", "198.51.100.1")
+	withLocalNets(t, "2001:db8:1::/64", "198.51.100.0/24")
+	for _, addr := range []string{
+		"[2001:db8:1:0:211:22ff:fe33:4455]:80", // a LAN device's SLAAC address
+		"198.51.100.77:8080",                   // a LAN device on public IPv4 space
+		"[::ffff:198.51.100.77]:80",            // the same, IPv4-mapped
+		"198.51.100.1:8088",                    // the router itself
+	} {
+		err := blockInternalDial("tcp", addr, nil)
+		if err == nil {
+			t.Errorf("%s is on a network this router is attached to: the guard must refuse it", addr)
+		} else if !strings.Contains(err.Error(), "refusing to fetch from internal address") {
+			t.Errorf("%s: the refusal %q is not the text the panel translates", addr, err)
+		}
+	}
+	for _, addr := range []string{"[2001:db8:2::1]:443", "198.51.101.1:443", "[2606:4700:4700::1111]:443"} {
+		if err := blockInternalDial("tcp", addr, nil); err != nil {
+			t.Errorf("%s is on no network of this router: got %v", addr, err)
+		}
+	}
+}
+
+// Which interface addresses name a network with neighbours on it.
+func TestAttachedNets(t *testing.T) {
+	cidr := func(s string) net.Addr {
+		ip, n, err := net.ParseCIDR(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &net.IPNet{IP: ip, Mask: n.Mask}
+	}
+	got := attachedNets([]net.Addr{
+		cidr("192.168.50.7/24"),                    // kept, as its network
+		cidr("2001:db8:1::1/64"),                   // kept
+		cidr("203.0.113.7/32"),                     // a host address: no neighbours
+		cidr("2001:db8:9::1/128"),                  // the same
+		cidr("10.0.0.1/0"),                         // a mask that names the whole internet
+		cidr("200:1234::1/7"),                      // an overlay's whole space
+		&net.IPAddr{IP: net.IPv4(198, 51, 100, 1)}, // no mask at all
+	})
+	var names []string
+	for _, n := range got {
+		names = append(names, n.String())
+	}
+	if want := "192.168.50.0/24 2001:db8:1::/64"; strings.Join(names, " ") != want {
+		t.Fatalf("attached networks %v, want %s", names, want)
 	}
 }

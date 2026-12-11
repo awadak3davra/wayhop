@@ -128,8 +128,15 @@ func RenderUCIFrom(iface AWGInterface, cur *AWGInterface) []string {
 	for _, a := range iface.Addresses {
 		out = append(out, fmt.Sprintf("uci add_list network.%s.addresses=%s", n, q(a)))
 	}
+	// `uci set` never removes an option. One the tunnel had and no longer has (the MTU back to
+	// automatic, a preshared key the server dropped, a keepalive taken out) stayed in force, the
+	// read-back found it, and the write was reverted: the change could not be applied at all. So what
+	// the parse found and the tunnel no longer says is deleted, here and for each peer below. Only
+	// what the parse found: a delete of an absent option fails the batch (see above).
 	if iface.MTU > 0 {
 		out = append(out, fmt.Sprintf("uci set network.%s.mtu='%d'", n, iface.MTU))
+	} else if cur != nil && cur.MTU > 0 {
+		out = append(out, fmt.Sprintf("uci -q delete network.%s.mtu", n))
 	}
 	// Sorted so the plan is stable between runs — an unordered map would make the preview differ
 	// from one render to the next and turn a no-op re-apply into an apparent change.
@@ -144,24 +151,54 @@ func RenderUCIFrom(iface AWGInterface, cur *AWGInterface) []string {
 		}
 	}
 
+	byRef, named := peersByRef(cur)
 	for i, p := range iface.Peers {
 		sec := PeerSection(n, i)
+		// What this section holds now: the peer the parse read under this very name, wherever in the
+		// router's order it stood. One the parse found under another name (a hand-made, anonymous
+		// peer) is not this section, and nothing of it may be deleted through this section's name. A
+		// caller that built cur by hand names no section, and is taken by position.
+		var had *AWGPeer
+		switch {
+		case named:
+			had = byRef[sec]
+		case cur != nil && i < len(cur.Peers):
+			had = &cur.Peers[i]
+		}
+		drop := func(opt string) {
+			out = append(out, fmt.Sprintf("uci -q delete network.%s.%s", sec, opt))
+		}
 		out = append(out, fmt.Sprintf("uci set network.%s=%s%s", sec, sc.PeerType, n))
 		if p.Description != "" {
 			out = append(out, fmt.Sprintf("uci set network.%s.description=%s", sec, q(p.Description)))
+		} else if had != nil && had.Description != "" {
+			drop("description")
 		}
 		out = append(out, fmt.Sprintf("uci set network.%s.public_key=%s", sec, q(p.PublicKey)))
 		if p.PresharedKey != "" {
 			out = append(out, fmt.Sprintf("uci set network.%s.preshared_key=%s", sec, q(p.PresharedKey)))
+		} else if had != nil && had.PresharedKey != "" {
+			drop("preshared_key")
 		}
 		if p.EndpointHost != "" {
 			out = append(out, fmt.Sprintf("uci set network.%s.endpoint_host=%s", sec, q(p.EndpointHost)))
 			if p.EndpointPort > 0 {
 				out = append(out, fmt.Sprintf("uci set network.%s.endpoint_port='%d'", sec, p.EndpointPort))
+			} else if had != nil && had.EndpointPort > 0 {
+				drop("endpoint_port")
+			}
+		} else if had != nil {
+			if had.EndpointHost != "" {
+				drop("endpoint_host")
+			}
+			if had.EndpointPort > 0 {
+				drop("endpoint_port")
 			}
 		}
 		if p.PersistentKeepalive > 0 {
 			out = append(out, fmt.Sprintf("uci set network.%s.persistent_keepalive='%d'", sec, p.PersistentKeepalive))
+		} else if had != nil && had.PersistentKeepalive > 0 {
+			drop("persistent_keepalive")
 		}
 		// See the type comment: netifd must not install routes for these prefixes.
 		out = append(out, fmt.Sprintf("uci set network.%s.route_allowed_ips='0'", sec))
@@ -172,15 +209,73 @@ func RenderUCIFrom(iface AWGInterface, cur *AWGInterface) []string {
 			out = append(out, fmt.Sprintf("uci set network.%s.disabled='%s'", sec, boolOpt(p.Disabled)))
 		}
 		// Same rule as the addresses above: only clear a list that is actually there. A peer section
-		// can be absent even when the interface exists, so the index is checked too.
-		if cur != nil && i < len(cur.Peers) && len(cur.Peers[i].AllowedIPs) > 0 {
-			out = append(out, fmt.Sprintf("uci -q delete network.%s.allowed_ips", sec))
+		// can be absent even when the interface exists, so the section is checked too (had).
+		if had != nil && len(had.AllowedIPs) > 0 {
+			drop("allowed_ips")
 		}
 		for _, a := range p.AllowedIPs {
 			out = append(out, fmt.Sprintf("uci add_list network.%s.allowed_ips=%s", sec, q(a)))
 		}
 	}
+	// A peer of WayHop's own that the tunnel no longer has: its section goes. Only its own: a
+	// section it did not name (a peer the operator added in LuCI) is not this writer's to delete; the
+	// plan says so in its warnings (BuildPlanFor) and the read-back then stops the Apply.
+	surplus, _ := peerSectionsBeyond(iface, cur)
+	for _, ref := range surplus {
+		out = append(out, fmt.Sprintf("uci -q delete network.%s", ref))
+	}
 	return out
+}
+
+// peersByRef indexes the peers the parse found by the section name it read. named is false for an
+// interface built by hand, whose peers name no section.
+func peersByRef(cur *AWGInterface) (byRef map[string]*AWGPeer, named bool) {
+	byRef = map[string]*AWGPeer{}
+	if cur == nil {
+		return byRef, false
+	}
+	for j := range cur.Peers {
+		if ref := strings.TrimSpace(cur.Peers[j].Ref); ref != "" {
+			byRef[ref] = &cur.Peers[j]
+		}
+	}
+	return byRef, len(byRef) > 0
+}
+
+// peerSectionsBeyond names the peer sections the router has that the rendering of iface does not
+// write. surplus are WayHop's own, <iface>_peerN past the last peer written, highest first; foreign
+// is every other one, in the router's order.
+func peerSectionsBeyond(iface AWGInterface, cur *AWGInterface) (surplus, foreign []string) {
+	if cur == nil {
+		return nil, nil
+	}
+	written := map[string]bool{}
+	for i := range iface.Peers {
+		written[PeerSection(iface.Name, i)] = true
+	}
+	type own struct {
+		ref string
+		n   int
+	}
+	var owns []own
+	for _, p := range cur.Peers {
+		ref := strings.TrimSpace(p.Ref)
+		if ref == "" || written[ref] {
+			continue
+		}
+		if num, ok := strings.CutPrefix(ref, iface.Name+"_peer"); ok {
+			if k, err := strconv.Atoi(num); err == nil && k > len(iface.Peers) && strconv.Itoa(k) == num {
+				owns = append(owns, own{ref, k})
+				continue
+			}
+		}
+		foreign = append(foreign, ref)
+	}
+	sort.Slice(owns, func(a, b int) bool { return owns[a].n > owns[b].n })
+	for _, o := range owns {
+		surplus = append(surplus, o.ref)
+	}
+	return surplus, foreign
 }
 
 // RemoveUCI returns the commands that take the interface and its peers back out, deriving each peer's

@@ -6,11 +6,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"wayhop/internal/changeset"
 	"wayhop/internal/failsafe"
+	"wayhop/internal/model"
 	"wayhop/internal/netdiag"
 )
 
@@ -217,5 +219,63 @@ func TestSafeTest_Extend(t *testing.T) {
 	s.handleApplyExtend(rec, httptest.NewRequest(http.MethodPost, "/api/apply/extend", strings.NewReader(`{"window":`)))
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("malformed body = %d, want 400", rec.Code)
+	}
+}
+
+// After the window's rollback the committed configuration runs, and its default exit is the one a
+// device's request leaves through. The check kept asking through the Test's default exit: a dead
+// tunnel the committed configuration also holds (for a list) failed every later check, so the window
+// never closed as recovered and, with auto-reboot on, rebooted a router whose internet worked.
+func TestSafeTest_AfterTheRollbackTheCheckAsksThroughTheCommittedExit(t *testing.T) {
+	s, _ := applytest_server(t)
+	s.failSafePingOf = func(context.Context, string, int) netdiag.PingResult {
+		return netdiag.PingResult{Ran: true, Ok: true}
+	}
+	var mu sync.Mutex
+	var asked []string
+	s.failSafeReachOf = func(tag string) (bool, bool) {
+		mu.Lock()
+		asked = append(asked, tag)
+		mu.Unlock()
+		return tag != "dead", true // the tested default exit answers nothing; it exists in both configurations
+	}
+	s.failsafe = failsafe.New(failsafe.Durations{Grace: 5 * time.Millisecond, Interval: 10 * time.Millisecond,
+		RollbackAfter: 30 * time.Millisecond, RebootAfter: time.Minute, KeepWindow: time.Minute})
+	t.Cleanup(func() { s.failsafe.Confirm() })
+	// Both exits exist in both configurations; only the default rule differs.
+	profileVia := func(exit string) *appliedDesired {
+		return &appliedDesired{Profile: model.Profile{
+			Endpoints: []model.Endpoint{executionAWGEndpoint("works"), executionAWGEndpoint("dead")},
+			Rules:     []model.Rule{{ID: "final", Default: true, Outbound: exit}}}}
+	}
+	// The store holds what the Test applied, as it does on a router.
+	if err := s.store.Replace(profileVia("dead").Profile); err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	// Both configurations run the core: a request through an exit is part of the check.
+	s.recordApplied(true, &appliedRevision{Rev: "committed", At: 1, Desired: profileVia("works"),
+		Materialization: *applytest_materialization(ExecutionEnsurePresent, ExecutionEnsurePresent, ExecutionEnsureAbsent, false)})
+	tested := &appliedRevision{Rev: "tested", At: 2, Desired: profileVia("dead"),
+		Materialization: *applytest_materialization(ExecutionEnsurePresent, ExecutionEnsurePresent, ExecutionEnsureAbsent, false)}
+	s.recordApplied(false, tested)
+	s.applyMu.Lock()
+	s.armFailSafe(tested)
+	s.applyMu.Unlock()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for s.failsafe.Status().Pending && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	st := s.failsafe.Status()
+	mu.Lock()
+	defer mu.Unlock()
+	if st.Pending || st.Phase != "rolled_back" || st.Reason != failsafe.ReasonLost {
+		t.Fatalf("window = %+v (asked through %v), want closed as rolled back for lost connectivity: the committed exit works", st, asked)
+	}
+	if s.liveRevision() != nil || s.committedRevision().Rev != "committed" {
+		t.Fatalf("live %+v, want the committed configuration back", s.liveRevision())
+	}
+	if len(asked) < 2 || asked[0] != "dead" || asked[len(asked)-1] != "works" {
+		t.Fatalf("asked through %v, want the Test's exit during the Test and the committed one after the rollback", asked)
 	}
 }

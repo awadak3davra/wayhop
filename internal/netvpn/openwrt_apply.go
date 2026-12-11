@@ -92,8 +92,32 @@ func (p Plan) Apply(r Runner) (ApplyResult, error) {
 			p.Iface, len(d), d[0])
 	}
 
+	// 2b. And the firewall zone must still sit where the plan addresses it. The zone is written by
+	// its index, fixed when the plan was built, and a stored plan runs later (a review, then Apply; a
+	// rollback; the convergence at boot). A zone added or deleted in LuCI meanwhile moved the index:
+	// the tunnel was attached to whichever zone stood there now, lan included, and committed.
+	attached := false
+	if p.StagesFirewall() {
+		fw, err := sh("uci show firewall")
+		if err != nil {
+			return res, fmt.Errorf("apply %s: reading firewall config: %w", p.Iface, err)
+		}
+		if d := p.ZonePreflightAgainst(fw); len(d) > 0 {
+			res.Preflight = d
+			return res, fmt.Errorf("apply %s: the firewall changed after this plan was built, so its "+
+				"zone reference no longer means the reviewed zone (%s)", p.Iface, d[0])
+		}
+		// The zone lists the tunnel already (a replay of a plan whose first run got that far, an
+		// attach made by hand): the attach is not staged again. `uci add_list` appends whatever is
+		// there, and fw4 renders a rule for every entry. Same rule as DeviceBinding.Apply.
+		attached = len(p.ZoneVerifyAgainst(fw)) == 0
+	}
+
 	// 3. Write into the staging buffer. Nothing is on disk yet.
 	for _, c := range p.Commands {
+		if attached && strings.HasPrefix(c, "uci add_list firewall.") {
+			continue
+		}
 		if _, err := sh(c); err != nil {
 			rb := p.revert(sh, &res)
 			return res, errors.Join(fmt.Errorf("apply %s: %q failed%s: %w",
@@ -116,16 +140,110 @@ func (p Plan) Apply(r Runner) (ApplyResult, error) {
 			p.Iface, len(d), d[0], rollbackNote(res.Rollback)), rb)
 	}
 
-	// 5. Only now does anything reach the disk.
-	for _, c := range p.Commit {
-		if _, err := sh(c); err != nil {
-			return res, fmt.Errorf("apply %s: %q failed AFTER the configuration was verified — the "+
-				"change may be half-applied, check `uci changes` and the interface state: %w",
-				p.Iface, c, err)
+	// 4b. The same for the firewall, by the zone's NAME: whatever the index pointed at, the zone the
+	// plan names lists the interface. Only for a plan that attaches it (see ZonePreflightAgainst).
+	if p.StagesFirewall() {
+		fw, err := sh("uci show firewall")
+		if err != nil {
+			rb := p.revert(sh, &res)
+			return res, errors.Join(fmt.Errorf("apply %s: re-reading the firewall after the write%s: %w",
+				p.Iface, rollbackNote(res.Rollback), err), rb)
+		}
+		if d := p.ZoneVerifyAgainst(fw); len(d) > 0 {
+			res.Verify = d
+			rb := p.revert(sh, &res)
+			return res, errors.Join(fmt.Errorf("apply %s: the staged firewall does not attach the tunnel "+
+				"to the reviewed zone, so nothing was committed (%s)%s",
+				p.Iface, d[0], rollbackNote(res.Rollback)), rb)
 		}
 	}
-	res.Applied = true
-	return res, nil
+
+	// 5. Only now does anything reach the disk.
+	cfgs := []string{"network"}
+	if p.Zone != "" {
+		cfgs = append(cfgs, "firewall")
+	}
+	applied, err := commitTail(sh, &res, "apply "+p.Iface, p.Commit, cfgs...)
+	res.Applied = applied
+	return res, err
+}
+
+// commitTail runs the mutating tail of a plan, the commits and the reloads in order, and reports
+// whether the whole change reached /etc/config.
+//
+// A step that failed used to end the tail there, with what the later steps would have committed
+// still staged: published by the next `uci commit` anybody ran (a Save & Apply in LuCI of something
+// unrelated), without this code or its checks, and until then every Apply here refused over the
+// staged changes. Nothing is left staged now, and which way it goes depends on what is on disk:
+//
+//   - nothing committed yet (the removal's ifdown, the first commit): every buffer is discarded. The
+//     router is as it was and the same plan can run again.
+//   - something committed: the change cannot be taken back by a revert, and half of it is the worst
+//     state there is (a tunnel in no zone, a zone naming an interface that is gone). The remaining
+//     steps are run, so the verified change is whole, and the failure is reported. A config whose
+//     own commit fails is discarded and its reload skipped. That one failure does leave half, and
+//     nothing here can finish it: a replay of the plan is refused over a router that is no longer
+//     as the plan found it, by design (the server's replay tests pin that refusal, with no write).
+//     The error says which half is on the router, for the repair by hand.
+func commitTail(sh func(string) (string, error), res *ApplyResult, what string, commit []string, cfgs ...string) (bool, error) {
+	committed, failed := map[string]bool{}, map[string]bool{}
+	var errs []error
+	for _, c := range commit {
+		if cfg, ok := strings.CutPrefix(c, "/etc/init.d/"); ok && failed[strings.TrimSuffix(cfg, " reload")] {
+			continue
+		}
+		out, err := sh(c)
+		cfg, isCommit := strings.CutPrefix(c, "uci commit ")
+		if err == nil {
+			if isCommit {
+				committed[cfg] = true
+			}
+			continue
+		}
+		e := fmt.Errorf("%q failed: %w", c, err)
+		if o := scrubUCI(strings.TrimSpace(out)); o != "" {
+			e = fmt.Errorf("%w: %s", e, o)
+		}
+		if len(committed) == 0 {
+			rb := revertConfigs(sh, res, cfgs...)
+			return false, errors.Join(fmt.Errorf("%s: %w; this was AFTER the staged configuration was verified and "+
+				"before anything was committed%s", what, e, rollbackNote(res.Rollback)), rb)
+		}
+		errs = append(errs, e)
+		if isCommit {
+			failed[cfg] = true
+			if rb := revertConfigs(sh, res, cfg); rb != nil {
+				errs = append(errs, rb)
+			}
+		}
+	}
+	var done []string
+	all := true
+	for _, cfg := range cfgs {
+		if committed[cfg] {
+			done = append(done, cfg)
+		} else {
+			all = false
+		}
+	}
+	if len(errs) == 0 {
+		return all, nil
+	}
+	if all {
+		return true, fmt.Errorf("%s: a step failed AFTER the %s configuration was committed; the remaining steps were "+
+			"run all the same, and the whole verified change is on the router: %w",
+			what, strings.Join(done, " and "), errors.Join(errs...))
+	}
+	var lost []string
+	for _, cfg := range cfgs {
+		if !committed[cfg] {
+			lost = append(lost, cfg)
+		}
+	}
+	return false, fmt.Errorf("%s: the %s configuration was committed and the %s configuration was NOT (its staged "+
+		"change was discarded). The router now holds half of this change, and this plan will be refused if it is "+
+		"run again; finish or take back that half on the router: %w",
+		what, strings.Join(done, " and "), strings.Join(lost, " and "), errors.Join(errs...))
 }
 
 // revert discards the staging buffer for every config the plan touched.
@@ -191,7 +309,7 @@ func rollbackNote(st RollbackState) string {
 // uciSecretRe matches the option assignments this package writes that carry key material, in both
 // the `uci show` form (`network.wg0.private_key='…'`) and the command form uci echoes back when it
 // rejects one (`uci set network.wg0.private_key=…`).
-var uciSecretRe = regexp.MustCompile(`((?:private_key|preshared_key)\s*=\s*)('[^']*'|"[^"]*"|\S+)`)
+var uciSecretRe = regexp.MustCompile(`((?:private_key|preshared_key|header_protection_key)\s*=\s*)('[^']*'|"[^"]*"|\S+)`)
 
 // scrubUCI removes key material from raw router output before it reaches an error, a result or a
 // log. uci quotes the assignment it choked on, and for this package's writes that assignment is the

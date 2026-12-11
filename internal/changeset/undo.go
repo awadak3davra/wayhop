@@ -129,9 +129,9 @@ func undoSubsystem(base, desired model.Profile, baseCfg, desiredCfg config.Confi
 // stand at its turn, and a list placed later can leave an earlier one out of order: over 4000 random
 // reorders one "Discard all" still left l2 and l3 swapped, two "Position" rows after it answered
 // "undone" (over 197k reorders of up to 10 lists, 2560 needed a second pass and none a third). So
-// the pass repeats on what is still pending until nothing is or a pass changes nothing. Only
-// routing-list order can survive a pass, and every routing-list row is in the routing group, so a
-// repeat never reaches past the group the user asked to undo.
+// the pass repeats on what is still pending until nothing is or a pass changes nothing. Only the
+// order of routing lists, and of rules, can survive a pass, and each of those rows is in its own
+// group (routing, device rules), so a repeat never reaches past the group the user asked to undo.
 func undoReported(base, desired model.Profile, baseCfg, desiredCfg config.Config, keep func(Change) bool) (model.Profile, config.Config, bool) {
 	outP, outC := desired, desiredCfg
 	var touched bool
@@ -194,11 +194,14 @@ func undoObject(base, desired model.Profile, baseCfg, desiredCfg config.Config, 
 	undoList := func(base, desired model.Profile, id string) (model.Profile, bool) {
 		return undoRoutingObject(base, desired, id, listSlot)
 	}
+	undoRule := func(base, desired model.Profile, id string) (model.Profile, bool) {
+		return undoRuleObject(base, desired, id, listSlot)
+	}
 	for _, k := range []kind{
 		{objEndpoint, undoEndpointObject},
 		{objGroup, undoGroupObject},
 		{objRoutingList, undoList},
-		{objRule, undoRuleObject},
+		{objRule, undoRule},
 		{objDeviceGroup, undoDeviceGroupObject},
 		{objDNS, undoDNSObject},
 	} {
@@ -221,6 +224,26 @@ func settingsEqual(a, b config.Config) bool {
 		}
 	}
 	return true
+}
+
+// SettingsEqual reports whether no reviewable setting differs between a and b.
+func SettingsEqual(a, b config.Config) bool { return settingsEqual(a, b) }
+
+// CarrySettings writes onto live every reviewable setting whose value differs between from and to,
+// as to has it, and reports whether there was one. It is how the result of an Undo reaches a
+// configuration that may have been saved again since from was read: a setting the undo did not touch
+// keeps whatever is live. It reads the same table the review and the undo do, so a row that can be
+// undone is also written back; the server's own list of five fields answered "undone" for the other
+// rows and wrote nothing.
+func CarrySettings(live *config.Config, from, to config.Config) bool {
+	changed := false
+	for i := range settingSpecs {
+		if settingSpecs[i].value(from) != settingSpecs[i].value(to) {
+			settingSpecs[i].revert(live, to)
+			changed = true
+		}
+	}
+	return changed
 }
 
 func restoreSettings(baseCfg, desiredCfg config.Config) config.Config {
@@ -268,15 +291,33 @@ func undoRoutingObject(base, desired model.Profile, id string, slot slotFunc) (m
 	return desired, ok
 }
 
-// undoRuleObject resets a rule in place rather than moving it: the differ reports no "Position" row
-// for rules, so restoring order here would make a move nobody was shown.
-func undoRuleObject(base, desired model.Profile, id string) (model.Profile, bool) {
-	s, ok := undoOrdered(base.Rules, desired.Rules, id, ruleID, rulesEqual, nil)
+// undoRuleObject resets a rule and, with a slot, puts it back in its baseline-relative position: the
+// differ reports a rule's move as a "Position" row, as it does a routing list's. Without a slot (the
+// undo of the "Rule definition" row alone) the rule is reset where it stands.
+func undoRuleObject(base, desired model.Profile, id string, slot slotFunc) (model.Profile, bool) {
+	s, ok := undoOrdered(base.Rules, desired.Rules, id, ruleID, rulesEqual, slot)
 	if ok {
 		desired = cloneProfile(desired)
 		desired.Rules = s
 	}
 	return desired, ok
+}
+
+// undoRulePosition moves a rule back to its baseline-relative position without touching what it says.
+func undoRulePosition(base, desired model.Profile, id string) (model.Profile, bool) {
+	di := indexByID(desired.Rules, id, ruleID)
+	if di < 0 || indexByID(base.Rules, id, ruleID) < 0 {
+		return desired, false
+	}
+	target := rankSlot(idsOf(base.Rules, ruleID), idsOf(desired.Rules, ruleID), id)
+	if target == di {
+		return desired, false
+	}
+	cur := desired.Rules[di]
+	out := cloneProfile(desired)
+	out.Rules = append(out.Rules[:di], out.Rules[di+1:]...)
+	out.Rules = insertAt(out.Rules, cur, target)
+	return out, true
 }
 
 func undoDeviceGroupObject(base, desired model.Profile, id string) (model.Profile, bool) {
@@ -533,7 +574,12 @@ func undoField(base, desired model.Profile, baseCfg, desiredCfg config.Config, o
 	// rule's matchers and target; the group's name and members), so undoing that row resets the
 	// whole object — reverting less would leave the row pending.
 	if field == "Rule definition" && wants(objType, objRule) && indexByID(base.Rules, id, ruleID) >= 0 && indexByID(desired.Rules, id, ruleID) >= 0 {
-		if p, ok := undoRuleObject(base, desired, id); ok {
+		if p, ok := undoRuleObject(base, desired, id, nil); ok {
+			return p, desiredCfg, true
+		}
+	}
+	if field == "Position" && wants(objType, objRule) {
+		if p, ok := undoRulePosition(base, desired, id); ok {
 			return p, desiredCfg, true
 		}
 	}

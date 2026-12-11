@@ -23,6 +23,7 @@ package underlay
 import (
 	"context"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -216,6 +217,10 @@ const beatsCap = 20
 
 // holdRetry is the wait before a hold that could not be released is released again.
 const holdRetry = 5 * time.Second
+
+// holdProblem opens the problem text of a release that failed; a later release that works takes the
+// text back.
+const holdProblem = "the WAN hold could not be released: "
 
 // Machine is one carried tunnel's state. It is not safe for concurrent use: Controller drives it.
 type Machine struct {
@@ -437,10 +442,13 @@ func (m *Machine) releaseHold(ctx context.Context, now time.Time) {
 	}
 	if err := m.act.ReleaseWAN(ctx); err != nil {
 		m.holdUntil = now.Add(holdRetry)
-		m.problem = "the WAN hold could not be released: " + err.Error()
+		m.problem = holdProblem + err.Error()
 		return
 	}
 	m.holdUntil = time.Time{}
+	if strings.HasPrefix(m.problem, holdProblem) {
+		m.problem = "" // released after all: the complaint is over
+	}
 }
 
 func (m *Machine) init(ctx context.Context, now time.Time) {

@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"wayhop/internal/changeset"
 	"wayhop/internal/pbr"
@@ -58,6 +60,82 @@ func engine_get(t *testing.T, s *Server, h http.HandlerFunc, url string) map[str
 		t.Fatalf("%s: %v", url, err)
 	}
 	return out
+}
+
+// A comparison that keeps failing for the same record is tried with a growing wait, not every two
+// minutes for the daemon's lifetime: each try is a capture and a compile under the Apply lock.
+func TestEngineUpdate_AFailingComparisonBacksOff(t *testing.T) {
+	s := engine_server(t, nil)
+	s.engineUpd.compute = func(context.Context, *appliedRevision) ([]string, error) {
+		return nil, errors.New("access policies missing: Policy0")
+	}
+	var waits []time.Duration
+	for i := 0; i < 12; i++ {
+		if !s.engineCheck(context.Background()) {
+			t.Fatalf("try %d: a failed comparison is not tried again", i)
+		}
+		waits = append(waits, s.engineUpd.retryIn)
+	}
+	if waits[0] != engineCheckRetry || waits[1] != 2*engineCheckRetry || waits[2] != 4*engineCheckRetry {
+		t.Fatalf("waits %v: not doubled", waits)
+	}
+	if last := waits[len(waits)-1]; last != engineCheckRetryMax {
+		t.Fatalf("waits %v: the last is %s, not the cap", waits, last)
+	}
+	// A comparison that works ends the count: the next failure starts from the short wait.
+	s.engineUpd.compute = func(context.Context, *appliedRevision) ([]string, error) { return nil, nil }
+	if s.engineCheck(context.Background()) || s.engineUpd.fails != 0 {
+		t.Fatalf("a working comparison left fails at %d", s.engineUpd.fails)
+	}
+}
+
+// A check that starts while an earlier one's retry is still waiting supersedes it: the waiting retry
+// must not fire as well, or every Apply during a failure would add one more retry chain.
+func TestEngineUpdate_ANewCheckSupersedesAWaitingRetry(t *testing.T) {
+	s := engine_server(t, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ran := make(chan struct{}, 8)
+	timers := make(chan chan time.Time, 8) // one per retry that starts waiting
+	s.engineUpd.mu.Lock()
+	s.engineUpd.enabled, s.engineUpd.ctx = true, ctx
+	s.engineUpd.compute = func(context.Context, *appliedRevision) ([]string, error) {
+		ran <- struct{}{}
+		return nil, errors.New("the router state could not be read")
+	}
+	s.engineUpd.after = func(time.Duration) <-chan time.Time {
+		c := make(chan time.Time, 1)
+		timers <- c
+		return c
+	}
+	s.engineUpd.mu.Unlock()
+	next := func(what string) chan time.Time {
+		t.Helper()
+		select {
+		case <-ran:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: the check did not run", what)
+		}
+		select {
+		case c := <-timers:
+			return c
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: the failed check left no retry waiting", what)
+		}
+		return nil
+	}
+	s.kickEngineCheck()
+	first := next("first check")
+	s.kickEngineCheck() // an Apply ended while the first retry waits
+	second := next("second check")
+	first <- time.Now() // the superseded retry's time comes
+	select {
+	case <-ran:
+		t.Fatal("a superseded retry ran a check of its own")
+	case <-time.After(150 * time.Millisecond):
+	}
+	second <- time.Now()
+	next("the live retry")
 }
 
 func TestEngineUpdate_DetectsAnotherGeneratedConfig(t *testing.T) {

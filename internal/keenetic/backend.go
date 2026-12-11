@@ -40,6 +40,17 @@ type Plan struct {
 	GlobalPriority    map[string]int
 	GlobalPriorityWas map[string]int
 
+	// GlobalPriorityOwn is the number the ROUTER had on each interface of the ladder before WayHop
+	// first raised it, carried from plan to plan (CompileOptions.RaisedBefore).
+	//
+	// GlobalPriorityWas cannot serve for that. It is what the interface read when THIS plan was
+	// compiled, which is right for taking back this one Apply and, from the second Apply with the
+	// same default exit on, is the number the previous plan had raised it to. Put back from that, an
+	// interface stayed above the WAN after the default rule went to `direct`: the Apply reported
+	// success and every client still left through the tunnel. Absent in a plan stored by an earlier
+	// build, where the restore falls back to GlobalPriorityWas as it did.
+	GlobalPriorityOwn map[string]int `json:",omitempty"`
+
 	// GroupMember records which member each failover group was compiled onto: the routes carrying
 	// that group's traffic point at THIS member's interface. A group has no interface of its own on
 	// the kernel plane — failover here is re-pointing these routes when the elected member changes,
@@ -149,6 +160,13 @@ type CompileOptions struct {
 	// Keenetic adapter does not implement (it holds no native update authority), and NDM keeps what a
 	// re-sent block does not mention, such as the old peer after a key change.
 	OwnedBlocks map[string][]string
+
+	// RaisedBefore is the default-route ladder of the authenticated previous plan, as it will read
+	// once that ladder is taken down: interface -> the `ip global` its restore puts back (see
+	// RestoredPriorities). GlobalPriorityNow shows those interfaces at the number WayHop itself
+	// raised them to, and a new ladder placed above THAT climbed a step with every change of the
+	// default exit, until Compile had "no room above" for good.
+	RaisedBefore map[string]int
 
 	// Userspace maps an AmneziaWG endpoint ID to the device WayHop's own AmneziaWG engine creates for
 	// it: an endpoint KeeneticOS's AmneziaWG cannot carry (a 3.x setting, or no native AmneziaWG on
@@ -296,6 +314,18 @@ func Compile(p *model.Profile, opt CompileOptions) (*Plan, error) {
 		}
 	}
 	keep, held := ownedSlots(opt)
+	// The `ip global` each interface of the previous plan was created with. A kept interface goes on
+	// with its own; a new one takes the next the previous plan does not hold, the interfaces that
+	// plan is about to lose included: prepare creates the new one while they are still there.
+	ownMetric := make(map[int]bool, len(opt.OwnedBlocks))
+	for _, block := range opt.OwnedBlocks {
+		if len(block) == 0 {
+			continue
+		}
+		if n, _, set := blockGlobalPriority([][]string{block}, strings.TrimPrefix(block[0], "interface ")); set {
+			ownMetric[n] = true
+		}
+	}
 
 	// 1) Native VPN endpoints → interface command blocks; non-native ones are collected for
 	// the sing-box fallback below.
@@ -374,7 +404,16 @@ func Compile(p *model.Profile, opt CompileOptions) (*Plan, error) {
 		var cmds []string
 		kept := false
 		if slot, ok := keep[e.ID]; ok {
-			if same, err := WireguardCommands(*e, WireguardOpts{Index: slot, Metric: metric, AWGGeneration: opt.AWGGeneration}); err == nil &&
+			// Rendered with the `ip global` the block already has. That number was the endpoint's place
+			// among the native ones when it was created, and rendered with today's place every tunnel
+			// after a removed, disabled or inserted one read as changed: it was created again under the
+			// next free name and the live one removed, with whatever the operator had attached to it
+			// in KeeneticOS, which is what keeping a slot exists to prevent.
+			own, _, set := blockGlobalPriority([][]string{opt.OwnedBlocks[e.ID]}, fmt.Sprintf("Wireguard%d", slot))
+			if !set {
+				own = metric
+			}
+			if same, err := WireguardCommands(*e, WireguardOpts{Index: slot, Metric: own, AWGGeneration: opt.AWGGeneration}); err == nil &&
 				slices.Equal(same, opt.OwnedBlocks[e.ID]) {
 				cmds, kept = same, true
 			}
@@ -386,12 +425,16 @@ func Compile(p *model.Profile, opt CompileOptions) (*Plan, error) {
 			if idx >= 4096 {
 				return nil, fmt.Errorf("native endpoint %q: no free reviewed Wireguard slot", e.ID)
 			}
+			for ownMetric[metric] {
+				metric += 25
+			}
 			var err error
 			cmds, err = WireguardCommands(*e, WireguardOpts{Index: idx, Metric: metric, AWGGeneration: opt.AWGGeneration})
 			if err != nil {
 				return nil, fmt.Errorf("native endpoint %q: %w", e.ID, err)
 			}
 			idx++
+			metric += 25
 		}
 		if AWGObfuscationDropped(*e) {
 			plan.Warnings = append(plan.Warnings, fmt.Sprintf(
@@ -405,7 +448,6 @@ func Compile(p *model.Profile, opt CompileOptions) (*Plan, error) {
 		occupied[plan.IfaceFor[e.ID]] = true
 		plan.Interfaces = append(plan.Interfaces, cmds)
 		kernelBypassOrWarn(e) // anti-loop: peer endpoint IP → ISP, or a review warning for a hostname
-		metric += 25
 	}
 
 	// In compatibility-routing mode sing-box must see the complete profile at materialization
@@ -577,6 +619,14 @@ func Compile(p *model.Profile, opt CompileOptions) (*Plan, error) {
 	if err != nil {
 		return nil, err
 	}
+	// One line per route identity (destination and target). The same destination reaches here twice
+	// from two lists with one exit, from one prefix written two ways, and from two endpoints on one
+	// server (the bypass). NDM holds one route for it, so the first line stands and its comment with
+	// it. Sent twice, the batch was refused as an invalid plan (two endpoints on one server could
+	// never be applied), and where the lines differed only by comment the second replaced the first on
+	// the router, the read-back missed it, and the cleanup that followed was refused whole over its
+	// two identical removals: the tunnels, the routes and the raised default route all stayed.
+	cmds = uniqueRoutes(cmds)
 	// The NDM batch has a hard command ceiling, and a plan over it is rejected wholesale with
 	// "invalid plan" — a message that says nothing about the feed that caused it. Say it here, where
 	// the number and the name are still in hand.
@@ -783,21 +833,81 @@ func defaultRouteLadder(p *model.Profile, plan *Plan, opt CompileOptions, groupI
 	for _, iface := range ifaces {
 		ours[iface] = true
 	}
+	// The ceiling is the highest number that is the ROUTER'S. An interface the previous plan raised
+	// and this one does not still reads that plan's number here (its restore is sent after this
+	// ladder), and it counts as what the restore puts back.
 	ceiling := 0
+	standing := map[int]bool{}
+	// routerTop and routerFloor span the connections WayHop has never raised: the router's own.
+	routerTop, routerFloor := 0, 0
 	for iface, prio := range opt.GlobalPriorityNow {
-		if !ours[iface] && prio > ceiling {
+		if ours[iface] {
+			continue
+		}
+		if after, raised := opt.RaisedBefore[iface]; raised {
+			standing[prio] = true
+			prio = after
+		} else if prio > 0 {
+			if prio > routerTop {
+				routerTop = prio
+			}
+			if routerFloor == 0 || prio < routerFloor {
+				routerFloor = prio
+			}
+		}
+		if prio > ceiling {
 			ceiling = prio
 		}
 	}
 	top := ceiling + GlobalPriorityStep*len(ifaces)
+	// Never the number such an interface still holds while this ladder is written: two interfaces on
+	// one priority, for the moment before the restore, is a default route nobody chose.
+	for clash := true; clash; {
+		clash = false
+		for i := range ifaces {
+			if standing[top-GlobalPriorityStep*i] {
+				top, clash = top+GlobalPriorityStep, true
+				break
+			}
+		}
+	}
 	if top > 65535 {
 		return fmt.Errorf("default rule %q: no room above the current global priorities (ceiling %d)", rule.ID, ceiling)
 	}
 	plan.GlobalPriority = map[string]int{}
 	plan.GlobalPriorityWas = map[string]int{}
+	plan.GlobalPriorityOwn = map[string]int{}
+	last := routerFloor - 1
 	for i, iface := range ifaces {
 		plan.GlobalPriority[iface] = top - GlobalPriorityStep*i
 		plan.GlobalPriorityWas[iface] = opt.GlobalPriorityNow[iface]
+		// An interface this plan creates has no number of the router's: its own block sets one, and
+		// that is what it goes back to (StaleGlobalPriorityBlocks).
+		if _, created, _ := blockGlobalPriority(plan.Interfaces, iface); created {
+			continue
+		}
+		// The router's own number: what the previous plan would have put back when that plan raised
+		// the interface too, else what the router shows today.
+		own, known := opt.RaisedBefore[iface]
+		if !known {
+			own, known = opt.GlobalPriorityNow[iface]
+		}
+		if !known {
+			continue
+		}
+		// Not a number at or above the router's own top connection: that is a raise, WayHop's own
+		// left standing by an Apply nothing recorded, or a tunnel the operator had put above the WAN.
+		// Put back, either would hold the default route after the rule went to `direct`. Such an
+		// interface goes below every connection the router owns instead, the one place that cannot
+		// take the default from them: the rule RoutingOffPriorities applies.
+		if routerTop > 0 && own >= routerTop {
+			if last < 1 {
+				last = 1
+			}
+			own = last
+			last--
+		}
+		plan.GlobalPriorityOwn[iface] = own
 	}
 	return nil
 }
@@ -1052,6 +1162,7 @@ func StaleGlobalPriorityBlocks(previous, target *Plan) [][]string {
 		return nil
 	}
 	stale := map[string]int{}
+	release := releasePriorities(previous)
 	for iface := range previous.GlobalPriority {
 		if target != nil {
 			if _, stillOurs := target.GlobalPriority[iface]; stillOurs {
@@ -1073,14 +1184,99 @@ func StaleGlobalPriorityBlocks(previous, target *Plan) [][]string {
 			}
 			continue
 		}
-		// Only what we actually observed before raising it. Without a recorded previous value there is
-		// no number to write, and inventing one would be a guessed default route — the same refusal
+		// The router's own number (releasePriorities). Without any record there is no number to
+		// write, and inventing one would be a guessed default route — the same refusal
 		// defaultRouteLadder makes when it cannot see the router's own priorities.
-		if was, known := previous.GlobalPriorityWas[iface]; known {
-			stale[iface] = was
+		if own, known := release[iface]; known {
+			stale[iface] = own
 		}
 	}
 	return priorityBlocks(stale)
+}
+
+// RestoredPriorities is what each interface the plan raised reads once its ladder is taken down, by
+// the same rules StaleGlobalPriorityBlocks restores with: an interface the plan created goes back to
+// the `ip global` of its own block, any other to the number recorded before the raise. One with no
+// record is left out. It is the next compile's CompileOptions.RaisedBefore. Pure.
+func RestoredPriorities(plan *Plan) map[string]int {
+	if plan == nil || len(plan.GlobalPriority) == 0 {
+		return nil
+	}
+	out := releasePriorities(plan)
+	for iface := range plan.GlobalPriority {
+		if own, created, _ := blockGlobalPriority(plan.Interfaces, iface); created {
+			out[iface] = own
+		}
+	}
+	return out
+}
+
+// releasePriorities is the number each interface on the plan's ladder is given back when the ladder
+// lets go of it: the router's own.
+//
+// A plan of this build carries it (GlobalPriorityOwn). A plan stored by an earlier one has only
+// GlobalPriorityWas, what the interface read when the plan was compiled, and from the second Apply
+// with the same default exit on that is the previous plan's raise. Which it is can be told from the
+// plan alone: the ladder was placed one step above the highest connection outside it, so a number at
+// or above that ceiling was no connection of the router's sitting below its top one. Such an
+// interface gets the lowest numbers there are, in ladder order: its real number is lost, and the
+// bottom is the one place that cannot take the default route from the router's own connections. An
+// interface with no record at all is left out.
+func releasePriorities(plan *Plan) map[string]int {
+	out, lost := releaseRecords(plan)
+	for i, iface := range lost {
+		out[iface] = len(lost) - i
+	}
+	return out
+}
+
+// releaseRecords is releasePriorities without the invented numbers: the numbers the plan really
+// holds, and, in ladder order, the interfaces whose record turned out to be a raise (lost). A caller
+// that can see the router places those itself (RoutingOffPriorities).
+func releaseRecords(plan *Plan) (out map[string]int, lost []string) {
+	out = make(map[string]int, len(plan.GlobalPriority))
+	ceiling := 0
+	for _, prio := range plan.GlobalPriority {
+		if ceiling == 0 || prio-GlobalPriorityStep < ceiling {
+			ceiling = prio - GlobalPriorityStep
+		}
+	}
+	var raised []string
+	for iface := range plan.GlobalPriority {
+		if own, known := plan.GlobalPriorityOwn[iface]; known {
+			out[iface] = own
+			continue
+		}
+		was, known := plan.GlobalPriorityWas[iface]
+		switch {
+		case !known:
+		case was < ceiling:
+			out[iface] = was
+		default:
+			raised = append(raised, iface)
+		}
+	}
+	sort.Slice(raised, func(i, j int) bool {
+		pi, pj := plan.GlobalPriority[raised[i]], plan.GlobalPriority[raised[j]]
+		if pi != pj {
+			return pi > pj
+		}
+		return raised[i] < raised[j]
+	})
+	return out, raised
+}
+
+// uniqueRoutes drops every route line whose identity (RouteKey) an earlier line already has.
+func uniqueRoutes(lines []string) []string {
+	seen := make(map[string]bool, len(lines))
+	out := lines[:0:0]
+	for _, line := range lines {
+		if key := routeKey(line); !seen[key] {
+			seen[key] = true
+			out = append(out, line)
+		}
+	}
+	return out
 }
 
 // blockGlobalPriority finds the Interfaces block for iface (found) and the `ip global` it sets (set).

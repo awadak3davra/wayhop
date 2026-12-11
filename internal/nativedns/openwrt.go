@@ -100,8 +100,11 @@ func ReadUCI(httpsDNSProxy, dhcp string) NativeDNS {
 			continue
 		}
 		switch parts[2] {
+		// Read as OpenWrt's own config_get_bool reads them: 1, on, true, yes, enabled. Read as '1' only,
+		// a router that stores 'true' adopted as off, and the write-back plan then deleted both
+		// options: the provider's resolvers back beside the encrypted one, and strict order gone.
 		case "noresolv":
-			if len(vals) > 0 && vals[0] == "1" {
+			if len(vals) > 0 && uciTrue(vals[0]) {
 				nd.NoResolv = true
 			}
 		// strictorder is dnsmasq's strict-order under uci. It was read on Keenetic and not here, so an
@@ -110,7 +113,7 @@ func ReadUCI(httpsDNSProxy, dhcp string) NativeDNS {
 		// first" into "ask every upstream at once and keep the first reply". A round trip must not
 		// lose a setting it is capable of carrying.
 		case "strictorder":
-			if len(vals) > 0 && vals[0] == "1" {
+			if len(vals) > 0 && uciTrue(vals[0]) {
 				nd.StrictOrder = true
 			}
 		case "doh_backup_server":

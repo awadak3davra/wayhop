@@ -191,6 +191,9 @@ type Updater struct {
 	companionPrev map[string]companionPrev
 	// swapCredit reports what replacing a binary frees, as a seam (see replaceCredit).
 	swapCredit func(path string) (uint64, string)
+	// stageSame reports whether the staging directory and the install directory share a file system,
+	// as a seam (see stageOnTarget).
+	stageSame func(stage, target string) bool
 	// pmStatusMu serializes package-ownership/catalog reads. The Updater page loads the WayHop row
 	// and engine rows concurrently; Entware opkg can reject even read-only commands while another
 	// opkg process is inspecting its database. A single failed Owner call made a packaged sing-box
@@ -507,7 +510,7 @@ func (u *Updater) Installed(e Engine) Installed {
 	v, out, _ := engineVersionOut(e, path)
 	in := Installed{Present: true, Path: path, Version: v}
 	if hasVariants(e) {
-		if vr := ParseVariant(firstLine(out)); vr.Base != "" {
+		if vr := ParseVariant(versionLine(out)); vr.Base != "" {
 			in.Variant, in.VariantVersion, in.RawVersion, in.Label = vr.Kind, vr.Fork, vr.Raw(), vr.Label()
 		}
 	}

@@ -179,7 +179,9 @@ func (s *Server) handleNetvpnPlan(w http.ResponseWriter, r *http.Request) {
 	if warnings == nil {
 		warnings = []string{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	// The commands carry the tunnel's private key, its preshared key and the header protection key as
+	// they will be written, so the answer is not for any cache (as the profile's is not).
+	writeJSONNoStore(w, http.StatusOK, map[string]any{
 		"endpoint": ep,
 		// plan_hash is what an apply must echo back in If-Match. It covers the staged commands AND
 		// the commit tail, so "I reviewed this" is a checkable claim rather than a courtesy.

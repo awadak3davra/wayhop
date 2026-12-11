@@ -100,8 +100,125 @@ func RenderChain(rows []ChainRow) string {
 	for _, r := range rows {
 		nd.Resolvers = append(nd.Resolvers, NativeResolver{Kind: KindPlain, Address: r.Address, Port: r.Port, Iface: r.Iface})
 	}
-	return "# Set on WayHop's DNS page. Lines marked `wayhop-moved` in the main config were the upstreams before it.\n" +
+	return chainHeader + " Lines marked `wayhop-moved` in the main config were the upstreams before it.\n" +
 		RenderDnsmasqD(nd)
+}
+
+// chainHeader opens every chain file this path writes: how one is told from a file of the operator's.
+const chainHeader = "# Set on WayHop's DNS page."
+
+// ownChain reports that an upstream file is one this path wrote.
+func ownChain(data []byte) bool { return strings.HasPrefix(string(data), chainHeader) }
+
+// ownMainMarks reports that a main config carries this path's edits.
+func ownMainMarks(main string) bool {
+	for _, ln := range strings.Split(main, "\n") {
+		if strings.HasPrefix(ln, MainConfMovedPrefix) || ln == mainConfAddedNote {
+			return true
+		}
+	}
+	return false
+}
+
+// confDirAdmits reads one conf-dir= value: whether it names dir, and whether its filters let dnsmasq
+// read a file called name there. dnsmasq skips files ending in an extension given plainly and, once
+// any extension is given with a leading asterisk, reads only the files ending in one of those.
+func confDirAdmits(value, dir, name string) (sameDir, admits bool) {
+	parts := strings.Split(confValue(value), ",")
+	if strings.TrimRight(strings.TrimSpace(parts[0]), "/") != strings.TrimRight(dir, "/") {
+		return false, false
+	}
+	// dnsmasq compares an extension only with a longer file name, and takes a bare asterisk for
+	// nothing at all.
+	endsIn := func(suffix string) bool { return len(name) > len(suffix) && strings.HasSuffix(name, suffix) }
+	only, included, excluded := false, false, false
+	for _, f := range parts[1:] {
+		f = strings.TrimSpace(f)
+		switch {
+		case f == "" || f == "*":
+		case strings.HasPrefix(f, "*"):
+			only = true
+			included = included || endsIn(f[1:])
+		case endsIn(f):
+			excluded = true
+		}
+	}
+	return true, !excluded && (!only || included)
+}
+
+// confValue is an option's value as dnsmasq reads it: double quotes go (what they hold stays, a
+// backslash there keeping the next character), outside them a `#` that follows whitespace opens a
+// comment, and the whitespace around what is left goes. Read with the comment, `conf-dir=/opt/etc/
+// dnsmasq.d,*.conf # entware` passed for a filter that reads nothing and `...,.conf # skip` for one
+// that reads the chain; read with the quotes, `...,"*.cfg"` passed for no filter at all.
+func confValue(v string) string {
+	var b strings.Builder
+	white, quoted := false, false
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		switch {
+		case c == '"':
+			quoted = !quoted
+			continue
+		case quoted:
+			if c == '\\' && i+1 < len(v) {
+				i++
+				c = v[i]
+			}
+		case c == ' ' || c == '\t':
+			white = true
+		case c == '#' && white:
+			return strings.TrimSpace(b.String())
+		default:
+			white = false
+		}
+		b.WriteByte(c)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// ChainUnread says why dnsmasq would never read the chain file once it is written ("" = it would).
+// The main config names the conf-dir, so no line is added for it (RewriteMainConf), but with filters
+// that pass over the file: `conf-dir=/opt/etc/dnsmasq.d,*.cfg`. Written all the same, the old upstreams
+// and no-resolv were moved out of the main config and nothing replaced them: dnsmasq fell back to
+// resolv.conf while the page, and the loop guard, showed the tunnel chain as in force.
+func ChainUnread(main, confDir, upstreamConf string) string {
+	name := filepath.Base(upstreamConf)
+	named := ""
+	for _, ln := range strings.Split(main, "\n") {
+		trimmed := strings.TrimSpace(ln)
+		if v, ok := strings.CutPrefix(trimmed, "conf-file="); ok && filepath.Clean(confValue(v)) == filepath.Clean(upstreamConf) {
+			return ""
+		}
+		if v, ok := strings.CutPrefix(trimmed, "conf-dir="); ok {
+			switch same, admits := confDirAdmits(v, confDir, name); {
+			case same && admits:
+				return ""
+			case same:
+				named = trimmed
+			}
+		}
+	}
+	if named == "" {
+		return "" // no conf-dir for it at all: the write adds one
+	}
+	return fmt.Sprintf("the main dnsmasq config reads %s as `%s`, which passes over %s: the chain would be written where dnsmasq never reads it. "+
+		"Change that line so files ending in .conf are read, and try again", confDir, named, name)
+}
+
+// includedFiles lists the conf-file= and servers-file= lines of a main config: files dnsmasq reads
+// that this path neither reads nor moves aside.
+func includedFiles(main, upstreamConf string) []string {
+	var out []string
+	for _, ln := range strings.Split(main, "\n") {
+		trimmed := strings.TrimSpace(ln)
+		for _, key := range []string{"conf-file=", "servers-file="} {
+			if v, ok := strings.CutPrefix(trimmed, key); ok && filepath.Clean(confValue(v)) != filepath.Clean(upstreamConf) {
+				out = append(out, trimmed)
+			}
+		}
+	}
+	return out
 }
 
 // movedAside reports a main-config directive that belongs to the chain. Split-DNS (server=/domain/...)
@@ -136,7 +253,7 @@ func RewriteMainConf(main, confDir string) (out string, moved []string, addedCon
 			continue
 		}
 		if v, ok := strings.CutPrefix(trimmed, "conf-dir="); ok {
-			dir, _, _ := strings.Cut(v, ",")
+			dir, _, _ := strings.Cut(confValue(v), ",")
 			hasConfDir = hasConfDir || strings.TrimRight(strings.TrimSpace(dir), "/") == strings.TrimRight(confDir, "/")
 		}
 		lines = append(lines, ln)
@@ -219,7 +336,23 @@ func (rep *ChainReport) step(name string, err error, detail string) {
 }
 
 // Managed reports that this path has written the chain and Restore has something to undo.
+//
+// The kept originals say so, and so do the files themselves. The originals live in WayHop's data
+// directory, which an uninstall with --purge deletes while the chain stays in dnsmasq: with nothing
+// else to go by, the page then offered no Restore for a chain it had written, and the next write
+// kept WayHop's own chain as "the file before WayHop", which a later Restore put back and called
+// restored.
 func (h ChainHost) Managed() bool {
+	if h.stateKept() {
+		return true
+	}
+	main, _ := os.ReadFile(h.MainConf)
+	up, _ := os.ReadFile(h.UpstreamConf)
+	return ownMainMarks(string(main)) || ownChain(up)
+}
+
+// stateKept reports that the files from before the first write are in StateDir.
+func (h ChainHost) stateKept() bool {
 	_, err := os.Stat(filepath.Join(h.StateDir, chainOrigMain))
 	return err == nil
 }
@@ -243,6 +376,9 @@ type ChainPlan struct {
 	AddedConfDir bool `json:"added_conf_dir,omitempty"`
 	// Foreign are upstreams in other conf-dir files, which this path does not own and dnsmasq also asks.
 	Foreign []string `json:"foreign,omitempty"`
+	// Included are the main config's conf-file= and servers-file= lines: files dnsmasq reads that this
+	// path does not, so an upstream in one of them stays in the chain unseen.
+	Included []string `json:"included,omitempty"`
 }
 
 // Plan renders the write for review.
@@ -254,8 +390,12 @@ func (h ChainHost) Plan(rows []ChainRow) (ChainPlan, error) {
 	if err != nil {
 		return ChainPlan{}, fmt.Errorf("read the main dnsmasq config: %w", err)
 	}
+	if why := ChainUnread(string(main), h.ConfDir, h.UpstreamConf); why != "" {
+		return ChainPlan{}, errors.New(why)
+	}
 	_, moved, added := RewriteMainConf(string(main), h.ConfDir)
-	plan := ChainPlan{Content: RenderChain(rows), Moved: moved, AddedConfDir: added, Foreign: h.foreignUpstreams()}
+	plan := ChainPlan{Content: RenderChain(rows), Moved: moved, AddedConfDir: added, Foreign: h.foreignUpstreams(),
+		Included: includedFiles(string(main), h.UpstreamConf)}
 	for _, r := range rows {
 		plan.Lines = append(plan.Lines, r.Line())
 	}
@@ -350,6 +490,9 @@ func (h ChainHost) Apply(ctx context.Context, rows []ChainRow) ChainReport {
 	if err != nil {
 		return refuse(fmt.Errorf("read the upstream file: %w", err))
 	}
+	if why := ChainUnread(string(mainBefore.data), h.ConfDir, h.UpstreamConf); why != "" {
+		return refuse(errors.New(why))
+	}
 
 	bound, answered := 0, 0
 	probe := h.Probe
@@ -383,8 +526,11 @@ func (h ChainHost) Apply(ctx context.Context, rows []ChainRow) ChainReport {
 			"the tunnels may be down, or this dnsmasq cannot bind to them"))
 	}
 
+	// Kept once, at the first write. With the kept files lost and a chain of this path's own in
+	// place there is nothing from before to keep. An upstream file somebody else wrote since is
+	// kept whatever marks the main config carries, or this write would be the end of it.
 	createdState := false
-	if !h.Managed() {
+	if !h.stateKept() && !ownChain(upBefore.data) {
 		if err := h.saveOriginals(mainBefore, upBefore); err != nil {
 			return refuse(fmt.Errorf("keep the current files: %w", err))
 		}
@@ -478,10 +624,18 @@ func (h ChainHost) Restore(ctx context.Context) ChainReport {
 		rep.Error = fmt.Sprintf("read the kept upstream file: %v", err)
 		return rep
 	}
-	if origUp.had {
+	switch {
+	// A kept file that is itself a chain of this path's is not what was there before it: a build
+	// that told its own chain from nothing kept one, after the data directory had been lost.
+	case origUp.had && !ownChain(origUp.data):
 		err = atomicfile.WriteOutsideDir(h.UpstreamConf, origUp.data, 0o644)
-	} else if err = os.Remove(h.UpstreamConf); os.IsNotExist(err) {
-		err = nil
+	case h.stateKept() || ownChain(upNow.data):
+		if err = os.Remove(h.UpstreamConf); os.IsNotExist(err) {
+			err = nil
+		}
+	default:
+		// Nothing was kept (the data directory was lost) and the file there is not one this path
+		// wrote: it is the operator's, and stays.
 	}
 	if err == nil {
 		err = atomicfile.WriteOutsideDir(h.MainConf, []byte(RestoreMainConf(string(mainNow.data))), mainNow.perm)

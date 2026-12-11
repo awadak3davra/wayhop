@@ -213,3 +213,70 @@ func TestPublicResolverAddr(t *testing.T) {
 		}
 	}
 }
+
+// Which way a feed left is what its own sockets saw, not what the rule answers once the fetch is over:
+// a group that fell through to the provider for the download and changed before anyone asked would
+// read as a tunnel, and the update would go in unreviewed.
+func TestAFeedThatLeftOverTheProviderIsRememberedByItsOwnSockets(t *testing.T) {
+	s, hits, rl := boundFeedServer(t, model.RoutingList{ID: "l", Enabled: true, Outbound: "direct", CIDRSource: "x", DownloadVia: "main-wan"})
+	var path feedDialNote
+	if _, _, err := s.fetchOne(withFeedDialNote(context.Background(), &path), rl); err != nil || hits.Load() != 1 {
+		t.Fatalf("err %v, %d requests", err, hits.Load())
+	}
+	if !path.dialed.Load() || !path.unbound.Load() {
+		t.Fatalf("the fetch left by the provider and recorded dialed %v unbound %v", path.dialed.Load(), path.unbound.Load())
+	}
+	// The group no longer ends in the provider: asked now, the rule says nothing left that way.
+	p := feedProfile()
+	for i := range p.Groups {
+		if p.Groups[i].ID == "main-wan" {
+			p.Groups[i].Members = []string{"fin"}
+		}
+	}
+	p.RoutingLists = []model.RoutingList{rl}
+	if err := s.store.Replace(p); err != nil {
+		t.Fatal(err)
+	}
+	if s.feedLeftOverWAN(rl) {
+		t.Fatal("the fixture did not change the rule's answer")
+	}
+	if !s.feedFetchedOverWAN(&path, rl) {
+		t.Fatal("a feed downloaded over the provider reads as downloaded through the tunnel")
+	}
+	// A fetch that opened no socket under the rule is answered by the rule as it stands.
+	if s.feedFetchedOverWAN(&feedDialNote{}, rl) || s.feedFetchedOverWAN(nil, rl) {
+		t.Fatal("a fetch without sockets of its own was not answered by the rule")
+	}
+}
+
+// The user's "refresh now" saves content the auto-apply decides about at the next tick, so it records
+// its own path: before, that decision read the path of the refresh loop's last fetch.
+func TestManualRefreshRecordsItsOwnPath(t *testing.T) {
+	s, _, rl := boundFeedServer(t, model.RoutingList{ID: "l", Enabled: true, Outbound: "direct", CIDRSource: "x", DownloadVia: "main-wan"})
+	if st := s.feedState("l"); st.ViaWAN || !st.Fetched.IsZero() {
+		t.Fatalf("state before any fetch: %+v", st)
+	}
+	if changed, err := s.refreshOne(context.Background(), rl); err != nil || !changed {
+		t.Fatalf("changed %v err %v", changed, err)
+	}
+	if st := s.feedState("l"); !st.ViaWAN || st.Fetched.IsZero() {
+		t.Fatalf("a refresh that left over the provider was recorded as %+v", st)
+	}
+	// A refresh that got no answer leaves the record of the last one that did.
+	s.feedStateUpdate("l", func(st *feedListState) { st.ViaWAN = false })
+	rl.CIDRSource = "http://127.0.0.1:1/none"
+	if _, err := s.refreshOne(context.Background(), rl); err == nil {
+		t.Fatal("a feed nobody serves answered")
+	}
+	if st := s.feedState("l"); st.ViaWAN {
+		t.Fatalf("a failed refresh rewrote the record: %+v", st)
+	}
+
+	direct, _, drl := boundFeedServer(t, model.RoutingList{ID: "l", Enabled: true, Outbound: "direct", CIDRSource: "x"})
+	if _, err := direct.refreshOne(context.Background(), drl); err != nil {
+		t.Fatal(err)
+	}
+	if st := direct.feedState("l"); st.ViaWAN || st.Fetched.IsZero() {
+		t.Fatalf("a list that downloads directly was recorded as %+v", st)
+	}
+}

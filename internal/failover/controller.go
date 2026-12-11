@@ -378,7 +378,10 @@ func Decide(in DecideInput) (desired, reason string, changed bool) {
 		curAlive = *in.CurrentRawAlive
 	}
 	emergency := in.Current == "" || !curAlive
-	if !emergency && in.LastSwitch > 0 && in.Now-in.LastSwitch < in.Cfg.minDwell() {
+	// A last switch in the future means the system clock was set back since (Now is wall time): the
+	// dwell would then hold until the clock caught up, however long ago the switch really was. Its age
+	// is unknown, so it does not hold.
+	if since := in.Now - in.LastSwitch; !emergency && in.LastSwitch > 0 && since >= 0 && since < in.Cfg.minDwell() {
 		return in.Current, "held (min-dwell)", false
 	}
 	return want, why, true

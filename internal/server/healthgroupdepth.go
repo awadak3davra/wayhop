@@ -42,11 +42,14 @@ func shallowKernelGroups(groups []model.Group, electable map[string][]string) []
 		if !routed {
 			continue // the kernel carries none of this group's lists; nothing to be shallow about
 		}
-		if len(members) >= len(g.Members) {
+		// Counted over the exits the group reaches, a nested group's members in its place: that is
+		// what the kernel elects among, and what electable is taken from.
+		named := len(flatGroupMembers(groups, g))
+		if len(members) >= named {
 			continue
 		}
 		out = append(out, groupDepth{ID: g.ID, Name: nameOrID(g.Name, g.ID),
-			Electable: len(members), Members: len(g.Members), KillSwitch: g.KillSwitch})
+			Electable: len(members), Members: named, KillSwitch: g.KillSwitch})
 	}
 	return out
 }

@@ -135,9 +135,9 @@ func TestVerifyRemoved_CatchesEachHalfSeparately(t *testing.T) {
 	if d := p.VerifyRemoved(cleanNet, removeFwUCI); len(d) != 1 {
 		t.Errorf("a dangling zone member was not reported: %v", d)
 	}
-	// And the reverse: the zone tidy but the section still there.
-	if d := p.VerifyRemoved(removeNetUCI, cleanFw); len(d) != 1 {
-		t.Errorf("a surviving interface section was not reported: %v", d)
+	// And the reverse: the zone tidy but the section still there, with its peer.
+	if d := p.VerifyRemoved(removeNetUCI, cleanFw); len(d) != 2 || d[0].Field != "interface" || d[1].Field != "peer sections" {
+		t.Errorf("a surviving interface section and its peer were not reported: %v", d)
 	}
 }
 

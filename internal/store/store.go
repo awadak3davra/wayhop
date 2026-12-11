@@ -237,6 +237,31 @@ func (s *Store) Replace(p model.Profile) error {
 	return s.publish(&cp)
 }
 
+// PutBack publishes again a profile this store published before, as it was: the way back for a
+// writer whose later step failed (a restore of a backup whose settings could not be saved). Replace
+// is not that way: it validates, and a profile holding an unfinished draft (a group whose members
+// come next) was accepted write by write and is refused as a whole, which left the caller's
+// half-done replacement in place and the profile it replaced nowhere. Nothing is checked here, so
+// it is for a profile read from this store and for nothing else.
+func (s *Store) PutBack(p model.Profile) error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	cp := cloneProfile(&p)
+	if err := s.persist(&cp); err != nil {
+		return err
+	}
+	var g uint64
+	prev := s.cur.Load()
+	if prev != nil {
+		g = prev.gen
+	}
+	s.cur.Store(&published{p: &cp, gen: g + 1})
+	if prev == nil || !sameListCaches(prev.p, &cp) {
+		s.markListCache()
+	}
+	return nil
+}
+
 // Reconcile runs fn on a mutable copy of the profile under the write lock and publishes the copy
 // only when fn reports a change. It is for a writer that derives its change from the profile itself
 // (the native-tunnel sync), so an edit made between its read and its write is never lost.
@@ -358,12 +383,8 @@ func (s *Store) DeleteEndpoint(id string) error {
 			return fmt.Errorf("endpoint %q is the only member of group %q; remove or repoint that group first", id, g.ID)
 		}
 	}
-	// A tunnel carried over this one loses it as a path; one carried ONLY over it would be left with no
-	// path, which Validate refuses, so the delete is refused instead and names the tunnel.
-	for _, e := range p.Endpoints {
-		if e.Carrier != nil && onlyMember(e.Carrier.Paths, id) {
-			return fmt.Errorf("endpoint %q is the only carrier path of %q; remove that tunnel's carrier first", id, e.ID)
-		}
+	if err := carriedOnlyOver(&p, id); err != nil {
+		return err
 	}
 	// A list with other tunnels drops this one and moves on to the next (its operator named them);
 	// only a list left with nothing to route by still refuses below.
@@ -410,7 +431,29 @@ func (s *Store) DeleteEndpoint(id string) error {
 	for gi := range p.Groups {
 		p.Groups[gi].Members = removeString(p.Groups[gi].Members, id)
 	}
-	// The Carrier is shared with the published profile, so a pruned one is a fresh copy.
+	pruneCarrierPath(&p, id)
+	return s.publish(&p)
+}
+
+// carriedOnlyOver refuses the delete of an endpoint that is some tunnel's only carrier path. A tunnel
+// carried over the deleted one loses it as a path (pruneCarrierPath); one carried ONLY over it would
+// be left with no path, which Validate refuses, so the delete is refused instead and names the
+// tunnel. Every way of deleting an endpoint asks this: the two that move or park the dependents did
+// not, and left a carrier naming an endpoint that was gone, which fails every later Apply.
+func carriedOnlyOver(p *model.Profile, id string) error {
+	for _, e := range p.Endpoints {
+		if e.Carrier != nil && onlyMember(e.Carrier.Paths, id) {
+			return fmt.Errorf("endpoint %q is the only carrier path of %q; remove that tunnel's carrier first", id, e.ID)
+		}
+	}
+	return nil
+}
+
+// pruneCarrierPath takes a deleted endpoint out of every carrier's paths. It is not replaced by the
+// endpoint the other dependents move to: a path has to be a tunnel of its own kind that dials a
+// public address directly, which a replacement chosen for the routing need not be. The Carrier is
+// shared with the published profile, so a pruned one is a fresh copy.
+func pruneCarrierPath(p *model.Profile, id string) {
 	for ei := range p.Endpoints {
 		if c := p.Endpoints[ei].Carrier; c != nil && slices.Contains(c.Paths, id) {
 			cc := *c
@@ -418,7 +461,6 @@ func (s *Store) DeleteEndpoint(id string) error {
 			p.Endpoints[ei].Carrier = &cc
 		}
 	}
-	return s.publish(&p)
 }
 
 // UpsertGroup inserts or replaces a group by ID.
@@ -1200,6 +1242,9 @@ func (s *Store) DeleteEndpointReplacing(id, replacement string) error {
 			return fmt.Errorf("group %q would be left with no members; choose a connection, not %q", g.ID, replacement)
 		}
 	}
+	if err := carriedOnlyOver(&p, id); err != nil {
+		return err
+	}
 	repointDependents(&p, id, replacement)
 	kept := p.Endpoints[:0]
 	found := false
@@ -1221,6 +1266,7 @@ func (s *Store) DeleteEndpointReplacing(id, replacement string) error {
 		}
 		p.Groups[gi].Members = members
 	}
+	pruneCarrierPath(&p, id)
 	return s.publish(&p)
 }
 
@@ -1358,6 +1404,11 @@ func (s *Store) DetachEndpointDependents(id string) error {
 			return fmt.Errorf("group %q has no other members; delete that group or pick a replacement connection", g.ID)
 		}
 	}
+	// Nor is a carrier dropped here: the tunnel would then dial its server in the open, which is a
+	// decision as well.
+	if err := carriedOnlyOver(&p, id); err != nil {
+		return err
+	}
 	parkDependents(&p, id)
 	kept := p.Endpoints[:0]
 	found := false
@@ -1375,6 +1426,7 @@ func (s *Store) DetachEndpointDependents(id string) error {
 	for gi := range p.Groups {
 		p.Groups[gi].Members = removeString(p.Groups[gi].Members, id)
 	}
+	pruneCarrierPath(&p, id)
 	return s.publish(&p)
 }
 

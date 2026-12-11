@@ -105,3 +105,23 @@ func TestParseFinalMask_Refuses(t *testing.T) {
 		}
 	}
 }
+
+// Gecko packet size bounds reach the core's one shared configuration: only a pair the core can take
+// may get there.
+func TestGeckoPacketSizes(t *testing.T) {
+	for _, c := range []struct{ min, max, wantMin, wantMax int }{
+		{600, 1200, 600, 1200},
+		{0, 0, 0, 0},
+		{0, 1200, 0, 1200}, // one bound alone is kept
+		{600, 0, 600, 0},   //
+		{1200, 1200, 1200, 1200},
+		{2048, 1, 0, 0},        // reversed: neither end can be trusted
+		{99999, 1200, 0, 1200}, // out of range: that bound is left to the core
+		{600, 99999, 600, 0},
+		{-5, -1, 0, 0},
+	} {
+		if lo, hi := GeckoPacketSizes(c.min, c.max); lo != c.wantMin || hi != c.wantMax {
+			t.Errorf("GeckoPacketSizes(%d, %d) = %d, %d; want %d, %d", c.min, c.max, lo, hi, c.wantMin, c.wantMax)
+		}
+	}
+}

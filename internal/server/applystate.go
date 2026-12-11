@@ -194,10 +194,12 @@ func (s *Server) stateDir() string {
 func (s *Server) noteSingBoxPath() {
 	if s.cfg == nil {
 		s.sbConfigPath.Store(nil)
+		s.dataDirPath.Store(nil)
 		return
 	}
-	p := s.cfg.SingBox.Config
+	p, d := s.cfg.SingBox.Config, s.cfg.DataDir
 	s.sbConfigPath.Store(&p)
+	s.dataDirPath.Store(&d)
 }
 
 // statePathTest is nil in production. The package's tests set it so that no test reads or writes
@@ -215,7 +217,14 @@ func statePath(path string) string {
 // legacyAppliedSnapshotPath is where the pre-ledger stack kept the full applied inputs.
 func (s *Server) legacyAppliedSnapshotPath() string {
 	dir := ""
-	if s.cfg != nil {
+	// Through the mirrors, as stateDir reads them: this runs under the apply-state lock on the first
+	// read of the record, and a settings save rewrites s.cfg under cfgMu at any moment. Read directly,
+	// the two raced (TestConfigConcurrentAccessNoRace caught it, one run in a few).
+	if d, p := s.dataDirPath.Load(), s.sbConfigPath.Load(); d != nil && p != nil {
+		if dir = *d; dir == "" {
+			dir = filepath.Dir(*p)
+		}
+	} else if s.cfg != nil { // a Server built without New (tests) never noted the paths
 		dir = s.cfg.DataDir
 		if dir == "" {
 			dir = filepath.Dir(s.cfg.SingBox.Config)

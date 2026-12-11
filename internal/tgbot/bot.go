@@ -241,14 +241,29 @@ func (b *Bot) Run(ctx context.Context) {
 	b.setState(StateOnline, "")
 
 	var offset int64
+	limit := updatesPerPoll
 	bo = backoff{max: time.Minute}
 	for ctx.Err() == nil {
 		cctx, cancel := context.WithTimeout(ctx, (pollTimeout+20)*time.Second)
-		ups, at, err := b.api.pollUpdates(cctx, offset, pollTimeout)
+		ups, at, err := b.api.pollUpdates(cctx, offset, pollTimeout, limit)
 		cancel()
 		if err != nil {
 			if ctx.Err() != nil {
 				return
+			}
+			// An answer too large to take in is the same answer at every retry. Ask for fewer; when
+			// one update alone is too large, step over it. Waiting never got past it.
+			var big *tooLargeError
+			if errors.As(err, &big) {
+				if limit > 1 {
+					limit = max(1, limit/5)
+					continue
+				}
+				if big.HaveFirst && big.FirstUpdate >= offset {
+					b.logf("telegram: update %d is larger than %d bytes and was skipped", big.FirstUpdate, maxResponseBytes)
+					offset = big.FirstUpdate + 1
+					continue
+				}
 			}
 			wait := bo.next()
 			switch {
@@ -270,10 +285,18 @@ func (b *Bot) Run(ctx context.Context) {
 			continue
 		}
 		bo = backoff{max: time.Minute}
+		limit = updatesPerPoll
 		b.setState(StateOnline, "")
 		for _, u := range ups {
 			if u.UpdateID >= offset {
 				offset = u.UpdateID + 1
+			}
+			if u.Message == nil && u.ChannelPost == nil && u.CallbackQuery == nil {
+				if u.unread {
+					// Said in the log: it may have been a press the owner is waiting on.
+					b.logf("telegram: update %d could not be read and was skipped", u.UpdateID)
+				}
+				continue // read by its id alone, or of a kind not asked for
 			}
 			for _, m := range []*Message{u.Message, u.ChannelPost} {
 				if m != nil {
@@ -1242,8 +1265,20 @@ func (b *Bot) decideApply(ctx context.Context, q *CallbackQuery, v view, rec con
 	if !b.claimDecision(window) {
 		return
 	}
+	// Keep and Roll back change what the router runs, as the actions under detachedAction do: the
+	// bot's own stop (its token, API server or route saved in the panel) must not cancel a Keep while
+	// it saves or a Roll back part-way through undoing the test. And like them it runs outside the
+	// handlers the stop waits for (detachAction): inside one, a decision under way held the bot's
+	// restart, and the panel's Telegram page with it, for the stop's full ten seconds.
+	b.detachAction(func() { b.runDecision(ctx, q, v, rec, keep, window) })
+}
+
+// runDecision is decideApply's confirmed part: the daemon's Keep or Roll back and what the chat is
+// told of it. The window's decision is claimed by the caller.
+func (b *Bot) runDecision(ctx context.Context, q *CallbackQuery, v view, rec config.TelegramChat, keep bool, window string) {
+	lang := v.lang
 	defer b.releaseDecision(window)
-	cctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 	var err error
 	if keep {
 		err = b.be.ConfirmApply(cctx, window)

@@ -367,7 +367,7 @@ func (s *Server) fastDNSBackout(ctx context.Context, gen int, why string) {
 		return
 	}
 	log.Printf("fast path: %s; backing out", why)
-	if s.failsafe != nil && s.failsafe.Status().Pending {
+	if s.testWindowHoldsATest() {
 		if code, _ := s.applyRollback(ctx, ""); code == 200 {
 			// The rollback restarts dnsmasq for the baseline's snippet; one that left it silent is
 			// restarted again by the loop, as after any back-out.

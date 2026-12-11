@@ -14,6 +14,7 @@ import (
 
 	"wayhop/internal/config"
 	"wayhop/internal/ctflush"
+	"wayhop/internal/failsafe"
 	"wayhop/internal/model"
 	"wayhop/internal/pbr"
 	"wayhop/internal/platform"
@@ -998,5 +999,48 @@ func TestFastFreshTickBeyondWAN(t *testing.T) {
 	s.fastFreshTick(context.Background(), st, plan)
 	if len(tbl.deleted) != 1 || tbl.deleted[0] != netip.MustParseAddr("192.168.77.10") {
 		t.Errorf("deleted %v, want only the unexempted device's WAN flow", tbl.deleted)
+	}
+}
+
+// A Test window stays open after its rollback ran, until a check confirms the previous configuration.
+// The back-out took "a window is open" for "a Test is on the router": Roll back answered done, having
+// nothing to do, and the snippet that had stopped dnsmasq stayed in place.
+func TestFastDNSBackout_AWindowThatAlreadyRolledBackDoesNotSkipTheSnippet(t *testing.T) {
+	s, confDir, _ := fastSyncServer(t)
+	s.applyStateDir = t.TempDir()
+	plan, _, _ := pbr.Compile(fastReviewProfile(), pbr.Options{FastDNS: true})
+	if err := s.syncFastDNS(context.Background(), plan); err != nil {
+		t.Fatal(err)
+	}
+	s.stopBackground()
+	snippet := filepath.Join(confDir, fastDNSSnippetName)
+	if _, err := os.Stat(snippet); err != nil {
+		t.Fatalf("no snippet to back out: %v", err)
+	}
+	// A window whose keep time ended: rolled back, and held open by a probe that cannot run.
+	s.failsafe = failsafe.New(failsafe.Durations{Grace: time.Millisecond, Interval: 5 * time.Millisecond,
+		RollbackAfter: time.Hour, RebootAfter: 2 * time.Hour, KeepWindow: 10 * time.Millisecond})
+	t.Cleanup(func() { s.failsafe.Confirm() })
+	s.failsafe.ArmHealth(func() failsafe.Health { return failsafe.HealthUnknown }, func() error { return nil }, nil, false)
+	deadline := time.Now().Add(3 * time.Second)
+	for s.failsafe.Status().Phase != "rolled_back" && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond) // the rollback closure has returned
+	if st := s.failsafe.Status(); !st.Pending || st.Phase != "rolled_back" {
+		t.Fatalf("window %+v, want open after its rollback", st)
+	}
+	if s.testWindowHoldsATest() {
+		t.Fatal("no Test is on the router, the window only waits for a healthy check")
+	}
+	s.fastDNSBackout(context.Background(), s.fastDNSWatchGen(), "test stall")
+	if _, err := os.Stat(snippet); !os.IsNotExist(err) {
+		t.Errorf("the snippet stayed (stat: %v): the back-out asked the window to roll back and stopped there", err)
+	}
+	s.fastDNS.mu.Lock()
+	out := s.fastDNS.backedOut
+	s.fastDNS.mu.Unlock()
+	if !out {
+		t.Error("the back-out was not recorded")
 	}
 }

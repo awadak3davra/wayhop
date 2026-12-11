@@ -52,13 +52,12 @@ func DiffInterface(want, got AWGInterface) []Difference {
 	add("proto", string(want.Proto.resolve()), string(got.Proto.resolve()))
 	add("mtu", itoa(want.MTU), itoa(got.MTU))
 	add("addresses", strings.Join(want.Addresses, " "), strings.Join(got.Addresses, " "))
-	if want.PrivateKey != got.PrivateKey {
-		out = append(out, Difference{
-			Field: "private_key",
-			Want:  redact(want.PrivateKey),
-			Got:   redact(got.PrivateKey),
-		})
+	secret := func(field, w, g string) {
+		if w != g {
+			out = append(out, Difference{Field: field, Want: redact(w), Got: redactOther(g, w)})
+		}
 	}
+	secret("private_key", want.PrivateKey, got.PrivateKey)
 
 	// Obfuscation is compared over the UNION of both key sets. Iterating only over `want` would miss
 	// a parameter present on the device and absent from the plan — which is precisely the shape of a
@@ -75,9 +74,7 @@ func DiffInterface(want, got AWGInterface) []Difference {
 		// The 3.0 header protection key is a shared secret like the preshared key (LuCI masks it
 		// too): compared in full, reported by presence and length only.
 		if k == "header_protection_key" {
-			if w != g {
-				out = append(out, Difference{Field: obfPrefix + k, Want: redact(w), Got: redact(g)})
-			}
+			secret(obfPrefix+k, w, g)
 			continue
 		}
 		add(obfPrefix+k, w, g)
@@ -90,7 +87,10 @@ func DiffInterface(want, got AWGInterface) []Difference {
 	for i := range want.Peers {
 		w, g := want.Peers[i], got.Peers[i]
 		p := fmt.Sprintf("peer%d.", i+1)
-		add(p+"public_key", redact(w.PublicKey), redact(g.PublicKey))
+		// Compared as they are, reported redacted. Compared redacted, two keys of one length were one
+		// key, and every WireGuard key is 44 characters: a peer's rotated key read as no change, so
+		// Apply called the tunnel converged and the router kept the key the server no longer answers.
+		secret(p+"public_key", w.PublicKey, g.PublicKey)
 		add(p+"endpoint_host", w.EndpointHost, g.EndpointHost)
 		add(p+"endpoint_port", itoa(w.EndpointPort), itoa(g.EndpointPort))
 		add(p+"persistent_keepalive", itoa(w.PersistentKeepalive), itoa(g.PersistentKeepalive))
@@ -105,9 +105,7 @@ func DiffInterface(want, got AWGInterface) []Difference {
 		if wsc.PeerDisabled {
 			add(p+"disabled", boolOpt(w.Disabled), boolOpt(g.Disabled))
 		}
-		if (w.PresharedKey == "") != (g.PresharedKey == "") {
-			add(p+"preshared_key", redact(w.PresharedKey), redact(g.PresharedKey))
-		}
+		secret(p+"preshared_key", w.PresharedKey, g.PresharedKey)
 	}
 	return out
 }
@@ -119,6 +117,15 @@ func redact(s string) string {
 		return "(absent)"
 	}
 	return fmt.Sprintf("(present, %d chars)", len(s))
+}
+
+// redactOther is redact for the second of two secrets that differ: two present values of one length
+// would read as the same line twice, so the second says that it is another value.
+func redactOther(s, first string) string {
+	if s != "" && len(s) == len(first) {
+		return fmt.Sprintf("(present, %d chars, a different value)", len(s))
+	}
+	return redact(s)
 }
 
 func unionKeys(a, b map[string]string) []string {

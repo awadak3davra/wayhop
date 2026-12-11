@@ -88,6 +88,30 @@ func (b *routingUndoBox) take(tokens []string, now time.Time) ([]store.RemovedRo
 	return out, true
 }
 
+// stash forgets every kept delete and hands them back to the caller: the profile they were taken
+// from is being replaced (a backup is restored), and an Undo must not put a list of the old profile
+// into the new one. unstash is for the restore that failed and put the old profile back.
+func (b *routingUndoBox) stash() map[string]routingUndoEntry {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	m := b.m
+	b.m = nil
+	return m
+}
+
+func (b *routingUndoBox) unstash(m map[string]routingUndoEntry) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.m == nil {
+		b.m = map[string]routingUndoEntry{}
+	}
+	for tok, e := range m {
+		if _, ok := b.m[tok]; !ok {
+			b.m[tok] = e
+		}
+	}
+}
+
 func (b *routingUndoBox) drop(tokens []string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()

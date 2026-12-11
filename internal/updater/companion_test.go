@@ -16,6 +16,10 @@ import (
 	"wayhop/internal/binstore"
 )
 
+// companionFixtureVersion is the build the fixtures below name. It is a fixture, not the pin: the pin
+// is packaging/awg/VERSIONS, and only TestCompanionOfflineMatchesThePinnedBuild follows it.
+const companionFixtureVersion = "v3.1.20260828"
+
 // The five names scripts/build-amneziawg-go.sh packs for v3.1.20260828 - the contract between the
 // build and this package.
 var companionScriptNames = map[string]string{
@@ -219,8 +223,11 @@ func TestCompanionOfflineMatchesThePinnedBuild(t *testing.T) {
 		if err != nil || rel.Tag != offlineCompanionVersion {
 			t.Fatalf("%s: Latest = %v, %v", arch, rel, err)
 		}
-		if a := pickAsset(rel.Assets, arch); a == nil || a.Name != companionScriptNames[arch] {
-			t.Errorf("%s: demo asset %v", arch, a)
+		// The script's name for this arch, at the pinned version: a bump of the pin must not need
+		// the fixture table edited to keep this test honest.
+		want := strings.Replace(companionScriptNames[arch], companionFixtureVersion, offlineCompanionVersion, 1)
+		if a := pickAsset(rel.Assets, arch); a == nil || a.Name != want {
+			t.Errorf("%s: demo asset %v, want %s", arch, a, want)
 		}
 		if _, err := u.Fit(context.Background(), e, offlineCompanionVersion); err != nil {
 			t.Errorf("%s: fit: %v", arch, err)

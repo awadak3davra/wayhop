@@ -105,3 +105,32 @@ func TestHysteria2ExtrasSingBoxCheck(t *testing.T) {
 		t.Fatalf("sing-box warned about a deprecated field:\n%s", out)
 	}
 }
+
+// Packet size bounds a link or a subscription entry carried reversed or far too large never reach the
+// core's configuration: it is one file for every connection, and one refused value would fail them all.
+func TestHysteria2GeckoBoundsTheCoreCannotTakeAreLeftOut(t *testing.T) {
+	for name, c := range map[string]struct {
+		min, max         int
+		wantMin, wantMax any
+	}{
+		"reversed":      {2048, 1, nil, nil},
+		"upper too big": {600, 99999, 600, nil},
+		"lower too big": {99999, 1200, nil, 1200},
+		"a good pair":   {600, 1100, 600, 1100},
+	} {
+		p := hy2ExtrasProfile()
+		p.Endpoints[0].Params["obfs_min_packet_size"] = c.min
+		p.Endpoints[0].Params["obfs_max_packet_size"] = c.max
+		res, err := Generate(p, Options{MixedPort: 7890, CoreVersion: "1.14.4", CacheFile: filepath.Join(t.TempDir(), "cache.db")})
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		obfs, _ := hy2Outbounds(res.Config)["hy-gecko"]["obfs"].(map[string]any)
+		if obfs == nil || obfs["type"] != "gecko" {
+			t.Fatalf("%s: gecko itself must stay: %v", name, obfs)
+		}
+		if obfs["min_packet_size"] != c.wantMin || obfs["max_packet_size"] != c.wantMax {
+			t.Errorf("%s: min %v max %v, want %v and %v", name, obfs["min_packet_size"], obfs["max_packet_size"], c.wantMin, c.wantMax)
+		}
+	}
+}

@@ -1,4 +1,4 @@
-WayHop low-memory patch for amneziawg-go v3.1.20260828 (b5928efb6ca19f0153958460c3d141f04abc5c2e).
+WayHop low-memory patch for amneziawg-go v3.1.20261116 (08fe3d33bbb116be09a6183d02609311b8b0c9e8).
 
 Turns three link-time/compile-time settings into values read once at startup from the environment.
 With none of the variables set the binary behaves exactly as upstream's.

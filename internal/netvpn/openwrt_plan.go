@@ -165,8 +165,28 @@ func BuildPlanFor(intended AWGInterface, protos RouterProtos, zoneName, uciNetwo
 		}
 	}
 
-	// The renderer only clears a list when there IS one — see RenderUCIFrom.
-	p.Commands = append(p.Commands, RenderUCIFrom(intended, existing)...)
+	// The renderer only clears a list when there IS one — see RenderUCIFrom. After a protocol change
+	// the peer sections were just deleted above and are created anew, so for the renderer the
+	// interface has none: told of the old ones it cleared their allowed_ips on the new sections, where
+	// there are none to clear, and that delete failed the batch. A change of protocol could not be
+	// applied at all.
+	from := existing
+	if existing != nil && existing.Proto.resolve() != resolved {
+		bare := *existing
+		bare.Peers = nil
+		from = &bare
+	}
+	p.Commands = append(p.Commands, RenderUCIFrom(intended, from)...)
+	surplus, foreign := peerSectionsBeyond(intended, from)
+	for _, ref := range surplus {
+		p.Warnings = append(p.Warnings,
+			fmt.Sprintf("peer section %s is on the router and absent from this plan; applying will delete it", ref))
+	}
+	for _, ref := range foreign {
+		p.Warnings = append(p.Warnings, fmt.Sprintf("peer section %s is on the router and was not written by WayHop, so this "+
+			"plan leaves it alone; the tunnel then has a peer the profile does not, and Apply stops at its read-back "+
+			"until that section is removed on the router", ref))
+	}
 
 	// A parameter the device carries and the plan does not is DROPPED — but `uci set` does not remove
 	// options, so saying so was not enough: the value stayed in force. Against a plain-WireGuard peer
@@ -240,6 +260,59 @@ func (p Plan) PreflightAgainst(freshUCINetwork string) []Difference {
 		}}
 	}
 	return DiffInterface(p.Expected, cur)
+}
+
+// StagesFirewall reports whether the plan writes to the firewall at all (an interface already in its
+// zone when the plan was built stages nothing there). Exported for the server's convergence check,
+// which holds a plan to its zone on the same terms as the checks below.
+func (p Plan) StagesFirewall() bool {
+	for _, c := range p.Commands {
+		if strings.HasPrefix(c, "uci add_list firewall.") {
+			return true
+		}
+	}
+	return false
+}
+
+// ZonePreflightAgainst is the firewall half of the check before writing, against a fresh
+// `uci show firewall`. The plan addresses its zone by an index (ZoneRef), and an index moves when any
+// zone before it is added or deleted: the section must still hold the zone the plan meant.
+//
+// Both zone checks are about what the plan itself ADDS to the firewall and nothing more. A plan that
+// stages nothing there (the tunnel was in its zone when the plan was built) makes no claim about the
+// firewall, and is not held to one: checked all the same, a zone the operator had since changed
+// failed a stored plan at every boot, before the core's start.
+func (p Plan) ZonePreflightAgainst(freshFirewall string) []Difference {
+	if p.Zone == "" || !p.StagesFirewall() {
+		return nil
+	}
+	for _, z := range ParseFirewallZones(freshFirewall) {
+		if z.Ref != p.ZoneRef {
+			continue
+		}
+		if z.Name != p.Zone {
+			return []Difference{{Field: "firewall zone " + p.ZoneRef, Want: p.Zone, Got: orAbsent(z.Name)}}
+		}
+		return nil
+	}
+	return []Difference{{Field: "firewall zone " + p.ZoneRef, Want: p.Zone, Got: "absent"}}
+}
+
+// ZoneVerifyAgainst is the firewall half of the check after writing: the zone the plan NAMES lists
+// the interface. How many times is not this plan's business: a duplicate left by an older write is
+// not something it could take out, and refusing over one would refuse every later change.
+func (p Plan) ZoneVerifyAgainst(freshFirewall string) []Difference {
+	if p.Zone == "" || !p.StagesFirewall() {
+		return nil
+	}
+	z, ok := FindZone(ParseFirewallZones(freshFirewall), p.Zone)
+	if !ok {
+		return []Difference{{Field: "firewall zone " + p.Zone, Want: "present, listing " + p.Iface, Got: "absent"}}
+	}
+	if !contains(z.Networks, p.Iface) {
+		return []Difference{{Field: "firewall zone " + p.Zone, Want: "lists " + p.Iface, Got: "does not"}}
+	}
+	return nil
 }
 
 // VerifyAgainst is the check run AFTER writing, against a fresh `uci show network`. An empty result

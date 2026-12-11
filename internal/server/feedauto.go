@@ -91,6 +91,7 @@ const (
 	feedHoldRollback   = "a rollback of an earlier Apply is unfinished"
 	feedHoldOffline    = "the router had no connectivity before the update; it is tried again at the next refresh"
 	feedHoldRevertedBy = "connectivity was lost after the update, so the previous list was put back"
+	feedHoldChanged    = "the feed was downloaded again while this update was being decided; it is decided again at the next check"
 	// feedHoldMigrate: the core in service was applied by a build that kept downloaded entries inside
 	// its config; one Apply moves them to the rule-set files, after which updates need no restart.
 	feedHoldMigrate = "this router still carries the list inside the proxy core's config: apply the WayHop update row once " +
@@ -485,6 +486,7 @@ func (s *Server) feedAutoPass(ctx context.Context) {
 	busy := s.feedBusy()
 	var protect []netip.Prefix
 	var eligible []string
+	judged := map[string]string{} // list -> the content the guards below passed
 	for _, d := range desired.RoutingLists {
 		if !pending[d.ID] || !d.Enabled || !d.FeedAutoApply() {
 			continue
@@ -517,9 +519,10 @@ func (s *Server) feedAutoPass(ctx context.Context) {
 			continue
 		}
 		eligible = append(eligible, d.ID)
+		judged[d.ID] = key
 	}
 	if len(eligible) > 0 {
-		s.feedApply(ctx, eligible, false)
+		s.feedApplyJudged(ctx, eligible, judged, false)
 	}
 }
 
@@ -682,7 +685,7 @@ func nativeTargetDiff(a, b *nativeplan.Plan) []string {
 		c := *p
 		if c.Keenetic != nil {
 			k := *c.Keenetic
-			k.RunningConfigRev, k.GlobalPriorityWas, k.Warnings = "", nil, nil
+			k.RunningConfigRev, k.GlobalPriorityWas, k.GlobalPriorityOwn, k.Warnings = "", nil, nil, nil
 			c.Keenetic = &k
 		}
 		raw, err := json.Marshal(c)
@@ -903,6 +906,14 @@ type feedApplyResult struct {
 // "Apply source updates only": the content guards are theirs to judge then, the structural ones
 // (a test, a restart needed, an edited source) still hold.
 func (s *Server) feedApply(ctx context.Context, ids []string, manual bool) feedApplyResult {
+	return s.feedApplyJudged(ctx, ids, nil, manual)
+}
+
+// feedApplyJudged is feedApply for content somebody has judged: judged names, per list, the
+// feedContentKey the automatic guards passed. The saved profile is read again here, under the Apply
+// lock and some seconds later, and a refresh that wrote other content in between is not what they
+// passed: that update waits to be judged itself. A list judged names no key for goes in as it is.
+func (s *Server) feedApplyJudged(ctx context.Context, ids []string, judged map[string]string, manual bool) feedApplyResult {
 	res := feedApplyResult{Applied: []string{}, Held: map[string]string{}}
 	var before *model.Profile
 	if c := s.committedRevision(); c != nil && c.Desired != nil {
@@ -910,7 +921,7 @@ func (s *Server) feedApply(ctx context.Context, ids []string, manual bool) feedA
 	}
 	holdAll := func(reason string) feedApplyResult {
 		res.Reason = reason
-		s.noteFeedOutcomes(ids, feedOutcomeHeld, reason, manual, before)
+		s.noteFeedOutcomes(ids, feedOutcomeHeld, reason, manual, before, nil)
 		for _, id := range ids {
 			res.Held[id] = reason
 		}
@@ -946,6 +957,21 @@ func (s *Server) feedApply(ctx context.Context, ids []string, manual bool) feedA
 	case swap == nil:
 		return res // nothing differs any more
 	}
+	// What goes in from here, and what every outcome below is recorded for: the saved profile can
+	// move on during the check that follows, and that later content is neither applied nor reverted.
+	var swapped *model.Profile
+	if swap.rev.Desired != nil {
+		swapped = &swap.rev.Desired.Profile
+		for _, id := range ids {
+			want, ok := judged[id]
+			if !ok {
+				continue
+			}
+			if l := swapped.RoutingListByID(id); l == nil || feedContentKey(*l) != want {
+				return holdAll(feedHoldChanged)
+			}
+		}
+	}
 	demo := materializationIsDemo(&swap.rev.Materialization)
 	if !manual && !demo && s.feedConnectivity(ctx) == failsafe.HealthDown {
 		return holdAll(feedHoldOffline)
@@ -961,24 +987,20 @@ func (s *Server) feedApply(ctx context.Context, ids []string, manual bool) feedA
 	}
 	s.setInFlight(true, swap.rev.Rev) // a crash from here converges to the committed (previous) state
 	if err := s.feedSwapPlanes(ctx, ops, swap.prev, next); err != nil {
-		if rbErr := s.feedSwapPlanes(ctx, ops, next, swap.prev); rbErr != nil {
-			log.Printf("list update: putting the previous list set back failed: %v", rbErr)
-		}
+		_ = s.feedSwapBack(ctx, ops, next, swap.prev)
 		s.clearInFlight()
 		return holdAll("the new list set could not be installed, the previous one stays: " + err.Error())
 	}
 	s.flushStaleFlows(swap.prev.kernelPlan(), next.kernelPlan())
 	s.setStage("list_update_check")
 	if !demo && !s.feedCheck(ctx) {
-		if rbErr := s.feedSwapPlanes(ctx, ops, next, swap.prev); rbErr != nil {
-			log.Printf("list update: putting the previous list set back failed: %v", rbErr)
-		} else {
+		if s.feedSwapBack(ctx, ops, next, swap.prev) == nil {
 			s.flushStaleFlows(next.kernelPlan(), swap.prev.kernelPlan())
 		}
 		s.clearInFlight()
 		res.Reverted = true
 		res.Reason = feedHoldRevertedBy
-		s.noteFeedOutcomes(ids, feedOutcomeReverted, feedHoldRevertedBy, manual, before)
+		s.noteFeedOutcomes(ids, feedOutcomeReverted, feedHoldRevertedBy, manual, before, swapped)
 		for _, id := range ids {
 			res.Held[id] = feedHoldRevertedBy
 		}
@@ -993,20 +1015,48 @@ func (s *Server) feedApply(ctx context.Context, ids []string, manual bool) feedA
 	}
 	s.recordApplied(true, swap.rev)
 	s.pendingRebase(prevRev, swap.rev.Rev) // the user's own edits still wait as long as before
-	s.noteFeedOutcomes(ids, feedOutcomeApplied, "", manual, before)
+	s.noteFeedOutcomes(ids, feedOutcomeApplied, "", manual, before, swapped)
 	res.Applied = append(res.Applied, ids...)
 	return res
 }
 
+// feedSwapBack puts the previous set back over a swap that failed or lost connectivity. When that
+// fails as well, the previous rule-set files are still made the ones every core start writes. The
+// record says the previous revision from here on, and the files of the swap, left as the installed
+// set, came back at every core restart until the next Apply; the kernel plane has the reconcile loop
+// for this, the core's files had nothing.
+func (s *Server) feedSwapBack(ctx context.Context, ops applyExecOps, next, prev *executionMaterializationV1) error {
+	err := s.feedSwapPlanes(ctx, ops, next, prev)
+	if err == nil {
+		return nil
+	}
+	log.Printf("list update: putting the previous list set back failed: %v", err)
+	if !materializationIsDemo(prev) && prev.Core.Action == ExecutionEnsurePresent && feedRuleSetsDiffer(next, prev) {
+		s.noteCoreRuleSets(prev.Core.RuleSets)
+	}
+	return err
+}
+
 // noteFeedOutcomes records one outcome for every list of ids, counted against before: the committed
-// profile as it was before this update (nil when unknown).
-func (s *Server) noteFeedOutcomes(ids []string, outcome, reason string, manual bool, before *model.Profile) {
+// profile as it was before this update (nil when unknown). after is the profile the outcome is about,
+// the one a swap put in or took back out; nil for an update that never got that far, which is about
+// the saved profile as it is.
+func (s *Server) noteFeedOutcomes(ids []string, outcome, reason string, manual bool, before, after *model.Profile) {
 	if s.store == nil {
 		return
 	}
-	desired := s.store.Profile()
+	saved := s.store.Profile()
 	for _, id := range ids {
-		d := desired.RoutingListByID(id)
+		d := saved.RoutingListByID(id)
+		if after != nil {
+			if a := after.RoutingListByID(id); a != nil {
+				swapped := *a
+				if d != nil {
+					swapped.Name = d.Name // the name the user sees it under, a pending rename included
+				}
+				d = &swapped
+			}
+		}
 		if d == nil {
 			continue
 		}

@@ -92,6 +92,14 @@ func RenderUCI(nd NativeDNS) []string {
 	servers := append([]string{}, proxyRefs...)
 	var backups []string
 	for _, r := range nd.Resolvers {
+		// A resolver dnsmasq takes from its resolv file (the WAN's, shown on the page so a stock router
+		// does not read as having no upstream) is not a setting: dnsmasq reads the file again whenever
+		// the WAN changes. Written out as a `server`, the provider's resolver of today stayed for good.
+		// With noresolv on the file is no longer read, and a row the operator kept is then the only
+		// form it has left.
+		if r.Source == sourceResolvFile && !nd.NoResolv {
+			continue
+		}
 		switch r.Kind {
 		case KindPlain:
 			if r.Tier == TierFallback {

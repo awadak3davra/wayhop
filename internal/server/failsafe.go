@@ -90,6 +90,14 @@ func (s *Server) reachThroughExit(tag string) (ok, ran bool) {
 	return resp.StatusCode < http.StatusInternalServerError, true
 }
 
+// testWindowHoldsATest says a Test window is open over a Test that is still on the router: the case in
+// which a caller that wants the last change undone rolls the whole Test back. A window stays open after
+// its rollback ran, until a check confirms the previous configuration; Roll back then answers "done"
+// without doing anything, and the fast-path back-outs that asked it left their DNS snippet in place.
+func (s *Server) testWindowHoldsATest() bool {
+	return s.failsafe != nil && s.failsafe.Status().Pending && s.liveRevision() != nil
+}
+
 func (s *Server) armFailSafe(live *appliedRevision) {
 	if s.failsafe == nil {
 		return
@@ -129,8 +137,25 @@ func (s *Server) armFailSafe(live *appliedRevision) {
 	if s.failSafeReachOf != nil {
 		reach = s.failSafeReachOf
 	}
-	// Where the household's traffic goes by default in the configuration this window tests.
-	exitTag := failSafeDefaultExit(s.store.Profile())
+	// Where the household's traffic goes by default in the configuration that runs now. Read at each
+	// check, as coreExpected is: fixed from the tested profile it was still asked after this window's
+	// rollback, when the committed configuration runs. A tested default exit that is dead and that the
+	// committed configuration also holds (as a list's tunnel, say) then failed every later check
+	// although the committed default exit worked, so the window never closed as recovered and, with
+	// auto-reboot on, rebooted a router that was fine.
+	testedExit := failSafeDefaultExit(s.store.Profile())
+	exitNow := func() string {
+		runs := s.supervisedBaseline()
+		switch {
+		case runs == nil:
+			return "" // neither configuration is in place: the ping alone decides
+		case runs.Desired != nil:
+			return failSafeDefaultExit(runs.Desired.Profile)
+		case live != nil && runs.Rev == live.Rev:
+			return testedExit // the Test, from a record that does not carry what was asked for
+		}
+		return ""
+	}
 	check := func() failsafe.Health {
 		// The routing brain must be up for a bare ping to mean anything: the ping target is often
 		// statically routed OUTSIDE sing-box (1.1.1.1 pinned to a kernel interface for DoH), so a ping
@@ -141,7 +166,7 @@ func (s *Server) armFailSafe(live *appliedRevision) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
-		return failSafeHealth(ping(ctx, target, 2), coreExpected(), exitTag, reach)
+		return failSafeHealth(ping(ctx, target, 2), coreExpected(), exitNow(), reach)
 	}
 	rollback := func() error {
 		// Serialize against Apply/confirm/converge under applyMu. DEADLOCK-SAFE: this closure runs

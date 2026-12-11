@@ -514,25 +514,33 @@ func (s *Server) Resolve(ctx context.Context, query []byte) (reply []byte, err e
 		s.mu.Unlock()
 		return errorResponse(query, info.questionEnd, 2), nil
 	}
-	current := &flight{done: make(chan struct{})}
+	// What the waiters get unless the exchange below comes back: the flight ends however this ends. A
+	// panic in an exchanger or in the cache is recovered above, but with the flight left registered
+	// the name was never asked again, and every later query for it waited for good on a channel nobody
+	// would close, each holding one of the UDP slots until none were left.
+	current := &flight{done: make(chan struct{}), err: errFlightLost}
 	s.flights[info.key] = current
 	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.flights, info.key)
+		close(current.done)
+		s.mu.Unlock()
+	}()
 
 	msg, err := s.exchange(ctx, query, info)
 	if err == nil {
 		s.cacheStore(info, msg)
 	}
-	s.mu.Lock()
-	delete(s.flights, info.key)
-	current.msg = msg
-	current.err = err
-	close(current.done)
-	s.mu.Unlock()
+	current.msg, current.err = msg, err // read by waiters only after done is closed
 	if err != nil {
 		return nil, err
 	}
 	return withQuestion(append([]byte(nil), msg...), query, info), nil
 }
+
+// errFlightLost is what a query waiting on another's exchange gets when that exchange never returned.
+var errFlightLost = errors.New("dnsfwd: internal error")
 
 func (s *Server) beginQuery() bool {
 	s.mu.Lock()

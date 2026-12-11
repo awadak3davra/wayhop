@@ -3,6 +3,7 @@ package updater
 import (
 	"fmt"
 	"regexp"
+	"strings"
 )
 
 // variant.go tells the sing-box builds apart.
@@ -34,7 +35,10 @@ type Variant struct {
 const preRe = `(?:-(?:alpha|beta|rc)(?:\.?\d+)?)?`
 
 var (
-	extendedRe = regexp.MustCompile(`(\d+\.\d+\.\d+` + preRe + `)-extended-(\d+\.\d+\.\d+` + preRe + `)`)
+	// The "-extended" after the upstream version is what makes a build the fork's. Its own version is
+	// read where it has one of any length ("2.7", "v2.7.3"): required to be exactly x.y.z, a fork
+	// release numbered otherwise read as upstream sing-box, and upstream then replaced it as an update.
+	extendedRe = regexp.MustCompile(`(\d+\.\d+\.\d+` + preRe + `)-extended(?:-v?(\d+(?:\.\d+)*` + preRe + `))?`)
 	baseVerRe  = regexp.MustCompile(`\d+\.\d+\.\d+` + preRe)
 )
 
@@ -51,10 +55,25 @@ func (v Variant) IsFork() bool { return v.Kind != "" }
 
 // Raw is the version as the build prints it: "1.14.3-extended-2.7.3", or "1.14.5".
 func (v Variant) Raw() string {
-	if v.IsFork() {
+	if v.IsFork() && v.Fork != "" {
 		return v.Base + "-" + v.Kind + "-" + v.Fork
 	}
+	if v.IsFork() {
+		return v.Base + "-" + v.Kind
+	}
 	return v.Base
+}
+
+// versionLine is the line of a version command's output that names the build: the one that says
+// "sing-box version", else the first. Only that line is read for the line of the build, since later
+// ones carry other versions (the Go toolchain's), and a warning printed before it must not hide it.
+func versionLine(out string) string {
+	for _, l := range strings.Split(out, "\n") {
+		if strings.Contains(l, "sing-box version") {
+			return strings.TrimSpace(l)
+		}
+	}
+	return firstLine(out)
 }
 
 // Label is what the panel shows: "sing-box-extended 2.7.3 (sing-box 1.14.3)", or "sing-box 1.14.5".
@@ -62,8 +81,11 @@ func (v Variant) Label() string {
 	if v.Base == "" {
 		return ""
 	}
-	if v.IsFork() {
+	if v.IsFork() && v.Fork != "" {
 		return fmt.Sprintf("sing-box-%s %s (sing-box %s)", v.Kind, v.Fork, v.Base)
+	}
+	if v.IsFork() {
+		return fmt.Sprintf("sing-box-%s (sing-box %s)", v.Kind, v.Base)
 	}
 	return "sing-box " + v.Base
 }

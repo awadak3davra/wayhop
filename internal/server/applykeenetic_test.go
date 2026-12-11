@@ -265,6 +265,8 @@ func TestExactKeeneticAdapterPreparesUnsavedThenCommitsAndSaves(t *testing.T) {
 	adapter.readConfig = exactKeeneticConfigReader(
 		exactKeeneticBaselineConfig,
 		strings.Join(keeneticOSPrinted(target.Keenetic.Interfaces[0]), "\n"),
+		// commit looks at the router before it removes anything: the previous plan's route is still there
+		exactKeeneticTargetRunningConfig(target)+"\nip route 198.51.100.0 255.255.255.0 Wireguard11 auto !old",
 		exactKeeneticTargetRunningConfig(target),
 		exactKeeneticTargetRunningConfig(target),
 	)

@@ -107,6 +107,38 @@ func (d *hostDecider) refreshLocked(force bool) {
 	d.local, d.names, d.loadedAt = addrs, names, time.Now()
 }
 
+// localNets is the networks this router is attached to, read when asked: each interface address with
+// its mask. A variable for the same reason as localAddrs.
+var localNets = func() []*net.IPNet {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil
+	}
+	return attachedNets(addrs)
+}
+
+// attachedNets is the networks among addrs that have neighbours on them. A host mask has none (the
+// address itself is in localAddrs). A mask shorter than /8 (IPv4) or /16 (IPv6) is a misconfiguration
+// or an overlay's whole address space, not a network of neighbours: counting it would name most of
+// the internet.
+func attachedNets(addrs []net.Addr) []*net.IPNet {
+	var out []*net.IPNet
+	for _, a := range addrs {
+		n, ok := a.(*net.IPNet)
+		if !ok || n.IP == nil {
+			continue
+		}
+		ones, bits := n.Mask.Size()
+		if bits == 0 || ones == bits || bits == 32 && ones < 8 || bits == 128 && ones < 16 {
+			continue
+		}
+		if base := n.IP.Mask(n.Mask); base != nil {
+			out = append(out, &net.IPNet{IP: base, Mask: n.Mask})
+		}
+	}
+	return out
+}
+
 // localAddrs is a variable so tests can supply a fixed set instead of the host's real interfaces,
 // which differ per machine and would make the matrix below untestable.
 var localAddrs = func() map[string]struct{} {

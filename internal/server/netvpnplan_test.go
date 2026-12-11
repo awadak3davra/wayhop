@@ -247,6 +247,10 @@ func TestHandleNetvpnPlan_ReturnsTheExactCommands(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
 	}
+	// The commands in the answer carry the tunnel's keys as they will be written.
+	if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store: the plan holds the private key", cc)
+	}
 	var got struct {
 		Iface    string   `json:"iface"`
 		Exists   bool     `json:"exists"`

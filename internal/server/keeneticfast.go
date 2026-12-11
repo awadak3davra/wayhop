@@ -231,7 +231,7 @@ func (s *Server) keeneticFastBackout(ctx context.Context, gen int, why string) {
 		return
 	}
 	log.Printf("fast mode: %s; backing out", why)
-	if s.failsafe != nil && s.failsafe.Status().Pending {
+	if s.testWindowHoldsATest() {
 		if code, _ := s.applyRollback(ctx, ""); code == 200 {
 			s.oweRestartIfSilent(ctx)
 			return

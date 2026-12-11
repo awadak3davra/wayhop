@@ -87,7 +87,7 @@ func (s *Server) handleChangeSetUndo(w http.ResponseWriter, r *http.Request) {
 		writeErrNoStore(w, http.StatusBadRequest, "undo failed: "+err.Error())
 		return
 	}
-	if !changesetSettingsEqual(curCfg, newCfg) {
+	if !changeset.SettingsEqual(curCfg, newCfg) {
 		if err := s.setUndoneSettings(curCfg, newCfg); err != nil {
 			writeErrNoStore(w, http.StatusInternalServerError, "undo saved the profile but the settings write failed: "+err.Error())
 			return
@@ -110,13 +110,6 @@ func (s *Server) handleChangeSetUndo(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// changesetSettingsEqual reports whether the reviewable settings are unchanged, so an undo that only
-// touched the profile does not rewrite config.json needlessly.
-func changesetSettingsEqual(a, b config.Config) bool {
-	return a.RoutingMode == b.RoutingMode && a.Offload == b.Offload && a.RuleSetDetour == b.RuleSetDetour &&
-		a.CoreOverride == b.CoreOverride && a.BlockQUIC == b.BlockQUIC
-}
-
 // setUndoneSettings writes the reviewable settings an undo changed (from -> to) onto the LIVE config,
 // read under cfgMu at write time, and saves it. Writing a whole config copied before the undo
 // waited for the store reverted every Settings save that answered 200 meanwhile (allowed hosts,
@@ -127,21 +120,10 @@ func (s *Server) setUndoneSettings(from, to config.Config) error {
 	defer s.cfgMu.Unlock()
 	defer s.noteSingBoxPath()
 	snap := cloneConfig(s.cfg)
-	if from.RoutingMode != to.RoutingMode {
-		s.cfg.RoutingMode = to.RoutingMode
-	}
-	if from.Offload != to.Offload {
-		s.cfg.Offload = to.Offload
-	}
-	if from.RuleSetDetour != to.RuleSetDetour {
-		s.cfg.RuleSetDetour = to.RuleSetDetour
-	}
-	if from.CoreOverride != to.CoreOverride {
-		s.cfg.CoreOverride = to.CoreOverride
-	}
-	if from.BlockQUIC != to.BlockQUIC {
-		s.cfg.BlockQUIC = to.BlockQUIC
-	}
+	// Every reviewable setting, from the table the review itself reads (changeset.CarrySettings).
+	// Five fields were copied here by name; an Undo of any other row (gateway MTU or address, the
+	// ports, the fail-safe settings, the paths) answered "undone" and left it as it was.
+	changeset.CarrySettings(s.cfg, from, to)
 	if err := s.cfg.Save(); err != nil {
 		*s.cfg = snap
 		return err

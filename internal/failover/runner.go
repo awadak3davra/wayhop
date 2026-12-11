@@ -203,7 +203,10 @@ func (r *Runner) Tick(groups []GroupSpec, hs HealthSource, sel Selector, now int
 		// EMERGENCY (the current member is dead/gone) bypasses the hold and moves immediately.
 		if !emergency {
 			p, ok := r.pending[g.ID]
-			if !ok || p.to != desired {
+			// now < p.since: the system clock was set back since the hold began (now is wall time).
+			// Measured as it stood, the hold lasted until the clock caught up again, an hour for an
+			// hour's step, with the preferred member healthy all the while. It starts over instead.
+			if !ok || p.to != desired || now < p.since {
 				r.pending[g.ID] = pendingSwitch{to: desired, since: now}
 				continue // (re)start the hold; don't apply yet
 			}

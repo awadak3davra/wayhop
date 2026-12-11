@@ -12,7 +12,7 @@ UNINST="$HERE/../uninstall.sh"
 
 PASS=0; FAIL=0
 ok()  { PASS=$((PASS+1)); printf '  PASS %s\n' "$1"; }
-bad() { FAIL=$((FAIL+1)); printf '  FAIL %s\n' "$1"; [ -n "${2:-}" ] && printf '       %s\n' "$2"; }
+bad() { FAIL=$((FAIL+1)); printf '  FAIL %s\n' "$1"; [ -n "${2:-}" ] && printf '       %s\n' "$2"; return 0; }
 
 WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
 MOCKS="$WORK/bin"; mkdir -p "$MOCKS"
@@ -87,6 +87,110 @@ for t in 151 152 153; do grep -q "route flush table $t" "$IP_LOG" || _tmiss="$_t
 [ -z "$_tmiss" ] && ok "flushes EVERY per-egress table (151/152/153)" || bad "missed table flush(es):$_tmiss" "$(cat "$IP_LOG")"
 if grep -q '\-6 rule del fwmark 0x10000/0xff0000' "$IP_LOG" && grep -q '\-6 route flush table 151' "$IP_LOG"; then ok "tears down the IPv6 plane too (ip -6 rule del + route flush)"; else bad "IPv6 plane NOT torn down" "$(grep -- '-6' "$IP_LOG")"; fi
 if grep -q 'rule del fwmark 0xffff/0xffff' "$IP_LOG" || grep -q 'rule del fwmark 0xaaaa/0xffff' "$IP_LOG"; then bad "touched a foreign (0xffff mask) rule"; else ok "foreign masks (v4 0xffff + v6 0xaaaa) left alone"; fi
+
+# ---------------------------------------------------------------------------------------------
+# Router DNS: the dnsmasq upstream chain the DNS page writes is put back at uninstall. These runs
+# use a copy of the script with /opt moved under a sandbox, a stub dnsmasq and a stub init script.
+# ---------------------------------------------------------------------------------------------
+echo "== uninstall.sh router-DNS harness =="
+ROOT="$WORK/root"
+SANDBOXED="$WORK/uninstall-sandboxed.sh"
+sed "s#/opt/#$ROOT/opt/#g" "$UNINST" > "$SANDBOXED"
+export DNS_LOG="$WORK/dns.log"
+MAIN="$ROOT/opt/etc/dnsmasq.conf"; UP="$ROOT/opt/etc/dnsmasq.d/00-upstream.conf"; KEPT="$ROOT/opt/var/wayhop/native-dns"
+
+CHAIN="# Set on WayHop's DNS page. Lines marked \`wayhop-moved\` in the main config were the upstreams before it.
+strict-order
+no-resolv
+server=10.9.0.1@nwg1
+"
+MAIN_BEFORE="no-resolv
+server=192.0.2.53
+addn-hosts=/opt/etc/hosts.extra
+"
+MAIN_CHAINED="# wayhop-moved: no-resolv
+# wayhop-moved: server=192.0.2.53
+addn-hosts=/opt/etc/hosts.extra
+# wayhop-added: the upstream chain lives in this directory
+conf-dir=/opt/etc/dnsmasq.d,*.conf
+"
+dns_reset() {
+  rm -rf "$ROOT"; mkdir -p "$ROOT/opt/etc/dnsmasq.d" "$ROOT/opt/etc/init.d" "$ROOT/opt/sbin" "$ROOT/opt/var/wayhop"
+  : > "$DNS_LOG"
+  printf '#!/bin/sh\nprintf "dnsmasq %%s\\n" "$*" >> "$DNS_LOG"\nexit "${DNSMASQ_TEST_RC:-0}"\n' > "$ROOT/opt/sbin/dnsmasq"
+  printf '#!/bin/sh\nprintf "init %%s\\n" "$*" >> "$DNS_LOG"\nexit 0\n' > "$ROOT/opt/etc/init.d/S56dnsmasq"
+  chmod +x "$ROOT/opt/sbin/dnsmasq" "$ROOT/opt/etc/init.d/S56dnsmasq"
+}
+dns_run() { NFT_HAS_WAYHOP=0 sh "$SANDBOXED" "$@" </dev/null >"$WORK/dns-out.txt" 2>&1 || true; }
+
+# --- D1: chain written, files from before kept -> main as before, the operator's upstream file back ---
+dns_reset; clear_rules
+printf '%s' "$MAIN_CHAINED" > "$MAIN"; printf '%s' "$CHAIN" > "$UP"
+mkdir -p "$KEPT"; printf '%s' "$MAIN_BEFORE" > "$KEPT/dnsmasq.conf.orig"; printf '# by hand\nserver=198.51.100.53\n' > "$KEPT/00-upstream.conf.orig"
+dns_run
+[ "$(cat "$MAIN")" = "$(printf '%s' "$MAIN_BEFORE")" ] && ok "main config is as it was before the chain" || bad "main config not restored" "$(cat "$MAIN")"
+[ "$(cat "$UP")" = "$(printf '# by hand\nserver=198.51.100.53\n')" ] && ok "the upstream file from before the chain is back" || bad "upstream file not restored" "$(cat "$UP" 2>&1)"
+grep -q "dnsmasq --test -C $MAIN" "$DNS_LOG" && ok "dnsmasq checked the restored files" || bad "no syntax check" "$(cat "$DNS_LOG")"
+grep -q 'init restart' "$DNS_LOG" && ok "dnsmasq restarted on them" || bad "no restart" "$(cat "$DNS_LOG")"
+[ ! -e "$KEPT/dnsmasq.conf.orig" ] && [ ! -e "$KEPT/00-upstream.conf.orig" ] && ok "kept originals cleared (nothing left to restore)" || bad "kept originals still there"
+[ "$(cat "$KEPT/00-upstream.conf.at-uninstall" 2>/dev/null)" = "$(printf '%s' "$CHAIN")" ] && ok "config kept: the chain as it was is saved beside it" || bad "chain copy missing on a keep-config uninstall"
+
+# --- D2: --purge after the kept files were lost -> the chain still goes, main restored ---
+dns_reset; clear_rules
+printf '%s' "$MAIN_CHAINED" > "$MAIN"; printf '%s' "$CHAIN" > "$UP"
+dns_run --purge --yes
+[ ! -e "$UP" ] && ok "WayHop's chain file removed with nothing kept" || bad "chain file left behind" "$(cat "$UP")"
+[ "$(cat "$MAIN")" = "$(printf '%s' "$MAIN_BEFORE")" ] && ok "main config restored from its own marks" || bad "main config not restored" "$(cat "$MAIN")"
+[ ! -e "$ROOT/opt/var/wayhop" ] && ok "purge still removed the data directory" || bad "data directory survived --purge"
+
+# --- D3: dnsmasq refuses the restored files -> both files exactly as they were, no restart ---
+dns_reset; clear_rules
+printf '%s' "$MAIN_CHAINED" > "$MAIN"; printf '%s' "$CHAIN" > "$UP"
+export DNSMASQ_TEST_RC=1; dns_run; unset DNSMASQ_TEST_RC
+[ "$(cat "$MAIN")" = "$(printf '%s' "$MAIN_CHAINED")" ] && [ "$(cat "$UP")" = "$(printf '%s' "$CHAIN")" ] && ok "a refused restore leaves both files as they were" || bad "files changed after a refused restore" "$(cat "$MAIN"; cat "$UP" 2>&1)"
+if grep -q 'init restart' "$DNS_LOG"; then bad "restarted dnsmasq after a refused restore"; else ok "no restart after a refused restore"; fi
+grep -q 'could not be put back' "$WORK/dns-out.txt" && ok "the operator is told the chain was left" || bad "no warning" "$(cat "$WORK/dns-out.txt")"
+
+# --- D3b: the same refusal under --purge -> the files from before the chain are NOT purged with the rest ---
+dns_reset; clear_rules
+printf '%s' "$MAIN_CHAINED" > "$MAIN"; printf '%s' "$CHAIN" > "$UP"
+mkdir -p "$KEPT"; printf '%s' "$MAIN_BEFORE" > "$KEPT/dnsmasq.conf.orig"; printf '# by hand\nserver=198.51.100.53\n' > "$KEPT/00-upstream.conf.orig"
+printf '{}' > "$ROOT/opt/var/wayhop/profile.json"; printf 'x' > "$ROOT/opt/var/wayhop/.hidden"
+export DNSMASQ_TEST_RC=1; dns_run --purge --yes; unset DNSMASQ_TEST_RC
+[ "$(cat "$KEPT/00-upstream.conf.orig" 2>/dev/null)" = "$(printf '# by hand\nserver=198.51.100.53\n')" ] && [ -f "$KEPT/dnsmasq.conf.orig" ] && ok "a refused restore keeps the files from before the chain through --purge" || bad "--purge deleted the only copy of the pre-WayHop files" "$(ls -la "$ROOT/opt/var" 2>&1)"
+[ ! -e "$ROOT/opt/var/wayhop/profile.json" ] && [ ! -e "$ROOT/opt/var/wayhop/.hidden" ] && ok "the rest of the data directory is still purged" || bad "data survived --purge" "$(ls -la "$ROOT/opt/var/wayhop" 2>&1)"
+[ "$(cat "$UP")" = "$(printf '%s' "$CHAIN")" ] && grep -q "kept $KEPT" "$WORK/dns-out.txt" && grep -q 'dnsmasq still runs the upstream chain' "$WORK/dns-out.txt" && ok "the chain is left and the operator is told what was kept" || bad "no word about the kept files" "$(cat "$WORK/dns-out.txt")"
+
+grep -q 'except dnsmasq' "$WORK/dns-out.txt" && ! grep -q 'fully removed' "$WORK/dns-out.txt" && ok "the last line does not say fully removed" || bad "summary claims a full removal" "$(tail -5 "$WORK/dns-out.txt")"
+
+# --- D3c: the same, with the data directory a link -> the link and all behind it stay ---
+dns_reset; clear_rules
+mv "$ROOT/opt/var/wayhop" "$ROOT/opt/var/wayhop-real"; ln -s "$ROOT/opt/var/wayhop-real" "$ROOT/opt/var/wayhop"
+printf '%s' "$MAIN_CHAINED" > "$MAIN"; printf '%s' "$CHAIN" > "$UP"
+mkdir -p "$KEPT"; printf '%s' "$MAIN_BEFORE" > "$KEPT/dnsmasq.conf.orig"; printf '{}' > "$ROOT/opt/var/wayhop-real/profile.json"
+export DNSMASQ_TEST_RC=1; dns_run --purge --yes; unset DNSMASQ_TEST_RC
+[ -L "$ROOT/opt/var/wayhop" ] && [ -f "$ROOT/opt/var/wayhop-real/native-dns/dnsmasq.conf.orig" ] && [ -f "$ROOT/opt/var/wayhop-real/profile.json" ] && ok "a linked data directory is kept whole when the restore was refused" || bad "emptied the target of a linked data directory" "$(ls -la "$ROOT/opt/var" "$ROOT/opt/var/wayhop-real" 2>&1)"
+
+# --- D4: a dnsmasq WayHop never wrote -> untouched, nothing run ---
+dns_reset; clear_rules
+printf '%s' "$MAIN_BEFORE" > "$MAIN"; printf '# by hand\nserver=198.51.100.53\n' > "$UP"
+dns_run
+[ "$(cat "$MAIN")" = "$(printf '%s' "$MAIN_BEFORE")" ] && [ "$(cat "$UP")" = "$(printf '# by hand\nserver=198.51.100.53\n')" ] && ok "a dnsmasq WayHop never wrote is left alone" || bad "touched foreign dnsmasq files"
+[ ! -s "$DNS_LOG" ] && ok "no dnsmasq check or restart for it" || bad "ran dnsmasq for a foreign config" "$(cat "$DNS_LOG")"
+
+# --- D5: the kept "file from before" is itself a WayHop chain -> not put back ---
+dns_reset; clear_rules
+printf '%s' "$MAIN_CHAINED" > "$MAIN"; printf '%s' "$CHAIN" > "$UP"
+mkdir -p "$KEPT"; printf '%s' "$MAIN_CHAINED" > "$KEPT/dnsmasq.conf.orig"; printf '%s' "$CHAIN" > "$KEPT/00-upstream.conf.orig"
+dns_run
+[ ! -e "$UP" ] && ok "a kept file that is WayHop's own chain is not put back" || bad "WayHop's chain restored as the original" "$(cat "$UP")"
+
+# --- D6: marks in the main config, the upstream file replaced by hand since -> that file stays ---
+dns_reset; clear_rules
+printf '%s' "$MAIN_CHAINED" > "$MAIN"; printf '# by hand\nserver=198.51.100.53\n' > "$UP"
+dns_run
+[ "$(cat "$UP")" = "$(printf '# by hand\nserver=198.51.100.53\n')" ] && ok "an upstream file written by hand since stays" || bad "removed a file WayHop did not write" "$(cat "$UP" 2>&1)"
+[ "$(cat "$MAIN")" = "$(printf '%s' "$MAIN_BEFORE")" ] && ok "its main config is still restored" || bad "main config not restored" "$(cat "$MAIN")"
 
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" = 0 ]

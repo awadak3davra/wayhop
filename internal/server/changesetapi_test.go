@@ -4,9 +4,12 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"wayhop/internal/changeset"
+	"wayhop/internal/config"
 	"wayhop/internal/model"
 )
 
@@ -158,5 +161,69 @@ func TestHandleChangeSetUndo_NoBaselineIs409(t *testing.T) {
 	s.handleChangeSetUndo(w, httptest.NewRequest(http.MethodPost, "/api/changeset/undo", strings.NewReader(`{"scope":"all"}`)))
 	if w.Code != http.StatusConflict {
 		t.Fatalf("got %d, want 409 (%s)", w.Code, w.Body.String())
+	}
+}
+
+// An Undo of a setting answered 200 "undone" for every row, and wrote back five of the nineteen
+// reviewable settings: the others stayed as they were, with their rows. The write-back now reads the
+// table the review reads.
+func TestHandleChangeSetUndo_WritesBackEverySetting(t *testing.T) {
+	s := applyhealth_server(t)
+	// A configuration with a file behind it, as the daemon's has: the undo saves what it writes back.
+	cfg, err := config.Load(filepath.Join(t.TempDir(), "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.cfgMu.Lock()
+	cfg.SingBox, cfg.DataDir, cfg.Demo = s.cfg.SingBox, s.cfg.DataDir, s.cfg.Demo
+	s.cfg = cfg
+	s.cfgMu.Unlock()
+	baseRev := changesetapi_recordBaseline(t, s, model.Profile{})
+	baseTarget := s.config().FailSafe.Target
+	s.cfgMu.Lock()
+	s.cfg.GatewayMTU, s.cfg.Gateway, s.cfg.FailSafe.Target = 1280, true, "9.9.9.9"
+	s.cfgMu.Unlock()
+	post := func(body string) map[string]any {
+		t.Helper()
+		w := httptest.NewRecorder()
+		s.handleChangeSetUndo(w, httptest.NewRequest(http.MethodPost, "/api/changeset/undo", strings.NewReader(body)))
+		if w.Code != http.StatusOK {
+			t.Fatalf("undo %s: %d (%s)", body, w.Code, w.Body.String())
+		}
+		return decodeChangeSetResp(t, w)
+	}
+	fields := func(m map[string]any) string {
+		var out []string
+		for _, c := range m["changes"].([]any) {
+			out = append(out, c.(map[string]any)["field"].(string))
+		}
+		return strings.Join(out, "|")
+	}
+	m := post(`{"scope":"field","id":"settings","object_type":"setting","field":"Gateway MTU","baseline_rev":"` + baseRev + `"}`)
+	if c := s.config(); c.GatewayMTU != 0 || !c.Gateway || c.FailSafe.Target != "9.9.9.9" {
+		t.Fatalf("after the Gateway MTU undo: mtu %d gateway %v target %q, want only the MTU back", c.GatewayMTU, c.Gateway, c.FailSafe.Target)
+	}
+	if got := fields(m); strings.Contains(got, "Gateway MTU") || !strings.Contains(got, "Routing mode") || !strings.Contains(got, "Fail-safe check target") {
+		t.Fatalf("rows after the undo: %q, want the MTU row gone and the other two left", got)
+	}
+	// The gateway switch is the routing mode's row, and "Discard all" takes the rest.
+	m = post(`{"scope":"all"}`)
+	if c := s.config(); c.Gateway || c.FailSafe.Target != baseTarget {
+		t.Fatalf("after discard all: gateway %v target %q, want the baseline (%q)", c.Gateway, c.FailSafe.Target, baseTarget)
+	}
+	if m["count"] != float64(0) || m["pending"] != false {
+		t.Fatalf("after discard all: %v", m)
+	}
+}
+
+// The review's routing-mode row and the revision have to read the mode by the same rule.
+func TestEffectiveRoutingModeIsTheRevisionsRule(t *testing.T) {
+	for _, mode := range []string{"", "mixed", "tun", "fast", "hybrid"} {
+		for _, gw := range []bool{false, true} {
+			c := config.Config{RoutingMode: mode, Gateway: gw}
+			if a, b := changeset.EffectiveRoutingMode(c), desiredRoutingMode(c); a != b {
+				t.Errorf("mode %q gateway %v: the review reads %q, the revision %q", mode, gw, a, b)
+			}
+		}
 	}
 }

@@ -55,6 +55,11 @@ type EngineSpace struct {
 	MemAvail   uint64 `json:"mem_avail_bytes,omitempty"`
 	MemKnown   bool   `json:"mem_known"`
 
+	// MemShort says the router has less free memory than the install keeps across the swap (MemNeed):
+	// Install refuses on it whatever the flash holds, so a plan that fits the flash is still refused.
+	MemNeed  uint64 `json:"mem_need_bytes,omitempty"`
+	MemShort bool   `json:"mem_short,omitempty"`
+
 	Stage     string `json:"stage"`                // StageRAM or StageFlash
 	UseCredit bool   `json:"use_credit,omitempty"` // the old binary is removed before the new one is written
 	Need      uint64 `json:"need_bytes"`           // bytes that must be free on the flash
@@ -86,6 +91,9 @@ func planEngineSpace(in engineSpaceIn) EngineSpace {
 	if ramOK {
 		sp.Stage = StageRAM
 	}
+	// The restart faults the new binary in while the daemon and the routing stay up.
+	sp.MemNeed = in.bin + memRestartFloor
+	sp.MemShort = in.memKnown && in.mem < sp.MemNeed
 	sp.Need = in.bin + engineMargin
 	if !ramOK {
 		sp.Need += in.archive // a zip staged beside the target sits there with the binary at the peak
@@ -146,6 +154,22 @@ func (u *Updater) stageBase() string {
 	return os.TempDir()
 }
 
+// stageOnTarget reports whether the staging directory is on the file system the binary installs to.
+// The temp dir is RAM on a router, but it is whatever TMPDIR says: with it on the target's own flash
+// the staged copy takes the room the plan counted as free, and the plan that removes the current
+// binary first then runs out of space with that binary already gone. Such a stage is not RAM: the
+// install stages beside the target, as it does when RAM is short, and counts no credit.
+func (u *Updater) stageOnTarget(target string) bool {
+	if u.stageSame != nil {
+		return u.stageSame(u.stageBase(), target)
+	}
+	if u.selfStageDir != "" {
+		return false // a test's stage: what it and the target hold comes from the seams
+	}
+	same, known := sameFileSystem(u.stageBase(), target)
+	return same && known
+}
+
 // replaceCredit is what writing a new binary over path frees, and why it is nothing when it is.
 func (u *Updater) replaceCredit(path string) (uint64, string) {
 	if u.swapCredit != nil {
@@ -180,6 +204,9 @@ func (u *Updater) spaceInputs(dst string, asset Asset) engineSpaceIn {
 	in.flashFree, in.flashKnown = u.availAt(filepath.Dir(dst))
 	in.credit, in.creditWhy = u.replaceCredit(dst)
 	in.ramFree, in.ramKnown = u.availAt(u.stageBase())
+	if u.stageOnTarget(filepath.Dir(dst)) {
+		in.ramKnown = false
+	}
 	in.mem, in.memKnown = availMemBytes()
 	if strings.HasSuffix(strings.ToLower(asset.Name), ".zip") && asset.Size > 0 {
 		in.archive = uint64(asset.Size)

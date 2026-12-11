@@ -118,10 +118,15 @@ func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 	// What the profile was, to put back if a later step fails: the restore is all of it or none.
 	// The registry of saved servers is additive and stays as far as it got.
 	before := s.store.Profile()
+	var keptUndo map[string]routingUndoEntry
 	undo := func(step string, err error) {
 		note := "the profile was put back as it was"
-		if rerr := s.store.Replace(before); rerr != nil {
+		// PutBack, not Replace: Replace validates, and a profile with an unfinished draft in it
+		// (accepted write by write) would be refused here, leaving the bundle's in its place.
+		if rerr := s.store.PutBack(before); rerr != nil {
 			note = "and the profile could not be put back: " + rerr.Error()
+		} else {
+			s.routingUndo.unstash(keptUndo) // the old profile is back, and so are its undos
 		}
 		writeErr(w, http.StatusInternalServerError, step+" failed: "+err.Error()+"; "+note)
 	}
@@ -130,6 +135,10 @@ func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "restore profile failed: "+err.Error())
 		return
 	}
+	// A list deleted a moment before belonged to the profile just replaced: its Undo would put it
+	// into the restored one. Taken away at once, so no Undo lands between the steps below, and
+	// handed back if a later step fails and the old profile returns.
+	keptUndo = s.routingUndo.stash()
 	// Restore the saved-server registry best-effort. serverstore has no
 	// replace-all API (only List/Upsert), so we Upsert each record from the
 	// bundle by ID — additive: existing servers not in the bundle are left
@@ -157,20 +166,25 @@ func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 	// restore over it would take the operator's exits away with it, and adopting it would leave the
 	// panel showing a datapath that will never be realised — so the mode stays where it is and the
 	// answer says which one was declined and why. Nothing silent either way.
-	mode := bundle.RoutingMode
+	mode, gateway := bundle.RoutingMode, bundle.Gateway
 	cur := s.config()
 	modeNote := ""
 	cand := cur
 	cand.RoutingMode = bundle.RoutingMode
 	cand.Gateway = bundle.Gateway
+	declined := ""
 	if _, why := s.gateRoutingMode(r.Context(), cur, cand); why != "" {
-		mode = cur.RoutingMode
+		// The gateway switch stays with the mode: with no mode chosen (here or in the backup) the
+		// switch IS the mode, and the backup's switch alone took a mixed router into the tun mode
+		// this gate had just declined, under a note saying it stays in mixed.
+		mode, gateway = cur.RoutingMode, cur.Gateway
+		declined = s.routingMode(cand)
 		// A whole sentence, because the panel shows it as it is beside the restore's own message:
 		// that one says the routing mode was restored, so this one has to say it was not.
 		modeNote = fmt.Sprintf("The backup's routing mode (%s) was not restored; this router stays in %s mode: %s",
 			s.routingMode(cand), s.routingMode(cur), why)
 	}
-	if err := s.restoreConfig(mode, bundle.Gateway, bundle.SubscriptionHWID, bundle.SubscriptionGeneratedHWID); err != nil {
+	if err := s.restoreConfig(mode, gateway, bundle.SubscriptionHWID, bundle.SubscriptionGeneratedHWID); err != nil {
 		undo("restore config", err)
 		return
 	}
@@ -190,7 +204,7 @@ func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 		"note":         "review and Apply to activate",
 	}
 	if modeNote != "" {
-		out["routing_mode_declined"] = bundle.RoutingMode
+		out["routing_mode_declined"] = declined
 		out["routing_mode_note"] = modeNote
 	}
 	writeJSON(w, http.StatusOK, out)

@@ -92,6 +92,7 @@ func doubleTap(t *testing.T, h *harness, rb *raceBackend, data string) {
 	time.Sleep(50 * time.Millisecond) // the second press reaches the daemon's lock, where it waits
 	close(rb.release)
 	wg.Wait()
+	h.bot.actions.Wait() // the decision itself runs as a detached action
 }
 
 // A double tap on Keep: the second press passed the window check while the first was still saving

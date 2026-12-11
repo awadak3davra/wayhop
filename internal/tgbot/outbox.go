@@ -571,8 +571,10 @@ func (b *Bot) flushHeld(ctx context.Context) {
 			s.WriteString("\n<code>" + v.clock(a.At) + "</code> " + a.Line(lang))
 			loud = loud || a.Sev >= SevWarning
 		}
-		opts := SendOptions{Silent: !loud, NoPreview: true,
-			Keyboard: &Keyboard{Rows: [][]InlineButton{{btn(T(lang, "b.status"), cbStatus)}}}}
+		opts := SendOptions{Silent: !loud, NoPreview: true}
+		if rec.Role != roleAlerts { // an alerts-only chat has no buttons to press, as in deliverTo
+			opts.Keyboard = &Keyboard{Rows: [][]InlineButton{{btn(T(lang, "b.status"), cbStatus)}}}
+		}
 		cctx, cancel := context.WithTimeout(ctx, sendWait)
 		_, err := b.api.SendMessage(cctx, chat, s.String(), opts)
 		if to := migratedTo(err); to != 0 && b.migrate(chat, to) {

@@ -60,7 +60,11 @@ func BuildRemovalPlan(name, uciNetwork, uciFirewall string) (RemovalPlan, error)
 	}
 
 	p := RemovalPlan{Iface: name, Expected: cur}
-	p.Commands = RemoveUCI(name, len(cur.Peers))
+	// The peer sections the parse found, by the names it read, of every protocol the interface ever
+	// spoke. Derived from a count (<iface>_peerN) they were wrong for a peer added by hand in LuCI:
+	// the delete of a section that is not there failed the batch, on every attempt, and where it did
+	// not fail the real peer stayed behind with no interface.
+	p.Commands = RemoveUCIRefs(name, PeerSectionsFor(uciNetwork, name))
 
 	// Every zone that names this interface, not just the first. An interface can legitimately be
 	// listed in more than one zone, and detaching only one would leave the rest dangling — the exact
@@ -95,6 +99,9 @@ func (p RemovalPlan) VerifyRemoved(freshNetwork, freshFirewall string) []Differe
 	var out []Difference
 	if _, ok := ParseUCIShow(freshNetwork)[p.Iface]; ok {
 		out = append(out, Difference{Field: "interface", Want: "absent", Got: "still present"})
+	}
+	if left := PeerSectionsFor(freshNetwork, p.Iface); len(left) > 0 {
+		out = append(out, Difference{Field: "peer sections", Want: "none left", Got: strings.Join(left, " ")})
 	}
 	for _, z := range ParseFirewallZones(freshFirewall) {
 		for _, n := range z.Networks {
@@ -169,16 +176,16 @@ func (p RemovalPlan) Apply(r Runner) (ApplyResult, error) {
 			"(%d problem(s))%s", p.Iface, len(diffs), rollbackNote(res.Rollback)), rb)
 	}
 
-	for _, c := range p.Commit {
-		if out, err := sh(c); err != nil {
-			// Past the commit there is nothing to revert to — say so plainly rather than implying
-			// the router was put back.
-			return res, fmt.Errorf("remove %s: %q failed AFTER the change was committed; the router is "+
-				"in a partly-applied state: %w: %s", p.Iface, c, err, strings.TrimSpace(out))
-		}
+	// The first step of the tail is the ifdown, before any commit: said to have failed "after the
+	// change was committed" it had left the whole removal staged. commitTail says what was committed
+	// and reverts what was not.
+	cfgs := []string{"network"}
+	if len(p.Zones) > 0 {
+		cfgs = append(cfgs, "firewall")
 	}
-	res.Applied = true
-	return res, nil
+	applied, err := commitTail(sh, &res, "remove "+p.Iface, p.Commit, cfgs...)
+	res.Applied = applied
+	return res, err
 }
 
 // revert discards both staging buffers: a removal stages into network and firewall together, so

@@ -59,3 +59,32 @@ func TestBoundFetchThatGetsNoAnswerIsThePathBeingDown(t *testing.T) {
 		t.Errorf("the feed's own 502: %v", err)
 	}
 }
+
+// A feed that came through its link stays one that did, whatever the rule answers afterwards.
+func TestABoundFetchIsRememberedAsBound(t *testing.T) {
+	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("203.0.113.0/24\n"))
+	}))
+	defer h.Close()
+	rl := model.RoutingList{ID: "l", Enabled: true, Outbound: "direct", CIDRSource: h.URL, DownloadVia: "through-lo"}
+	s := bindTestServer(t, model.Profile{Endpoints: []model.Endpoint{adopted("through-lo", "lo", true)},
+		RoutingLists: []model.RoutingList{rl}}, "")
+	s.allowInternalFetch = true
+	var path feedDialNote
+	if _, _, err := s.fetchOne(withFeedDialNote(context.Background(), &path), rl); err != nil {
+		t.Fatal(err)
+	}
+	if !path.dialed.Load() || path.unbound.Load() {
+		t.Fatalf("a bound fetch recorded dialed %v unbound %v", path.dialed.Load(), path.unbound.Load())
+	}
+	// The same id is a proxy outbound now, with no link to bind to: asked now, the rule says provider.
+	if err := s.store.Replace(model.Profile{Endpoints: []model.Endpoint{proxied("through-lo")}, RoutingLists: []model.RoutingList{rl}}); err != nil {
+		t.Fatal(err)
+	}
+	if !s.feedLeftOverWAN(rl) {
+		t.Fatal("the fixture did not change the rule's answer")
+	}
+	if s.feedFetchedOverWAN(&path, rl) {
+		t.Fatal("a feed downloaded through its link reads as downloaded over the provider")
+	}
+}

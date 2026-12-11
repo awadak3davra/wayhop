@@ -2,12 +2,12 @@
 # scripts/build-amneziawg-go.sh and .github/workflows/awg.yml. Every fetch is refused unless the tag
 # resolves to the pinned commit, so a moved tag cannot change what we ship.
 # The three upstream versions below are mutually consistent: kmod 3.1.20260906 carries the
-# RandomTrailers fix that makes it match go 3.1.20260828, and tools older than 3.1.20260812 fail
+# RandomTrailers fix that makes it match go 3.1.20260828 and later (3.1.20261116 adds only fixes), and tools older than 3.1.20260812 fail
 # `setconf` on 3.1 keys. See docs/AWG_FULL_INSTALL.md (development repository).
 
 AWG_GO_REPO="https://github.com/amnezia-vpn/amneziawg-go"
-AWG_GO_TAG="v3.1.20260828"
-AWG_GO_COMMIT="b5928efb6ca19f0153958460c3d141f04abc5c2e"
+AWG_GO_TAG="v3.1.20261116"
+AWG_GO_COMMIT="08fe3d33bbb116be09a6183d02609311b8b0c9e8"
 
 AWG_TOOLS_REPO="https://github.com/amnezia-vpn/amneziawg-tools"
 AWG_TOOLS_TAG="v3.1.20260812"

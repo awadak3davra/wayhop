@@ -46,6 +46,9 @@ type InstallFit struct {
 	// unpacked into RAM at each start: Need is then the gzip's, and the running binary costs its
 	// unpacked size in RAM. Empty for an ordinary install.
 	Mode string `json:"mode,omitempty"`
+	// Refusal is what Install would answer where the flash is not the reason it would refuse (too
+	// little free memory): the page shows it in place of advice about the flash.
+	Refusal string `json:"refusal,omitempty"`
 	// Space is the engine install's own plan: the binary's size (exact or estimated), where it is
 	// staged, and whether the binary it replaces counts as room. Nil for a companion or WayHop itself.
 	Space *EngineSpace `json:"space,omitempty"`
@@ -83,6 +86,12 @@ func (u *Updater) Fit(ctx context.Context, e Engine, tag string) (InstallFit, er
 		sp := planEngineSpace(withBinary(u.spaceInputs(dst, *asset), size, *asset))
 		f.Need, f.Avail, f.AvailKnown, f.Fits = sp.Need, sp.FlashFree, sp.FlashKnown, sp.Fits
 		f.ShortfallMiB = sp.Shortfall()
+		// Install refuses on memory too, whatever the flash holds. Left out, the page promised an
+		// install that the click then refused, which on a 128 MB router is the usual case.
+		if sp.MemShort {
+			f.Fits = false
+			f.Refusal = memRefusal(e.ID, sp.MemAvail, sp.MemNeed).Error()
+		}
 		f.Space = &sp
 		return f, nil
 	}

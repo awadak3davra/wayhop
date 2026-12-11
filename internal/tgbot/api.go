@@ -15,6 +15,7 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -24,9 +25,32 @@ import (
 // stand in for it where api.telegram.org is blocked.
 const DefaultAPIBase = "https://api.telegram.org"
 
-// maxResponseBytes caps a Bot API response. getUpdates with 100 updates of long messages stays far
-// below this; anything bigger is not the Bot API talking.
+// maxResponseBytes caps a Bot API response.
 const maxResponseBytes = 4 << 20
+
+// updatesPerPoll is how many updates one getUpdates asks for. Left to the server's default of 100,
+// a backlog of long messages passed maxResponseBytes: a message of 4096 characters outside ASCII is
+// some 25 KB of JSON, twice that when it answers another one, and anybody may write to a bot. The
+// answer was then refused whole, asked for again, and the same every time, so the bot read nothing
+// more, the owner's Keep included. 25 such updates are a third of the cap.
+const updatesPerPoll = 25
+
+// tooLargeError is an answer over maxResponseBytes. For getUpdates it carries the id of the first
+// update when that stands at the very start of the body, so a caller that asked for one update can
+// step over it.
+type tooLargeError struct {
+	Method      string
+	FirstUpdate int64
+	HaveFirst   bool
+}
+
+func (e *tooLargeError) Error() string {
+	return fmt.Sprintf("telegram %s: response larger than %d bytes", e.Method, maxResponseBytes)
+}
+
+// firstUpdateRe reads the first update's id from the head of a getUpdates answer. Anchored at the
+// start: an id is never taken from further in, where a message's own text could spell one.
+var firstUpdateRe = regexp.MustCompile(`^\s*\{\s*"ok"\s*:\s*true\s*,\s*"result"\s*:\s*\[\s*\{\s*"update_id"\s*:\s*(\d{1,18})\b`)
 
 // Client calls the Bot API. It is safe for concurrent use.
 type Client struct {
@@ -175,7 +199,12 @@ func (c *Client) do(ctx context.Context, method, contentType string, body io.Rea
 		return c.scrub(fmt.Errorf("telegram %s: read: %w", method, err))
 	}
 	if len(raw) > maxResponseBytes {
-		return fmt.Errorf("telegram %s: response larger than %d bytes", method, maxResponseBytes)
+		big := &tooLargeError{Method: method}
+		if m := firstUpdateRe.FindSubmatch(raw[:256]); m != nil && method == "getUpdates" {
+			big.FirstUpdate, _ = strconv.ParseInt(string(m[1]), 10, 64)
+			big.HaveFirst = true
+		}
+		return big
 	}
 	var env envelope
 	if err := json.Unmarshal(raw, &env); err != nil || env.OK == nil {
@@ -330,6 +359,8 @@ type Update struct {
 	Message       *Message       `json:"message,omitempty"`
 	ChannelPost   *Message       `json:"channel_post,omitempty"`
 	CallbackQuery *CallbackQuery `json:"callback_query,omitempty"`
+	// unread: decodeUpdates could read nothing of this update but its id.
+	unread bool
 }
 
 // InlineButton is one inline-keyboard button: either callback data or a URL.
@@ -389,22 +420,62 @@ func (c *Client) GetMe(ctx context.Context) (User, error) {
 // GetUpdates long-polls for updates after offset. timeout is the server-side hold in seconds; the
 // caller's context must outlive it.
 func (c *Client) GetUpdates(ctx context.Context, offset int64, timeout int) ([]Update, error) {
-	ups, _, err := c.pollUpdates(ctx, offset, timeout)
+	ups, _, err := c.pollUpdates(ctx, offset, timeout, updatesPerPoll)
 	return ups, err
 }
 
 // pollUpdates is GetUpdates that also says when the server sent its answer, by the server's clock
 // (zero when it did not say). A command's age is measured on that clock, the one its own date is
 // on: a router whose clock is off would otherwise drop fresh commands, or replay old ones.
-func (c *Client) pollUpdates(ctx context.Context, offset int64, timeout int) ([]Update, time.Time, error) {
-	var ups []Update
+func (c *Client) pollUpdates(ctx context.Context, offset int64, timeout, limit int) ([]Update, time.Time, error) {
+	var raw json.RawMessage
 	var at time.Time
 	err := c.callAt(ctx, "getUpdates", map[string]any{
 		"offset":          offset,
 		"timeout":         timeout,
+		"limit":           limit,
 		"allowed_updates": []string{"message", "callback_query", "channel_post"},
-	}, &ups, &at)
+	}, &raw, &at)
+	if err != nil {
+		return nil, at, err
+	}
+	ups, err := decodeUpdates(raw)
 	return ups, at, err
+}
+
+// decodeUpdates reads a getUpdates result. An update of a shape this build does not read (a field
+// whose type a later Bot API changed) used to fail the whole batch, which was then asked for again
+// and failed the same way for good. Such an update is returned with its id alone, so the caller's
+// offset moves past it and the others are handled.
+func decodeUpdates(raw json.RawMessage) ([]Update, error) {
+	var ups []Update
+	whole := json.Unmarshal(raw, &ups)
+	if whole == nil {
+		return ups, nil
+	}
+	var each []json.RawMessage
+	if err := json.Unmarshal(raw, &each); err != nil {
+		return nil, fmt.Errorf("telegram getUpdates: decode result: %w", err)
+	}
+	ups = make([]Update, 0, len(each))
+	for _, one := range each {
+		var u Update
+		if json.Unmarshal(one, &u) != nil {
+			var id struct {
+				UpdateID *int64 `json:"update_id"`
+			}
+			if json.Unmarshal(one, &id) != nil || id.UpdateID == nil {
+				continue // not even an id: a later update's id carries the offset past it
+			}
+			u = Update{UpdateID: *id.UpdateID, unread: true}
+		}
+		ups = append(ups, u)
+	}
+	if len(ups) == 0 && len(each) > 0 {
+		// Nothing to move the offset with: an error, so the caller backs off instead of spinning.
+		return nil, fmt.Errorf("telegram getUpdates: decode result: %w", whole)
+	}
+	return ups, nil
 }
 
 // SendMessage sends HTML text to chat and returns the sent message.

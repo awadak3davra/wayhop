@@ -55,11 +55,14 @@ func hysteria2Extras(e *model.Endpoint, ob map[string]any, coreVersion string) e
 			return nil
 		}
 		obfs := map[string]any{"type": "gecko", "password": pw}
-		if n := intp(p, "obfs_min_packet_size"); n > 0 {
-			obfs["min_packet_size"] = n
+		// Only bounds the core can take (model.GeckoPacketSizes): this is where every importer's and
+		// every saved profile's values meet the shared configuration.
+		lo, hi := model.GeckoPacketSizes(intp(p, "obfs_min_packet_size"), intp(p, "obfs_max_packet_size"))
+		if lo > 0 {
+			obfs["min_packet_size"] = lo
 		}
-		if n := intp(p, "obfs_max_packet_size"); n > 0 {
-			obfs["max_packet_size"] = n
+		if hi > 0 {
+			obfs["max_packet_size"] = hi
 		}
 		ob["obfs"] = obfs
 	}

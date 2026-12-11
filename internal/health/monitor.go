@@ -694,8 +694,8 @@ func (m *Monitor) applyResults(tgs []target, states []State, lats []int, now int
 // cannot manufacture a group outage. This one recorded truth feeds Snapshot, RecentWindows and
 // the failover event log, preventing those APIs from contradicting each other.
 func (m *Monitor) applyResultsWithGroups(tgs []target, groups []model.Group, states []State, lats []int, now int64) {
-	localFault := allEndpointsDown(tgs, states)
 	m.mu.Lock()
+	localFault := m.localFaultLocked(tgs, states)
 	m.localFault = localFault
 	m.mu.Unlock()
 	for i, tg := range tgs {
@@ -792,6 +792,31 @@ func allEndpointsDown(tgs []target, states []State) bool {
 		}
 	}
 	return definite >= 2
+}
+
+// localFaultLocked is the tick's local-fault verdict: no endpoint answered, and at least two of those
+// that failed were not down already. An exit that has been down for hours failing once more says
+// nothing about the uplink. Counted with the rest, it turned the failure of the one exit that still
+// worked into "every exit down at once": that exit was then held alive for as long as it stayed dead,
+// with the uplink fine, so list failover and the kernel elector kept sending traffic into it, no
+// "down" event was logged, and the panel showed a local network problem that was not there. Exits the
+// gate holds stay committed alive, so a real outage of the uplink keeps its count from tick to tick.
+// One working exit failing beside dead ones is recorded as any single exit's failure is. Caller
+// holds m.mu.
+func (m *Monitor) localFaultLocked(tgs []target, states []State) bool {
+	if !allEndpointsDown(tgs, states) {
+		return false
+	}
+	fresh := 0
+	for i, tg := range tgs {
+		if tg.kind != "endpoint" || states[i] != Down {
+			continue
+		}
+		if st := m.stats[tg.id]; st == nil || st.state != Down {
+			fresh++
+		}
+	}
+	return fresh >= 2
 }
 
 // LocalFault reports whether the last tick looked like a local-uplink/shared-upstream outage
@@ -1044,6 +1069,18 @@ func (m *Monitor) ProbeOne(ctx context.Context, id string) View {
 		m.mu.Lock()
 		delete(m.probeFails, id)
 		m.mu.Unlock()
+	}
+	if st == Down && tgt.kind == "endpoint" && m.LocalFault() {
+		// The ticks hold every exit while the uplink looks down, and a test asked for by hand has to
+		// hold it too: recorded, two presses during an outage (Test, Check all, the bot) committed a
+		// working exit down, logged a "down" event for it, and left it down for two ticks after the
+		// uplink was back, with the others untouched, so failover moved traffic off it. The answer
+		// still says what this test measured.
+		v := m.viewWithCause(id)
+		if v.State != string(Down) {
+			v.State, v.Handshake, v.LatencyMs = string(Down), "failed", 0
+		}
+		return v
 	}
 	m.record(id, tgt.name, tgt.kind, st, lat, nowMS())
 	return m.viewWithCause(id)

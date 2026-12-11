@@ -3,6 +3,53 @@
 All notable changes to WayHop are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.6.1] — 2026-12-11
+
+A fix release: a review loop over 0.6.0 (security first, then correctness) and the components
+WayHop builds moved to their newest releases.
+
+### Changed
+- **AmneziaWG userspace engine** built from amneziawg-go v3.1.20261116 (fixes only: junk sizes with
+  jmin above jmax refused instead of underflowing, negative tag lengths refused, I1-I5 and S4 safe to
+  change while handshakes run). A tunnel set with Jmin above Jmax now fails to start with
+  an error on the userspace engine, where it used to send malformed junk packets.
+- **Built with Go 1.27.5**, the newest Go release. The sing-box check in CI now also runs 1.14.9.
+- **Uninstall puts dnsmasq back.** Removing WayHop restores the dnsmasq files from before its DNS page
+  and restarts dnsmasq; if dnsmasq refuses them, both files stay as they were and `--purge` keeps the
+  originals.
+
+### Fixed
+- **Security.** The subscription download guard also refuses the router's LAN neighbours; one LAN
+  host can no longer take the panel's whole connection budget; the change review no longer shows an
+  AmneziaWG 3 header protection key, or credentials inside URLs, in clear; the OpenWrt plan preview is
+  not cacheable; a local user can no longer block updates with a stale lock file.
+- **Subscriptions.** A short or partial answer no longer wipes the working set; a credential reset no
+  longer duplicates every server; endpoints imported on 0.5.x and servers in a group that is in use
+  are handled; two refreshes at once no longer overwrite each other.
+- **Engine installs.** The old binary is not removed before the new one is safely in place; an install no
+  longer stages on the install directory's own filesystem; a failed first start on a new core rolls back.
+- **Safe Test.** The check after a rollback asks through the restored configuration; window timing
+  survives the clock being stepped; a window whose check cannot run still closes; Keep and Roll back
+  no longer race.
+- **Health and failover.** No false "local fault" from exits already down; manual tests during a local
+  fault no longer bypass the gate; a clock set back no longer stalls failover or fastest-list cycles;
+  members inside a nested group are elected by the kernel plane (a group of groups had no failover);
+  an all-down list no longer rides a re-seeded dead tunnel between its cycles; group decisions no
+  longer use another list's stale measurement; the probe rotation reaches every tunnel under load.
+- **KeeneticOS.** The same route is no longer written twice; endpoints on one server address,
+  non-ASCII names and hand-deleted routes no longer fail an Apply; unchanged tunnels are no longer
+  recreated under new names; the default-route order stays stable across Applies.
+- **OpenWrt.** A rotated peer key is seen; a stored plan is refused when the firewall zones were reordered since it was built; peer
+  sections added in LuCI are left alone; a failed commit step no longer leaves changes staged; an
+  emptied option is removed; a change of protocol is applied cleanly.
+- **DNS page.** A write is refused when the `conf-dir` filter would make dnsmasq skip the chain file;
+  files the main config includes are named; the interception verdict reads nftables per family and
+  interface (fw4's IPv4-only redirect with IPv6 on the LAN is reported as open over IPv6) and no
+  longer counts the router's own lookups as interception.
+- **Telegram bot, store, backups.** Keep / Roll back survive a bot restart; an oversized update no
+  longer stalls the bot; deleting an endpoint that carries a tunnel prunes its paths; Undo of a list
+  delete and a failed backup restore leave a valid profile.
+
 ## [0.6.0] — 2026-12-09
 
 ### Upgrade note

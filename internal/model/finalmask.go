@@ -138,6 +138,27 @@ type FinalMaskSalamander struct {
 // Gecko reports the gecko form.
 func (s FinalMaskSalamander) Gecko() bool { return s.MaxPacketSize > 0 }
 
+// GeckoPacketSizeMax is the largest gecko packet size bound a link may carry.
+const GeckoPacketSizeMax = 2048
+
+// GeckoPacketSizes is the gecko packet size bounds a core may be given, 0 for one that is left to the
+// core's default: each within 1-GeckoPacketSizeMax, the lower not above the upper. They come from a
+// link or a subscription entry, and the core's configuration is one file for every connection: a pair
+// the core refuses (reversed, or far too large) would fail the configuration of all of them, not of
+// the one entry that carried it. A reversed pair is dropped whole, since neither end can be trusted.
+func GeckoPacketSizes(min, max int) (int, int) {
+	if min < 1 || min > GeckoPacketSizeMax {
+		min = 0
+	}
+	if max < 1 || max > GeckoPacketSizeMax {
+		max = 0
+	}
+	if min > 0 && max > 0 && min > max {
+		return 0, 0
+	}
+	return min, max
+}
+
 // TakeFinalMaskSalamander takes a finalmask's salamander mask out of raw. It returns the mask, the
 // finalmask without it ("" when nothing else is left), and whether there was one. A finalmask with
 // no salamander mask comes back unchanged. Chained salamander masks, a mask without a password, a
@@ -186,8 +207,8 @@ func TakeFinalMaskSalamander(raw string) (FinalMaskSalamander, string, bool, err
 			return none, raw, true, errors.New("the salamander mask's packetSize is not what Xray reads")
 		}
 		if to > 0 {
-			if from <= 0 || to > 2048 {
-				return none, raw, true, errors.New("the salamander mask's packetSize is outside 1-2048")
+			if from <= 0 || to > GeckoPacketSizeMax || from > to {
+				return none, raw, true, errors.New("the salamander mask's packetSize is not a range within 1-2048")
 			}
 			out.MinPacketSize, out.MaxPacketSize = from, to
 		}

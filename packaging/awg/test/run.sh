@@ -87,7 +87,7 @@ cat > "$BIN/amneziawg-go" <<'EOF'
 #!/bin/sh
 grep -q '^amneziawg-go ' "$AWG_STUB_DIR/installed" || { echo "amneziawg-go: not found"; exit 127; }
 [ -f "$AWG_STUB_DIR/verify_fail" ] && { echo "amneziawg-go: Exec format error"; exit 1; }
-echo "amneziawg-go v3.1.20260828"
+echo "amneziawg-go v3.1.20261116"
 EOF
 chmod +x "$BIN"/*
 

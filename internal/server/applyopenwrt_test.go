@@ -30,10 +30,24 @@ func (runner *exactOpenWrtRunner) Run(_ context.Context, _ string, name string, 
 	case cmd == "uci show network":
 		return runner.network + renderExactOpenWrtStaged(runner.staged), nil
 	case cmd == "uci show firewall":
-		if runner.firewall != "" {
-			return runner.firewall, nil
+		return runner.firewallNow(), nil
+	case strings.HasPrefix(cmd, "uci add_list firewall."):
+		// The zone attach shows in the next read, as on the router: the apply reads it back.
+		assignment := strings.TrimPrefix(cmd, "uci add_list ")
+		key, value, _ := strings.Cut(assignment, "=")
+		lines := strings.Split(strings.TrimRight(runner.firewallNow(), "\n"), "\n")
+		merged := false
+		for i := range lines {
+			if strings.HasPrefix(lines[i], key+"=") {
+				lines[i] += " " + value
+				merged = true
+			}
 		}
-		return "firewall.@zone[0]=zone\nfirewall.@zone[0].name='vpn'\n", nil
+		if !merged {
+			lines = append(lines, assignment)
+		}
+		runner.firewall = strings.Join(lines, "\n") + "\n"
+		return "", nil
 	case strings.HasPrefix(cmd, "uci set network."), strings.HasPrefix(cmd, "uci add_list network."),
 		strings.HasPrefix(cmd, "uci -q delete network."):
 		runner.staged = append(runner.staged, cmd)
@@ -45,6 +59,13 @@ func (runner *exactOpenWrtRunner) Run(_ context.Context, _ string, name string, 
 	default:
 		return "", nil
 	}
+}
+
+func (runner *exactOpenWrtRunner) firewallNow() string {
+	if runner.firewall != "" {
+		return runner.firewall
+	}
+	return "firewall.@zone[0]=zone\nfirewall.@zone[0].name='vpn'\n"
 }
 
 func TestExactOpenWrtCommandEnvelopeRejectsShellEscape(t *testing.T) {
@@ -335,5 +356,56 @@ func TestExactOpenWrtCompatibilityHasNoNativeInterfaceClaim(t *testing.T) {
 	plan.Decisions[0].Interface = "wrtun0"
 	if err := validateExactOpenWrtTarget(plan); !errors.Is(err, errExactOpenWrtPlan) {
 		t.Fatalf("invented OpenWrt compatibility interface accepted: %v", err)
+	}
+}
+
+// A plan that found the tunnel in its zone adds nothing to the firewall. The convergence check held
+// it to the zone all the same: with the tunnel taken out of its zone in LuCI, or the zone deleted
+// there, a plan the router already matched went to Plan.Apply at every boot, which refuses a router
+// that is not as the plan found it, and the native step failed ahead of the core's start. A plan
+// that does attach the tunnel is still held to it (the partial-state test above).
+func TestExactOpenWrtNativeAdapterReplayOfAPlanThatNeverAttachedIsNotHeldToTheZone(t *testing.T) {
+	desired, host, capture := executionNativeTestTuple(t)
+	first, err := buildExecutionNativeArtifactV1(desired, host, capture, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	created := first.Plan.OpenWrt[0]
+	applied := capture.NetworkUCI + renderExactOpenWrtStaged(created.Commands)
+	// The router as the stored plan found it: the tunnel there, in its zone, with an older peer key.
+	capture.NetworkUCI = strings.Replace(applied, "PUBLIC-MARKER", "OLDER-PUBLIC-MARKER", 1)
+	capture.FirewallUCI += "firewall.@zone[0].network='" + created.Iface + "'\n"
+	if capture.NetworkUCI == applied {
+		t.Fatal("the fixture's older key was not written")
+	}
+	artifact, err := buildExecutionNativeArtifactV1(desired, host, capture, &first.Plan) // the earlier plan is what says the tunnel is WayHop's
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := artifact.Plan.OpenWrt[0]
+	if plan.StagesFirewall() || plan.Zone != "vpn" {
+		t.Fatalf("this test needs a plan with a zone that stages nothing on the firewall: zone %q, commands %q", plan.Zone, plan.Commands)
+	}
+	for name, firewall := range map[string]string{
+		"taken out of the zone": "firewall.@zone[0]=zone\nfirewall.@zone[0].name='vpn'\n",
+		"the zone deleted":      "firewall.@zone[0]=zone\nfirewall.@zone[0].name='lan'\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			runner := &exactOpenWrtRunner{network: applied, firewall: firewall}
+			adapter, err := newExactOpenWrtNativeAdapter(runner)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := adapter.prepare(context.Background(), artifact.Plan); err != nil {
+				t.Fatalf("the replay of a plan the router already matches failed, as it would at every boot: %v", err)
+			}
+			for _, call := range runner.calls {
+				if strings.HasPrefix(call, "uci set ") || strings.HasPrefix(call, "uci add_list ") ||
+					strings.HasPrefix(call, "uci del_list ") || strings.HasPrefix(call, "uci -q delete ") ||
+					strings.Contains(call, " commit ") || strings.Contains(call, " reload") {
+					t.Fatalf("the replay mutated OpenWrt: %q", call)
+				}
+			}
+		})
 	}
 }

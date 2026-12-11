@@ -109,12 +109,16 @@ const SupervisorPIDFile = "/tmp/wayhop-update-verify.pid"
 // rollback() removes it before it stops the service, restores the copy and waits up to 60 s for the
 // old build; proven() removes it before it compresses the rollback copy, 10-40 s on a reference OpenWrt router. The
 // liveness test is the init script's `kill -0`.
+//
+// Only the supervisor's own file counts (readOwnFile). Any user of the router can create that name,
+// and a file naming a process that always lives (pid 1) would refuse every update, WayHop's own and
+// each component's, for as long as it lay there; a FIFO under that name would hang the check itself.
 func SupervisorAlive(pidFile string) (pid int, alive bool) {
-	b, err := os.ReadFile(pidFile)
-	if err != nil {
+	b, ok := readOwnFile(pidFile)
+	if !ok {
 		return 0, false
 	}
-	pid, err = strconv.Atoi(strings.TrimSpace(string(b)))
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
 	if err != nil || pid <= 0 {
 		return 0, false
 	}

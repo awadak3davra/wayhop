@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 
@@ -213,14 +214,22 @@ func (adapter *exactOpenWrtNativeAdapter) targetConverged(
 	if err != nil {
 		return false, errExactOpenWrtOperation
 	}
-	zone, ok := netvpn.FindZone(netvpn.ParseFirewallZones(firewall), plan.Zone)
-	if !ok {
-		return false, nil
-	}
-	for _, iface := range zone.Networks {
-		if iface == plan.Iface {
-			return true, nil
+	if zone, ok := netvpn.FindZone(netvpn.ParseFirewallZones(firewall), plan.Zone); ok {
+		for _, iface := range zone.Networks {
+			if iface == plan.Iface {
+				return true, nil
+			}
 		}
+	}
+	// A plan that found the tunnel in its zone adds nothing to the firewall, and what the zone lists
+	// today is the operator's, not this plan's to demand (netvpn holds it to its zone on the same
+	// terms). Demanded all the same, a tunnel taken out of its zone in LuCI, or a zone deleted there,
+	// sent the plan to Plan.Apply at every boot, which refuses a router that already has what the
+	// plan writes: the native step failed ahead of the core's start, every time.
+	if !plan.StagesFirewall() {
+		log.Printf("native: %s is not in firewall zone %q any more; its plan did not put it there and leaves the zone as it is",
+			plan.Iface, plan.Zone)
+		return true, nil
 	}
 	return false, nil
 }

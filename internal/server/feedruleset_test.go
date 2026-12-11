@@ -361,3 +361,49 @@ func TestMaterializeKeeneticCompatibilityFeedInFile(t *testing.T) {
 		t.Fatal("a feed-only change on the compatibility core changed its config")
 	}
 }
+
+// A swap that is taken back but whose previous file cannot be written leaves the record at the
+// previous revision. The files every core start writes must be that revision's too: before, the
+// swap's own files stayed the installed set and came back at every restart until the next Apply.
+func TestFeedAutoPass_AFailedPutBackStillLeavesThePreviousFilesForTheNextStart(t *testing.T) {
+	h, path := rsfHarness(t)
+	h.download(plus10)
+	calls := 0
+	h.s.feedAuto.probe = func(context.Context) failsafe.Health {
+		if calls++; calls == 1 {
+			return failsafe.HealthUp // before the swap
+		}
+		if calls == 2 { // the new file is in: nothing can be written over it from here
+			if got := rsfPrefixes(t, path); got != 1010 {
+				t.Errorf("the swap wrote %d prefixes, want 1010", got)
+			}
+			_ = os.Remove(path)
+			if err := os.MkdirAll(filepath.Join(path, "in-the-way"), 0o755); err != nil {
+				t.Error(err)
+			}
+		}
+		return failsafe.HealthDown
+	}
+
+	h.s.feedAutoPass(context.Background())
+
+	if st := h.s.feedState("af"); st.Outcome != feedOutcomeReverted {
+		t.Fatalf("state %+v, want reverted", st)
+	}
+	if h.s.committedRevision().Rev != "rev-files" {
+		t.Fatalf("committed %q, want the previous revision", h.s.committedRevision().Rev)
+	}
+	if info, err := os.Stat(path); err != nil || !info.IsDir() {
+		t.Fatalf("the fixture did not block the put-back: %v", err)
+	}
+	// The way is clear again and the core starts: its pre-start hook writes the files.
+	if err := os.RemoveAll(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.s.ensureCoreRuleSets(); err != nil {
+		t.Fatal(err)
+	}
+	if got := rsfPrefixes(t, path); got != 1000 {
+		t.Fatalf("a core start wrote %d prefixes: the reverted update's file, not the previous revision's 1000", got)
+	}
+}

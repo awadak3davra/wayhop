@@ -2,7 +2,16 @@
 
 package updatetx
 
-import "syscall"
+import (
+	"os"
+	"syscall"
+)
+
+// readOwnFile reads path. The ownership the router's /tmp needs checked has no meaning here.
+func readOwnFile(path string) ([]byte, bool) {
+	b, err := os.ReadFile(path)
+	return b, err == nil
+}
 
 // stillActive is STILL_ACTIVE, the exit code Windows reports for a process that has not exited.
 const stillActive = 259

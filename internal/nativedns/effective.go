@@ -254,6 +254,52 @@ func (r bypassRules) refusesAll(iface string) bool {
 	return false
 }
 
+// reIptChain and reIptJump read the chain a `-S` rule line is in and the chain it jumps to.
+var (
+	reIptChain = regexp.MustCompile(`^-A\s+(\S+)`)
+	reIptJump  = regexp.MustCompile(`\s-[jg]\s+(\S+)`)
+)
+
+// lanNatRules is a nat `-S` dump without the rules only the router's own traffic meets: those in
+// OUTPUT or POSTROUTING and in chains reached from them and not from PREROUTING. A redirect of the
+// router's own lookups (`-A OUTPUT ... --dport 53 -j REDIRECT`) forces no LAN client anywhere, and
+// read as interception it let the check say the LAN's :53 was shut while every client could use a
+// resolver of its own. The nftables reader makes the same distinction (DetectFromNft). A chain the
+// dump shows no way into is kept: a partial dump is not evidence that nothing reaches it.
+func lanNatRules(natRules string) string {
+	lines := strings.Split(natRules, "\n")
+	jumps := map[string][]string{}
+	for _, ln := range lines {
+		c := reIptChain.FindStringSubmatch(ln)
+		j := reIptJump.FindStringSubmatch(ln)
+		if c != nil && j != nil {
+			jumps[c[1]] = append(jumps[c[1]], j[1])
+		}
+	}
+	reach := func(roots ...string) map[string]bool {
+		seen := map[string]bool{}
+		for len(roots) > 0 {
+			name := roots[0]
+			roots = roots[1:]
+			if seen[name] {
+				continue
+			}
+			seen[name] = true
+			roots = append(roots, jumps[name]...)
+		}
+		return seen
+	}
+	fromLAN, own := reach("PREROUTING"), reach("OUTPUT", "POSTROUTING")
+	kept := lines[:0:0]
+	for _, ln := range lines {
+		if c := reIptChain.FindStringSubmatch(ln); c != nil && own[c[1]] && !fromLAN[c[1]] {
+			continue
+		}
+		kept = append(kept, ln)
+	}
+	return strings.Join(kept, "\n")
+}
+
 // readBypassRules parses `-S` output: natRules for the :53 redirect, allRules (nat + filter) for the
 // :853 rule and the :443 rule that names destinations.
 func readBypassRules(natRules, allRules string) bypassRules {
@@ -267,7 +313,7 @@ func readBypassRules(natRules, allRules string) bypassRules {
 		r.routes[route] = rr
 	}
 	// A :53 hijack (a nat REDIRECT/DNAT on --dport 53) = LAN DNS forced to a local resolver.
-	for _, ln := range strings.Split(natRules, "\n") {
+	for _, ln := range strings.Split(lanNatRules(natRules), "\n") {
 		if !reDport53.MatchString(ln) {
 			continue
 		}
@@ -425,12 +471,14 @@ func RunEffectivePath(run Runner) EffectivePath {
 			ep.Notes = nil
 			ep.LeakRisk = false
 			applyLeakVerdict(&ep)
+			// An inet table carries both families in one rule, unless the rule says otherwise, and
+			// the redirect fw4 writes by default does: `meta nfproto ipv4`.
+			checkIPv6Nft(&ep, run, addrs, nf)
 		} else {
 			markRulesUnknown(&ep)
 		}
 	} else {
-		// IPv6 is judged on the iptables path only. nft's inet tables carry both families in one
-		// rule, and that path is reached only when there is no iptables to read.
+		// On the iptables path IPv6 has a firewall of its own to read.
 		checkIPv6(&ep, run, v4, addrs)
 	}
 	// The bindings are read from iptables, so a router answered by nftables has none to compare.
@@ -575,6 +623,43 @@ func checkIPv6(ep *EffectivePath, run Runner, v4 bypassRules, addrs string) {
 	applyLeakVerdict(ep)
 	ep.Notes = append(ep.Notes, fmt.Sprintf("The LAN also has IPv6: %s holds a routable address. %s "+
 		"A device using IPv6 can reach its own resolver past the router DNS.", v6Iface, claim))
+}
+
+// checkIPv6Nft is checkIPv6 for a router read through nftables: an interface whose plain DNS an IPv4
+// redirect takes, holding a routable IPv6 address, with no redirect that takes IPv6 from it. A client
+// there reaches a resolver of its own over IPv6 and nothing sends it back.
+//
+// As in checkIPv6, the LAN is what the IPv4 redirect is bound to by name. Under a redirect bound to
+// no interface, one an IPv6 default route leaves through is the uplink and is skipped; with no such
+// route read, which side an interface faces is unknown, and only a bridge is taken for the LAN.
+func checkIPv6Nft(ep *EffectivePath, run Runner, addrs string, nf NftFindings) {
+	if !nf.Hijack53 {
+		return
+	}
+	var uplinks map[string]bool
+	for _, iface := range routableIPv6Interfaces(addrs) {
+		if !nf.Guards4.Names(iface) {
+			if !nf.Guards4.Covers(iface) {
+				continue // no IPv4 redirect takes this interface either: IPv6 lacks nothing IPv4 has
+			}
+			if uplinks == nil {
+				uplinks = ipv6DefaultRouteInterfaces(run)
+			}
+			if uplinks[iface] || (len(uplinks) == 0 && !strings.HasPrefix(iface, "br")) {
+				continue
+			}
+		}
+		if nf.Guards6.Covers(iface) {
+			continue
+		}
+		ep.IPv6Gaps = []string{GapPlain53}
+		ep.Notes = nil
+		ep.LeakRisk = false
+		applyLeakVerdict(ep)
+		ep.Notes = append(ep.Notes, fmt.Sprintf("The LAN also has IPv6: %s holds a routable address. The redirect of plain DNS (:53) "+
+			"there is written for IPv4 only (nftables), and nothing does the same for IPv6. A device using IPv6 can reach its own resolver past the router DNS.", iface))
+		return
+	}
 }
 
 // routableIPv6Interfaces lists, in order, the interfaces holding an IPv6 address a LAN client could

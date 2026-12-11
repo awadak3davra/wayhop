@@ -42,7 +42,24 @@ const (
 	engineCheckDelay = 45 * time.Second
 	// engineCheckRetry is the wait before trying again when an Apply holds the lock or a capture failed.
 	engineCheckRetry = 2 * time.Minute
+	// engineCheckRetryMax caps the wait between tries of a comparison that keeps failing for the same
+	// record (an access policy deleted in the router's own UI, a profile this build refuses). Such a
+	// failure does not pass with time, and each try is a capture and a compile under the Apply lock.
+	engineCheckRetryMax = 6 * time.Hour
 )
+
+// engineRetryWait is the wait after the fails-th failed comparison in a row of one record: doubled
+// each time, up to engineCheckRetryMax.
+func engineRetryWait(fails int) time.Duration {
+	d := engineCheckRetry
+	for i := 1; i < fails && d < engineCheckRetryMax; i++ {
+		d *= 2
+	}
+	if d > engineCheckRetryMax {
+		d = engineCheckRetryMax
+	}
+	return d
+}
 
 // Planes the comparison names.
 const (
@@ -72,9 +89,15 @@ type engineUpdateBox struct {
 	ctx     context.Context
 	checks  int // materializations run (tests: never one per poll)
 
+	failKey  string        // the record whose comparison failed last
+	fails    int           // and how many times in a row
+	retryIn  time.Duration // the wait the last engineCheck that reported retry asked for
+	retrySeq int           // bumped by every check that starts: a retry still waiting is then stale
+
 	delay   time.Duration                                             // 0: engineCheckDelay
 	build   func() string                                             // engineBuildID
 	compute func(context.Context, *appliedRevision) ([]string, error) // engineDiff
+	after   func(time.Duration) <-chan time.Time                      // time.After, for the retry wait
 }
 
 var (
@@ -199,17 +222,34 @@ func (s *Server) kickEngineCheck() {
 		return
 	}
 	s.engineUpd.running = true
+	// A retry an earlier check left waiting is superseded by this one: without this every kick that
+	// arrives during a wait (an Apply ending, a rollback) would add one more retry chain.
+	s.engineUpd.retrySeq++
+	seq := s.engineUpd.retrySeq
 	ctx := s.engineUpd.ctx
 	s.engineUpd.mu.Unlock()
 	go func() {
 		retry := s.engineCheck(ctx)
 		s.engineUpd.mu.Lock()
 		s.engineUpd.running = false
+		wait, after := s.engineUpd.retryIn, s.engineUpd.after
 		s.engineUpd.mu.Unlock()
-		if retry && ctx.Err() == nil {
-			select {
-			case <-ctx.Done():
-			case <-time.After(engineCheckRetry):
+		if !retry || ctx.Err() != nil {
+			return
+		}
+		if wait <= 0 {
+			wait = engineCheckRetry
+		}
+		if after == nil {
+			after = time.After
+		}
+		select {
+		case <-ctx.Done():
+		case <-after(wait):
+			s.engineUpd.mu.Lock()
+			stale := s.engineUpd.retrySeq != seq
+			s.engineUpd.mu.Unlock()
+			if !stale {
 				s.kickEngineCheck()
 			}
 		}
@@ -242,6 +282,9 @@ func (s *Server) engineCheck(ctx context.Context) (retry bool) {
 		return false
 	}
 	if !s.lockApply(ctx) {
+		s.engineUpd.mu.Lock()
+		s.engineUpd.retryIn = engineCheckRetry
+		s.engineUpd.mu.Unlock()
 		return true
 	}
 	defer s.applyMu.Unlock()
@@ -260,11 +303,24 @@ func (s *Server) engineCheck(ctx context.Context) (retry bool) {
 	s.engineUpd.mu.Unlock()
 	planes, err := compute(ctx, c)
 	if err != nil {
-		log.Printf("engine update: the committed configuration could not be generated again: %v", err)
+		// Tried again, since a router that could not be read answers later; but with a growing wait,
+		// and said once: a record that cannot be generated again stays that way until the next Apply.
+		s.engineUpd.mu.Lock()
+		if s.engineUpd.failKey != key {
+			s.engineUpd.failKey, s.engineUpd.fails = key, 0
+		}
+		s.engineUpd.fails++
+		fails := s.engineUpd.fails
+		s.engineUpd.retryIn = engineRetryWait(fails)
+		s.engineUpd.mu.Unlock()
+		if fails == 1 {
+			log.Printf("engine update: the committed configuration could not be generated again: %v (tried again with a growing wait, up to %s)", err, engineCheckRetryMax)
+		}
 		return true
 	}
 	s.engineUpd.mu.Lock()
 	s.engineUpd.key, s.engineUpd.planes, s.engineUpd.known = key, planes, true
+	s.engineUpd.failKey, s.engineUpd.fails = "", 0
 	s.engineUpd.mu.Unlock()
 	if len(planes) > 0 {
 		log.Printf("engine update: WayHop %s generates another configuration (%s) than the one applied; one Apply puts it in service (%d ms)",

@@ -25,6 +25,9 @@ func AdoptOpenWrt(run Runner) (NativeDNS, error) {
 	return nd, nil
 }
 
+// sourceResolvFile marks a resolver read from dnsmasq's resolv file: shown, never written back.
+const sourceResolvFile = "dnsmasq.resolvfile"
+
 // resolvFileResolvers are the WAN's servers dnsmasq forwards to from its resolv file, which it reads
 // unless noresolv is set. A stock OpenWrt names no server at all and forwards only to these, so without
 // them the DNS page would say "No upstreams detected" about a router that resolves every name (on
@@ -46,7 +49,7 @@ func resolvFileResolvers(dhcp string, nd NativeDNS, run Runner) []NativeResolver
 				continue
 			}
 			known[a] = true
-			out = append(out, NativeResolver{Kind: KindPlain, Address: a, Tier: tierForKind(KindPlain), Source: "dnsmasq.resolvfile"})
+			out = append(out, NativeResolver{Kind: KindPlain, Address: a, Tier: tierForKind(KindPlain), Source: sourceResolvFile})
 		}
 		return ns
 	})

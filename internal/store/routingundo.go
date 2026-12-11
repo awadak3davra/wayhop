@@ -97,6 +97,7 @@ func (s *Store) RestoreRoutingLists(items []RemovedRoutingList) error {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
 	p := s.snapshot()
+	was := p.Validate()
 	have := make(map[string]bool, len(p.RoutingLists))
 	for _, rl := range p.RoutingLists {
 		have[rl.ID] = true
@@ -154,6 +155,18 @@ func (s *Store) RestoreRoutingLists(items []RemovedRoutingList) error {
 				p.DNS.Rules[cur].RuleSets = next
 			}
 		}
+	}
+	// Nothing guarded what a deleted list names while it was gone: its exit, its download path, a
+	// device group or a DNS server may have been deleted or switched off since (the delete guards
+	// had no list to refuse for). Put back as it was, the list left a profile that fails validation,
+	// so every later Apply failed, and the undo had answered 200. So an undo that takes a profile
+	// from valid to failing is refused, whatever the failure: by its class only the references the
+	// model types were caught, and a deleted device group is a plain error there. On a profile that
+	// was failing already, what can be told is a failure that is not the one it had; a new one hidden
+	// behind the old (Validate reports the first) shows once the old one is repaired.
+	model.TidyListFastest(&p)
+	if err := p.Validate(); err != nil && (was == nil || was.Error() != err.Error()) {
+		return fmt.Errorf("the list cannot be put back as it was, so nothing was restored: %w", err)
 	}
 	return s.publish(&p)
 }

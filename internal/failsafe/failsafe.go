@@ -98,6 +98,9 @@ type Manager struct {
 	lastAt         int64
 	lastErr        string
 	reason         string // why the window rolled back (Reason*)
+	// blindSince is when the probe stopped answering at all (HealthUnknown) after the rollback ran,
+	// 0 while it measures. See the Unknown branch of tickHealthLocked.
+	blindSince int64
 
 	rollback    func() error
 	reboot      func()
@@ -108,7 +111,17 @@ type Manager struct {
 // New builds a Manager.
 func New(d Durations) *Manager { return &Manager{d: d, phase: "idle"} }
 
-func nowMS() int64 { return time.Now().UnixMilli() }
+// clockStart anchors the manager's clock. It keeps its monotonic reading, which time.Since uses.
+var clockStart = time.Now()
+
+// nowMS is the manager's clock, in milliseconds: the wall time this process started plus the
+// monotonic time since. A window is a set of intervals (the keep window, how long connectivity has
+// been bad), and measured on the wall clock they moved with it: NTP setting the time forward, which
+// is how every router without a battery clock starts its day, ended a Test at once as timed out and
+// brought the reboot of last resort to one check after the rollback; set backward, it stretched the
+// window and held the lost-connectivity rollback off by the size of the step. The values still read
+// as unix milliseconds for what shows them (Status.ArmedAt, LastCheckAt).
+func nowMS() int64 { return clockStart.UnixMilli() + time.Since(clockStart).Milliseconds() }
 
 // Arm starts a fail-safe window: check() reports connectivity, rollback()
 // restores the previous config, reboot() reboots (only called if allowReboot).
@@ -156,6 +169,7 @@ func (m *Manager) ArmHealth(check func() Health, rollback func() error, reboot f
 	m.badSince = 0
 	m.lastErr = ""
 	m.reason = ""
+	m.blindSince = 0
 	m.armedAt = now
 	m.deadline = now + int64(m.d.KeepWindow/time.Millisecond)
 	m.rollback = rollback // kept for RollbackNow() (read under the lock)
@@ -200,9 +214,13 @@ func (m *Manager) run(ctx context.Context, myEpoch int64, check func() Health, r
 		}
 		// The keep window's end is decided without a probe: it rolls back whatever a check would say,
 		// so waiting up to 8 s for a ping first would only delay the rollback past the countdown.
-		act := m.expire(nowMS())
+		// Both are for this window only. check() can take seconds and nothing interrupts it: a Test
+		// armed meanwhile got the verdict about the configuration before it, a failed one marking the
+		// new window degraded from before it was armed, so it rolled back a check early.
+		act := m.expireFor(myEpoch, nowMS())
 		if act == ActNone {
-			act = m.tickHealth(nowMS(), check())
+			h := check()
+			act = m.tickHealthFor(myEpoch, nowMS(), h)
 		}
 		switch act {
 		case ActRollback:
@@ -213,7 +231,12 @@ func (m *Manager) run(ctx context.Context, myEpoch int64, check func() Health, r
 			// IsCurrent(myEpoch) under its own serializing lock for the residual where
 			// this claim wins just before the supersede (see Arm / server/failsafe.go).
 			if rollback != nil && m.claimRollback(myEpoch) {
-				if err := rollback(); err != nil {
+				if err := rollback(); errors.Is(err, ErrSuperseded) {
+					// The closure found its window replaced before the epoch said so: Keep records the
+					// Test as committed under the caller's lock and calls Confirm after releasing it.
+					// A skip is not a failed rollback (rollbackNow makes the same exception): marked
+					// as one, the status showed rollback_failed until Confirm landed.
+				} else if err != nil {
 					m.markRollbackFailed(myEpoch, err)
 				} else {
 					m.markRollbackDone(myEpoch)
@@ -256,6 +279,17 @@ func (m *Manager) run(ctx context.Context, myEpoch int64, check func() Health, r
 func (m *Manager) expire(now int64) Action {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.expireLocked(now)
+}
+
+// expireFor is expire for the window epoch names: ActDone, touching nothing, once a newer window
+// replaced it, so the run() of the old one ends.
+func (m *Manager) expireFor(epoch, now int64) Action {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.epoch != epoch {
+		return ActDone
+	}
 	return m.expireLocked(now)
 }
 
@@ -315,10 +349,16 @@ func (m *Manager) extendableLocked() bool {
 func (m *Manager) claimRollback(myEpoch int64) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.epoch != myEpoch || m.dispatched {
+	// A dispatch that ended in failure may be claimed again: a manual Roll back that failed leaves
+	// the Test partly on the router, and when connectivity then stays lost the automatic rollback is
+	// due all the same. Refused, the window was relabelled "rolled back" with nothing run. The
+	// closure is safe to run again (RollbackNow retries it too), and the automatic path asks at most
+	// once more: its tick sets rolledBack before it asks.
+	if m.epoch != myEpoch || (m.dispatched && !m.rollbackFailed) {
 		return false
 	}
 	m.dispatched = true
+	m.rollbackDone, m.rollbackFailed = false, false
 	return true
 }
 
@@ -340,6 +380,10 @@ func (m *Manager) markRollbackDone(myEpoch int64) {
 	m.mu.Lock()
 	if m.epoch == myEpoch {
 		m.rollbackDone = true
+		if m.phase == "rollback_failed" { // a retry after a failed dispatch: the verdict is the retry's
+			m.phase = "rolled_back"
+		}
+		m.lastErr = ""
 	}
 	m.mu.Unlock()
 }
@@ -394,6 +438,21 @@ func (m *Manager) tick(now int64, ok bool) Action {
 func (m *Manager) tickHealth(now int64, h Health) Action {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.tickHealthLocked(now, h)
+}
+
+// tickHealthFor is tickHealth for the window epoch names: ActDone, touching nothing, once a newer
+// window replaced it.
+func (m *Manager) tickHealthFor(epoch, now int64, h Health) Action {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.epoch != epoch {
+		return ActDone
+	}
+	return m.tickHealthLocked(now, h)
+}
+
+func (m *Manager) tickHealthLocked(now int64, h Health) Action {
 	if !m.pending {
 		return ActNone
 	}
@@ -425,8 +484,31 @@ func (m *Manager) tickHealth(now int64, h Health) Action {
 		if !m.rolledBack && !m.rollbackFailed {
 			m.phase = "unverified"
 		}
+		// The rollback has run and the probe cannot say how the previous configuration fares.
+		// Nothing more can follow from this window: it never reboots on no evidence, and it closes
+		// as recovered only on a healthy check, which a router whose ping cannot run (the case
+		// HealthUnknown exists for) never gives. Held open it stayed pending for good, with the
+		// panel and the bot showing a window in progress and Roll back answering "done" to callers
+		// that then skipped their own cleanup. It closes on its rollback verdict once it has been
+		// blind for as long as a measured outage would have taken to move it: RollbackAfter with no
+		// bad streak running, RebootAfter with one. A single check that could not run (a ping cut
+		// short while the core restarts) closes nothing.
+		if m.rolledBack && m.rollbackDone {
+			if m.blindSince == 0 {
+				m.blindSince = now
+			}
+			limit := m.d.RollbackAfter
+			if m.bad {
+				limit = m.d.RebootAfter
+			}
+			if now-m.blindSince >= int64(limit/time.Millisecond) {
+				m.pending = false
+				return ActDone
+			}
+		}
 		return ActNone
 	}
+	m.blindSince = 0
 	ok := h == HealthUp
 	m.lastOk, m.lastAt = ok, now
 
@@ -479,6 +561,17 @@ func (m *Manager) tickHealth(now int64, h Health) Action {
 		return ActReboot
 	}
 	if !m.rolledBack && badFor >= int64(m.d.RollbackAfter/time.Millisecond) {
+		if m.dispatched && !m.rollbackDone && !m.rollbackFailed {
+			// A Roll back pressed by hand is running, and its outcome decides: done, it closes the
+			// window; failed, the next bad check comes back here and asks for the automatic one.
+			// Asked for now it is refused (one rollback at a time) with rolledBack already set, so
+			// when the manual one then failed nothing asked again: the Test stayed partly on the
+			// router with connectivity lost, and the window closed on rollback_failed.
+			if !m.rollbackFailed {
+				m.phase = "degraded"
+			}
+			return ActNone
+		}
 		m.rolledBack = true
 		m.phase = "rolled_back"
 		m.reason = ReasonLost
@@ -496,6 +589,8 @@ func (m *Manager) Confirm() {
 	defer m.mu.Unlock()
 	m.pending = false
 	m.phase = "committed"
+	// Kept: nothing rolled back, whatever a rollback that lost the race to this Keep had written.
+	m.reason, m.lastErr = "", ""
 	// Bump the epoch to SUPERSEDE this window (exactly as Arm does). A rollback that run()/
 	// claimRollback already DISPATCHED and that is now blocked acquiring applyMu will, once it
 	// proceeds, observe !IsCurrent(myEpoch) and skip — otherwise it fires a SPURIOUS rollback

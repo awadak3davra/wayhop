@@ -97,7 +97,7 @@ func (s *Server) fetchOne(ctx context.Context, rl model.RoutingList) (cidrs []st
 	if err != nil {
 		return nil, false, fmt.Errorf("refresh %q: %w", rl.ID, err)
 	}
-	got, skipped, err := cidrfeed.Fetch(ctx, s.listFetchClient(via), rl.CIDRSource)
+	got, skipped, err := cidrfeed.Fetch(ctx, s.listFetchClientNoting(via, feedDialNoteOf(ctx)), rl.CIDRSource)
 	if err != nil {
 		return nil, false, fmt.Errorf("refresh %q: %w", rl.ID, feedFetchError(iface, err))
 	}
@@ -197,8 +197,16 @@ func feedRefusals(err error) []*feedRefusal {
 // feed auto-apply, feedauto.go, is the only thing that puts one in by itself). Last-good is preserved on a fetch error /
 // zero-entry result via fetchOne.
 func (s *Server) refreshOne(ctx context.Context, rl model.RoutingList) (changed bool, err error) {
+	var path feedDialNote
+	ctx = withFeedDialNote(ctx, &path)
 	cidrs, cidrChanged, cidrErr := s.fetchOne(ctx, rl)
 	domains, domainChanged, domainErr := s.fetchDomainsOne(ctx, rl)
+	// The auto-apply decides about the content saved below at the refresh loop's next tick, and what
+	// it holds against is the path of the fetch that brought it: this one, not the loop's last.
+	if feedFault(cidrErr) == nil && feedFault(domainErr) == nil {
+		at, viaWAN := s.feedNow(), s.feedFetchedOverWAN(&path, rl)
+		s.feedStateUpdate(rl.ID, func(st *feedListState) { st.Fetched, st.ViaWAN = at, viaWAN })
+	}
 	// One list can carry both feeds. Each keeps its own last-good on failure, and a list where one
 	// feed fails and the other succeeds still persists the half that worked — reporting both errors.
 	err = errors.Join(cidrErr, domainErr)
@@ -232,7 +240,7 @@ func (s *Server) fetchDomainsOne(ctx context.Context, rl model.RoutingList) (dom
 	if err != nil {
 		return nil, false, fmt.Errorf("refresh %q domains: %w", rl.ID, err)
 	}
-	got, skipped, err := cidrfeed.FetchDomains(ctx, s.listFetchClient(via), rl.DomainSource)
+	got, skipped, err := cidrfeed.FetchDomains(ctx, s.listFetchClientNoting(via, feedDialNoteOf(ctx)), rl.DomainSource)
 	if err != nil {
 		return nil, false, fmt.Errorf("refresh %q domains: %w", rl.ID, feedFetchError(iface, err))
 	}
@@ -434,7 +442,8 @@ func (s *Server) cidrRefreshTick(ctx context.Context, due map[string]time.Time, 
 	// goroutine for minutes; accumulate changed caches; reschedule each attempt regardless of outcome.
 	caches := map[string]store.CacheUpdate{}
 	for _, rl := range dueList {
-		fctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		var path feedDialNote
+		fctx, cancel := context.WithTimeout(withFeedDialNote(ctx, &path), 60*time.Second)
 		cidrs, cidrChanged, cidrErr := s.fetchOne(fctx, rl)
 		// A list's two feeds are fetched under the same budget and persisted in the same batch, so a
 		// list carrying both still costs one write. One failing does not discard the other's result.
@@ -447,7 +456,7 @@ func (s *Server) cidrRefreshTick(ctx context.Context, due map[string]time.Time, 
 			due[rl.ID] = now
 		}
 		answered := feedFault(cidrErr) == nil && feedFault(domainErr) == nil
-		s.noteFeedFetch(rl.ID, now, due[rl.ID], answered, s.feedLeftOverWAN(rl))
+		s.noteFeedFetch(rl.ID, now, due[rl.ID], answered, s.feedFetchedOverWAN(&path, rl))
 		s.noteFeedRefresh(rl, now, errors.Join(cidrErr, domainErr))
 		for _, err := range []error{cidrErr, domainErr} {
 			if err != nil {

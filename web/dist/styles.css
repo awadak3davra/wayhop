@@ -2862,6 +2862,9 @@ details.rl-how > summary { cursor:pointer; }
 .warn-block-t { flex:1 1 220px; min-width:0; overflow-wrap:anywhere; font-size:var(--fs-body); line-height:1.45; }
 .warn-block > .btn { flex:none; }
 .fo-e-used .chip .pill.st.fo-chip-pill { padding:1px 7px; }
+/* In a live chip the pill's tint would lie on the chip's own: 10% green over 10% accent leaves the light
+   theme's green at 4.0:1, under AA for 11px text. There the pill takes the card's surface instead. */
+.fo-e-used .chip.live .pill.st.fo-chip-pill { background:var(--card); }
 /* Diagnostics verdict (diagVerdictCard): the answer, the problems as links, the full-check line. */
 .diag-v-head { display:flex; align-items:center; flex-wrap:wrap; gap:var(--sp-2) var(--sp-3); }
 .diag-v-list { list-style:none; margin:var(--sp-3) 0 0; padding:0; display:grid; gap:6px; }

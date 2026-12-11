@@ -16,6 +16,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -163,6 +164,10 @@ var secretParamKeys = map[string]bool{
 	// A Hysteria realm address carries the rendezvous token, and its realm name is what lets anyone
 	// on a shared rendezvous learn the server's address.
 	"realm": true,
+	// The AmneziaWG 3 header protection key is a shared secret like the preshared key: netvpn's own
+	// diff reports it by presence and length, LuCI masks it. The review printed it in full, the old
+	// value and the new one.
+	"header_protection_key": true,
 }
 
 // IsSecretField reports whether a params key carries a secret (used by the diff and by callers that
@@ -245,6 +250,8 @@ func diffRules(base, desired []model.Rule) []Change {
 			RequiresApply: true, RequiresServiceRestart: true, Rollbackable: true,
 		}
 	}
+	baseIDs, desiredIDs := idsOf(base, ruleID), idsOf(desired, ruleID)
+	relBase, relDesired := sharedRanks(baseIDs, desiredIDs), sharedRanks(desiredIDs, baseIDs)
 	for _, d := range desired {
 		seen[d.ID] = true
 		b, ok := byID[d.ID]
@@ -256,6 +263,17 @@ func diffRules(base, desired []model.Rule) []Change {
 			c := mk(d.ID, d.ID, ActionModified)
 			c.Field = "Rule definition"
 			c.Before, c.After = summariseRule(b), summariseRule(d)
+			out = append(out, c)
+		}
+		// Rules are matched in order (the generator emits them as they stand), so a move is a change
+		// of its own. It had no row: two overlapping rules swapped by a restored backup or an import
+		// moved the revision and where traffic goes, under an empty review that Undo could not touch.
+		// Compared on relative order, as routing lists are, so an added or removed rule moves nothing.
+		if op, ok := relBase[d.ID]; ok && op != relDesired[d.ID] {
+			c := mk(d.ID, d.ID, ActionReordered)
+			c.Field = "Position"
+			c.Before, c.After = "#"+strconv.Itoa(op+1), "#"+strconv.Itoa(relDesired[d.ID]+1)
+			c.Impact = "rules are matched in order, so this changes which rule wins for traffic more than one of them matches"
 			out = append(out, c)
 		}
 	}
@@ -425,7 +443,7 @@ func describeHealth(h *model.Health) string {
 	}
 	var parts []string
 	if h.URL != "" {
-		parts = append(parts, h.URL)
+		parts = append(parts, reviewURL(h.URL))
 	}
 	if h.Interval > 0 {
 		parts = append(parts, "every "+strconv.Itoa(h.Interval)+"s")
@@ -728,7 +746,8 @@ func diffEndpointFields(b, d model.Endpoint) []Change {
 	// URL, its interval or its latency tolerance moved, so this is a routing change in everything but
 	// name. It moved the revision and rendered nothing, which is the banner-over-empty-review defect.
 	if !sameJSON(b.Health, d.Health) {
-		out = append(out, mk("Health test", describeHealth(b.Health), describeHealth(d.Health), false))
+		before, after := sameWordEdited(describeHealth(b.Health), describeHealth(d.Health))
+		out = append(out, mk("Health test", before, after, false))
 	}
 
 	// Params: secrets report only a transition; non-secrets show real before/after.
@@ -758,6 +777,11 @@ func diffEndpointFields(b, d model.Endpoint) []Change {
 		if IsSecretField(k) {
 			before, after := secretTransition(bv, dv)
 			out = append(out, mk(fieldLabel(k), before, after, true))
+			continue
+		}
+		if k == "plugin_opts" {
+			before, after := sameWordEdited(pluginOptsWord(valueWord(bv)), pluginOptsWord(valueWord(dv)))
+			out = append(out, mk(fieldLabel(k), before, after, false))
 			continue
 		}
 		out = append(out, mk(fieldLabel(k), valueWord(bv), valueWord(dv), false))
@@ -811,7 +835,8 @@ func diffGroups(base, desired []model.Group) []Change {
 			out = append(out, mk("Members", strings.Join(b.Members, ", "), strings.Join(d.Members, ", ")))
 		}
 		if !sameJSON(b.Test, d.Test) {
-			out = append(out, mk("Health test", describeHealth(b.Test), describeHealth(d.Test)))
+			before, after := sameWordEdited(describeHealth(b.Test), describeHealth(d.Test))
+			out = append(out, mk("Health test", before, after))
 		}
 		if b.KillSwitch != d.KillSwitch {
 			c := mk("Kill switch", boolWord(b.KillSwitch), boolWord(d.KillSwitch))
@@ -883,7 +908,8 @@ func diffRoutingLists(base, desired []model.RoutingList) []Change {
 			out = append(out, c)
 		}
 		if b.Source != d.Source {
-			out = append(out, mk("Source URL", b.Source, d.Source))
+			before, after := sameWordEdited(reviewURL(b.Source), reviewURL(d.Source))
+			out = append(out, mk("Source URL", before, after))
 		}
 		// How the downloaded rule-set is PARSED. Reading a binary .srs as text (or the reverse) yields
 		// a list that matches nothing, so this decides whether the feed above works at all.
@@ -922,10 +948,12 @@ func diffRoutingLists(base, desired []model.RoutingList) []Change {
 		// refresh will put in the caches above. Changing it silently is how a list quietly starts
 		// matching a different internet.
 		if b.CIDRSource != d.CIDRSource {
-			out = append(out, mk("IP feed source", sourceOrNone(b.CIDRSource), sourceOrNone(d.CIDRSource)))
+			before, after := sameWordEdited(sourceOrNone(reviewURL(b.CIDRSource)), sourceOrNone(reviewURL(d.CIDRSource)))
+			out = append(out, mk("IP feed source", before, after))
 		}
 		if b.DomainSource != d.DomainSource {
-			out = append(out, mk("Name feed source", sourceOrNone(b.DomainSource), sourceOrNone(d.DomainSource)))
+			before, after := sameWordEdited(sourceOrNone(reviewURL(b.DomainSource)), sourceOrNone(reviewURL(d.DomainSource)))
+			out = append(out, mk("Name feed source", before, after))
 		}
 		// Which connection DOWNLOADS the list. On a router whose ISP blocks the feed this is the
 		// difference between a list that refreshes and one that silently stops, so it is a routing
@@ -939,7 +967,9 @@ func diffRoutingLists(base, desired []model.RoutingList) []Change {
 		if b.RefreshHours != d.RefreshHours {
 			c := mk("Auto-update", refreshWord(b.RefreshHours), refreshWord(d.RefreshHours))
 			c.Impact = "changes how often this list re-fetches"
-			c.RequiresServiceRestart = false
+			// A list with a rule-set URL of its own is fetched by the core, and this is the interval
+			// written into the core's configuration (generator: update_interval), so Apply restarts it.
+			c.RequiresServiceRestart = strings.TrimSpace(d.Source) != ""
 			out = append(out, c)
 		}
 		// WHO the list applies to. Narrowing a list to one device group leaves every other device
@@ -1052,9 +1082,14 @@ func orWord(fallback string) func(string) string {
 }
 
 var settingSpecs = []settingSpec{
+	// The mode that takes effect, not the field: with no mode chosen the legacy gateway switch picks
+	// it (EffectiveRoutingMode), and that is what the revision hashes. Read from the field alone,
+	// switching the gateway on moved the router from mixed to tun, capturing all traffic, with a
+	// pending revision and not one row to review or undo.
 	{label: "Routing mode", sub: SubFirewallPBR, impact: "changes how ALL traffic is captured and routed", interrupt: true, restart: true,
-		value: func(c config.Config) string { return c.RoutingMode }, word: orWord("default"),
-		revert: func(o *config.Config, b config.Config) { o.RoutingMode = b.RoutingMode }},
+		value:  EffectiveRoutingMode,
+		render: func(b, d config.Config) (string, string) { return routingModeWord(b), routingModeWord(d) },
+		revert: func(o *config.Config, b config.Config) { o.RoutingMode, o.Gateway = b.RoutingMode, b.Gateway }},
 	{label: "Flow offload", sub: SubOffload, impact: "changes whether flows are accelerated in software/hardware", restart: true,
 		value: func(c config.Config) string { return c.Offload }, word: orWord("off"),
 		revert: func(o *config.Config, b config.Config) { o.Offload = b.Offload }},
@@ -1192,6 +1227,99 @@ func overrideWord(text string) string {
 // untouched lists around it.
 // sameStrings compares two feeds without building a joined copy of either: a routing list carries
 // tens of thousands of prefixes, and this runs every time the review panel is opened.
+// EffectiveRoutingMode is the routing mode a configuration runs in: the one chosen, or, with none
+// chosen, tun when the legacy gateway switch is on and mixed otherwise. The same rule as the server's
+// desiredRoutingMode, which the revision hashes (a server test holds the two together).
+func EffectiveRoutingMode(c config.Config) string {
+	if c.RoutingMode != "" {
+		return c.RoutingMode
+	}
+	if c.Gateway {
+		return "tun"
+	}
+	return "mixed"
+}
+
+func routingModeWord(c config.Config) string {
+	if c.RoutingMode != "" {
+		return c.RoutingMode
+	}
+	return "default (" + EffectiveRoutingMode(c) + ")"
+}
+
+// reviewURL renders a URL for a review row without what may be a credential in it: the userinfo is
+// left out and every query value is replaced. A feed or probe URL is accepted with both
+// (model.Validate takes any http(s) URL), and a provider's token in "?token=" or "user:pass@" was
+// printed in full, the old one and the new one. Text that is not a URL with a host comes back as is.
+func reviewURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	scheme, rest, isURL := strings.Cut(s, "://")
+	if !isURL {
+		return s
+	}
+	u, err := url.Parse(s)
+	// An address the parser refuses, or reads no userinfo from although an "@" stands in it, is
+	// stored all the same (the feed check looks at the prefix) and is where a password with "#" or
+	// "/" in it ends up: "https://user:pa#ss@host/". Nothing of it can be told apart, so none is shown.
+	if err != nil || u.Host == "" || (u.User == nil && strings.Contains(rest, "@")) {
+		return scheme + "://… (address not shown: it does not read as a URL)"
+	}
+	if u.User == nil && u.RawQuery == "" && u.Fragment == "" {
+		return s
+	}
+	out := u.Scheme + "://" + u.Host + u.EscapedPath()
+	if u.RawQuery != "" {
+		keys := make([]string, 0, 4)
+		seen := map[string]bool{}
+		for _, part := range strings.Split(u.RawQuery, "&") {
+			k, _, _ := strings.Cut(part, "=")
+			if k != "" && !seen[k] {
+				seen[k] = true
+				keys = append(keys, k)
+			}
+		}
+		for i, k := range keys {
+			if i == 0 {
+				out += "?"
+			} else {
+				out += "&"
+			}
+			out += k + "=…"
+		}
+	}
+	if u.Fragment != "" {
+		out += "#…"
+	}
+	return out
+}
+
+// pluginOptsWord renders a plugin's option string ("mode=websocket;path=/x;host=h") with the values
+// that are credentials replaced: the path of a WebSocket plugin is the same secret the Transport row
+// hides, and a shadow-tls plugin carries its password here.
+func pluginOptsWord(opts string) string {
+	parts := strings.Split(opts, ";")
+	for i, part := range parts {
+		k, _, ok := strings.Cut(part, "=")
+		if !ok {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "path", "password", "pass", "psk", "key", "token", "secret", "auth", "uuid":
+			parts[i] = k + "=…"
+		}
+	}
+	return strings.Join(parts, ";")
+}
+
+// sameWordEdited keeps a row readable when what changed is the part its words leave out: both sides
+// then read the same, and the new one says it was edited.
+func sameWordEdited(before, after string) (string, string) {
+	if before == after {
+		after += " (edited)"
+	}
+	return before, after
+}
+
 // sourceOrNone names a feed URL for a review row. An empty source is "none" rather than a blank
 // cell, so removing a feed reads as a decision instead of a rendering gap.
 func sourceOrNone(s string) string {
@@ -1274,6 +1402,24 @@ func movedPastRoutedList(id string, desired []model.RoutingList, relBase, relDes
 		}
 	}
 	return false
+}
+
+// sharedRanks is relativeOrder for any collection, by id: the position of each id among those that
+// are also in other.
+func sharedRanks(ids, other []string) map[string]int {
+	inOther := make(map[string]bool, len(other))
+	for _, id := range other {
+		inOther[id] = true
+	}
+	out, rank := make(map[string]int, len(ids)), 0
+	for _, id := range ids {
+		if !inOther[id] {
+			continue
+		}
+		out[id] = rank
+		rank++
+	}
+	return out
 }
 
 func relativeOrder(ss, other []model.RoutingList) map[string]int {

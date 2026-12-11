@@ -20,6 +20,7 @@ func applystate_server(t *testing.T) *Server {
 	s.cfg.DataDir = filepath.Dir(cfgPath)
 	s.cfg.SingBox.Config = filepath.Join(filepath.Dir(cfgPath), "singbox.json")
 	s.applyStateDir = filepath.Dir(cfgPath)
+	s.noteSingBoxPath() // after a write of s.cfg, as its contract asks
 	return s
 }
 

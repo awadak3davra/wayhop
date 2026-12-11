@@ -116,6 +116,7 @@ func buildExecutionNativeArtifactV1(
 		NativeResolver:      capture.NativeResolver,
 		OwnedInterfaces:     nativeOwnershipFrom(previous),
 		KeeneticOwnedBlocks: nativeplan.KeeneticOwnedBlocks(previous),
+		KeeneticRaised:      nativeplan.KeeneticRaised(previous),
 		PluginDevices:       nativePluginDevicesFrom(previous),
 		OccupiedInterfaces:  cloneNativeInterfaceSet(capture.OccupiedInterfaces),
 		GlobalPriorities:    cloneNativePriorities(capture.GlobalPriorities),
@@ -375,6 +376,12 @@ func ownershipBaseline(live, committed *executionMaterializationV1, capture *exe
 					u.GlobalPriorityWas = map[string]int{}
 				}
 				u.GlobalPriorityWas[iface] = was
+			}
+			if own, known := k.GlobalPriorityOwn[iface]; known {
+				if u.GlobalPriorityOwn == nil {
+					u.GlobalPriorityOwn = map[string]int{}
+				}
+				u.GlobalPriorityOwn[iface] = own
 			}
 			added = true
 		}

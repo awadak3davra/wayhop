@@ -355,7 +355,11 @@ offline=1; [ "$INTERNAL" = 1 ] || offline=0
 fixtures=1; [ -n "$FEEDDIR" ] && fixtures=0
 total_fail=0; total_pass=0; skips=0
 for img in "$APK_IMAGE" "$OPKG_IMAGE"; do
-  out="$(dk run --rm --network "$NET" -e OFFLINE="$offline" -e FIXTURES="$fixtures" -v "$(hostpath "$work"):/w:ro" "$img" sh /w/lifecycle.sh 2>&1)" || :
+  # --tmpfs /sys/module: a container sees the HOST kernel's modules, and no kernel module can be
+  # loaded or removed in one. On a machine that itself runs AmneziaWG the installer found the module
+  # loaded and reported its generation as "older" after a removal that these checks expect to end at
+  # "none". The lifecycle here is the userspace one; the host's list is hidden.
+  out="$(dk run --rm --network "$NET" --tmpfs /sys/module -e OFFLINE="$offline" -e FIXTURES="$fixtures" -v "$(hostpath "$work"):/w:ro" "$img" sh /w/lifecycle.sh 2>&1)" || :
   echo "$out"
   p="$(printf '%s\n' "$out" | grep -c '  PASS ' || :)"; f="$(printf '%s\n' "$out" | grep -c '  FAIL ' || :)"
   s="$(printf '%s\n' "$out" | grep -c '  SKIP ' || :)"

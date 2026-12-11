@@ -264,7 +264,16 @@ func (e *TableElector) tickListLocked(u TableUnit, st *UnitState, probes map[Pro
 		e.recordLocked(u, st, UnitEvent{At: now, From: prevPinned, To: u.CandidateFor(current), ToIface: current, Reason: ReasonUnpinned})
 	}
 	if !lp.Fresh && st.Measurements != nil {
-		return nil // between the list's own cycles nothing new is known
+		// Between the list's own cycles nothing new is known, and nothing is decided. One thing is kept:
+		// a list whose every tunnel was dead at its last cycle holds its table empty (wan/block), and
+		// the plane's install seed puts `default dev <first>` back on a firewall rebuild (see below).
+		// Left for the next cycle, the list rode that dead tunnel for up to its whole interval.
+		if ls.AllDown && lp.OnAllDown != "keep" && tableHolds(routes, u.Key.Table, current) {
+			if clr, ok := routes.(TableClearer); ok {
+				_ = clr.Clear(u.Key.Table)
+			}
+		}
+		return nil
 	}
 	ls.LastCycle = now
 	ls.Matrix = probeMatrix(u, probes, now)

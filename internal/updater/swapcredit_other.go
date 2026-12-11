@@ -6,3 +6,5 @@ package updater
 func exeInUse(path string) (inUse, known bool) { return false, false }
 
 func onOverlayLower(path string) (lower, known bool) { return false, false }
+
+func sameFileSystem(a, b string) (same, known bool) { return false, false }

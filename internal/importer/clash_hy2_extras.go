@@ -3,6 +3,8 @@ package importer
 import (
 	"strconv"
 	"strings"
+
+	"wayhop/internal/model"
 )
 
 // clashHysteria2Extras reads mihomo's newer Hysteria2 keys into the params the generator emits for
@@ -21,7 +23,7 @@ func clashHysteria2Extras(p proxyMap, params map[string]any) {
 		}
 	}
 	for clashKey, param := range map[string]string{"obfs-min-packet-size": "obfs_min_packet_size", "obfs-max-packet-size": "obfs_max_packet_size"} {
-		if n, err := strconv.Atoi(strings.TrimSpace(p[clashKey])); err == nil && n > 0 {
+		if n, err := strconv.Atoi(strings.TrimSpace(p[clashKey])); err == nil && n > 0 && n <= model.GeckoPacketSizeMax {
 			params[param] = n
 		}
 	}

@@ -153,9 +153,46 @@ func (s *Server) feedEndsInDirect(via string) bool {
 	return false
 }
 
+// feedDialNote is what one refresh of one list saw of its own sockets: whether any was opened under
+// the rule above, and whether any of those left unbound, over the provider. The path is asked once per
+// connection and can change between two of them, so only the sockets themselves know which way the
+// feed went. Asking the rule again after the fetch answers for that later moment: a group that fell
+// through to the provider for the download and recovered before the question read as a tunnel.
+type feedDialNote struct {
+	dialed  atomic.Bool
+	unbound atomic.Bool
+}
+
+type feedDialNoteKey struct{}
+
+// withFeedDialNote makes note the record of the fetches run under the returned context.
+func withFeedDialNote(ctx context.Context, note *feedDialNote) context.Context {
+	return context.WithValue(ctx, feedDialNoteKey{}, note)
+}
+
+func feedDialNoteOf(ctx context.Context) *feedDialNote {
+	note, _ := ctx.Value(feedDialNoteKey{}).(*feedDialNote)
+	return note
+}
+
+// feedFetchedOverWAN reports whether the fetch note recorded left over the provider although rl
+// downloads through a tunnel. A fetch that opened no socket of its own is answered by the rule as it
+// stands now.
+func (s *Server) feedFetchedOverWAN(note *feedDialNote, rl model.RoutingList) bool {
+	if note != nil && note.dialed.Load() {
+		return note.unbound.Load()
+	}
+	return s.feedLeftOverWAN(rl)
+}
+
 // listFetchClient is subscriptionFetchClient for one list's feeds: the same SSRF guard and capped
 // redirects, with its sockets bound under the rule above. A direct list gets exactly the old client.
 func (s *Server) listFetchClient(via string) *http.Client {
+	return s.listFetchClientNoting(via, nil)
+}
+
+// listFetchClientNoting is listFetchClient whose sockets are recorded in note (nil records nothing).
+func (s *Server) listFetchClientNoting(via string, note *feedDialNote) *http.Client {
 	if via == "" || via == model.OutboundDirect {
 		return s.subscriptionFetchClient()
 	}
@@ -163,6 +200,12 @@ func (s *Server) listFetchClient(via string) *http.Client {
 		iface, err := s.feedIface(via)
 		if err != nil {
 			return err
+		}
+		if note != nil {
+			note.dialed.Store(true)
+			if iface == "" {
+				note.unbound.Store(true)
+			}
 		}
 		return bindFeedSocket(iface, network, address, c)
 	}

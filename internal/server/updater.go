@@ -376,9 +376,6 @@ func (s *Server) handleUpdaterInstall(w http.ResponseWriter, r *http.Request) {
 		}
 		s.applyMu.Unlock()
 	}
-	// Nothing below puts the old binary back: the core runs on the new one, was not running, or
-	// this is an engine whose start nobody watches here.
-	s.updater.EngineCommit(*e)
 	// The core was ABSENT and the applied plan expects one: start it the same way a restart does.
 	//
 	// Without this, reinstalling a removed sing-box is a dead end: the binary is back but the core
@@ -387,18 +384,48 @@ func (s *Server) handleUpdaterInstall(w http.ResponseWriter, r *http.Request) {
 	// is the step to take, and it needs no operator at all.
 	//
 	// converge takes applyMu itself, so it runs outside the reload block above.
+	//
+	// The binary the install replaced is still kept here, and goes only once this first start on the
+	// new one has worked (EngineCommit below). A stopped core is what the space refusal asks for on a
+	// tight flash, so this is the usual way in there, and dropping the copy first left a release that
+	// does not start with nothing to go back to.
 	converged := false
 	if e.ID == "sing-box" && s.singbox != nil && !reloaded && !s.singbox.Running() {
-		if ok, cerr := s.convergeAfterInstall(ctx); cerr != nil {
-			log.Printf("updater: %s installed %s but converging to the applied configuration failed: %v", e.ID, tag, cerr)
-			resp := map[string]any{"installed": tag, "engine": e.ID, "reloaded": false, "converge_error": cerr.Error()}
+		// Each start runs on its own clock, not the request's: the download may have used most of the
+		// request's budget, and a closed browser tab is not a reason to leave the core down.
+		converge := func() (bool, error) {
+			startCtx, cancelStart := context.WithTimeout(context.WithoutCancel(r.Context()), engineStartBudget)
+			defer cancelStart()
+			return s.convergeAfterInstall(startCtx)
+		}
+		fs := engineFirstStart(converge,
+			func() (bool, error) { return s.updater.EngineRollback(*e) },
+			func(err error) bool { return coreStepFailed(err) && !s.singbox.Running() })
+		switch {
+		case fs.rolled:
+			msg := fmt.Sprintf("%s %s was downloaded but the core did not start with it (%v). The previous binary was put back %s.", e.ID, tag, fs.err, fs.back)
+			log.Printf("updater: %s", msg)
+			s.setUpdErr(e.ID, msg)
+			s.forgetCapabilities()
+			writeErr(w, http.StatusBadGateway, msg)
+			return
+		case fs.err != nil:
+			if fs.rollbackErr != nil {
+				log.Printf("updater: %s %s did not start and the previous binary could not be put back: %v", e.ID, tag, fs.rollbackErr)
+			}
+			s.updater.EngineCommit(*e)
+			log.Printf("updater: %s installed %s but converging to the applied configuration failed: %v", e.ID, tag, fs.err)
+			resp := map[string]any{"installed": tag, "engine": e.ID, "reloaded": false, "converge_error": fs.err.Error()}
 			writeJSON(w, http.StatusOK, resp)
 			return
-		} else if ok {
+		case fs.converged:
 			converged = true
 			log.Printf("updater: %s installed %s; converged to the applied configuration", e.ID, tag)
 		}
 	}
+	// Nothing below puts the old binary back: the core runs on the new one, nothing applied runs a
+	// core, or this is an engine whose start nobody watches here.
+	s.updater.EngineCommit(*e)
 	resp := map[string]any{"installed": tag, "engine": e.ID, "reloaded": reloaded, "converged": converged}
 	// A plugin connection that was waiting for this binary (ByeDPI, nfqws2) starts now. Supervise only
 	// relaunches procs that died, and nothing is pending after an install (a binary is neither profile
@@ -868,4 +895,57 @@ func engineUsers(prof model.Profile, engine model.Engine) []string {
 		}
 	}
 	return out
+}
+
+// engineStartBudget bounds one start of the core on a freshly installed binary.
+const engineStartBudget = 120 * time.Second
+
+// coreStepFailed reports whether a converge failed in the step that starts the core, and not because
+// its time ran out. Only that is evidence against the binary: a failed kernel plane, a refused native
+// commit or an expired context say nothing about it.
+func coreStepFailed(err error) bool {
+	var ae *applyExecError
+	return errors.As(err, &ae) && ae.Step == stepCore &&
+		!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
+}
+
+// engineFirstStartResult is how the first start on a freshly installed core binary went.
+type engineFirstStartResult struct {
+	converged   bool   // the applied configuration runs on the new binary
+	rolled      bool   // it did not start, and the binary it replaced was put back
+	back        string // how that binary fared, in the words the operator reads
+	err         error  // why the converge on the new binary failed (nil when it did not)
+	rollbackErr error  // the previous binary could not be put back
+}
+
+// engineFirstStart starts a core that was not running on its new binary (converge) and, when the
+// core itself did not start (binarySuspect), puts the previous binary back (rollback) and starts
+// again. A converge that failed elsewhere leaves the new binary in place: the core may well be
+// running on it, and putting the old file back under it would only make the answer wrong. converge
+// reports false with no error when nothing applied runs a core; rollback reports false when no copy
+// was kept (a first install, or one that needed the old binary's space).
+func engineFirstStart(converge, rollback func() (bool, error), binarySuspect func(error) bool) engineFirstStartResult {
+	ok, err := converge()
+	if err == nil {
+		return engineFirstStartResult{converged: ok}
+	}
+	res := engineFirstStartResult{err: err}
+	if !binarySuspect(err) {
+		return res
+	}
+	rolled, rerr := rollback()
+	if rerr != nil {
+		res.rollbackErr = rerr
+		return res
+	}
+	if !rolled {
+		return res
+	}
+	res.rolled, res.back = true, "and the core is running on it again"
+	if again, err := converge(); err != nil {
+		res.back = "but the core did not start with it either: " + err.Error()
+	} else if !again {
+		res.back = "and nothing applied runs the core now"
+	}
+	return res
 }

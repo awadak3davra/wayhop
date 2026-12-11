@@ -499,7 +499,10 @@ func (s *Server) fastestDue(units []failover.TableUnit, intervalOf func(string) 
 		if slow {
 			every *= 2
 		}
-		if f.want[id] || now-f.last[id] >= every {
+		// A clock set back (NTP correcting a clock that ran ahead) leaves the last cycle in the future:
+		// counted as not yet due, no list was measured, and so none left a dead tunnel, for the size
+		// of the step. Due at once, as the elector's own timers already take it (failover.Runner).
+		if f.want[id] || now-f.last[id] >= every || now < f.last[id] {
 			due[id] = true
 			f.last[id] = now
 			delete(f.want, id)
@@ -555,16 +558,26 @@ func (s *Server) fastestStore(units []failover.TableUnit, due map[string]bool, p
 
 // fastestMerge is what the elector judges by this tick: this cycle's probes over the lists' cached
 // results (a list between its cycles decides nothing, but its panel keeps its last matrix).
-func (s *Server) fastestMerge(probes map[failover.ProbeKey]failover.ProbeResult) map[failover.ProbeKey]failover.ProbeResult {
+//
+// groups are the keys the group units are judged by, and those take this tick's result or none: a
+// group decides on every tick, so a list's result for the same link and target, minutes old, would be
+// counted as one more cycle without an answer (or as an answer) on a tick the budget did not reach it.
+func (s *Server) fastestMerge(probes map[failover.ProbeKey]failover.ProbeResult, groups []failover.ProbeKey) map[failover.ProbeKey]failover.ProbeResult {
 	f := &s.fastest
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if len(f.cache) == 0 {
 		return probes
 	}
+	fresh := make(map[failover.ProbeKey]bool, len(groups))
+	for _, k := range groups {
+		fresh[k] = true
+	}
 	out := make(map[failover.ProbeKey]failover.ProbeResult, len(probes)+len(f.cache))
 	for k, v := range f.cache {
-		out[k] = v
+		if !fresh[k] {
+			out[k] = v
+		}
 	}
 	for k, v := range probes {
 		out[k] = v

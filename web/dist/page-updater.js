@@ -1269,7 +1269,12 @@ function installCostNote(e, version) {
     if (sp && !f.fits && sp.credit_why) {
       box.appendChild(el("div", { class: "hint" }, t("The current binary cannot be counted as free space: {0}", sp.credit_why)));
     }
-    if (f.avail_known && !f.fits) {
+    // Refused for something other than the flash (too little free memory): what the install itself
+    // would answer, and no advice about freeing flash that has the room.
+    if (f.refusal && !f.fits) {
+      box.appendChild(el("div", { class: "upd-target-warn" }, el("strong", {}, t("It will not fit.")), el("span", {}, f.refusal)));
+    }
+    if (f.avail_known && !f.fits && !(sp && sp.fits)) {
       const warn = el("div", { class: "upd-target-warn" },
         el("strong", {}, t("It will not fit.")),
         el("span", {}, t("Free at least {0} MiB more in {1}, or point the “sing-box binary” setting at a directory with room — the panel installs engines beside it.", String(f.shortfall_mib || 1), f.dir || "?")));

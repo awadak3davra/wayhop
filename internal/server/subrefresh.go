@@ -23,6 +23,11 @@ import (
 // concurrent loop-writer / handler-reader use; lives as a value field on Server
 // (never copied — Server is always used by pointer).
 type subRefreshStatus struct {
+	// run serializes refreshes. The timer, the panel's "Refresh now" and the bot can each start one,
+	// and two at once both read the profile before either wrote: the second then stored its copy of a
+	// server over the first's, an edit made in between included.
+	run sync.Mutex
+
 	mu    sync.Mutex
 	last  time.Time // time of the last real attempt (zero = never)
 	added int       // endpoints added on that attempt
@@ -39,8 +44,14 @@ type subRefreshStatus struct {
 
 // subRefreshResult is what one refresh did beyond adding, for the panel.
 type subRefreshResult struct {
-	Unchanged int `json:"unchanged"` // entries already present
+	Unchanged int `json:"unchanged"` // entries already present, Updated of them with new settings
 	Removed   int `json:"removed"`   // endpoints of this subscription it dropped, removed
+	// Updated are entries the provider changed (a rotated password, another SNI) that were taken into
+	// the stored endpoint: its id, name and switch stay, so what refers to it follows the new settings.
+	Updated int `json:"updated,omitempty"`
+	// HeldBack are dropped endpoints kept because the answer looked partial (subCollapse): it listed
+	// fewer than half of the servers this subscription holds.
+	HeldBack int `json:"held_back,omitempty"`
 	// KeptInUse are dropped endpoints kept because something uses them, KeptNames the first few
 	// ("name (group X)"). Kept enabled: model.Validate refuses a disabled group member, rule target,
 	// list, DNS or carrier path, so switching one off would block every Apply.
@@ -56,6 +67,13 @@ type subRefreshResult struct {
 	Group        string `json:"group,omitempty"`
 	GroupSkipped string `json:"group_skipped,omitempty"`
 	groupID      string
+	added        int // endpoints stored as new
+	// updatedOff names the endpoints updated in place that stay switched off although this router can
+	// carry the new entry: whether the operator or an earlier refresh switched one off is not recorded,
+	// so the switch is left alone and the refresh says so.
+	updatedOff []string
+	listed     int // servers the answer lists for this subscription, after its filter
+	wanted     int // stored endpoints of this subscription the filter still asks for
 }
 
 // noteResult stores the last attempt's outcome beyond the added count.
@@ -119,12 +137,14 @@ func (st *subRefreshStatus) snapshot() (last time.Time, added int, errStr string
 // can distinguish via errors.Is.
 var errSubConfig = errors.New("subscription config error")
 
-// refreshSubscriptionOnce re-fetches the stored subscription URL and ADDS any
-// newly-rotated endpoints to the profile. It is purely additive: an endpoint the
-// provider dropped is intentionally NEVER deleted (preserve-all-functionality), and
-// a re-fetch of unchanged content adds nothing (importer.DedupeNew). Returns the
-// number of new endpoints saved. A "" URL is a no-op (0, nil). Never panics.
+// refreshSubscriptionOnce re-fetches the stored subscription URL and brings the profile up to it
+// in one write (mergeSubscription): new servers are added, an entry the provider changed is taken
+// into its stored endpoint, and, with removal on, servers it dropped are removed unless something
+// uses them or the answer looks partial. A re-fetch of unchanged content writes nothing. Returns the
+// number of new endpoints saved. A "" URL is a no-op (0, nil). One refresh runs at a time.
 func (s *Server) refreshSubscriptionOnce(ctx context.Context) (added int, err error) {
+	s.subStatus.run.Lock()
+	defer s.subStatus.run.Unlock()
 	c := s.config()
 	raw := c.Subscription.URL
 	if raw == "" {
@@ -254,6 +274,16 @@ func (s *Server) refreshSubscriptionOnce(ctx context.Context) (added int, err er
 		e.Origin = origin
 		toAdd = append(toAdd, e)
 	}
+	// A stored endpoint the answer lists is this subscription's from here on, whoever stored it: one
+	// from before origins existed, or from this subscription under an earlier URL (a reset token).
+	// Without that, a refresh could only ever remove what a refresh of this very URL had added.
+	adopt := false
+	for i := range existing {
+		if existing[i].Origin != origin && present[importer.ContentKey(existing[i])] {
+			adopt = true
+			break
+		}
+	}
 	// Removal runs only on an answer that listed servers: an empty one is a provider error or a
 	// block page, and one the filter emptied is a filter that no longer matches the provider's names.
 	// Either way "nothing is listed any more" is not what happened, and deleting on it would empty the
@@ -262,54 +292,56 @@ func (s *Server) refreshSubscriptionOnce(ctx context.Context) (added int, err er
 	// Persist all content-new endpoints in ONE write, not one-per-endpoint: a per-endpoint
 	// UpsertEndpoint loop rewrites the whole growing profile and fsyncs each time (O(N^2) + flash
 	// wear), which a large or content-rotating subscription would drive on every refresh tick.
-	if len(toAdd) == 0 && !prune {
+	if len(toAdd) == 0 && !prune && !adopt {
 		return 0, nil
 	}
-	if len(toAdd) > 0 {
-		// Re-slug any content-new endpoint whose import-generated ID (proto+server+port)
-		// collides with an EXISTING endpoint that has different content — a user-edited
-		// endpoint (same ID, edited credential/TLS) or a provider credential rotation.
-		// UpsertEndpoints is ID-keyed, so persisting a colliding ID would silently OVERWRITE
-		// that endpoint (clobbering the user's edit — the very thing this function's contract
-		// forbids). DedupeNew re-slugs the collider to a fresh unique ID so it is ADDED, not
-		// clobbered. toAdd is already content-new (ContentKey filter above), so DedupeNew's
-		// in-place-update and content-duplicate branches never fire here — only its
-		// ID-collision re-slug — and unchanged endpoints are never re-added.
-		toAdd, _ = importer.DedupeNew(existing, toAdd)
-
-		// The same line the manual paths hold, on the path that needs it most: this runs on a timer,
-		// so a provider rotating in a protocol this router cannot carry would otherwise arrive
-		// enabled with nobody present to read a warning.
-		//
-		// Disabled rather than dropped. A refresh exists to keep the exits current, and silently
-		// discarding one would leave the operator wondering where it went; stored-but-disabled is
-		// visible in the list, and Apply refuses to activate it anyway.
-		//
-		// Unknown aborts the refresh instead. There is no caller to answer 503 to, and guessing in
-		// either direction on an unfinished probe is worse than trying again on the next tick.
-		for i := range toAdd {
-			code, msg := s.gateEndpoint(ctx, toAdd[i])
-			switch code {
-			case 0:
-			case http.StatusServiceUnavailable:
-				return 0, fmt.Errorf("capabilities are still unknown, so this refresh would be a guess")
-			default:
-				toAdd[i].Enabled = false
-				skip(toAdd[i].Name + ": stored disabled: " + msg)
-			}
-			// One the core cannot load at all would fail model.Validate and so every Apply.
-			if p := model.EndpointParamProblem(&toAdd[i]); toAdd[i].Enabled && p != "" {
-				toAdd[i].Enabled = false
-				skip(toAdd[i].Name + ": stored disabled: " + p)
-			}
+	// The same line the manual paths hold, on the path that needs it most: this runs on a timer,
+	// so a provider rotating in a protocol this router cannot carry would otherwise arrive
+	// enabled with nobody present to read a warning.
+	//
+	// Disabled rather than dropped. A refresh exists to keep the exits current, and silently
+	// discarding one would leave the operator wondering where it went; stored-but-disabled is
+	// visible in the list, and Apply refuses to activate it anyway.
+	//
+	// Unknown aborts the refresh instead. There is no caller to answer 503 to, and guessing in
+	// either direction on an unfinished probe is worse than trying again on the next tick.
+	for i := range toAdd {
+		code, msg := s.gateEndpoint(ctx, toAdd[i])
+		switch code {
+		case 0:
+		case http.StatusServiceUnavailable:
+			return 0, fmt.Errorf("capabilities are still unknown, so this refresh would be a guess")
+		default:
+			toAdd[i].Enabled = false
+			skip(toAdd[i].Name + ": stored disabled: " + msg)
 		}
-
+		// One the core cannot load at all would fail model.Validate and so every Apply.
+		if p := model.EndpointParamProblem(&toAdd[i]); toAdd[i].Enabled && p != "" {
+			toAdd[i].Enabled = false
+			skip(toAdd[i].Name + ": stored disabled: " + p)
+		}
 	}
 	if uerr := s.store.Reconcile(func(p *model.Profile) bool {
-		return s.mergeSubscription(p, c, toAdd, origin, present, prune, &res)
+		return s.mergeSubscription(p, c, toAdd, origin, present, filter.keep, prune, &res)
 	}); uerr != nil {
 		res.Removed, res.KeptInUse, res.KeptNames, res.Pruned = 0, 0, nil, false
+		res.Updated, res.HeldBack, res.added, res.updatedOff = 0, 0, 0, nil
 		return 0, fmt.Errorf("persist subscription endpoints: %w", uerr)
+	}
+	res.Unchanged += res.Updated
+	if res.HeldBack > 0 {
+		skip(fmt.Sprintf("%d server(s) the subscription no longer lists were kept: it lists %d now and holds %d from before, "+
+			"which looks like a partial answer. If the provider really dropped them, delete them in Connections",
+			res.HeldBack, res.listed, res.wanted))
+	}
+	if res.Updated > 0 {
+		log.Printf("subscription refresh: %d server(s) the provider changed were updated in place", res.Updated)
+	}
+	for i, name := range res.updatedOff {
+		if i == 5 {
+			break
+		}
+		skip(name + ": the provider changed its settings and they were taken, but it stays switched off as it was; switch it on in Connections to use it")
 	}
 	if res.AddedToGroup > 0 && s.monitor != nil {
 		s.monitor.RecordSubUpdate(res.groupID, res.Group, fmt.Sprintf("+%d", res.AddedToGroup))
@@ -317,53 +349,177 @@ func (s *Server) refreshSubscriptionOnce(ctx context.Context) (added int, err er
 	if res.AddedToGroup > 0 {
 		log.Printf("subscription refresh: %d new server(s) added to group %q (staged for Apply)", res.AddedToGroup, res.Group)
 	}
-	return len(toAdd), nil
+	return res.added, nil
 }
 
-// mergeSubscription writes one refresh into p, under the store's write lock: it adds toAdd (by ID, as
-// UpsertEndpoints did) and, when prune is set, removes the endpoints of this origin whose content the
-// subscription no longer lists. One that something uses is kept as it is and counted in res. It
-// reports whether p changed.
+// subCollapseMin is the smallest set a refresh protects from a partial answer: below it, a provider
+// going from three servers to one is an ordinary change.
+const subCollapseMin = 4
+
+// subCollapse reports an answer that lists fewer than half of the servers this subscription holds.
+// A provider's bad day (a partial outage, a throttled or expired account that still lists one
+// server) reads exactly like "the rest were dropped", and removing on it empties a working profile.
+// Rotating every address at once does not trip it: the answer is as long as before.
 //
-// Only endpoints carrying this origin are candidates. An endpoint with no origin is the operator's,
-// including every one stored before origins existed; one from another subscription URL is that
-// subscription's business.
+// Both numbers are taken after the subscription's filter (mergeSubscription): listed is what the
+// answer has for this subscription, owned the stored servers the filter still asks for. Measured by
+// the whole answer, a subscription narrowed to eight servers out of a hundred was not protected: a
+// partial answer of twenty with one of the eight in it is still longer than the eight. And a filter
+// narrowed on purpose does not trip it, since the servers it now leaves out are not asked for.
+func subCollapse(listed, owned int) bool {
+	return owned >= subCollapseMin && listed*2 < owned
+}
+
+// mergeSubscription writes one refresh into p, under the store's write lock, and reports whether p
+// changed. It is given what the refresh worked out from an earlier read of the profile, and decides
+// against p itself, so an edit or another import made in between is neither lost nor doubled.
+//
+//   - A stored endpoint the answer lists takes this origin (see adopt in refreshSubscriptionOnce).
+//   - An entry of toAdd whose id is a stored endpoint of this origin that the answer no longer lists
+//     is the provider changing that entry: a rotated password, another SNI. It is taken into the
+//     stored endpoint (importer.Reimport), which keeps its id, name and switch, so the group or rule
+//     that names it follows the new settings instead of staying on a copy that can no longer log in.
+//     This cannot overwrite an operator's edit: saving one that changes what an endpoint dials drops
+//     its origin (saveEndpoint).
+//   - The rest of toAdd is added, under a fresh id where its own is taken.
+//   - When prune is set, the endpoints of this origin that the answer no longer lists are removed.
+//     One that something uses is kept as it is and counted in res; membership of the subscription's
+//     own target group, which the refresh itself gives, holds an endpoint only when the group would
+//     be left empty. Nothing is removed on an answer that looks partial (subCollapse).
+//
+// An endpoint with no origin that the answer does not list is the operator's, including every one
+// stored before origins existed that the provider had already dropped; one from another subscription
+// URL is that subscription's business.
 func (s *Server) mergeSubscription(p *model.Profile, c config.Config, toAdd []model.Endpoint, origin string,
-	present map[string]bool, prune bool, res *subRefreshResult) bool {
-	changed := len(toAdd) > 0
-	if changed {
-		idx := make(map[string]int, len(p.Endpoints))
-		for i := range p.Endpoints {
-			idx[p.Endpoints[i].ID] = i
+	present map[string]bool, wanted func(model.Endpoint) bool, prune bool, res *subRefreshResult) bool {
+	changed := false
+	live := make(map[string]bool, len(p.Endpoints))
+	byID := make(map[string]int, len(p.Endpoints))
+	for i := range p.Endpoints {
+		ck := importer.ContentKey(p.Endpoints[i])
+		live[ck] = true
+		byID[p.Endpoints[i].ID] = i
+		if origin != "" && present[ck] && p.Endpoints[i].Origin != origin {
+			p.Endpoints[i].Origin = origin
+			changed = true
 		}
-		for _, e := range toAdd {
-			e.Import = "" // never stored (model.Endpoint.Import)
-			if i, ok := idx[e.ID]; ok {
-				p.Endpoints[i] = e
-				continue
+	}
+	var fresh []model.Endpoint
+	for _, e := range toAdd {
+		ck := importer.ContentKey(e)
+		if live[ck] {
+			continue // stored by another way since this refresh read the profile
+		}
+		if i, ok := byID[e.ID]; ok && origin != "" {
+			old := p.Endpoints[i]
+			// Switched on only as the stored one is: one this router cannot carry (e.Enabled false)
+			// must not switch off an endpoint a group or a rule may name, which no Apply would pass.
+			if old.Origin == origin && !present[importer.ContentKey(old)] && (e.Enabled || !old.Enabled) {
+				upd := importer.Reimport(old, e)
+				upd.Origin = origin
+				if importer.ContentKey(upd) == ck { // else the next refresh would not know it again
+					if !old.Enabled && e.Enabled {
+						res.updatedOff = append(res.updatedOff, upd.Name)
+					}
+					p.Endpoints[i] = upd
+					live[ck] = true
+					res.Updated++
+					changed = true
+					continue
+				}
 			}
-			idx[e.ID] = len(p.Endpoints)
-			p.Endpoints = append(p.Endpoints, e)
 		}
-		addToTargetGroup(p, c.Subscription.TargetGroup, toAdd, res)
+		fresh = append(fresh, e)
+	}
+	// What the removal guard compares (subCollapse): the servers the answer lists, and the stored
+	// ones of this subscription the filter still asks for. One the answer lists is asked for whatever
+	// its stored name says: the operator may have renamed it out of the filter's reach.
+	res.listed, res.wanted = len(present), 0
+	for i := range p.Endpoints {
+		if origin == "" || p.Endpoints[i].Origin != origin {
+			continue
+		}
+		if wanted == nil || wanted(p.Endpoints[i]) || present[importer.ContentKey(p.Endpoints[i])] {
+			res.wanted++
+		}
+	}
+	if len(fresh) > 0 {
+		// An id that is taken belongs to another endpoint (an operator's edit of the same server, a
+		// second config on one host and port): the new one gets an id of its own, never that place.
+		fresh, _ = importer.DedupeNew(p.Endpoints, fresh)
+		for i := range fresh {
+			fresh[i].Import = "" // never stored (model.Endpoint.Import)
+			p.Endpoints = append(p.Endpoints, fresh[i])
+		}
+		addToTargetGroup(p, c.Subscription.TargetGroup, fresh, res)
+		res.added = len(fresh)
+		changed = changed || len(fresh) > 0
 	}
 	if !prune || origin == "" {
 		return changed
 	}
-	res.Pruned = true
-	gone := map[string]bool{}
-	for _, e := range p.Endpoints {
-		if e.Origin != origin || present[importer.ContentKey(e)] {
-			continue
+	var dropped []int
+	for i := range p.Endpoints {
+		if p.Endpoints[i].Origin == origin && !present[importer.ContentKey(p.Endpoints[i])] {
+			dropped = append(dropped, i)
 		}
-		if why := endpointInUse(p, c, e.ID); why != "" {
-			res.KeptInUse++
-			if len(res.KeptNames) < maxKeptNames {
-				res.KeptNames = append(res.KeptNames, e.Name+" ("+why+")")
-			}
+	}
+	if subCollapse(res.listed, res.wanted) {
+		res.HeldBack = len(dropped)
+		return changed
+	}
+	res.Pruned = true
+	// The group new servers join by themselves. Its membership is the refresh's own doing, so it does
+	// not make a dropped server "in use" as an operator's reference does: held that way, nothing in
+	// the group was ever removed and it grew by every server the provider had ever listed.
+	var target *model.Group
+	for i := range p.Groups {
+		if g := &p.Groups[i]; g.ID == c.Subscription.TargetGroup && g.ID != "" && g.Type != model.GroupSelector {
+			target = g
+		}
+	}
+	targetID := ""
+	if target != nil {
+		targetID = target.ID
+	}
+	gone := map[string]bool{}
+	keep := func(e model.Endpoint, why string) {
+		res.KeptInUse++
+		if len(res.KeptNames) < maxKeptNames {
+			res.KeptNames = append(res.KeptNames, e.Name+" ("+why+")")
+		}
+	}
+	for _, i := range dropped {
+		e := p.Endpoints[i]
+		if why := endpointInUseOutside(p, c, e.ID, targetID); why != "" {
+			keep(e, why)
 			continue
 		}
 		gone[e.ID] = true
+	}
+	if target != nil {
+		var stay []string
+		leaving := 0
+		for _, m := range target.Members {
+			if gone[m] {
+				leaving++
+				continue
+			}
+			stay = append(stay, m)
+		}
+		switch {
+		case leaving == 0:
+		case len(stay) == 0:
+			// Every member was dropped and nothing new came: an empty group fails every Apply.
+			for _, i := range dropped {
+				if e := p.Endpoints[i]; gone[e.ID] && memberOf(target.Members, e.ID) {
+					delete(gone, e.ID)
+					keep(e, "group "+target.Name)
+				}
+			}
+		default:
+			target.Members = stay
+		}
 	}
 	if len(gone) == 0 {
 		return changed
@@ -378,6 +534,15 @@ func (s *Server) mergeSubscription(p *model.Profile, c config.Config, toAdd []mo
 	}
 	p.Endpoints = kept
 	return true
+}
+
+func memberOf(members []string, id string) bool {
+	for _, m := range members {
+		if m == id {
+			return true
+		}
+	}
+	return false
 }
 
 // addToTargetGroup puts the new servers that can run into the subscription's target group (automation

@@ -61,16 +61,25 @@ func afterWrite(p Plan) string {
 	return liveUCIShow + strings.Join(uciShowFromCmds(p.Commands), "\n") + "\n"
 }
 
+// firewallAfter is what `uci show firewall` returns once the plan's attach has been staged.
+func firewallAfter(p Plan) string {
+	return strings.Replace(liveFirewallShow, "network='awg0' 'awg1'", "network='awg0' 'awg1' '"+p.Iface+"'", 1)
+}
+
 func TestApply_HappyPathCommitsLast(t *testing.T) {
 	p := planFor(t)
 	rr := &RecordRunner{Responses: map[string]string{
-		"uci changes":      "",
-		"uci show network": liveUCIShow,
+		"uci changes":       "",
+		"uci show network":  liveUCIShow,
+		"uci show firewall": liveFirewallShow,
 	}}
 	// Once the writes have gone in, the next read must show them.
 	rr.OnCommand = func(cmd string, r *RecordRunner) {
 		if strings.HasPrefix(cmd, "uci add_list network.awg9_peer1.allowed_ips") {
 			r.Responses["uci show network"] = afterWrite(p)
+		}
+		if strings.HasPrefix(cmd, "uci add_list firewall.") {
+			r.Responses["uci show firewall"] = firewallAfter(p)
 		}
 	}
 
@@ -148,7 +157,8 @@ func TestApply_RevertsRatherThanCommitOnAMismatch(t *testing.T) {
 	rr := &RecordRunner{Responses: map[string]string{
 		"uci changes": "",
 		// Never updated after the writes: the read-back looks nothing like what was intended.
-		"uci show network": liveUCIShow,
+		"uci show network":  liveUCIShow,
+		"uci show firewall": liveFirewallShow,
 	}}
 
 	res, err := p.Apply(rr)
@@ -179,7 +189,7 @@ func TestApply_RevertsWhenACommandFails(t *testing.T) {
 	p := planFor(t)
 	boom := p.Commands[3]
 	rr := &RecordRunner{
-		Responses: map[string]string{"uci changes": "", "uci show network": liveUCIShow},
+		Responses: map[string]string{"uci changes": "", "uci show network": liveUCIShow, "uci show firewall": liveFirewallShow},
 		Fail:      map[string]error{boom: errors.New("uci: entry not found")},
 	}
 

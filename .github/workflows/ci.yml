@@ -21,7 +21,7 @@ permissions:
 env:
   # Both the checks here and the release builds in build.yml run on the same Go 1.26
   # (patched stdlib); go.mod's `go 1.22` is only the language-version floor.
-  GO_VERSION: '1.26.11'  # >= 1.26.11: GO-2026-6859 (net/http); >= 1.26.10: GO-2026-6809 (crypto/x509); >= 1.26.9: GO-2026-6603 / 6605 / 6609-6613 / 6617 (net/http), 6607 (crypto/tls), 6608 (net/textproto) fixed here
+  GO_VERSION: '1.27.5'  # newest Go on its download page (2026-12-11); >= 1.26.12: GO-2026-7049 / 7051 / 7052 (net/http); >= 1.26.11: GO-2026-6859 (net/http); >= 1.26.10: GO-2026-6809 (crypto/x509); >= 1.26.9: GO-2026-6603 / 6605 / 6609-6613 / 6617 (net/http), 6607 (crypto/tls), 6608 (net/textproto) fixed here
   # Run the JS-based actions on the runner's bundled Node 24 (Node 20 is deprecated).
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
 
@@ -46,7 +46,7 @@ jobs:
       matrix:
         # 1.12.17 = the oldest line WayHop generates for; 1.13.21 = the last 1.13 release,
         # the line that removed the wireguard outbound, and what the routers run (test router
-        # 1.13.21, Keenetic 1.13.19, read 2026-10-29); 1.14.4 = the newest stable (2026-10-24), the
+        # 1.13.21, Keenetic 1.13.19, read 2026-10-29); 1.14.9 = the newest stable (checked 2026-12-11), the
         # first line whose deprecations (independent_cache, rule-set download_detour) the
         # next minor refuses, so it also runs the CoreVersion-gated 1.14+ schema.
         # Bump deliberately when WayHop moves. sha256 = the release asset's digest as
@@ -54,7 +54,7 @@ jobs:
         include:
           - { singbox: '1.12.17', sha256: '5c6cc2e753afb34a6f38802697c8040bdf6a7f3694ea67db861c1e093754f898' }
           - { singbox: '1.13.21', sha256: '24f9ef8e7234e13e71e74c3598a4164c5fe07b7b67ccc6e96cf68b54789f72cd' }
-          - { singbox: '1.14.4', sha256: '699a1b510aa4396b2176d32d1181920399ebf1e267835da6f3b598d0f7c24968' }
+          - { singbox: '1.14.9', sha256: '24cadd90f6907ea0c5786a7dd61a3bfc1aa6b6fd0c4455fcf8737b57f6018f33' }
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
@@ -94,7 +94,7 @@ jobs:
       # so there is nothing in this repo for setup-go to cache, and a stale module-cache
       # tarball on the self-hosted runner was failing the restore (tar exit 2).
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
-        with: { go-version: '1.26.11', cache: false }   # amneziawg-go builds on it; 1.26.9 closes the net/http advisories govulncheck reported on 1.26.6, 1.26.10 GO-2026-6809 (crypto/x509)
+        with: { go-version: '1.27.5', cache: false }   # amneziawg-go builds on it; 1.26.9 closes the net/http advisories govulncheck reported on 1.26.6, 1.26.10 GO-2026-6809 (crypto/x509), 1.26.12 GO-2026-7049 / 7051 / 7052 (net/http)
       # The step clones into a FRESH directory under $RUNNER_TEMP and removes it on the way out.
       # It used to clone into a fixed `awg` path in the workspace, which is fine exactly once:
       # this is a persistent self-hosted runner, so the second run met its own leftovers and the job

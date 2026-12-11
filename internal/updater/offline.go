@@ -111,7 +111,7 @@ func offlineRelease(base, arch, tag string) Release {
 // offlineCompanionVersion is the demo's companion version: the upstream tag
 // scripts/build-amneziawg-go.sh pins (a test holds the two equal), because unlike an engine's
 // invented v1.13.x line, this one names a real build.
-const offlineCompanionVersion = "v3.1.20260828"
+const offlineCompanionVersion = "v3.1.20261116"
 
 // offlineCompanionAssetSize is the real armv7 asset of that build, so the demo's fit arithmetic is a
 // router's.

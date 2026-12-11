@@ -72,14 +72,21 @@ const COLLECT = `(() => {
     const fg = parse(cs.color);
     if (!fg || fg.a === 0) continue;
 
-    // Effective background: climb until something is opaque enough to matter.
-    let bg = null, imaged = false;
+    // Effective background: climb until something is opaque, then composite the layers from the
+    // bottom up. Composited on the way up, the second translucent layer was taken as opaque: a tinted
+    // pill inside a tinted chip (12% green over 13% accent over the card) came out as green text on
+    // solid accent blue, 1.2:1, for a pill that renders at about 7:1. With no opaque layer at all the
+    // lowest one stands in for it, as before.
+    const layers = [];
+    let imaged = false;
     for (let p = n; p; p = p.parentElement) {
       const pcs = getComputedStyle(p);
       if (pcs.backgroundImage && pcs.backgroundImage !== 'none') { imaged = true; break; }
       const c = parse(pcs.backgroundColor);
-      if (c && c.a > 0) { bg = bg ? over(bg, c) : c; if (c.a >= 1) break; }
+      if (c && c.a > 0) { layers.push(c); if (c.a >= 1) break; }
     }
+    let bg = null;
+    for (let i = layers.length - 1; i >= 0; i--) bg = bg ? over(layers[i], bg) : { ...layers[i], a: 1 };
     const label = (n.className || n.tagName).toString().trim().slice(0, 34);
     if (imaged || !bg) { skipped.push({ label, why: imaged ? 'background image/gradient' : 'no opaque background' }); continue; }
 

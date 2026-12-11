@@ -16,12 +16,12 @@ import (
 
 func executionTestKernelTools() (ExecutionToolIdentityV1, ExecutionToolIdentityV1) {
 	return ExecutionToolIdentityV1{
-			Tool: executionToolNFT, ResolvedPath: "/usr/sbin/nft",
-			ContentSHA256: strings.Repeat("3", 64), Version: "nftables v1.1.0", Runnable: true,
-		}, ExecutionToolIdentityV1{
-			Tool: executionToolIP, ResolvedPath: "/sbin/ip",
-			ContentSHA256: strings.Repeat("4", 64), Version: "ip utility, iproute2-6.12.0", Runnable: true,
-		}
+		Tool: executionToolNFT, ResolvedPath: "/usr/sbin/nft",
+		ContentSHA256: strings.Repeat("3", 64), Version: "nftables v1.1.0", Runnable: true,
+	}, ExecutionToolIdentityV1{
+		Tool: executionToolIP, ResolvedPath: "/sbin/ip",
+		ContentSHA256: strings.Repeat("4", 64), Version: "ip utility, iproute2-6.12.0", Runnable: true,
+	}
 }
 
 func executionAWGEndpoint(id string) model.Endpoint {

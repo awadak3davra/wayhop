@@ -690,7 +690,7 @@ func verifyExactKeeneticInterfaceBlock(block []string, running string, skipGloba
 		if next == len(expected) {
 			break
 		}
-		if line == expected[next] {
+		if sameNDMSectionLine(line, expected[next]) {
 			next++
 			continue
 		}
@@ -701,6 +701,25 @@ func verifyExactKeeneticInterfaceBlock(block []string, running string, skipGloba
 		}
 	}
 	return next == len(expected)
+}
+
+// sameNDMSectionLine reports whether the line running-config shows is the command that was sent.
+//
+// A description is compared as the text it carries, not as it is spelled: NDM prints every non-ASCII
+// byte of a string argument as \xHH inside quotes (keenetic.UnquoteArg, measured on a live router), so
+// `description Нидерланды` comes back as `description "\xd0\x9d..."`. Compared letter for letter, an
+// endpoint with such a name failed the check right after its interface was created, the interface
+// was removed again, and every Apply and every boot repeated that.
+func sameNDMSectionLine(shown, sent ndmSectionLine) bool {
+	if shown == sent {
+		return true
+	}
+	if shown.nested || sent.nested {
+		return false
+	}
+	a, okA := strings.CutPrefix(shown.text, "description ")
+	b, okB := strings.CutPrefix(sent.text, "description ")
+	return okA && okB && keenetic.UnquoteArg(a) == keenetic.UnquoteArg(b)
 }
 
 // exactKeeneticPrintedLine is a block command as running-config shows it (normalized, at its depth),
@@ -783,9 +802,20 @@ func (adapter *exactKeeneticNativeAdapter) commit(
 		}
 	}
 	if len(teardown) != 0 {
-		if _, err := adapter.runner.ParseBatch(ctx, append([]string(nil), teardown...)); err != nil {
-			cleanup()
-			return exactKeeneticOwn(err)
+		// A route of the previous plan that is no longer on the router (deleted in KeeneticOS, or
+		// replaced by NDM) is not asked for again: NDM refuses a `no ip route` for a route it does not
+		// hold, the refusal ended the batch and rolled the Apply back, and the next Apply computed the
+		// same removal. The abort path already leaves such removals out (exactKeeneticStillPresent).
+		// An unreadable config changes nothing: everything is sent, as before.
+		due := teardown
+		if before, err := adapter.readConfig(ctx); err == nil && strings.TrimSpace(before) != "" {
+			due = exactKeeneticRouteRemovalsDue(teardown, before)
+		}
+		if len(due) != 0 {
+			if _, err := adapter.runner.ParseBatch(ctx, append([]string(nil), due...)); err != nil {
+				cleanup()
+				return exactKeeneticOwn(err)
+			}
 		}
 	}
 	running, err := adapter.readConfig(ctx)
@@ -812,6 +842,23 @@ func (adapter *exactKeeneticNativeAdapter) abort(ctx context.Context, target nat
 		}
 	}
 	return adapter.cleanupEach(ctx, plan, true)
+}
+
+// exactKeeneticRouteRemovalsDue is teardown without the route removals whose route running no longer
+// carries. Interface removals are left as they are: the transport has its own answer for an
+// interface that is already gone.
+func exactKeeneticRouteRemovalsDue(teardown []string, running string) []string {
+	lines := normalizedNDMConfigLines(running)
+	due := make([]string, 0, len(teardown))
+	for _, command := range teardown {
+		identity, isRemoval := strings.CutPrefix(command, "no ")
+		if isRemoval && (strings.HasPrefix(identity, "ip route ") || strings.HasPrefix(identity, "ipv6 route ")) &&
+			!containsRetiredNDMIdentity(lines, normalizeNDMCommand(identity)) {
+			continue
+		}
+		due = append(due, command)
+	}
+	return due
 }
 
 // exactKeeneticStillPresent is plan without what running no longer carries: routes and interfaces

@@ -137,6 +137,10 @@ func (g *FQDNGroup) addInclude(v string, seen map[string]bool) {
 	}
 }
 
+// UnquoteArg reads one string argument the way `show running-config` prints it (see ndmUnquote),
+// for a caller that compares a command it sent with the line the router shows for it.
+func UnquoteArg(s string) string { return ndmUnquote(s) }
+
 // ndmUnquote reads one string argument the way `show running-config` prints it. A plain word is
 // returned as is. A quoted one has its quotes removed and its escapes decoded: measured on a live
 // router, NDM prints every non-ASCII byte as \xHH (`description "\xd0\x9c\xd0\xb0..."` is the UTF-8

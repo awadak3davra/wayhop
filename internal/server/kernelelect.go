@@ -88,7 +88,7 @@ func kernelUnitsFrom(plan *pbr.Plan, profile *model.Profile, ifaceOf map[string]
 	}
 	var out []failover.TableUnit
 	for _, owned := range listFailoverTables(plan, profile, ifaceOf) {
-		g := owned.Group
+		g := owned.Group // its Members are the exits the kernel reaches, nested groups opened (listFailoverTables)
 		iface := make(map[string]string, len(g.Members))
 		pick := ""
 		for _, m := range g.Members {
@@ -301,9 +301,17 @@ func probeKeysWith(ctx context.Context, keys []failover.ProbeKey, resolve func(c
 	}
 	samples := make(map[failover.ProbeKey][]sample, len(live))
 	n := len(live)
+	// The measurement over the router's own path (reference keys alone, a handful) turns its own
+	// counter. On the cycle's counter it stored a place among its two or three keys, so every cycle
+	// of an outage began at the first keys again and the ones the budget did not reach were never
+	// measured while it lasted.
+	rotation := &probeRotation
+	if referenceOnly(live) {
+		rotation = &referenceRotation
+	}
 	start := 0
 	if n > 0 {
-		start = int(probeRotation.Load() % uint32(n))
+		start = int(rotation.Load() % uint32(n))
 	}
 	runWorkers(n*unitProbeAttempts, func(j int) {
 		if ctx.Err() != nil {
@@ -336,7 +344,7 @@ func probeKeysWith(ctx context.Context, keys []failover.ProbeKey, resolve func(c
 		if step == 0 || step == n {
 			step = 1 // nothing or everything was reached: move on by one, so the longer samples go round
 		}
-		probeRotation.Store(uint32((start + step) % n))
+		rotation.Store(uint32((start + step) % n))
 	}
 	out := make(map[failover.ProbeKey]failover.ProbeResult, len(samples))
 	for k, ss := range samples {
@@ -359,8 +367,19 @@ func probeKeysWith(ctx context.Context, keys []failover.ProbeKey, resolve func(c
 	return out
 }
 
-// probeRotation is the key the next cycle's first probe job goes to.
-var probeRotation atomic.Uint32
+// probeRotation is the key the next cycle's first probe job goes to; referenceRotation is the same
+// for a measurement over the router's own path, which is a different, much shorter list of keys.
+var probeRotation, referenceRotation atomic.Uint32
+
+// referenceOnly reports a key list that asks only the router's own path.
+func referenceOnly(keys []failover.ProbeKey) bool {
+	for _, k := range keys {
+		if k.Iface != failover.ReferenceIface {
+			return false
+		}
+	}
+	return len(keys) > 0
+}
 
 // runWorkers runs job(0..n-1) on at most unitProbeConcurrency goroutines: a fixed pool, not one
 // goroutine per job (480 keys x 3 attempts at the cap was 1440 goroutines started at once).

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -17,6 +18,23 @@ func withLocalAddrs(t *testing.T, addrs ...string) {
 	}
 	localAddrs = func() map[string]struct{} { return set }
 	t.Cleanup(func() { localAddrs = prev })
+	withLocalNets(t) // and no networks of this host either
+}
+
+// withLocalNets replaces the networks the router is attached to, like withLocalAddrs its addresses.
+func withLocalNets(t *testing.T, cidrs ...string) {
+	t.Helper()
+	prev := localNets
+	var nets []*net.IPNet
+	for _, c := range cidrs {
+		_, n, err := net.ParseCIDR(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nets = append(nets, n)
+	}
+	localNets = func() []*net.IPNet { return nets }
+	t.Cleanup(func() { localNets = prev })
 }
 
 func guard(t *testing.T, configured []string, anyHost bool) http.Handler {

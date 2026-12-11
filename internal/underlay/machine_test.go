@@ -553,6 +553,35 @@ func TestHoldReleaseIsRetried(t *testing.T) {
 	}
 }
 
+// A start that cannot tell yet whether an earlier run left a hold (the router is not readable) asks
+// again until it can, and the complaint it showed meanwhile ends with the release.
+func TestStaleHoldIsSweptOnceTheRouterAnswers(t *testing.T) {
+	r := newRig(t, true)
+	w := &world{current: "ru1", held: true, releaseFails: 2,
+		up: map[string]int{"ru1": 60}, carries: map[string]bool{"ru1": true}}
+	m := NewMachine(r.m.cfg, Timing{}, w, w)
+	now := t0
+	next := m.Step(context.Background(), now) // the start's sweep fails
+	step := func(until func() bool) {
+		t.Helper()
+		for i := 0; !until(); i++ {
+			if i > 100 || next.Sub(now) > holdRetry {
+				t.Fatalf("held %v, next step in %v: the sweep is not owed any more", w.held, next.Sub(now))
+			}
+			now = next
+			next = m.Step(context.Background(), now)
+		}
+	}
+	step(func() bool { return w.releaseFails == 0 }) // and fails once more
+	if !w.held || !strings.HasPrefix(m.View(now).Problem, holdProblem) {
+		t.Fatalf("held %v, problem %q", w.held, m.View(now).Problem)
+	}
+	step(func() bool { return !w.held })
+	if p := m.View(now).Problem; p != "" {
+		t.Fatalf("problem %q after the router answered", p)
+	}
+}
+
 // #2: a router that does not take the change (an Apply holds it) is no dead carrier: no quarantine, no
 // alert, no move; the change goes through once the router takes it.
 func TestBusyRouterIsNotAFailure(t *testing.T) {

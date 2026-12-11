@@ -111,6 +111,10 @@ func (d *Damper) Suppressed(member string, now int64) bool {
 	}
 	d.decay(s, now)
 	if s.suppressed {
+		if now < s.suppSince {
+			// The system clock was set back: the cap counts from here, not from a time yet to come.
+			s.suppSince = now
+		}
 		if s.penalty <= d.cfg.reuseAt() || now-s.suppSince >= d.cfg.maxSuppress() {
 			s.suppressed = false
 		}

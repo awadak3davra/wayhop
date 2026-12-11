@@ -2,7 +2,7 @@ module wayhop
 
 go 1.22
 
-toolchain go1.26.11
+toolchain go1.27.5
 
 require golang.org/x/crypto v0.33.0
 

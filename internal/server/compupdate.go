@@ -929,6 +929,10 @@ func (s *Server) compNoteManual(id, tag string) {
 			st.Available = false
 		}
 		st.Current = tag
+		// A fork build is shown by its label, as the check shows it (compCheck).
+		if v := updater.ParseVariant(tag); id == "sing-box" && v.IsFork() {
+			st.Current = v.Label()
+		}
 	})
 }
 

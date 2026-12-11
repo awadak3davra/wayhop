@@ -39,6 +39,13 @@ func RouteCommands(routes []Route) ([]string, error) {
 		if err != nil {
 			return nil, fmt.Errorf("route %q: %w", cidr, err)
 		}
+		// A route's destination is a network: "192.168.1.5/24" names 192.168.1.0/24. Sent with its
+		// host bits it is either refused or kept as the network, and the line read back then never
+		// equals the one sent; and "10.0.0.1/8" beside "10.0.0.0/8" was one route written as two.
+		// (An interface ADDRESS keeps its host bits: cidrToAddrMask itself is left alone.)
+		if pfx, perr := netip.ParsePrefix(cidr); perr == nil {
+			cidr = pfx.Masked().String()
+		}
 		// v4 routes take "<addr> <netmask>"; v6 routes take a slash-CIDR destination — NOT the
 		// "<addr> <prefixlen>" that cidrToAddrMask emits (that form is for `ip address`/`allow-ips`).
 		var dst string

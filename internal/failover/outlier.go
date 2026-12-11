@@ -89,5 +89,13 @@ func (o *OutlierDetector) Record(member string, success bool, now int64) {
 // Ejected reports whether a member is currently ejected (inside its ejection window).
 func (o *OutlierDetector) Ejected(member string, now int64) bool {
 	s := o.state[member]
-	return s != nil && now < s.ejectedUntil
+	if s == nil {
+		return false
+	}
+	// No window is longer than MaxEjection. One that ends further away than that was set before the
+	// system clock was put back, and would keep the member out for the size of that step.
+	if limit := now + o.cfg.maxEjection(); s.ejectedUntil > limit {
+		s.ejectedUntil = limit
+	}
+	return now < s.ejectedUntil
 }

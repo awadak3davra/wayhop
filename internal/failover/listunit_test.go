@@ -403,6 +403,64 @@ func TestListAllDownReclearsReseededTable(t *testing.T) {
 	}
 }
 
+// The same between the list's own cycles: the seed comes with a firewall rebuild, not with a cycle, and
+// until the next one (up to the list's interval) the list rode the dead tunnel instead of the WAN.
+func TestListAllDownReclearsReseededTableBetweenCycles(t *testing.T) {
+	between := func(u TableUnit) TableUnit {
+		lp := *u.List
+		lp.Fresh = false
+		u.List = &lp
+		return u
+	}
+	u := tgList(nil)
+	routes := &fakeTables{held: map[int]string{160: "nwg4"}}
+	e := NewTableElector()
+	e.Tick([]TableUnit{u}, listProbes(u, map[string]int{"nwg1": 120, "nwg4": 69, "nwg5": 90}), nil, routes, 1_000)
+	e.Tick([]TableUnit{u}, allDownProbes(u), nil, routes, 61_000)
+	e.Tick([]TableUnit{u}, allDownProbes(u), nil, routes, 121_000)
+	if _, ok := routes.held[160]; ok {
+		t.Fatal("not cleared")
+	}
+	events := len(e.States()[0].Events)
+	routes.held[160] = "nwg1"
+	e.Tick([]TableUnit{between(u)}, nil, nil, routes, 141_000)
+	if v, ok := routes.held[160]; ok {
+		t.Fatalf("re-seeded dead tunnel kept in the table until the next cycle: %s", v)
+	}
+	if got := len(e.States()[0].Events); got != events {
+		t.Fatalf("the same outage was recorded again: %d events, was %d", got, events)
+	}
+
+	// Only the IPv6 default seeded back: emptied too, not left until the next cycle.
+	lo := &leftoverTables{fakeTables: fakeTables{held: map[int]string{}}, other: map[int]string{160: "nwg1"}}
+	e.Tick([]TableUnit{between(u)}, nil, nil, lo, 161_000)
+	if lo.clears != 1 || lo.other[160] != "" {
+		t.Fatalf("an IPv6 default re-seeded between cycles was kept: clears %d, table %v", lo.clears, lo.other)
+	}
+
+	// A list that keeps its last tunnel when all are down holds it between cycles too.
+	keep := tgList(func(p *ListPolicy) { p.OnAllDown = "keep" })
+	routes = &fakeTables{held: map[int]string{160: "nwg4"}}
+	e = NewTableElector()
+	e.Tick([]TableUnit{keep}, listProbes(keep, map[string]int{"nwg1": 120, "nwg4": 69, "nwg5": 90}), nil, routes, 1_000)
+	e.Tick([]TableUnit{keep}, allDownProbes(keep), nil, routes, 61_000)
+	e.Tick([]TableUnit{keep}, allDownProbes(keep), nil, routes, 121_000)
+	e.Tick([]TableUnit{between(keep)}, nil, nil, routes, 141_000)
+	if routes.held[160] != "nwg4" {
+		t.Fatalf("a list set to keep its tunnel lost it between cycles: %v", routes.held)
+	}
+
+	// And a list with a working tunnel is left alone between cycles, whatever its table holds.
+	routes = &fakeTables{held: map[int]string{160: "nwg4"}}
+	e = NewTableElector()
+	e.Tick([]TableUnit{u}, listProbes(u, map[string]int{"nwg1": 120, "nwg4": 69, "nwg5": 90}), nil, routes, 1_000)
+	routes.held[160] = "nwg1"
+	e.Tick([]TableUnit{between(u)}, nil, nil, routes, 21_000)
+	if routes.held[160] != "nwg1" {
+		t.Fatalf("a list that is not all down had its table touched between cycles: %v", routes.held)
+	}
+}
+
 // Review F9: "keep" recovers without a switch; the mode must leave all_down, and a second outage is
 // recorded again.
 func TestListKeepRecoversMode(t *testing.T) {

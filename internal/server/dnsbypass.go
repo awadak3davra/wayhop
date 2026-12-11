@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 
@@ -347,7 +348,16 @@ func interceptEnforced(p model.Profile, k executionKernelArtifactV1, keenetic bo
 // could not be read is not evidence of one. A var so tests do not run the host's nft or iptables.
 var dnsFirewallHijacks53 = func() bool {
 	ep := nativedns.RunEffectivePath(dnsExecRunner)
-	return !ep.RulesUnknown && ep.Hijack53
+	return firewallShutsLAN53(ep)
+}
+
+// firewallShutsLAN53 reads one look at the firewall: plain DNS from the LAN is sent to this router
+// only when a redirect exists, covers every LAN bridge it could be compared with, and is not for
+// IPv4 alone on a LAN that also has IPv6. A redirect that leaves one of those open shuts nothing
+// for the client that uses it.
+func firewallShutsLAN53(ep nativedns.EffectivePath) bool {
+	return !ep.RulesUnknown && ep.Hijack53 && len(ep.Hijack53Gaps) == 0 &&
+		!slices.Contains(ep.IPv6Gaps, nativedns.GapPlain53)
 }
 
 // listsMatchPhrase carries the subject AND its verb, because the count changes both: "1 list route

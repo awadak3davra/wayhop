@@ -51,7 +51,11 @@ total_ok=0; total_fail=0; bad_runs=""; ran=""
 run_case() { # label image mode
   name="$PREFIX-$1-$$"
   if [ "$3" = stub ]; then
-    out="$(dk run --rm --network none --name "$name" -v "$SRC:/src:ro" "$2" \
+    # A container sees the HOST kernel's /sys/module. On a machine that itself runs AmneziaWG the
+    # handler finds the module loaded and (rightly) skips modprobe, so the stub run, which compares
+    # exact command sequences for a router WITHOUT it, failed there. The stubs decide what the
+    # kernel has (STUB_KMOD), so the host's list is hidden.
+    out="$(dk run --rm --network none --tmpfs /sys/module --name "$name" -v "$SRC:/src:ro" "$2" \
       sh /src/scripts/awg/check-openwrt-proto.sh 2>&1)"; rc=$?
   else
     out="$(dk run --rm --name "$name" --cap-add NET_ADMIN --device /dev/net/tun \

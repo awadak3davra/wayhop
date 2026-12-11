@@ -11,6 +11,7 @@ import (
 
 	"wayhop/internal/config"
 	"wayhop/internal/model"
+	"wayhop/internal/store"
 )
 
 // subrefresh_link1 / subrefresh_link2 / subrefresh_link3 are three distinct,
@@ -109,9 +110,21 @@ func TestSubrefresh_DoesNotClobberUserEdit(t *testing.T) {
 	edited := eps[0]
 	editedID := edited.ID
 	const userUUID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
-	edited.Params["uuid"] = userUUID // a ContentKey field → diverges from the provider's original
-	if err := s.store.UpsertEndpoint(edited); err != nil {
-		t.Fatalf("upsert user edit: %v", err)
+	params := make(map[string]any, len(edited.Params)) // the stored profile is read-only: edit a copy
+	for k, v := range edited.Params {
+		params[k] = v
+	}
+	params["uuid"] = userUUID // a ContentKey field → diverges from the provider's original
+	edited.Params = params
+	// Saved as the panel saves it: an edit of what the endpoint dials makes it the operator's own
+	// (saveEndpoint drops the subscription origin), and that is what tells it from a provider that
+	// changed its own entry, which a refresh takes into the stored endpoint.
+	if code, out := s.saveEndpoint(context.Background(), edited, nil, store.AnyRev); code != http.StatusOK {
+		t.Fatalf("save user edit: %d %v", code, out)
+	}
+	saved := s.store.Profile()
+	if got := saved.EndpointByID(editedID); got == nil || got.Origin != "" {
+		t.Fatalf("an edited endpoint kept its subscription origin: %+v", got)
 	}
 
 	// Refresh again: the provider still serves the ORIGINAL link1 (its original uuid).

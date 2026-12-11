@@ -1544,10 +1544,12 @@ globalThis.run = setDefault;`, context);
   // Silent when there is nothing to correct: every member routable, or no kernel table for the group.
   const block = src.slice(src.indexOf('const kernelIDs = (failoverState.kernel_members || {})'),
     src.indexOf('const kernelIDs = (failoverState.kernel_members || {})') + 1400);
-  check(/if \(kernelIDs && kernelIDs\.length < members\.length\)/.test(block),
+  // Against the exits the group reaches (a nested group's members count), as the kernel list does.
+  check(/if \(kernelIDs && kernelIDs\.length < foReachedExits\(g\)\.length\)/.test(block),
     'the line appears only where the counts disagree', block.slice(0, 200));
   // The number must count kernel-routable AND up — either half alone is a different, wrong claim.
-  check(/kernelIDs\.includes\(id\)/.test(block) && /state !== "down"/.test(block),
+  // Counted over the kernel's own list, so every id is kernel-routable; the filter keeps those up.
+  check(/kernelIDs\.filter\(id => \(healthMap\[id\] \|\| \{\}\)\.state !== "down"\)/.test(block),
     'the count is of members that are both kernel-routable and up');
   // What happens at exhaustion depends on the kill switch, and both branches must exist: without one
   // the traffic leaves through the provider, with one it is dropped.

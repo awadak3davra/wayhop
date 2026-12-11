@@ -109,7 +109,7 @@ func verifyDnsmasqAnswers(ctx context.Context, run nativedns.Runner) error {
 	for {
 		out, _ := run("netstat", "-tulnp")
 		ep := nativedns.DetectEffectivePath("", out, "", "")
-		if addr := nativedns.ListenerProbeAddr(ep.Listeners); addr != "" {
+		if addr := nativedns.ListenerProbeAddr(dnsmasqListeners(ep.Listeners)); addr != "" {
 			return nativedns.ProbeResolver(ctx, addr)
 		}
 		select {
@@ -118,6 +118,23 @@ func verifyDnsmasqAnswers(ctx context.Context, run nativedns.Runner) error {
 		case <-time.After(300 * time.Millisecond):
 		}
 	}
+}
+
+// dnsmasqListeners are the :53 listeners dnsmasq holds, when the listing names processes and names it;
+// otherwise all of them, as read. The check after a chain write is what triggers the rollback, and
+// asked of whoever holds 127.0.0.1:53 it could be answered by another resolver while dnsmasq, on the
+// LAN address, answered nothing.
+func dnsmasqListeners(all []nativedns.DNSListener) []nativedns.DNSListener {
+	var own []nativedns.DNSListener
+	for _, l := range all {
+		if strings.HasPrefix(l.Process, "dnsmasq") {
+			own = append(own, l)
+		}
+	}
+	if len(own) == 0 {
+		return all
+	}
+	return own
 }
 
 // chainVia is one outbound a row can be bound to.
@@ -322,6 +339,10 @@ func chainWarnings(rows []nativedns.ChainRow, plan nativedns.ChainPlan, ans nati
 	}
 	if len(plan.Foreign) > 0 {
 		out = append(out, "Other files in the conf-dir add upstreams this page does not own, and dnsmasq asks them too: "+strings.Join(plan.Foreign, "; "))
+	}
+	if len(plan.Included) > 0 {
+		out = append(out, "The main config reads other files this page does not: "+strings.Join(plan.Included, "; ")+
+			". An upstream set in one of them stays in dnsmasq's chain beside these rows.")
 	}
 	return out
 }

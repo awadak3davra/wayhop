@@ -264,6 +264,57 @@ func TestUnderlayHoldReleaseAndSweep(t *testing.T) {
 	}
 }
 
+// With no hold on record, a router that cannot be read yet is not "nothing to release": the machine
+// must ask again, or a hold a killed daemon left would stay for good. A tunnel that left the profile
+// is the one case with nothing to wait for.
+func TestUnderlayReleaseWaitsForAReadableRouter(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "p.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca := model.Endpoint{ID: "ca", Name: "ca", Engine: model.EngineExternal, Protocol: model.ProtoAmneziaWG, Owner: model.OwnerExternal,
+		Params: map[string]any{"interface": "nwg20", "ndm_name": "Wireguard20"}, Enabled: true}
+	if err := st.UpsertEndpoint(ca); err != nil {
+		t.Fatal(err)
+	}
+	running := "interface Wireguard20\n    wireguard peer AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n" +
+		"        endpoint 203.0.113.10:8443\n!\n"
+	readable := false
+	s := &Server{cfg: &config.Config{}, store: st, keeneticConfigReader: func(context.Context) (string, error) {
+		if !readable {
+			return "", errors.New("timed out")
+		}
+		return running, nil
+	}}
+	rules := map[string]bool{"! -i nwg4 -s 203.0.113.10/32 -p udp -m udp --sport 8443 -j DROP": true} // a killed run's
+	k := &keeneticUnderlay{s: s, tunnel: "ca",
+		showInterface: func(context.Context, string) (string, error) { return "", nil },
+		iptables: func(_ context.Context, args ...string) (string, error) {
+			switch args[0] {
+			case "-S":
+				out := "-P INPUT ACCEPT\n"
+				for r := range rules {
+					out += "-A INPUT " + r + "\n"
+				}
+				return out, nil
+			case "-D":
+				clear(rules)
+			}
+			return "", nil
+		}}
+	if err := k.ReleaseWAN(context.Background()); err == nil {
+		t.Fatal("an unreadable router was reported as nothing to release")
+	}
+	readable = true
+	if err := k.ReleaseWAN(context.Background()); err != nil || len(rules) != 0 {
+		t.Fatalf("readable router: err %v, rules left %v", err, rules)
+	}
+	gone := &keeneticUnderlay{s: s, tunnel: "no-such-tunnel"}
+	if err := gone.ReleaseWAN(context.Background()); err != nil {
+		t.Fatalf("a tunnel that left the profile keeps the machine waiting: %v", err)
+	}
+}
+
 // #9: a path that dials a private or unknown address, or is itself set to connect via the carried
 // tunnel, is measured as unusable without a ping.
 func TestUnderlayUnsafePaths(t *testing.T) {

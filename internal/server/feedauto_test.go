@@ -718,3 +718,74 @@ func TestFeedRowsRestartNothingWithoutCore(t *testing.T) {
 		t.Fatalf("feed row %+v", c[0])
 	}
 }
+
+// The guards judge the content the pass read. A refresh that writes other content before the swap is
+// prepared brought something none of them saw, so it waits to be judged itself.
+func TestFeedAutoPass_ContentThatChangedSinceTheGuardsWaits(t *testing.T) {
+	h := newFeedHarness(t, on(), "https://feed.example/a.txt")
+	h.download(plus10)
+	later := append(append([]string{}, plus10...), feedCIDRs(7000, 5)...)
+	wrote := false
+	h.s.feedAuto.protect = func(context.Context, model.Profile) []netip.Prefix {
+		if !wrote { // a "refresh now" lands while the guards are being worked out
+			wrote = true
+			h.download(later)
+		}
+		return feedProtect()
+	}
+
+	h.s.feedAutoPass(context.Background())
+
+	if got := h.swapLog(); len(got) != 0 {
+		t.Fatalf("content no guard saw was swapped in: %v", got)
+	}
+	if st := h.s.feedState("af"); st.Outcome != feedOutcomeHeld || st.Reason != feedHoldChanged {
+		t.Fatalf("state %+v", st)
+	}
+	h.s.feedAutoPass(context.Background())
+	if len(h.swapLog()) != 1 || h.committedCIDRs() != 1015 {
+		t.Fatalf("the later content was not decided at the next pass: swaps %v, committed %d", h.swapLog(), h.committedCIDRs())
+	}
+}
+
+// An outcome is about the content that went in. With a refresh landing during the check, the saved
+// profile is already other content by the time it is recorded, and that content was marked applied:
+// every later pass skipped it as decided, and it never went into service.
+func TestFeedAutoPass_OutcomeIsForTheContentSwapped(t *testing.T) {
+	h := newFeedHarness(t, on(), "https://feed.example/a.txt")
+	h.download(plus10)
+	swapped := feedContentKey(*h.list("af"))
+	later := append(append([]string{}, plus10...), feedCIDRs(7000, 5)...)
+	calls := 0
+	h.s.feedAuto.probe = func(context.Context) failsafe.Health {
+		if calls++; calls == 2 { // the first probe after the swap
+			h.download(later)
+		}
+		return failsafe.HealthUp
+	}
+
+	h.s.feedAutoPass(context.Background())
+
+	if len(h.swapLog()) != 1 || h.committedCIDRs() != 1010 {
+		t.Fatalf("swaps %v, committed %d", h.swapLog(), h.committedCIDRs())
+	}
+	st := h.s.feedState("af")
+	if st.Outcome != feedOutcomeApplied || st.Content != swapped {
+		t.Fatalf("recorded %q for content %q, want applied for %q", st.Outcome, st.Content, swapped)
+	}
+	if st.Added != 10 {
+		t.Errorf("the outcome counts %d added, want the 10 that went in", st.Added)
+	}
+	// The later download is decided on its own: held by the six-hour rule now, applied after it.
+	h.s.feedAutoPass(context.Background())
+	if st := h.s.feedState("af"); st.Outcome != feedOutcomeHeld || st.Reason != feedHoldRecent {
+		t.Fatalf("the later content was not judged: %+v", st)
+	}
+	h.mu.Lock()
+	h.now = h.now.Add(7 * time.Hour)
+	h.mu.Unlock()
+	h.s.feedAutoPass(context.Background())
+	if len(h.swapLog()) != 2 || h.committedCIDRs() != 1015 {
+		t.Fatalf("the later content never went in: swaps %v, committed %d", h.swapLog(), h.committedCIDRs())
+	}
+}

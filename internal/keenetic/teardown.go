@@ -16,9 +16,12 @@ import (
 //
 // Pure — no device I/O. The strict transaction adapter consumes this exact teardown list after
 // authenticating the prior execution artifact; it never asks the compiler to rediscover ownership.
+//
+// One removal per identity: a plan stored by a build that still wrote the same route under two
+// comments names it twice, and the adapter refuses a list with a repeated command, whole.
 func TeardownCommands(plan *Plan) []string {
 	out := make([]string, 0, len(plan.Routes)+len(plan.Interfaces))
-	for _, r := range plan.Routes {
+	for _, r := range uniqueRoutes(plan.Routes) {
 		out = append(out, "no "+routeKey(r))
 	}
 	for _, block := range plan.Interfaces {
@@ -56,7 +59,7 @@ func RouteTeardownCommands(plan *Plan) []string {
 		return nil
 	}
 	out := make([]string, 0, len(plan.Routes))
-	for _, r := range plan.Routes {
+	for _, r := range uniqueRoutes(plan.Routes) {
 		out = append(out, "no "+routeKey(r))
 	}
 	return out

@@ -219,14 +219,9 @@ func stageVerifyCommit(sh func(string) (string, error), res *ApplyResult, what s
 		rb := revertConfigs(sh, res, "firewall")
 		return errors.Join(fmt.Errorf("%s: the staged firewall does not match what was intended (%s)%s", what, d[0], rollbackNote(res.Rollback)), rb)
 	}
-	for _, c := range commit {
-		if out, err := sh(c); err != nil {
-			return fmt.Errorf("%s: %q failed AFTER the change was verified; the firewall may be half-applied: %w: %s",
-				what, c, err, strings.TrimSpace(out))
-		}
-	}
-	res.Applied = true
-	return nil
+	applied, err := commitTail(sh, res, what, commit, "firewall")
+	res.Applied = applied
+	return err
 }
 
 func contains(list []string, s string) bool {

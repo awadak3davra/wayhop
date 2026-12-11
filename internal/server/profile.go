@@ -1511,7 +1511,10 @@ func isInternalDialIP(ip net.IP) bool {
 }
 
 // blockInternalDial rejects a dial to a loopback/private/link-local/unspecified
-// address. address is host:port with host already resolved to an IP literal.
+// address, to one of the router's own addresses and to a neighbour on a network the
+// router is attached to. address is host:port with host already resolved to an IP
+// literal. Every refusal starts "refusing to fetch from internal address": the panel
+// knows that text (app.js ERR_KINDS) and says it in the reader's language.
 func blockInternalDial(_, address string, _ syscall.RawConn) error {
 	host, _, err := net.SplitHostPort(address)
 	if err != nil {
@@ -1529,7 +1532,17 @@ func blockInternalDial(_, address string, _ syscall.RawConn) error {
 	// redirect to http://<WAN address>:8088/ would reach this panel, LuCI or NDM. Read at dial time
 	// like the IP itself, so an address that arrived with a new lease is covered.
 	if _, own := localAddrs()[normalizeHost(ip.String())]; own {
-		return fmt.Errorf("refusing to fetch from this router's own address %s", ip)
+		return fmt.Errorf("refusing to fetch from internal address %s: it is this router's own", ip)
+	}
+	// Its neighbours. A LAN that uses the provider's delegated IPv6 prefix (or public IPv4 space) has
+	// devices on global addresses, which the predicate passes too; the router reaches them from
+	// inside, past the WAN firewall that shields them from everyone else, so a feed that redirects to
+	// one would make the router knock on a LAN device for it. A feed or subscription server is never
+	// on a network the router is attached to.
+	for _, n := range localNets() {
+		if n.Contains(ip) {
+			return fmt.Errorf("refusing to fetch from internal address %s: it is on %s, a network this router is attached to", ip, n)
+		}
 	}
 	return nil
 }

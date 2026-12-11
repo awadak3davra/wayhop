@@ -33,6 +33,11 @@ type Config struct {
 	// MinEvictAge: a full pool refuses a new name rather than evict a mapping used more recently than
 	// this (clients may still hold its answer). Zero evicts the oldest whatever its age.
 	MinEvictAge time.Duration
+	// Parent names the share a name counts in: the listed suffix it matched. With it, a full pool
+	// whose mappings are all fresh makes room inside the parent that holds the most (Assign) instead
+	// of refusing the name. Nil: it refuses, whoever filled it. Called from Assign and Load before the
+	// pool's own lock is taken.
+	Parent func(name string) string
 }
 
 // Entry is one name-to-address mapping.
@@ -58,14 +63,17 @@ type Pool struct {
 	minEvictAge time.Duration
 	now         func() time.Time
 	onEvict     func(Entry)
+	parentOf    func(string) string
 	byName      map[string]*mapping
 	byFake      map[netip.Addr]*mapping
+	parents     map[string]int // mappings per parent; no key at zero
 	lru         *list.List
 }
 
 type mapping struct {
-	entry Entry
-	elem  *list.Element
+	entry  Entry
+	parent string
+	elem   *list.Element
 }
 
 // New validates cfg and creates an empty pool.
@@ -128,8 +136,10 @@ func New(cfg Config) (*Pool, error) {
 		minEvictAge: cfg.MinEvictAge,
 		now:         now,
 		onEvict:     cfg.OnEvict,
+		parentOf:    cfg.Parent,
 		byName:      make(map[string]*mapping),
 		byFake:      make(map[netip.Addr]*mapping),
+		parents:     make(map[string]int),
 		lru:         list.New(),
 	}, nil
 }
@@ -142,6 +152,10 @@ func (p *Pool) Assign(name, group string) (e Entry, created, changed bool) {
 		return Entry{}, false, false
 	}
 	now := p.now()
+	parent := ""
+	if p.parentOf != nil {
+		parent = p.parentOf(name)
+	}
 
 	p.mu.Lock()
 	if m := p.byName[name]; m != nil {
@@ -158,13 +172,22 @@ func (p *Pool) Assign(name, group string) (e Entry, created, changed bool) {
 	if len(p.byName) >= p.max {
 		// One client asking random names under a wildcard suffix must not push out the mappings other
 		// clients are using (their cached fakes would be refused): a full pool whose oldest mapping is
-		// still fresh refuses the new name instead.
+		// still fresh does not evict it.
 		if front := p.lru.Front(); front != nil && p.minEvictAge > 0 &&
 			now.Sub(front.Value.(*mapping).entry.LastUsed) < p.minEvictAge {
-			p.mu.Unlock()
-			return Entry{}, false, false
+			// Refusing every new name instead was the other half of the same attack: that client
+			// asks its names again every few minutes, which costs it nothing and keeps all of them
+			// fresh, and no other name got a mapping for as long as it went on. The room is made
+			// where the pool is crowded: in the parent that holds the most, its own oldest goes.
+			// A new name of that very parent is still refused, so the crowd cannot churn.
+			if evicted = p.crowdedOldestLocked(parent); evicted == nil {
+				p.mu.Unlock()
+				return Entry{}, false, false
+			}
+			p.removeLocked(evicted)
+		} else {
+			evicted = p.evictOldestLocked()
 		}
-		evicted = p.evictOldestLocked()
 	}
 	fake := p.allocateLocked()
 	if !fake.IsValid() {
@@ -177,10 +200,11 @@ func (p *Pool) Assign(name, group string) (e Entry, created, changed bool) {
 		Fake:     fake,
 		Created:  now,
 		LastUsed: now,
-	}}
+	}, parent: parent}
 	m.elem = p.lru.PushBack(m)
 	p.byName[name] = m
 	p.byFake[fake] = m
+	p.parents[parent]++
 	e = cloneEntry(m.entry)
 	p.mu.Unlock()
 
@@ -359,16 +383,21 @@ func (p *Pool) Load(r io.Reader) (loaded, skipped int, err error) {
 			continue
 		}
 
+		parent := ""
+		if p.parentOf != nil {
+			parent = p.parentOf(e.Name)
+		}
 		p.mu.Lock()
 		if len(p.byName) >= p.max || p.byName[e.Name] != nil || p.byFake[e.Fake] != nil {
 			p.mu.Unlock()
 			skipped++
 			continue
 		}
-		m := &mapping{entry: e}
+		m := &mapping{entry: e, parent: parent}
 		m.elem = p.lru.PushBack(m)
 		p.byName[e.Name] = m
 		p.byFake[e.Fake] = m
+		p.parents[parent]++
 		p.mu.Unlock()
 		loaded++
 	}
@@ -458,10 +487,46 @@ func (p *Pool) evictOldestLocked() *mapping {
 	return oldest
 }
 
+// crowdedOldestLocked is the least recently used mapping of the parent that holds the most, for a new
+// name of parent newcomer. Nil when there is no room to make: no parent holds a real share of the
+// pool (a sixty-fourth, at least two), as in a pool filled evenly by many small parents; or the
+// newcomer is of the crowd itself. That last case is what keeps a flood under one suffix costing
+// nothing once the pool is full: its names would otherwise push each other out, a kernel program
+// apiece, for as long as it ran.
+func (p *Pool) crowdedOldestLocked(newcomer string) *mapping {
+	if p.parentOf == nil {
+		return nil
+	}
+	share := p.max / 64
+	if share < 2 {
+		share = 2
+	}
+	crowd, held := "", 0
+	for parent, n := range p.parents {
+		if n > held || n == held && parent < crowd {
+			crowd, held = parent, n
+		}
+	}
+	if held < share || crowd == newcomer {
+		return nil
+	}
+	var oldest *mapping
+	for elem := p.lru.Front(); elem != nil; elem = elem.Next() {
+		m := elem.Value.(*mapping)
+		if m.parent == crowd && (oldest == nil || m.entry.LastUsed.Before(oldest.entry.LastUsed)) {
+			oldest = m
+		}
+	}
+	return oldest
+}
+
 func (p *Pool) removeLocked(m *mapping) {
 	delete(p.byName, m.entry.Name)
 	delete(p.byFake, m.entry.Fake)
 	p.lru.Remove(m.elem)
+	if p.parents[m.parent]--; p.parents[m.parent] <= 0 {
+		delete(p.parents, m.parent)
+	}
 }
 
 // normalizeName lowercases a host name and strips one trailing dot. Only host-name characters are

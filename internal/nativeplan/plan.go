@@ -72,6 +72,10 @@ type HostFacts struct {
 	// function of that name): endpoint -> the NDM interface block that plan created for it, which an
 	// unchanged endpoint keeps (keenetic.CompileOptions.OwnedBlocks). OpenWrt ignores it.
 	KeeneticOwnedBlocks map[string][]string
+	// KeeneticRaised comes from the authenticated previous native plan too: the interfaces its
+	// default-route ladder raised, each with the `ip global` its restore puts back
+	// (keenetic.CompileOptions.RaisedBefore).
+	KeeneticRaised map[string]int
 	// GlobalPriorities is the router's own `ip global` ladder (Keenetic). A default route is
 	// expressed by raising an interface above whatever holds it today, so the plan is compiled
 	// against these observed numbers rather than invented ones.
@@ -355,6 +359,7 @@ func compileKeenetic(profile *model.Profile, facts HostFacts) (*Plan, error) {
 		DomainsViaDNSMasq:  facts.DomainsViaDNSMasq,
 		NativeResolver:     facts.NativeResolver,
 		GlobalPriorityNow:  cloneIntMap(facts.GlobalPriorities),
+		RaisedBefore:       cloneIntMap(facts.KeeneticRaised),
 		ListsViaIpset:      facts.ListsViaIpset,
 		OccupiedInterfaces: cloneBoolMap(facts.OccupiedInterfaces),
 		OwnedBlocks:        cloneBlocks(facts.KeeneticOwnedBlocks),
@@ -396,6 +401,14 @@ func compileKeenetic(profile *model.Profile, facts HostFacts) (*Plan, error) {
 	plan.Keenetic = compiled
 	canonicalize(plan)
 	return plan, nil
+}
+
+// KeeneticRaised is HostFacts.KeeneticRaised for an authenticated previous plan.
+func KeeneticRaised(previous *Plan) map[string]int {
+	if previous == nil || previous.Platform != platform.Keenetic || previous.Keenetic == nil {
+		return nil
+	}
+	return keenetic.RestoredPriorities(previous.Keenetic)
 }
 
 // KeeneticOwnedBlocks lists, per endpoint, the NDM interface block an authenticated Keenetic plan

@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"strings"
@@ -96,7 +97,7 @@ func newTestFakeIPServer(t *testing.T) (*Server, *recordingFakeIPOps) {
 	r.rules = map[netip.Addr]fakeIPRule{}
 	r.ops = ops
 	pool, err := fakeip.New(fakeip.Config{Prefix: netip.MustParsePrefix(pbr.FakeIPPrefix), Max: 8, OnEvict: r.evictLater,
-		MinEvictAge: 2 * fakeIPAnswerTTL * time.Second})
+		MinEvictAge: 2 * fakeIPAnswerTTL * time.Second, Parent: r.suffixOfLocked})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -268,5 +269,31 @@ func TestRcodeReplyKeepsTheQuestion(t *testing.T) {
 	name, qtype, err := fakeip.Question(r)
 	if err != nil || name != "x.example.com" || qtype != 1 || r[2]&0x80 == 0 || r[3]&0x0f != 5 {
 		t.Fatalf("reply %x: %q %d %v", r, name, qtype, err)
+	}
+}
+
+// One client that fills the pool with one suffix's names, and keeps them fresh by asking again, does
+// not shut out the rest: a name under another suffix still gets its mapping, at the cost of the crowded
+// suffix's own oldest, whose kernel state goes with it.
+func TestFakeIPAFullPoolStillTakesANameOfAnotherSuffix(t *testing.T) {
+	s, ops := newTestFakeIPServer(t)
+	for i := 0; i < 8; i++ {
+		if _, rcode, _, _ := fakeip.AnswerAddrs(fakeIPAsk(t, s, fmt.Sprintf("r%d.a.example.com", i), 1)); rcode != 0 {
+			t.Fatalf("filling the pool: rcode %d at name %d", rcode, i)
+		}
+	}
+	first, _ := s.fakeIP.pool.ByName("r0.a.example.com")
+	addrs, rcode, _, _ := fakeip.AnswerAddrs(fakeIPAsk(t, s, "site.b.example.com", 1))
+	if rcode != 0 || len(addrs) != 1 {
+		t.Fatalf("a name of another suffix on a full pool: rcode %d %v", rcode, addrs)
+	}
+	if _, ok := s.fakeIP.pool.ByName("r0.a.example.com"); ok {
+		t.Fatal("the crowded suffix kept all its names: nothing made the room")
+	}
+	if all := ops.all(); !strings.Contains(all, "iptables -t nat -D WH_FAKEIP") || !strings.Contains(all, "ipset -exist del wd_list_x_4 "+first.Fake.String()) {
+		t.Fatalf("the evicted mapping's kernel state was not dropped:\n%s", all)
+	}
+	if s.fakeIP.pool.Len() != 8 {
+		t.Fatalf("pool holds %d, want 8", s.fakeIP.pool.Len())
 	}
 }
