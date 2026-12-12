@@ -123,9 +123,9 @@ func TestRenderNft_MasqBlockOnlyNoOp(t *testing.T) {
 	}
 }
 
-// TestRenderNft_MasqV4Only: an interface egress carrying a v6 zone must still emit the v4
-// masquerade for the iface but NO v6 masquerade (fail-closed v6 posture; no v6 LAN on
-// target). The masquerade is v4-qualified (meta nfproto ipv4) in the inet nat chain, so the
+// TestRenderNft_MasqV4Only: an external interface egress whose v6 zone the v4-only posture filters
+// (so the plan marks no IPv6) must still emit the v4 masquerade for the iface but NO v6 masquerade.
+// A plan that does mark IPv6 masquerades it too (TestRenderNft_MasqV6DualStack). The masquerade is v4-qualified (meta nfproto ipv4) in the inet nat chain, so the
 // guarantee here is the MASQUERADE statement stays v4-only even alongside a v6 routing rule.
 func TestRenderNft_MasqV4Only(t *testing.T) {
 	p := &model.Profile{
@@ -157,5 +157,50 @@ func TestRenderNft_MasqV4Only(t *testing.T) {
 		if !strings.Contains(line, "nfproto ipv4") {
 			t.Errorf("masquerade line must be v4-qualified (meta nfproto ipv4): %q", line)
 		}
+	}
+}
+
+// TestRenderNft_MasqV6DualStack: a plan that marks IPv6 into a tunnel masquerades IPv6 out of the
+// tunnel devices too, mirroring the v4 line, so a LAN client's delegated (public) address never
+// leaves by the tunnel. The WAN-fallback lines stay v4-only.
+func TestRenderNft_MasqV6DualStack(t *testing.T) {
+	p := &model.Profile{
+		Endpoints: []model.Endpoint{{
+			ID: "tunnel-v6", Engine: model.EngineAmneziaWG, Server: "203.0.113.5",
+			Enabled: true, Params: map[string]any{},
+		}},
+		RoutingLists: []model.RoutingList{{
+			ID: "v6-list", Manual: []string{"198.51.100.0/24", "2001:db8::/32"}, Outbound: "tunnel-v6", Enabled: true,
+		}},
+	}
+	plan, _, err := Compile(p, Options{})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	if !plan.hasV6() || len(plan.masqIfaces()) == 0 {
+		t.Fatalf("setup: hasV6 %v, masq ifaces %v", plan.hasV6(), plan.masqIfaces())
+	}
+	nft := plan.RenderNft()
+	for _, ifc := range plan.masqIfaces() {
+		mustContain(t, nft, `meta nfproto ipv4 oifname "`+ifc+`" masquerade`)
+		mustContain(t, nft, `meta nfproto ipv6 oifname "`+ifc+`" masquerade`)
+	}
+
+	// Hand-built: a WAN fallback iface keeps its v4-only line beside the tunnel's v6 one.
+	pl := &Plan{Table: "wayhop_pbr", Mask: 0x00ff0000, MasqIfaces: []string{"wg0"},
+		Egresses: []Egress{{Tag: "direct", Kind: EgressWAN, Mark: 0x10000, Table: 254, Iface: "eth1"},
+			{Tag: "wg", Kind: EgressInterface, Iface: "wg0", Mark: 0x20000, Table: 151}},
+		Zones: []Zone{{Name: "list_v6", EgressTag: "wg", Mark: 0x20000, V6: []string{"2001:db8:9::/48"}}},
+	}
+	nft = pl.RenderNft()
+	mustContain(t, nft, "\t\tmeta nfproto ipv4 oifname \"wg0\" masquerade\n\t\tmeta nfproto ipv6 oifname \"wg0\" masquerade\n\t\tmeta nfproto ipv4 oifname \"eth1\" masquerade\n")
+	if strings.Contains(nft, `meta nfproto ipv6 oifname "eth1"`) {
+		t.Errorf("the WAN fallback got a v6 masquerade:\n%s", nft)
+	}
+
+	// A v4-only plan renders no v6 masquerade.
+	pl.Zones[0].V6, pl.Zones[0].V4 = nil, []string{"198.51.100.0/24"}
+	if nft := pl.RenderNft(); strings.Contains(nft, "nfproto ipv6") {
+		t.Errorf("v4-only plan got a v6 masquerade:\n%s", nft)
 	}
 }

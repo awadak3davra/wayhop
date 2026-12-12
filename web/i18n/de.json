@@ -2151,6 +2151,7 @@
   "Change": "Ändern",
   "Not listening": "Lauscht nicht",
   "Show all {0}": "Alle {0} anzeigen",
+  "Show working exits only": "Nur funktionierende Exits zeigen",
   "Validates": "Validiert",
   "Does not validate": "Validiert nicht",
   "Not yet": "Noch nicht",
@@ -3803,5 +3804,11 @@
   "the uplink is {0}": "der Uplink ist {0}",
   "Apply and switch routing on": "Anwenden und Routing einschalten",
   "Routing is switched off": "Routing ist ausgeschaltet",
-  "Apply and switch routing on applies the saved configuration and switches routing on only if it works; otherwise routing stays off.": "„Anwenden und Routing einschalten“ wendet die gespeicherte Konfiguration an und schaltet das Routing nur ein, wenn das gelingt; sonst bleibt das Routing aus."
+  "Apply and switch routing on applies the saved configuration and switches routing on only if it works; otherwise routing stays off.": "„Anwenden und Routing einschalten“ wendet die gespeicherte Konfiguration an und schaltet das Routing nur ein, wenn das gelingt; sonst bleibt das Routing aus.",
+  "Subscription: filter and auto-refresh": "Abonnement: Filter und automatische Aktualisierung",
+  "Taken out of automatic groups: {0}": "Aus automatischen Gruppen genommen: {0}",
+  "Left out but still stored: {0}": "Ausgelassen, aber noch gespeichert: {0}",
+  "XHTTP switched on: {0}": "XHTTP eingeschaltet: {0}",
+  "XHTTP kept off: {0}. {1}": "XHTTP ausgeschaltet gelassen: {0}. {1}",
+  "XHTTP off: {0}. This core carries it: switch them on in Connections.": "XHTTP aus: {0}. Dieser Kern kann es: unter Verbindungen einschalten."
 }

@@ -1,6 +1,22 @@
 #!/bin/sh
 # Entware/Keenetic opkg pre-remove: stop the service on a live device (no-op on a build host).
-# opkg removes the S99wayhop init file itself; this just stops the running instance first.
+# opkg removes the S99wayhop init file itself; this stops the running instance first, then takes
+# WayHop's routing off the router, which the daemon deliberately leaves up across a stop: the panel's
+# own routing switch run by the binary (`wayhop routing-off`, which also removes the tunnels WayHop
+# created), then the NDM hook, so the next firewall rebuild cannot put the plane back, and the
+# dnsmasq file that sends kill-switched names to a resolver that is going away. uninstall.sh does the
+# rest of the kernel cleanup by name.
 [ -n "${IPKG_INSTROOT:-}" ] && exit 0
 [ -x /opt/etc/init.d/S99wayhop ] && /opt/etc/init.d/S99wayhop stop 2>/dev/null
+# An upgrade keeps the routing up, as the daemon does across its own restart.
+[ "${1:-}" = upgrade ] && exit 0
+if [ -x /opt/sbin/wayhop ] && [ -f /opt/etc/wayhop/config.json ]; then
+	/opt/sbin/wayhop --config /opt/etc/wayhop/config.json routing-off >/dev/null 2>&1 ||
+		echo "wayhop: routing could not be switched off; run uninstall.sh from the release to remove it" >&2
+fi
+rm -f /opt/etc/ndm/netfilter.d/50-wayhop-policy.sh /opt/etc/ndm/wayhop-policy.ipset /opt/etc/ndm/wayhop-learned.ipset
+if [ -e /opt/etc/dnsmasq.d/wayhop-policy.conf ]; then
+	rm -f /opt/etc/dnsmasq.d/wayhop-policy.conf
+	[ -x /opt/etc/init.d/S56dnsmasq ] && /opt/etc/init.d/S56dnsmasq restart >/dev/null 2>&1
+fi
 exit 0

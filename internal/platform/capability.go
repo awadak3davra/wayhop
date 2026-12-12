@@ -407,16 +407,56 @@ func Evaluate(caps Capabilities, rt RuntimeFacts) CapabilitySet {
 			what+" requires the sing-box core, which is not usable on this router",
 			core.Evidence, remedy, BlocksFeature))
 	}
-	needCore(CapMatcherDomain, "domain matching", "Install sing-box, or match on IP/CIDR.")
-	needCore(CapDNSProxyPlane, "the DNS proxy plane", "Install sing-box.")
+	// On OpenWrt in routing mode fast with WayHop's own resolver (rt.NativeResolver is set only then),
+	// the kernel plane matches domains through the native DNS forwarder's sets, and remote lists are
+	// read natively from their persisted .srs files: neither needs the core, which is what coreUsers
+	// says too. A remote list the native reader cannot represent still names itself there.
+	fastNative := openwrt && pbr && rt.NativeResolver
+	// Where fast mode could run but is not selected, it is the alternative worth naming.
+	viaFast := func(alt string) string {
+		if openwrt && pbr {
+			return "Install sing-box, or switch to routing mode \"fast\" with the native resolver, which " + alt + " without it."
+		}
+		return "Install sing-box."
+	}
+	nativeCap := func(id, detail string) {
+		add(newCap(id, yes, yes, yes, ReasonNone, detail, "routing mode fast; native resolver", "", BlocksNothing))
+	}
+	if fastNative && !core.State.Usable() {
+		nativeCap(CapMatcherDomain, "domains are matched in the kernel through WayHop's native DNS forwarder; no sing-box needed")
+		nativeCap(CapRemoteRuleset, "remote lists are read natively from their saved .srs files; no sing-box needed")
+	} else {
+		remedy := "Install sing-box, or match on IP/CIDR."
+		if openwrt && pbr {
+			remedy = "Install sing-box, switch to routing mode \"fast\" with the native resolver, or match on IP/CIDR."
+		}
+		needCore(CapMatcherDomain, "domain matching", remedy)
+		needCore(CapRemoteRuleset, "remote rule-sets", viaFast("reads remote lists natively"))
+	}
+	if fastNative {
+		// The state stays with the core (it decides how dns_path findings block), but "install" is not
+		// the whole story here: the native resolver already serves the DNS this mode needs.
+		needCore(CapDNSProxyPlane, "the sing-box DNS proxy plane", "Routing mode \"fast\" already serves DNS through WayHop's native resolver; install sing-box only for what it cannot carry (fake-IP, DoQ, DoH3).")
+	} else {
+		needCore(CapDNSProxyPlane, "the DNS proxy plane", viaFast("serves DNS natively"))
+	}
 	needCore(CapDNSFakeIP, "fake-IP", "Install sing-box.")
-	needCore(CapRemoteRuleset, "remote rule-sets", "Install sing-box.")
 	for _, enc := range []string{CapDNSDoH, CapDNSDoT, CapDNSDoQ, CapDNSDoH3} {
 		if rt.NativeResolver && (enc == CapDNSDoH || enc == CapDNSDoT) {
 			add(newCap(enc, yes, yes, yes, ReasonNone, "", "", "", BlocksNothing))
 			continue
 		}
-		needCore(enc, "encrypted DNS", "Install sing-box.")
+		switch {
+		case enc == CapDNSDoQ || enc == CapDNSDoH3:
+			// No native path for these anywhere: the core is the only way, DoH/DoT the alternative.
+			remedy := "Install sing-box, or use a DoH or DoT server."
+			if openwrt && pbr && !rt.NativeResolver {
+				remedy = "Install sing-box, or use a DoH or DoT server with routing mode \"fast\" and the native resolver."
+			}
+			needCore(enc, "this encrypted DNS protocol", remedy)
+		default:
+			needCore(enc, "encrypted DNS", viaFast("carries DoH and DoT"))
+		}
 	}
 
 	// Proxy protocols: one capability each, all gated on the same runnable core.
@@ -468,7 +508,7 @@ func Evaluate(caps Capabilities, rt RuntimeFacts) CapabilitySet {
 		add(newCap(id, yes, yes, no, ReasonMissingKernelModule,
 			proto+" is not available on this router yet",
 			"package not installed: "+pkg,
-			installRemedy(caps.PackageManager, pkg), BlocksFeature))
+			protoInstallRemedy(proto, caps.PackageManager, pkg), BlocksFeature))
 	}
 
 	// ---- offload: capability is not the same question as "WayHop can drive it" ---------------
@@ -524,7 +564,7 @@ func Evaluate(caps Capabilities, rt RuntimeFacts) CapabilitySet {
 	} else if pkg, ok := caps.Installable["amneziawg"]; ok {
 		add(newCap(CapEngineAmneziaWG, yes, yes, no, ReasonMissingKernelModule,
 			"AmneziaWG is not available on this router yet", "package not installed: "+pkg,
-			installRemedy(caps.PackageManager, pkg), BlocksFeature))
+			protoInstallRemedy("amneziawg", caps.PackageManager, pkg), BlocksFeature))
 	} else {
 		add(newCap(CapEngineAmneziaWG, no, yes, no, ReasonPlatformUnsupported,
 			"AmneziaWG is not available on this platform", "", "", BlocksFeature))
@@ -563,6 +603,14 @@ func Evaluate(caps Capabilities, rt RuntimeFacts) CapabilitySet {
 
 // installRemedy phrases the fix using the package manager the host actually has. Hard-coding opkg
 // is wrong on an apk OpenWrt, and a wrong command is worse than none.
+// protoInstallRemedy is installRemedy, except for a protocol whose package only WayHop's feed carries.
+func protoInstallRemedy(proto, mgr, pkg string) string {
+	if feedOnly[proto] {
+		return awgInstallRemedy
+	}
+	return installRemedy(mgr, pkg)
+}
+
 func installRemedy(mgr, pkg string) string {
 	switch mgr {
 	case "apk":

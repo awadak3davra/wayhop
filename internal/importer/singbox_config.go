@@ -174,6 +174,9 @@ func parseSingbox(text string) (eps []model.Endpoint, errs, notes []string) {
 		if note != "" {
 			notes = append(notes, fmt.Sprintf("singbox: outbound %q: %s", outboundLabel(ob, i), note))
 		}
+		for _, n := range xhttpSingboxNotes(ob) {
+			notes = append(notes, fmt.Sprintf("singbox: outbound %q: %s", outboundLabel(ob, i), n))
+		}
 		add(e)
 	}
 
@@ -276,6 +279,7 @@ func singboxOutboundFields(typ string, ob map[string]any) (*model.Endpoint, erro
 		Name:   sbStr(ob, "tag"),
 		Params: map[string]any{},
 	}
+	var err error
 	switch typ {
 	case "vless":
 		e.Protocol = model.ProtoVLESS
@@ -286,7 +290,9 @@ func singboxOutboundFields(typ string, ob map[string]any) (*model.Endpoint, erro
 		if pe := sbStr(ob, "packet_encoding"); pe != "" {
 			e.Params["packet_encoding"] = pe
 		}
-		e.Transport = transportFromSingbox(ob)
+		if e.Transport, err = transportFromSingbox(ob); err != nil {
+			return nil, err
+		}
 		e.TLS = tlsFromSingbox(ob, e.Server)
 	case "vmess":
 		e.Protocol = model.ProtoVMess
@@ -295,12 +301,16 @@ func singboxOutboundFields(typ string, ob map[string]any) (*model.Endpoint, erro
 		if sec := sbStr(ob, "security"); sec != "" {
 			e.Params["security"] = sec
 		}
-		e.Transport = transportFromSingbox(ob)
+		if e.Transport, err = transportFromSingbox(ob); err != nil {
+			return nil, err
+		}
 		e.TLS = tlsFromSingbox(ob, e.Server)
 	case "trojan":
 		e.Protocol = model.ProtoTrojan
 		e.Params["password"] = sbStr(ob, "password")
-		e.Transport = transportFromSingbox(ob)
+		if e.Transport, err = transportFromSingbox(ob); err != nil {
+			return nil, err
+		}
 		e.TLS = tlsFromSingbox(ob, e.Server)
 	case "shadowsocks":
 		e.Protocol = model.ProtoShadowsocks
@@ -521,15 +531,21 @@ func singboxWireGuardEndpoint(ep map[string]any) (*model.Endpoint, error) {
 // transportFromSingbox reads an outbound's "transport" block back into a
 // model.Transport, the inverse of generator.transportJSON. ws -> ws (path,
 // headers.Host -> Host), grpc -> grpc (service_name), http -> http (path, host[0]),
-// httpupgrade -> httpupgrade (path, host). Returns nil when no transport is present.
-func transportFromSingbox(ob map[string]any) *model.Transport {
+// httpupgrade -> httpupgrade (path, host), xhttp -> xhttp (xhttpFromSingbox). Returns nil when no
+// transport is present.
+func transportFromSingbox(ob map[string]any) (*model.Transport, error) {
 	t, ok := ob["transport"].(map[string]any)
 	if !ok {
-		return nil
+		return nil, nil
 	}
 	typ := sbStr(t, "type")
 	if typ == "" {
-		return nil
+		return nil, nil
+	}
+	if strings.EqualFold(typ, model.TransportXHTTP) {
+		// sing-box-extended's XHTTP, every setting the generator writes (singbox_xhttp.go). It kept
+		// only the type before: path, host, mode and padding were lost on import.
+		return xhttpFromSingbox(t)
 	}
 	tr := &model.Transport{Type: typ}
 	switch typ {
@@ -559,9 +575,9 @@ func transportFromSingbox(ob map[string]any) *model.Transport {
 		tr.Host = sbStr(t, "host") // httpupgrade host is a single string
 	default:
 		// An unknown transport type round-trips as-is (type only); generator only emits
-		// the four above, so this only happens for a hand-written config.
+		// the four above and xhttp, so this only happens for a hand-written config.
 	}
-	return tr
+	return tr, nil
 }
 
 // tlsFromSingbox reads an outbound's "tls" block back into a model.TLS, the inverse

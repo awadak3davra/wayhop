@@ -78,7 +78,7 @@ func TestCompileGivesAPolicyListASlotRewrittenAfterTheSave(t *testing.T) {
 	restore := "-j CONNMARK --restore-mark --nfmask 0x00ff0000 --ctmask 0x00ff0000"
 	zoneRule := "-m set --match-set wr_list_via_policy_4 dst -j MARK --set-xmark " + slot + "/0x00ff0000"
 	save := "-j CONNMARK --save-mark --nfmask 0x00ff0000 --ctmask 0x00ff0000"
-	translate := "-m mark --mark " + slot + "/0x00ff0000 -j MARK --set-xmark 0x0ffffaab/0xffffffff"
+	translate := "-A WR_PREROUTING -m mark --mark " + slot + "/0x00ff0000 -j MARK --set-xmark 0x0ffffaab/0xffffffff"
 	at := map[string]int{}
 	for _, want := range []string{restore, zoneRule, save, translate} {
 		at[want] = strings.Index(script, want)
@@ -161,7 +161,7 @@ func TestCompileMarksAPolicyDomainListInBothFamilies(t *testing.T) {
 			t.Fatalf("script lacks %q:\n%s", want, script)
 		}
 	}
-	if n := strings.Count(mangleRestoreRules(script), "-m mark --mark "+slot+"/0x00ff0000 -j MARK --set-xmark 0x0ffffaaa/0xffffffff"); n != 2 {
+	if n := strings.Count(mangleRestoreRules(script), "-A WR_PREROUTING -m mark --mark "+slot+"/0x00ff0000 -j MARK --set-xmark 0x0ffffaaa/0xffffffff"); n != 2 {
 		t.Fatalf("rewrite rules = %d, want one per family:\n%s", n, script)
 	}
 	if ip := plan.RenderIPScript(Options{}); !strings.Contains(ip, "ip -6 rule add fwmark 0x0ffffaaa type blackhole priority 146") {

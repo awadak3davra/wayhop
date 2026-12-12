@@ -608,6 +608,7 @@ func OpenWrtUserspaceFor(profile *model.Profile, capabilities platform.Capabilit
 				need, strings.Join(settings, ", "), netvpn.KernelModuleWords(kernel)),
 			Code: platform.ReasonMissingKernelModule,
 			Remedy: "Install AmneziaWG " + need.String() + " or newer for OpenWrt (kmod-amneziawg with amneziawg-tools) " +
+				"from the AmneziaWG row on the Components page, which adds WayHop's package feed first, " +
 				"to run it as the router's own interface. Moving it there from WayHop's engine then takes two Applies: " +
 				"switch the connection off and apply, then switch it on and apply again.",
 		}

@@ -96,6 +96,7 @@ func (s *Server) namesHold(plan *pbr.Plan) pbr.NamesHold {
 	hold := s.namesHoldOnly(plan)
 	hold.Local, hold.LocalPartial, hold.Provider = s.guardLocalState()
 	hold.Source = s.guardSources()
+	hold.Remote = s.guardRemoteHold(plan)
 	return hold
 }
 

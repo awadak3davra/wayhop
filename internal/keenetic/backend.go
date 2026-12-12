@@ -345,15 +345,18 @@ func Compile(p *model.Profile, opt CompileOptions) (*Plan, error) {
 		if e.Carrier != nil {
 			return
 		}
-		server := e.ServerAddress() // "" for a connection that dials no server of its own
-		if ip, err := netip.ParseAddr(server); err == nil {
-			bypass = append(bypass, ip.String())
-			return
-		}
-		if server != "" {
-			plan.Warnings = append(plan.Warnings, fmt.Sprintf(
-				"endpoint %q: server %q is a hostname, so its anti-loop bypass route cannot be planned; make sure the peer stays reachable outside the tunnel",
-				e.ID, e.Server))
+		// An XHTTP connection with downloadSettings dials a second server for the download leg; it
+		// loops into the tunnel the same way (generator.endpointBypass lists it for the core too).
+		for _, server := range []string{e.ServerAddress(), e.XHTTPDownloadAddress()} { // "" when there is none
+			if ip, err := netip.ParseAddr(server); err == nil {
+				bypass = append(bypass, ip.String())
+				continue
+			}
+			if server != "" {
+				plan.Warnings = append(plan.Warnings, fmt.Sprintf(
+					"endpoint %q: server %q is a hostname, so its anti-loop bypass route cannot be planned; make sure the peer stays reachable outside the tunnel",
+					e.ID, server))
+			}
 		}
 	}
 	var nonNative []*model.Endpoint
@@ -481,8 +484,11 @@ func Compile(p *model.Profile, opt CompileOptions) (*Plan, error) {
 			// ServerAddress, not Server: a Server left beside a Hysteria2 realm is not where the
 			// connection goes, and an ISP route to it sent LAN traffic for that address out of the
 			// tunnel a list chose (the generator's own bypass already read it this way).
-			if ip, err := netip.ParseAddr(e.ServerAddress()); err == nil {
-				bypass = append(bypass, ip.String())
+			// The download leg of an XHTTP connection with downloadSettings dials its own server.
+			for _, server := range []string{e.ServerAddress(), e.XHTTPDownloadAddress()} {
+				if ip, err := netip.ParseAddr(server); err == nil {
+					bypass = append(bypass, ip.String())
+				}
 			}
 		}
 	}

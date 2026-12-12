@@ -48,6 +48,8 @@ func TestDynamicDomainMarkGoldenAndPrecedence(t *testing.T) {
 	io := IpsetOptions{DynamicDomainSets: true}
 	script := pl.RenderIptablesScript(io)
 	want := "-A WR_PREROUTING -j CONNMARK --restore-mark --nfmask 0x00ff0000 --ctmask 0x00ff0000\n" +
+		"-A WR_PREROUTING -m conntrack --ctdir REPLY -j RETURN\n" +
+		"-A WR_PREROUTING -i eth3 -j RETURN\n" +
 		"-A WR_PREROUTING -m set --match-set wr_list_alpha_4 dst -j MARK --set-xmark 0x00020000/0x00ff0000\n" +
 		"-A WR_PREROUTING -m set --match-set wd_list_alpha_4 dst -j MARK --set-xmark 0x00020000/0x00ff0000\n" +
 		"-A WR_PREROUTING -m set --match-set wd_list_alpha_4 dst -m conntrack --ctstate NEW -j SET --add-set wd_list_alpha_4 dst --exist --timeout 21600\n" +
@@ -56,6 +58,8 @@ func TestDynamicDomainMarkGoldenAndPrecedence(t *testing.T) {
 		"-A WR_PREROUTING -m set --match-set wd_list_beta_4 dst -m conntrack --ctstate NEW -j SET --add-set wd_list_beta_4 dst --exist --timeout 21600\n" +
 		"-A WR_PREROUTING -j CONNMARK --save-mark --nfmask 0x00ff0000 --ctmask 0x00ff0000\n" +
 		"-A WR_PREROUTING -j CONNMARK --restore-mark --nfmask 0x00ff0000 --ctmask 0x00ff0000\n" +
+		"-A WR_PREROUTING -m conntrack --ctdir REPLY -j RETURN\n" +
+		"-A WR_PREROUTING -i eth3 -j RETURN\n" +
 		"-A WR_PREROUTING -m set --match-set wr_list_alpha_6 dst -j MARK --set-xmark 0x00020000/0x00ff0000\n" +
 		"-A WR_PREROUTING -m set --match-set wd_list_alpha_6 dst -j MARK --set-xmark 0x00020000/0x00ff0000\n" +
 		"-A WR_PREROUTING -m set --match-set wd_list_alpha_6 dst -m conntrack --ctstate NEW -j SET --add-set wd_list_alpha_6 dst --exist --timeout 21600\n" +

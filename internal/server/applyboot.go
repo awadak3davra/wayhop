@@ -57,6 +57,16 @@ func (s *Server) installedKernelPlan() *pbr.Plan {
 	return base.Materialization.kernelPlan()
 }
 
+// useApplyStateDir points the apply-state record at dir, the startup config's directory.
+func (s *Server) useApplyStateDir(dir string) {
+	s.applyState.mu.Lock()
+	s.applyStateDir = dir
+	if s.applyState.loaded && s.applyState.path != filepath.Join(dir, applyStateFileName) {
+		s.applyState.loaded = false
+	}
+	s.applyState.mu.Unlock()
+}
+
 // StartApply wires the apply subsystem after server.New: it points the record at the startup config
 // directory, discards a stale unsaved state, converges the router to the committed state (in the
 // background, never fatal), feeds the health monitor the applied native interface names and starts
@@ -64,12 +74,7 @@ func (s *Server) installedKernelPlan() *pbr.Plan {
 func (s *Server) StartApply(ctx context.Context, startupConfigPath string) {
 	dir := filepath.Dir(startupConfigPath)
 	before := s.stateDir()
-	s.applyState.mu.Lock()
-	s.applyStateDir = dir
-	if s.applyState.loaded && s.applyState.path != filepath.Join(dir, applyStateFileName) {
-		s.applyState.loaded = false
-	}
-	s.applyState.mu.Unlock()
+	s.useApplyStateDir(dir)
 	if before != dir {
 		// The remote lists' copy on flash lives in the state directory, which the daemon's start read
 		// (LoadFastDNSRemoteCache) before it was pointed here: read it from here, before the converge.

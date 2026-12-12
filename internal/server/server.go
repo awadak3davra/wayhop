@@ -45,7 +45,9 @@ type Server struct {
 	fakeIP fakeIPRuntime
 	// routingUndo keeps what recent routing-list deletes removed, for the panel's Undo (routingundo.go).
 	routingUndo routingUndoBox
-	hub         *traffic.Hub
+	// streams ends the long-lived streaming responses when the daemon shuts down (shutdown.go).
+	streams streamStop
+	hub     *traffic.Hub
 	// ifaceHist is a RAM-only ring of per-interface counter snapshots (last few minutes) so a fresh
 	// dashboard seeds its per-interface graph from history instead of an empty plot. See ifacehistory.go.
 	ifaceHist *ifaceRing
@@ -154,6 +156,9 @@ type Server struct {
 	ksLearn atomic.Pointer[ksLearnTarget]
 	// ksLocal is the router's own routes as the nft guard is told them (killswitchlocal.go).
 	ksLocal ksLocal
+	// ksRemote is the kill-switched remote lists' prefixes as the nft guard is told them
+	// (killswitchremote.go).
+	ksRemote ksRemote
 	// fastDNS is the fast DNS plane's runtime state (fastdns.go): the remote rule-sets decompiled into
 	// RAM and the dnsmasq snippet last written.
 	fastDNS fastDNSRuntime
@@ -302,7 +307,13 @@ type Server struct {
 	// coreGuard is the core guard's bookkeeping (coreguard.go). coreGuardObserveOf and
 	// coreGuardBuildOf are nil in production (the core manager and watchdog; the real derive and
 	// materialize); tests answer for them.
-	coreGuard          coreGuardRuntime
+	coreGuard coreGuardRuntime
+	// guardBypass sends WayHop's own lookups past dnsmasq while the guard's form refuses every name
+	// (coreguardrecovery.go); nil otherwise. guardFormLive is the guard record whose form is what the
+	// router runs right now (no Test over it, routing on), nil otherwise: the bypass applies only while
+	// its record is that one.
+	guardBypass        atomic.Pointer[guardBypassState]
+	guardFormLive      atomic.Pointer[coreGuardRecord]
 	coreGuardObserveOf func() coreObservation
 	coreGuardBuildOf   func(context.Context, *appliedRevision) (*coreGuardForm, error)
 	// coreVer remembers the configured sing-box's `version` answer per binary identity, for the

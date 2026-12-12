@@ -97,6 +97,9 @@ type routingOffRecord struct {
 	// was switched off; the router's own upstreams replace it while off and switching on writes it
 	// again. Empty: there was none.
 	DNSChain []nativedns.ChainRow `json:"dns_chain,omitempty"`
+	// DNSForward is OpenWrt dnsmasq's forward to WayHop's resolver, set aside while routing is off
+	// (routingswitchdns.go) and put back by switching on. nil: there was none.
+	DNSForward *nativedns.OpenWrtForward `json:"dns_forward,omitempty"`
 	// Error is why the last attempt to remove or restore routing did not fully succeed; "" = clean.
 	Error string `json:"error,omitempty"`
 }
@@ -209,8 +212,9 @@ func (s *Server) routingOffLocked(ctx context.Context, by string) *applyError {
 	committed := s.committedRevision()
 	off := &routingOffRecord{At: time.Now().Unix(), By: by}
 	var keptChain []nativedns.ChainRow
+	var keptForward *nativedns.OpenWrtForward
 	if prev != nil {
-		off.At, off.By, off.Leftover, keptChain = prev.At, prev.By, prev.Leftover, prev.DNSChain
+		off.At, off.By, off.Leftover, keptChain, keptForward = prev.At, prev.By, prev.Leftover, prev.DNSChain, prev.DNSForward
 	}
 	if live != nil {
 		off.Leftover = live
@@ -221,6 +225,9 @@ func (s *Server) routingOffLocked(ctx context.Context, by string) *applyError {
 	// What switching on writes back goes into the record with it.
 	chain, keepErr := s.keepDNSChain(keptChain)
 	off.DNSChain = chain
+	forward, fwdErr := s.keepDNSForward(keptForward)
+	off.DNSForward = forward
+	keepErr = errors.Join(keepErr, fwdErr)
 	// The intent goes to disk before anything is removed (see the file comment).
 	saveErr := s.publishRoutingOff(off, true)
 	if !s.config().Demo {
@@ -290,8 +297,9 @@ func (s *Server) routingOnLocked(ctx context.Context, by string) *applyError {
 	leftover := off.Leftover != nil && off.Leftover.Materialization.known() &&
 		!materializationIsDemo(&off.Leftover.Materialization)
 	chain := len(off.DNSChain) > 0
+	forward := off.DNSForward != nil
 	var leftoverErr error
-	if !s.config().Demo && (committedRuns || leftover || chain) {
+	if !s.config().Demo && (committedRuns || leftover || chain || forward) {
 		var err error
 		if leftover {
 			// A Test state was running when routing went off: the committed configuration goes back
@@ -319,9 +327,12 @@ func (s *Server) routingOnLocked(ctx context.Context, by string) *applyError {
 		if err == nil && chain {
 			err = s.restoreDNSChain(ctx, off.DNSChain)
 		}
+		if err == nil && forward {
+			err = s.restoreDNSForwardFor(ctx, off.DNSForward, nil)
+		}
 		if err != nil {
 			msg := "routing could not be switched back on: " + err.Error()
-			if chain {
+			if chain || forward {
 				s.stopNativeResolver() // started for the chain's trial; routing stays off
 			}
 			var form *appliedRevision
@@ -404,11 +415,17 @@ func removeRouting(ctx context.Context, ops applyExecOps, revs ...*appliedRevisi
 		if m.Kernel.Action == ExecutionEnsurePresent {
 			if ops.kernelTeardown == nil {
 				errs = append(errs, errors.New("kernel routing plane: the kernel adapter is unavailable"))
-			} else if err := ops.kernelTeardown(ctx, m.Kernel); err != nil {
-				errs = append(errs, fmt.Errorf("kernel routing plane: %w", err))
-			} else if ops.resolverReload != nil {
-				if err := ops.resolverReload(ctx, m.Kernel); err != nil {
-					errs = append(errs, fmt.Errorf("restart the resolver: %w", err))
+			} else {
+				if err := ops.kernelTeardown(ctx, m.Kernel); err != nil {
+					errs = append(errs, fmt.Errorf("kernel routing plane: %w", err))
+				}
+				// The Keenetic teardown removes the plane's dnsmasq file before its program runs, so
+				// the resolver is restarted even when the program failed: left running, it would keep
+				// the removed file's forwards and set fills until its next restart.
+				if ops.resolverReload != nil {
+					if err := ops.resolverReload(ctx, m.Kernel); err != nil {
+						errs = append(errs, fmt.Errorf("restart the resolver: %w", err))
+					}
 				}
 			}
 		}
@@ -475,8 +492,10 @@ func (s *Server) reassertRoutingOff(ctx context.Context) error {
 	defer cancel()
 	// A chain in force now (written back by hand, or a restore that failed) is kept before it goes.
 	chain, keepErr := s.keepDNSChain(off.DNSChain)
-	if !slices.Equal(chain, off.DNSChain) {
-		off = withDNSChain(off, chain)
+	forward, fwdErr := s.keepDNSForward(off.DNSForward)
+	keepErr = errors.Join(keepErr, fwdErr)
+	if !slices.Equal(chain, off.DNSChain) || forward != off.DNSForward {
+		off = withDNSForward(withDNSChain(off, chain), forward)
 		s.publishRoutingOff(off, false)
 	}
 	err := errors.Join(s.removeRoutingAndDNS(tctx, s.productionExecOps(), off.Leftover, s.committedRevision()), keepErr)

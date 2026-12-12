@@ -295,10 +295,23 @@ func withLegacyWarnings(caps Capabilities) Capabilities {
 	return caps
 }
 
+// feedOnly names the installable protocols whose package is in WayHop's own feed, not the router's:
+// `apk add kmod-amneziawg` fails until that feed and its signing key are added. The Components page
+// installs it through packaging/awg/install-awg.sh (updater/awginstall.go), which adds both, picks the
+// kmod or userspace path for this kernel and rolls back on failure, so that is the remedy to give.
+var feedOnly = map[string]bool{"amneziawg": true}
+
+// awgInstallRemedy is the remedy for a missing AmneziaWG on OpenWrt.
+const awgInstallRemedy = "Install it from the AmneziaWG row on the Components page, which adds WayHop's package feed " +
+	"first (OpenWrt's own feeds do not carry kmod-amneziawg)."
+
 func withInstallCmds(caps Capabilities, manager string) Capabilities {
 	caps = withLegacyWarnings(caps)
 	caps.PackageManager = manager
 	for proto, pkg := range caps.Installable {
+		if feedOnly[proto] {
+			continue // no bare package-manager command installs it; see feedOnly
+		}
 		if cmd := installCmd(manager, pkg); cmd != "" {
 			if caps.InstallCmds == nil {
 				caps.InstallCmds = map[string]string{}

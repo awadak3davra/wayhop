@@ -76,6 +76,8 @@ func main() {
 	// First, before anything can spawn a child: see loaderenv.go for why a static daemon must not
 	// hand Entware's library path to the firmware binaries it runs.
 	dropInheritedLoaderPath()
+	// Before anything resolves a name: the core guard may need WayHop's own lookups to leave dnsmasq.
+	server.InstallRouterResolver()
 	var (
 		configPath = flag.String("config", "/opt/etc/wayhop/config.json", "path to the wayhop config file")
 		listen     = flag.String("listen", "", "override the UI listen address (e.g. :8088)")
@@ -93,8 +95,15 @@ func main() {
 		return
 	}
 
-	// Non-daemon subcommands: `wayhop import <link>`, `wayhop gen <link>`.
+	// Non-daemon subcommands: `wayhop import <link>`, `wayhop gen <link>`, `wayhop routing-off`.
 	if args := flag.Args(); len(args) > 0 {
+		if args[0] == "routing-off" {
+			// Needs --config, which runTool's subcommands do not.
+			if err := runRoutingOff(*configPath); err != nil {
+				log.Fatalf("routing-off: %v", err)
+			}
+			return
+		}
 		if err := runTool(args); err != nil {
 			log.Fatalf("%s: %v", args[0], err)
 		}
@@ -232,6 +241,7 @@ func main() {
 	mon.SetCoreAvailable(sb.Available)
 
 	srv := server.New(cfg, hub, cl, sb, st, mon, ss, web.FS())
+	srv.UseRouterResolver()
 	if *devNoAuth {
 		srv.SetDevNoAuth(true)
 		// Announced on every start, not once at the flag site: the panel binds all interfaces, so a
@@ -243,12 +253,14 @@ func main() {
 	// window, converges the router to the committed state in the background (never fatal), feeds the
 	// health monitor the applied native interface names and runs the kernel-plane reconcile loop.
 	// The fast path's remote lists from /tmp (a daemon restart), before the converge reinstalls the plane.
+	// It stays before StartApply (and so before the listen): the converge compiles from these sets, and
+	// a list loaded from flash is what lets the kernel hold it without pinning the core (Durable).
 	srv.LoadFastDNSRemoteCache()
 	srv.StartApply(ctx, startupConfigPath)
 	if cfg.Demo {
 		go runDemoTraffic(ctx, hub)
 	} else {
-		go runClashTraffic(ctx, cl, hub)
+		go runClashTraffic(ctx, cl, hub, sb.Running)
 	}
 	go mon.Run(ctx)
 	go supervise(ctx, "subscription refresh", srv.SubscriptionRefreshLoop) // re-fetch an imported subscription when auto-refresh is opted in (off by default)
@@ -282,6 +294,10 @@ func main() {
 		// set their own per-frame write deadline). No global WriteTimeout, for the same SSE reason.
 		IdleTimeout: 2 * time.Minute,
 	}
+	// Shutdown does not cancel request contexts, and an SSE stream ends only on client disconnect,
+	// so an open dashboard would hold the drain below for its whole deadline. This ends the streams
+	// as soon as Shutdown begins.
+	httpSrv.RegisterOnShutdown(srv.BeginShutdown)
 
 	go func() {
 		// The full identity, not just the version: a router running a build nobody can trace back to a
@@ -299,6 +315,13 @@ func main() {
 
 	<-ctx.Done()
 	log.Println("shutting down…")
+	// What must reach disk goes first, before anything that can wait: procd SIGKILLs a daemon that
+	// has not exited by its term_timeout, and an in-flight Apply can hold the HTTP drain below for
+	// its whole deadline. The fast DNS plane's resolver-fed set elements are kept in RAM (/tmp) for
+	// the next Apply after a restart; the write-behind caches are flushed again at the end for any
+	// write a handler makes during the drain.
+	srv.SaveFastDNSCache(context.Background())
+	writebehind.FlushAll()
 	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = httpSrv.Shutdown(shutCtx)
@@ -311,8 +334,6 @@ func main() {
 	// after teardown and orphan a fresh core. httpSrv.Shutdown does not cancel a
 	// running handler's context, and there is no WriteTimeout, so this is the only
 	// backstop for that apply-vs-shutdown race.
-	// The fast DNS plane's resolver-fed set elements, kept in RAM for the next Apply after a restart.
-	srv.SaveFastDNSCache(context.Background())
 	_ = sb.Shutdown()
 	// The bridge's loop too, for the same reason as the watchdog: a sync in flight could start a
 	// bridge after StopAll below. StopAll also closes the manager, so a handler that outlived the
@@ -328,13 +349,6 @@ func main() {
 	writebehind.FlushAll()
 }
 
-// runClashTraffic keeps the Clash /traffic stream connected, retrying on failure.
-//
-// The Clash API only exists while sing-box is running, so a failure here is
-// normally just "no engine up yet" — the expected idle state, not a fault. We
-// log the first drop, then stay quiet while retrying so we don't flood the
-// router log (logread) every few seconds when nothing is applied. The next
-// drop is logged again only after a stream that actually stayed connected.
 // supervise runs a background loop that parses content from remote providers. A panic in one is
 // logged and the loop is started again a minute later, so a malformed answer cannot take the
 // whole daemon down; a loop that returns normally is not restarted.
@@ -363,9 +377,18 @@ func runRecovered(ctx context.Context, name string, loop func(context.Context)) 
 	return false
 }
 
-func runClashTraffic(ctx context.Context, cl *clash.Client, hub *traffic.Hub) {
-	const retry = 3 * time.Second
+// runClashTraffic keeps the Clash /traffic stream connected, retrying on failure.
+//
+// The Clash API only exists while sing-box is running, so a failure here is
+// normally just "no engine up yet" — the expected idle state, not a fault. We
+// log the first drop, then stay quiet while retrying so we don't flood the
+// router log (logread) every few seconds when nothing is applied. The next
+// drop is logged again only after a stream that actually stayed connected.
+// While the core is down (coreRunning false) the retries back off to trafficRetryMax, and the
+// first poll that sees the core up cuts the wait short.
+func runClashTraffic(ctx context.Context, cl *clash.Client, hub *traffic.Hub, coreRunning func() bool) {
 	loggedDown := false
+	var delay time.Duration
 	for ctx.Err() == nil {
 		start := time.Now()
 		err := cl.StreamTraffic(ctx, hub.Push)
@@ -376,16 +399,61 @@ func runClashTraffic(ctx context.Context, cl *clash.Client, hub *traffic.Hub) {
 		// connected session that dropped — treat the next failure as fresh
 		// news worth logging. A near-instant return is the idle "engine not
 		// up" state, which we announce once and then suppress.
-		if time.Since(start) > retry {
+		if time.Since(start) > trafficRetryMin {
 			loggedDown = false
 		}
+		running := coreRunning()
+		delay = nextTrafficRetry(delay, running)
 		if !loggedDown {
-			log.Printf("clash traffic stream unavailable (%v); retrying every %s until the engine is up", err, retry)
+			log.Printf("clash traffic stream unavailable (%v); retrying every %s while the core runs, backing off to %s while it is down",
+				err, trafficRetryMin, trafficRetryMax)
 			loggedDown = true
 		}
+		waitTrafficRetry(ctx, delay, running, coreRunning, trafficCorePoll)
+	}
+}
+
+const (
+	trafficRetryMin = 3 * time.Second  // between attempts while the core runs (its Clash API is starting)
+	trafficRetryMax = 60 * time.Second // ceiling while the core is down: a router with no sing-box at all
+	trafficCorePoll = time.Second      // how often a backed-off wait checks whether the core came up
+)
+
+// nextTrafficRetry is the wait before the next /traffic attempt. While the core runs the Clash API
+// is a few seconds from answering, so the short interval holds. While it is down nothing answers on
+// the API port, so the wait doubles up to trafficRetryMax instead of dialing every 3s forever.
+func nextTrafficRetry(prev time.Duration, running bool) time.Duration {
+	if running || prev < trafficRetryMin {
+		return trafficRetryMin
+	}
+	if prev >= trafficRetryMax/2 {
+		return trafficRetryMax
+	}
+	return prev * 2
+}
+
+// waitTrafficRetry sleeps d, but returns early when the core was down (wasRunning false) and is now
+// running, so the dashboard graph reconnects within a poll of the core starting, not after the
+// backed-off wait. Checking coreRunning is a local process check, no network.
+func waitTrafficRetry(ctx context.Context, d time.Duration, wasRunning bool, coreRunning func() bool, poll time.Duration) {
+	deadline := time.NewTimer(d)
+	defer deadline.Stop()
+	var tick <-chan time.Time
+	if !wasRunning {
+		t := time.NewTicker(poll)
+		defer t.Stop()
+		tick = t.C
+	}
+	for {
 		select {
 		case <-ctx.Done():
-		case <-time.After(retry):
+			return
+		case <-deadline.C:
+			return
+		case <-tick:
+			if coreRunning() {
+				return
+			}
 		}
 	}
 }

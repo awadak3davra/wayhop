@@ -38,8 +38,8 @@ func TestRenderIP_V6Datapath(t *testing.T) {
 		"ip -6 rule add fwmark",
 		"ip -6 route replace default dev",
 		// v6 LAN/ULA exclusions must precede (lower prio number → higher precedence)
-		"ip -6 rule add to fc00::/7 lookup main",
-		"ip -6 rule add to fe80::/10 lookup main",
+		"ip -6 rule add to fc00::/7 fwmark ",
+		"ip -6 rule add to fe80::/10 fwmark ",
 	}
 	for _, w := range mustHave {
 		if !strings.Contains(join, w) {

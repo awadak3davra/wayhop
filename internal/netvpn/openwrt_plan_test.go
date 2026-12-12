@@ -143,3 +143,63 @@ func TestBuildPlan_RefusesAPeerlessTunnel(t *testing.T) {
 		t.Fatal("a tunnel with no peers was accepted")
 	}
 }
+
+// Moving a tunnel to another zone has to take it out of the old one: listed in both, it gets both
+// zones' fw4 rules and the old zone's win. Only the plan's own interface leaves; awg1 beside it in
+// the old zone is not WayHop's to move.
+func TestBuildPlan_ZoneMoveDetachesTheOldZone(t *testing.T) {
+	p, err := BuildPlanFor(newIface("awg0"), testRouterProtos, "wan", liveUCIShow, liveFirewallShow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(p.Commands, "\n")
+	for _, want := range []string{"uci add_list firewall.@zone[1].network='awg0'", "uci del_list firewall.@zone[2].network='awg0'"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("missing %q:\n%s", want, joined)
+		}
+	}
+	if strings.Contains(joined, "'awg1'") {
+		t.Errorf("an interface the plan does not write was touched:\n%s", joined)
+	}
+	if len(p.Detach) != 1 || p.Detach[0].Ref != "@zone[2]" || p.Detach[0].Name != "vpn" {
+		t.Errorf("detach: %+v", p.Detach)
+	}
+	if !p.StagesFirewall() {
+		t.Error("a zone move stages the firewall")
+	}
+
+	// Before: the old zone still lists it, so the verify must not pass yet.
+	if d := p.ZoneVerifyAgainst(liveFirewallShow); len(d) == 0 {
+		t.Error("verify passed with the tunnel still in the old zone and not in the new one")
+	}
+	moved := strings.Replace(liveFirewallShow, "network='wan'", "network='wan' 'awg0'", 1)
+	if d := p.ZoneVerifyAgainst(moved); len(d) != 1 || d[0].Field != "firewall zone vpn" {
+		t.Errorf("in both zones must fail on the old one: %+v", d)
+	}
+	moved = strings.Replace(moved, "network='awg0' 'awg1'", "network='awg1'", 1)
+	if d := p.ZoneVerifyAgainst(moved); len(d) != 0 {
+		t.Errorf("moved cleanly, yet: %+v", d)
+	}
+
+	// The detached zone's index is held to its name like the attach one.
+	shifted := strings.Replace(liveFirewallShow, "firewall.@zone[2].name='vpn'", "firewall.@zone[2].name='guest'", 1)
+	if d := p.ZonePreflightAgainst(shifted); len(d) != 1 || d[0].Field != "firewall zone @zone[2]" {
+		t.Errorf("a detach index that now holds another zone must refuse: %+v", d)
+	}
+}
+
+// Even with the zone unchanged, a second listing elsewhere (a LuCI edit) is taken out.
+func TestBuildPlan_SameZoneDetachesAStrayListing(t *testing.T) {
+	fw := strings.Replace(liveFirewallShow, "network='wan'", "network='wan' 'awg0'", 1)
+	p, err := BuildPlanFor(newIface("awg0"), testRouterProtos, "vpn", liveUCIShow, fw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(p.Commands, "\n")
+	if strings.Contains(joined, "add_list firewall.") || !strings.Contains(joined, "uci del_list firewall.@zone[1].network='awg0'") {
+		t.Errorf("want only the stray listing removed:\n%s", joined)
+	}
+	if d := p.ZonePreflightAgainst(fw); len(d) != 0 {
+		t.Errorf("preflight against its own snapshot: %+v", d)
+	}
+}

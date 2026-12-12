@@ -106,6 +106,11 @@ func DiffInterface(want, got AWGInterface) []Difference {
 			add(p+"disabled", boolOpt(w.Disabled), boolOpt(g.Disabled))
 		}
 		secret(p+"preshared_key", w.PresharedKey, g.PresharedKey)
+		// Who owns the route table. Ticked in LuCI, netifd installs a route per allowed-IP in main,
+		// 0.0.0.0/0 included, and all traffic leaves through the tunnel whatever WayHop's routing
+		// says. A plan's Intended always wants "0", so the post-write check (and the convergence
+		// check built on it) sees the box and a re-apply writes it back off.
+		add(p+"route_allowed_ips", boolOpt(w.RouteAllowedIPs), boolOpt(g.RouteAllowedIPs))
 	}
 	return out
 }

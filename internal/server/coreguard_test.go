@@ -16,6 +16,7 @@ import (
 	"wayhop/internal/config"
 	"wayhop/internal/model"
 	"wayhop/internal/pbr"
+	"wayhop/internal/platform"
 )
 
 // coreguardtest_profile is a committed configuration that hands lists, a rule, the default and DNS to
@@ -528,6 +529,31 @@ func TestCoreGuardBuildsACoreFreeMaterialization(t *testing.T) {
 	}
 }
 
+// Gap C: a kill-switched default route has no core-free form (the kernel plane has no catch-all
+// block); the guard says so precisely instead of naming the routing mode, and a default that only
+// goes direct in the form is unaffected.
+func TestCoreGuardKillSwitchedDefaultKeepsTheConfiguration(t *testing.T) {
+	src := coreguardtest_ks(nil, []model.Rule{{ID: "def", Default: true, Outbound: "ks"}})
+	form, _, moved, err := coreFreeProfile(src, *config.Default(), coreguardtest_required, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(moved, "; "), "the default route is blocked (kill switch)") {
+		t.Fatalf("moved = %v", moved)
+	}
+	if why := killSwitchedDefault(form); !strings.Contains(why, "default route is under a kill switch") || !strings.Contains(why, "fail closed") {
+		t.Fatalf("why = %q", why)
+	}
+	plain := coreguardtest_ks(nil, []model.Rule{{ID: "def", Default: true, Outbound: "v1"}})
+	form, _, _, err = coreFreeProfile(plain, *config.Default(), coreguardtest_required, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if why := killSwitchedDefault(form); why != "" {
+		t.Fatalf("a default without a kill switch: %q", why)
+	}
+}
+
 // The materialized form of an OpenWrt fast configuration with a kill-switched name list: the form
 // blocks the list, its plan refuses the list's names, the fast plane's dnsmasq snippet says so
 // (NXDOMAIN) instead of resolving them by the provider, and no core runs.
@@ -547,7 +573,7 @@ func TestCoreGuardFormRefusesKillSwitchedNames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	refusal, err := coreFreeRefusals(src, form)
+	refusal, err := coreFreeRefusals(src, form, nil)
 	if err != nil || refusal.empty() {
 		t.Fatalf("refusal = %+v, %v", refusal, err)
 	}
@@ -571,7 +597,7 @@ func TestCoreGuardFormRefusesKillSwitchedNames(t *testing.T) {
 	if m.Core.Action != ExecutionEnsureAbsent {
 		t.Fatalf("the form runs a core: %v", m.Core.Action)
 	}
-	if why := formRefusesNames(&m); why != "" {
+	if why := formRefusesNames(&m, refusal); why != "" {
 		t.Fatalf("formRefusesNames: %s", why)
 	}
 	plan := m.kernelPlan()
@@ -587,8 +613,82 @@ func TestCoreGuardFormRefusesKillSwitchedNames(t *testing.T) {
 	}
 	// The same plan without its kernel plane cannot refuse: the guard keeps the configuration.
 	m.Kernel.Plan = nil
-	if why := formRefusesNames(&m); why == "" {
+	if why := formRefusesNames(&m, refusal); why == "" {
 		t.Fatal("a materialization without a kernel plan was said to refuse names")
+	}
+}
+
+// Gap A: a kill-switched remote rule-set list whose content WayHop decoded (or read back from flash)
+// is protected instead of refused as a form: the form blocks it, the plan names it for refusal, the
+// snippet refuses its names from the RAM copy and its prefixes still fill the blocked zone's sets.
+func TestCoreGuardFormRefusesKillSwitchedRemoteList(t *testing.T) {
+	f := openwrtCoreFreeTestFixture(t, func(_ *config.Config, p *model.Profile) {
+		p.Endpoints = append(p.Endpoints, model.Endpoint{ID: "v1", Name: "NL vless", Engine: model.EngineSingBox,
+			Protocol: model.ProtoVLESS, Server: "198.51.100.1", Port: 443, Enabled: true,
+			Params: map[string]any{"uuid": "11111111-2222-3333-4444-555555555555"}})
+		p.Groups = []model.Group{{ID: "ks", Name: "safe", Type: model.GroupType("selector"), Members: []string{"v1"}, KillSwitch: true}}
+		p.RoutingLists[1].Outbound = "ks"
+	})
+	// The copy on flash (remotepersist.go) is what lets the plane hold the list without the core.
+	f.server.persistRemoteLists(time.Now())
+	src := f.desired.Profile
+	form, cfg, _, err := coreFreeProfile(src, f.desired.Config, coreguardtest_required, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rl := form.RoutingListByID("remote"); rl == nil || rl.Outbound != model.OutboundBlock {
+		t.Fatalf("the kill-switched remote list is not blocked: %+v", rl)
+	}
+	// Without its content the guard keeps the committed configuration and says why.
+	if _, err := coreFreeRefusals(src, form, nil); err == nil || !strings.Contains(err.Error(), "has not loaded") {
+		t.Fatalf("no content: err = %v", err)
+	}
+	refusal, err := coreFreeRefusals(src, form, f.server.guardRemoteContent)
+	if err != nil || !reflect.DeepEqual(refusal.RemoteLists, []string{"remote"}) || len(refusal.Names) != 0 {
+		t.Fatalf("refusal = %+v, %v", refusal, err)
+	}
+	desired, err := newDesiredSnapshot(cfg, form, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	options := f.server.pbrCompileOptions(desired.Config)
+	options.RefuseRemoteLists = refusal.RemoteLists
+	m, _, err := materialize(materializeInput{desired: desired, host: f.facts, kernelOptions: &options})
+	if err != nil {
+		t.Fatalf("materialize: %v", err)
+	}
+	if m.Core.Action != ExecutionEnsureAbsent {
+		t.Fatalf("the form runs a core: %v", m.Core.Action)
+	}
+	if why := formRefusesNames(&m, refusal); why != "" {
+		t.Fatalf("formRefusesNames: %s", why)
+	}
+	plan := m.kernelPlan()
+	names, sets, _ := f.server.planRemote(plan)
+	snippet := plan.RenderFastDnsmasq(names)
+	if !strings.Contains(snippet, "\naddress=/remote.example/\n") || strings.Contains(snippet, "nftset=/remote.example/") {
+		t.Fatalf("snippet does not refuse the remote list's names:\n%s", snippet)
+	}
+	if el := plan.RenderRemoteElements(sets); !strings.Contains(el, "203.0.113.0/24") {
+		t.Fatalf("the blocked remote list lost its prefixes:\n%s", el)
+	}
+	// A plan that does not carry the list's content cannot refuse it.
+	options.RefuseRemoteLists = nil
+	m2, _, err := materialize(materializeInput{desired: desired, host: f.facts, kernelOptions: &options})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if why := formRefusesNames(&m2, refusal); why == "" {
+		t.Fatal("a plan without the remote refusal was said to refuse it")
+	}
+	// Content with matchers dnsmasq cannot express keeps the committed configuration.
+	f.server.fastDNS.mu.Lock()
+	e := f.server.fastDNS.remote["remote"]
+	e.set.Unrepresentable = []string{"domain_regex"}
+	f.server.fastDNS.remote["remote"] = e
+	f.server.fastDNS.mu.Unlock()
+	if _, err := coreFreeRefusals(src, form, f.server.guardRemoteContent); err == nil || !strings.Contains(err.Error(), "domain_regex") {
+		t.Fatalf("unrepresentable content: err = %v", err)
 	}
 }
 
@@ -694,7 +794,7 @@ func TestCoreFreeProfileRefusesKillSwitchedNames(t *testing.T) {
 		if err != nil {
 			t.Fatalf("coreFreeProfile: %v", err)
 		}
-		return coreFreeRefusals(src, form)
+		return coreFreeRefusals(src, form, nil)
 	}
 	// Names the resolver can refuse: refused, the form engages.
 	src := coreguardtest_ks([]model.RoutingList{
@@ -749,7 +849,7 @@ func TestCoreFreeProfileRefusesTheQueriesOfAKillSwitchedResolver(t *testing.T) {
 		if err != nil {
 			t.Fatalf("coreFreeProfile: %v", err)
 		}
-		return coreFreeRefusals(src, form)
+		return coreFreeRefusals(src, form, nil)
 	}
 	dns := func(serve bool, final string, rules ...model.DNSRule) model.Profile {
 		p := coreguardtest_ks([]model.RoutingList{
@@ -966,5 +1066,34 @@ func TestCoreFreeKillSwitchBlocksNameTheBlockedLists(t *testing.T) {
 	want := map[string]bool{pbr.ZoneFromList + ":bank": true, pbr.ZoneFromRule + ":r": true}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("kill switch blocks = %v, want %v", got, want)
+	}
+}
+
+// Gap B: on OpenWrt only the fast mode has a form without sing-box; another mode keeps the committed
+// configuration with a reason naming the mode and the remedy, before anything is probed.
+func TestCoreGuardOpenWrtModesOtherThanFastSayWhy(t *testing.T) {
+	s, _ := applytest_server(t)
+	s.platformOf = func() platform.Platform { return platform.OpenWrt }
+	for mode, want := range map[string]string{
+		"hybrid": "hybrid routing mode sing-box's TUN carries the lists' names",
+		"tun":    "tun routing mode every LAN flow goes through sing-box's TUN",
+		"mixed":  `"mixed" routing mode the LAN reaches the tunnels through sing-box's own proxy`,
+	} {
+		cfg := s.config()
+		cfg.RoutingMode = mode
+		committed := &appliedRevision{Rev: "c", At: 1, Desired: &appliedDesired{Profile: coreguardtest_profile(), Config: cfg}}
+		_, err := s.buildCoreGuardForm(context.Background(), committed)
+		if err == nil || !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "switch the routing mode to fast") {
+			t.Errorf("%s: err = %v", mode, err)
+		}
+	}
+	cfg := s.config()
+	cfg.RoutingMode = "fast"
+	if why := openwrtModeWithoutForm(platform.OpenWrt, cfg); why != "" {
+		t.Fatalf("fast: %q", why)
+	}
+	cfg.RoutingMode = "hybrid"
+	if why := openwrtModeWithoutForm(platform.Keenetic, cfg); why != "" {
+		t.Fatalf("KeeneticOS: %q", why)
 	}
 }

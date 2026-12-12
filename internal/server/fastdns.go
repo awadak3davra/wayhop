@@ -682,6 +682,10 @@ func (s *Server) planRemote(plan *pbr.Plan) (names map[string][]string, sets map
 		s.fastDNS.rejected = map[string]string{}
 	}
 	ids := plan.RemoteLists()
+	refusedRemote := map[string]bool{}
+	for _, id := range plan.RefusedRemoteLists {
+		refusedRemote[id] = true
+	}
 	live := map[string]pbr.RemoteSet{}  // the content in force, of the reviewed source
 	fresh := map[string]pbr.RemoteSet{} // the RAM copy, where it is of the reviewed source and differs
 	for _, id := range ids {
@@ -697,6 +701,22 @@ func (s *Server) planRemote(plan *pbr.Plan) (names map[string][]string, sets map
 		if len(e.set.Unrepresentable) > 0 && !direct[id] {
 			s.fastDNS.rejected[id] = "its refreshed content holds " + strings.Join(e.set.Unrepresentable, ", ") + ", which fast mode cannot express"
 			continue
+		}
+		// A list whose names the guard's form refuses (its tunnel is kill-switched while sing-box is
+		// away) must not gain a name dnsmasq cannot refuse: RefusableNames would drop it from the
+		// refusal and it would resolve in the clear. The content in force stays.
+		if refusedRemote[id] {
+			if bad := pbr.UnrefusableNames(e.set.Domains); len(bad) > 0 {
+				if len(bad) > 5 {
+					bad = append(bad[:5:5], "...")
+				}
+				why := "its refreshed content holds " + strings.Join(bad, ", ") + ", which the core guard cannot refuse while it keeps this list's names refused"
+				if s.fastDNS.rejected[id] != why {
+					log.Printf("fast dns: remote list %s refresh kept out: %s", id, why)
+				}
+				s.fastDNS.rejected[id] = why
+				continue
+			}
 		}
 		// A list routed by a table was routed so because it held no private space (pbr routeLarge);
 		// a refresh that brings some would be sent main by the private excludes.

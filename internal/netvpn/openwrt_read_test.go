@@ -176,3 +176,69 @@ func keysOf(m map[string]AWGInterface) []string {
 	}
 	return out
 }
+
+// route_allowed_ips is read from the peer section of either protocol, as netifd reads a bool.
+func TestParseUCIShow_ReadsRouteAllowedIPs(t *testing.T) {
+	out := `network.wr_aa=interface
+network.wr_aa.proto='wireguard'
+network.wr_aa_peer1=wireguard_wr_aa
+network.wr_aa_peer1.public_key='cHVi'
+network.wr_aa_peer1.route_allowed_ips='1'
+network.wr_aa_peer2=wireguard_wr_aa
+network.wr_aa_peer2.public_key='cHVj'
+`
+	got := ParseUCIShow(out)["wr_aa"]
+	if len(got.Peers) != 2 || !got.Peers[0].RouteAllowedIPs || got.Peers[1].RouteAllowedIPs {
+		t.Fatalf("want peer1 on, peer2 off (absent): %+v", got.Peers)
+	}
+	if live := ParseUCIShow(liveUCIShow)["awg0"]; live.Peers[0].RouteAllowedIPs {
+		t.Error("'0' read as on")
+	}
+}
+
+// The LuCI tick that hands the route table to netifd: the post-write check (and the convergence check
+// built on it) must see it, and a plan rebuilt from that router must turn it back off and accept the
+// router as it is in its preflight.
+func TestPlan_RouteAllowedIPsTickedInLuCIIsCorrected(t *testing.T) {
+	p, err := BuildPlanFor(newIface("awg9"), testRouterProtos, "vpn", liveUCIShow, liveFirewallShow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	written := afterWrite(p)
+	if d := p.VerifyAgainst(written); len(d) != 0 {
+		t.Fatalf("as written: %v", d)
+	}
+	ticked := strings.Replace(written, "network.awg9_peer1.route_allowed_ips='0'", "network.awg9_peer1.route_allowed_ips='1'", 1)
+	if ticked == written {
+		t.Fatal("fixture: no route_allowed_ips line to tick")
+	}
+	d := p.VerifyAgainst(ticked)
+	if len(d) != 1 || d[0].Field != "peer1.route_allowed_ips" || d[0].Want != "0" || d[0].Got != "1" {
+		t.Fatalf("a ticked route_allowed_ips read as converged: %v", d)
+	}
+
+	again, err := BuildPlanFor(newIface("awg9"), testRouterProtos, "vpn", ticked, liveFirewallShow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := again.PreflightAgainst(ticked); len(d) != 0 {
+		t.Fatalf("the re-apply refused the router it was built from: %v", d)
+	}
+	if !strings.Contains(strings.Join(again.Commands, "\n"), "uci set network.awg9_peer1.route_allowed_ips='0'") {
+		t.Fatal("the re-apply does not write route_allowed_ips back to 0")
+	}
+	fixed := ticked + strings.Join(uciShowFromCmds(again.Commands), "\n") + "\n"
+	if d := again.VerifyAgainst(fixed); len(d) != 0 {
+		t.Fatalf("after the re-apply: %v", d)
+	}
+
+	// An intended interface taken from a parse of that router still means '0'.
+	parsed := ParseUCIShow(ticked)["awg9"]
+	fromParse, err := BuildPlanFor(parsed, testRouterProtos, "vpn", ticked, liveFirewallShow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fromParse.Intended.Peers[0].RouteAllowedIPs || !parsed.Peers[0].RouteAllowedIPs {
+		t.Error("Intended must want '0' without changing the caller's peers")
+	}
+}

@@ -877,6 +877,16 @@ async function loadNativeCaps() {
             t("Enable it in the Keenetic app (System → Component options) and reboot — it then routes natively."))));
         return;
       }
+      // AmneziaWG is not in OpenWrt's own feeds: `apk add kmod-amneziawg` fails until WayHop's feed
+      // and key are added. The Components page runs install-awg.sh, which adds them, picks the kmod or
+      // userspace path for this kernel and rolls back on failure, so send the operator there instead.
+      if (proto === "amneziawg") {
+        sec.appendChild(el("div", { style: "display:flex;flex-direction:column;gap:4px;margin-bottom:var(--sp-2)" },
+          el("div", { class: "hint" }, proto + " — " + t("not built in")),
+          el("div", { style: "display:flex;gap:var(--sp-2);align-items:center;flex-wrap:wrap" },
+            el("a", { class: "btn btn-sm", href: "#updater", "aria-label": t("Install it on Components") + " " + proto }, t("Install it on Components")))));
+        return;
+      }
       // OpenWrt (and default): a copyable install command for THIS host's package manager.
       //
       // This used to hardcode `opkg update && opkg install`. OpenWrt moved to apk in 24.10, and on a

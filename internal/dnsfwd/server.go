@@ -490,6 +490,11 @@ func (s *Server) Resolve(ctx context.Context, query []byte) (reply []byte, err e
 			return msg, nil
 		}
 	}
+	// The family the strategy leaves out is answered here, with no upstream round trip: whatever the
+	// upstream said, the client would get no address of it.
+	if drop := droppedType(s.cfg.Strategy); drop != 0 && info.qtype == drop {
+		return emptyAnswer(query, info), nil
+	}
 	if msg, ok := s.cacheGet(info); ok {
 		return withQuestion(msg, query, info), nil
 	}

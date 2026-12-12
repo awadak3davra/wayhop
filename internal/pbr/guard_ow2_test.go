@@ -390,19 +390,35 @@ func TestGuardAcceptsWhatThePlaneRoutesByTheMainTable(t *testing.T) {
 	p.Rules = append(p.Rules, model.Rule{ID: "cam", Outbound: "grp-ru", SourceIPCIDR: []string{"192.168.2.77/32"}})
 	plan := compileGuard(t, p)
 	var main4, main6 []string
+	seen := map[string]bool{}
 	for _, line := range plan.RenderIP(Options{}) {
 		f := strings.Fields(line)
-		// ip [-6] rule add to <cidr> lookup main priority <n>
-		if n := len(f); n >= 8 && f[n-4] == "lookup" && f[n-3] == "main" && f[n-6] == "to" {
-			pref, _ := strconv.Atoi(f[n-1])
-			if pref < 144 || pref > 149 {
-				t.Fatalf("a main-table rule outside 144-149: %q", line)
-			}
-			if f[1] == "-6" {
-				main6 = append(main6, f[n-5])
-			} else {
-				main4 = append(main4, f[n-5])
-			}
+		// ip [-6] rule add to <cidr> [fwmark <m>/<mask>] lookup main priority <n>: the private pin,
+		// one rule per plane mark since it is scoped to them.
+		n := len(f)
+		if n < 8 || f[n-4] != "lookup" || f[n-3] != "main" {
+			continue
+		}
+		at := n - 6
+		if f[at] == "fwmark" {
+			at -= 2
+		}
+		if f[at] != "to" {
+			continue
+		}
+		pref, _ := strconv.Atoi(f[n-1])
+		if pref < 144 || pref > 149 {
+			t.Fatalf("a main-table rule outside 144-149: %q", line)
+		}
+		key := f[1] + f[at+1]
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		if f[1] == "-6" {
+			main6 = append(main6, f[at+1])
+		} else {
+			main4 = append(main4, f[at+1])
 		}
 	}
 	if len(main4) != 3 || len(main6) != 2 {

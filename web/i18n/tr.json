@@ -2148,6 +2148,7 @@
   "Change": "Değiştir",
   "Not listening": "Dinlemiyor",
   "Show all {0}": "Tümünü göster ({0})",
+  "Show working exits only": "Yalnızca çalışan çıkışları göster",
   "Validates": "Doğrular",
   "Does not validate": "Doğrulamaz",
   "Not yet": "Henüz değil",
@@ -3800,5 +3801,11 @@
   "the uplink is {0}": "internet çıkışı: {0}",
   "Apply and switch routing on": "Uygula ve yönlendirmeyi aç",
   "Routing is switched off": "Yönlendirme kapalı",
-  "Apply and switch routing on applies the saved configuration and switches routing on only if it works; otherwise routing stays off.": "“Uygula ve yönlendirmeyi aç”, kaydedilen yapılandırmayı uygular ve yönlendirmeyi yalnızca bu başarılı olursa açar; aksi halde yönlendirme kapalı kalır."
+  "Apply and switch routing on applies the saved configuration and switches routing on only if it works; otherwise routing stays off.": "“Uygula ve yönlendirmeyi aç”, kaydedilen yapılandırmayı uygular ve yönlendirmeyi yalnızca bu başarılı olursa açar; aksi halde yönlendirme kapalı kalır.",
+  "Subscription: filter and auto-refresh": "Abonelik: filtre ve otomatik yenileme",
+  "Taken out of automatic groups: {0}": "Otomatik gruplardan çıkarıldı: {0}",
+  "Left out but still stored: {0}": "Dışarıda bırakılan ama kayıtlı: {0}",
+  "XHTTP switched on: {0}": "XHTTP açıldı: {0}",
+  "XHTTP kept off: {0}. {1}": "XHTTP kapalı tutuldu: {0}. {1}",
+  "XHTTP off: {0}. This core carries it: switch them on in Connections.": "XHTTP kapalı: {0}. Bu çekirdek destekler: Bağlantılar bölümünden açın."
 }

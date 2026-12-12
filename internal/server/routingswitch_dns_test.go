@@ -56,6 +56,7 @@ func routingDNSServer(t *testing.T) (*Server, *applytest_ops, *routingDNSHost) {
 	}
 	s.chainHostOf = func() nativedns.ChainHost { return *h.host }
 	s.dnsPlatformOf = func() string { return "keenetic" }
+	s.ifindexOf = func(string) int { return 7 } // the tunnels the rows bind to exist
 	if rep := h.host.Apply(context.Background(), routingDNSChain); !rep.OK {
 		t.Fatalf("writing the chain: %+v", rep)
 	}
@@ -274,5 +275,60 @@ func TestChainGuardIdleWhileRoutingIsOff(t *testing.T) {
 	s.chainGuardTick(context.Background(), seen)
 	if *restarts != 0 {
 		t.Fatalf("restarts = %d while routing is off", *restarts)
+	}
+}
+
+// Switching on writes back only the kept rows the configuration switched on still serves: a loopback
+// row on WayHop's resolver port goes when that configuration does not answer there, a row bound to a
+// tunnel that is gone goes; with nothing left the chain stays aside and routing goes on all the same.
+func TestRoutingOnLeavesOutKeptDNSRowsNothingServes(t *testing.T) {
+	s, _, h := routingDNSServer(t)
+	h.host.Probe = func(context.Context, string) error { return nil } // WayHop's resolver, while it ran
+	port := s.config().Ports.DNS
+	kept := []nativedns.ChainRow{{Address: "127.0.0.1", Port: port}, {Address: "1.1.1.1", Iface: "nwg1"}, {Address: "1.1.1.1", Iface: "nwg0"}, {Address: "8.8.8.8"}}
+	if rep := h.host.Apply(context.Background(), kept); !rep.OK {
+		t.Fatalf("writing the chain: %+v", rep)
+	}
+	if _, err := s.setRouting(context.Background(), false, routingByPanel); err != nil {
+		t.Fatal(err)
+	}
+	// The committed configuration serves no DNS to clients, and nwg1 is gone.
+	s.ifindexOf = func(name string) int {
+		if name == "nwg1" {
+			return 0
+		}
+		return 7
+	}
+	if _, err := s.setRouting(context.Background(), true, routingByPanel); err != nil {
+		t.Fatalf("switch on: %v", err)
+	}
+	want := []nativedns.ChainRow{{Address: "1.1.1.1", Iface: "nwg0"}, {Address: "8.8.8.8"}}
+	if got := h.inForce(t); !reflect.DeepEqual(got, want) {
+		t.Fatalf("chain after on = %+v, want %+v", got, want)
+	}
+
+	// Nothing left: routing goes on and dnsmasq keeps the router's own upstreams.
+	only := []nativedns.ChainRow{{Address: "127.0.0.1", Port: port}, {Address: "1.1.1.1", Iface: "nwg1"}}
+	if rep := h.host.Apply(context.Background(), only); !rep.OK {
+		t.Fatalf("writing the chain: %+v", rep)
+	}
+	s.ifindexOf = func(string) int { return 7 }
+	if _, err := s.setRouting(context.Background(), false, routingByPanel); err != nil {
+		t.Fatal(err)
+	}
+	s.ifindexOf = func(name string) int {
+		if name == "nwg1" {
+			return 0
+		}
+		return 7
+	}
+	if _, err := s.setRouting(context.Background(), true, routingByPanel); err != nil {
+		t.Fatalf("switch on with no live row: %v", err)
+	}
+	if s.routingIsOff() {
+		t.Fatal("routing stayed off over a chain nothing serves")
+	}
+	if h.host.Managed() || h.main(t) != chainMainFixture {
+		t.Fatal("a chain nothing serves was written back")
 	}
 }

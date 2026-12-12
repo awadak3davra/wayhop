@@ -97,6 +97,7 @@ func (p Plan) Apply(r Runner) (ApplyResult, error) {
 	// rollback; the convergence at boot). A zone added or deleted in LuCI meanwhile moved the index:
 	// the tunnel was attached to whichever zone stood there now, lan included, and committed.
 	attached := false
+	gone := map[string]bool{} // zone refs that no longer list the interface
 	if p.StagesFirewall() {
 		fw, err := sh("uci show firewall")
 		if err != nil {
@@ -110,12 +111,23 @@ func (p Plan) Apply(r Runner) (ApplyResult, error) {
 		// The zone lists the tunnel already (a replay of a plan whose first run got that far, an
 		// attach made by hand): the attach is not staged again. `uci add_list` appends whatever is
 		// there, and fw4 renders a rule for every entry. Same rule as DeviceBinding.Apply.
-		attached = len(p.ZoneVerifyAgainst(fw)) == 0
+		zones := ParseFirewallZones(fw)
+		attached = p.zoneAttachedIn(zones) == nil
+		// Likewise a detach the zone no longer needs (a replay, a LuCI edit since): nothing to take
+		// out, and the step is skipped rather than handed to uci.
+		for _, z := range zones {
+			if !contains(z.Networks, p.Iface) {
+				gone[z.Ref] = true
+			}
+		}
 	}
 
 	// 3. Write into the staging buffer. Nothing is on disk yet.
 	for _, c := range p.Commands {
 		if attached && strings.HasPrefix(c, "uci add_list firewall.") {
+			continue
+		}
+		if p.skipsDetach(c, gone) {
 			continue
 		}
 		if _, err := sh(c); err != nil {
@@ -350,4 +362,15 @@ func (rr *RecordRunner) Run(stdin, name string, args ...string) (string, error) 
 		return rr.Responses[cmd], err
 	}
 	return rr.Responses[cmd], nil
+}
+
+// skipsDetach reports whether c is one of the plan's detaches for a zone that no longer lists the
+// interface.
+func (p Plan) skipsDetach(c string, gone map[string]bool) bool {
+	for _, z := range p.Detach {
+		if gone[z.Ref] && c == ZoneDetachCmds(Zone{Ref: z.Ref, Networks: []string{p.Iface}}, p.Iface)[0] {
+			return true
+		}
+	}
+	return false
 }

@@ -98,7 +98,8 @@ jobs:
             -S warning packaging/*.sh packaging/openwrt/*.sh \
             packaging/S99wayhop packaging/openwrt/wayhop.init \
             packaging/test/bootstrap_harness.sh packaging/test/s99wayhop_harness.sh \
-            packaging/test/openwrt_upgrade_harness.sh internal/updatetx/verify.sh
+            packaging/test/openwrt_upgrade_harness.sh packaging/test/openwrt_uninstall_harness.sh \
+            packaging/test/uninstall_harness.sh internal/updatetx/verify.sh
           # AmneziaWG 3.1: the installer (root on routers), its tests, the netifd protocol handler the
           # amneziawg-tools package installs, the build/test scripts and the gates that drive them.
           # Globs, so a script added to these directories is linted without editing this list.
@@ -144,6 +145,10 @@ jobs:
         run: sh packaging/test/bootstrap_harness.sh
       - name: Keenetic init lifecycle and native log sink
         run: sh packaging/test/s99wayhop_harness.sh
+      - name: OpenWrt uninstall removes only WayHop's ip rules, nft tables and DNS settings
+        run: sh packaging/test/openwrt_uninstall_harness.sh
+      - name: Keenetic uninstall switches routing off and removes only WayHop's hook, rules, sets and DNS settings
+        run: sh packaging/test/uninstall_harness.sh
       # Both lifecycle steps are HANDED a package; neither asks how a client would find it. The
       # index is that answer, and its builder READS the .ipk container — so correcting the packer
       # broke it, silently, on the one path (feed.yml) no gate covered.

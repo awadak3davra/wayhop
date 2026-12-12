@@ -269,6 +269,8 @@ func (s *Server) feedResolver(via string, bind func(network, address string, c s
 		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
 			if iface, err := s.feedIface(via); err == nil && iface != "" && !publicResolverAddr(address) {
 				address = feedLookupResolvers[int(next.Add(1)-1)%len(feedLookupResolvers)]
+			} else if err == nil && iface == "" {
+				address = s.routerResolverAddr(address) // the core guard may refuse every name (coreguardrecovery.go)
 			}
 			d := net.Dialer{Timeout: 5 * time.Second, Control: bind}
 			return d.DialContext(ctx, network, address)

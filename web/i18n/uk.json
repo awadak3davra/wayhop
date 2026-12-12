@@ -2148,6 +2148,7 @@
   "Change": "Змінити",
   "Not listening": "Не приймає запити",
   "Show all {0}": "Показати всі {0}",
+  "Show working exits only": "Показати лише робочі виходи",
   "Validates": "Перевіряє",
   "Does not validate": "Не перевіряє",
   "Not yet": "Ще ні",
@@ -3802,5 +3803,11 @@
   "the uplink is {0}": "вихід в інтернет через {0}",
   "Apply and switch routing on": "Застосувати й увімкнути маршрутизацію",
   "Routing is switched off": "Маршрутизацію вимкнено",
-  "Apply and switch routing on applies the saved configuration and switches routing on only if it works; otherwise routing stays off.": "«Застосувати й увімкнути маршрутизацію» застосовує збережену конфігурацію та вмикає маршрутизацію, лише якщо це вдалося; інакше маршрутизація лишається вимкненою."
+  "Apply and switch routing on applies the saved configuration and switches routing on only if it works; otherwise routing stays off.": "«Застосувати й увімкнути маршрутизацію» застосовує збережену конфігурацію та вмикає маршрутизацію, лише якщо це вдалося; інакше маршрутизація лишається вимкненою.",
+  "Subscription: filter and auto-refresh": "Підписка: фільтр і автооновлення",
+  "Taken out of automatic groups: {0}": "Прибрано з автоматичних груп: {0}",
+  "Left out but still stored: {0}": "Відсіяно, але ще збережено: {0}",
+  "XHTTP switched on: {0}": "XHTTP увімкнено: {0}",
+  "XHTTP kept off: {0}. {1}": "XHTTP залишено вимкненим: {0}. {1}",
+  "XHTTP off: {0}. This core carries it: switch them on in Connections.": "XHTTP вимкнено: {0}. Це ядро його підтримує: увімкніть їх у «Підключеннях»."
 }

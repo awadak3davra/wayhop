@@ -44,6 +44,9 @@ Options:
       --dry-run    run every check and print what WOULD change; make NO changes
       --with-awg[=auto|kmod|userspace]
                    then install AmneziaWG 3.1 with install-awg.sh (exit 2 if it is refused)
+      --with-sing-box
+                   also install sing-box on a fresh install; -y alone does not, since
+                   WireGuard/AmneziaWG in routing mode fast need no sing-box
       --cleanup    only reclaim space: remove what earlier installs and updates left behind,
                    keep one rollback copy (compressed); with --dry-run, list it and change nothing
       --drop-rollback  with --cleanup: remove the rollback copy too
@@ -64,12 +67,14 @@ NO_START=0
 PORT=8088
 FORCE_ARCH=""
 WITH_AWG=0; AWG_MODE=auto
+WITH_SB=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
     -y|--yes)    ASSUME=yes ;;
     --with-awg)  WITH_AWG=1 ;;
     --with-awg=*) WITH_AWG=1; AWG_MODE="${1#*=}" ;;
+    --with-sing-box) WITH_SB=1 ;;
     -n|--no)     ASSUME=no ;;
     --port)      shift; PORT="$1"; PORT_EXPLICIT=1 ;;
     --port=*)    PORT="${1#*=}"; PORT_EXPLICIT=1 ;;
@@ -774,16 +779,21 @@ else
   # sing-box carries the protocols the router itself cannot (VLESS, Hysteria2, Trojan, ...). WireGuard
   # and AmneziaWG tunnels, routing lists, failover groups and encrypted DNS run without it in routing
   # mode "fast", and the Components page installs it the day a connection needs it. So the default
-  # is no: about 60 MB of Entware storage and 50 MB of RAM stay free until then. -y still installs it
-  # on a fresh install.
+  # is no: about 60 MB of Entware storage and 50 MB of RAM stay free until then. A fresh install does
+  # not take it by default either: -y alone skips it, and only --with-sing-box (or a "y" typed at the
+  # prompt) installs it.
   # An upgrade never offers it: on a router WayHop already runs, an absent sing-box is the operator's
   # choice (removed on the Components page, or never needed), and -y would otherwise put it back.
   if [ -x "$INITD/S99wayhop" ] || [ -x /opt/sbin/wayhop ]; then
     info "sing-box: not installed -- left as it is on an upgrade"
-  elif command -v opkg >/dev/null 2>&1 && ask "Install sing-box via opkg now (only needed for VLESS, Hysteria2, Trojan and other proxy protocols) ?" n; then
+  elif command -v opkg >/dev/null 2>&1 &&
+     { [ "$WITH_SB" = 1 ] || { [ "$ASSUME" != yes ] &&
+       ask "Install sing-box via opkg now (only needed for VLESS, Hysteria2, Trojan and other proxy protocols) ?" n; }; }; then
     run sh -c "opkg update && opkg install sing-box" || warn "opkg install sing-box failed -- install it later"
     if [ -x "$SB" ]; then ok "sing-box: $SB"
     elif command -v sing-box >/dev/null 2>&1; then SB="$(command -v sing-box)"; ok "sing-box: $SB"; fi
+  elif [ "$WITH_SB" = 1 ]; then
+    warn "--with-sing-box ignored: opkg not found -- install sing-box by hand"
   fi
   [ -x "$SB" ] || info "sing-box: not installed -- not needed for WireGuard/AmneziaWG tunnels in routing mode fast; the Components page installs it when a proxy connection needs it"
 fi

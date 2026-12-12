@@ -42,6 +42,13 @@ type Plan struct {
 	// the only stable handle — see openwrt_firewall.go.
 	Zone, ZoneRef string
 
+	// Detach are the OTHER zones that listed the interface when the plan was built, each by the
+	// reference it held and the name it resolved to, and the plan takes the interface out of every
+	// one. A tunnel left in two zones gets both zones' fw4 rules, and the old zone's win: moving it
+	// to a new zone has to leave the old one. Only ever this plan's own interface; the interfaces
+	// beside it in those zones are not WayHop's and are not touched.
+	Detach []Zone `json:",omitempty"`
+
 	// Warnings are things worth saying out loud that do not stop the plan.
 	Warnings []string
 
@@ -120,6 +127,13 @@ func BuildPlanFor(intended AWGInterface, protos RouterProtos, zoneName, uciNetwo
 	}
 	// From here on the plan means the RESOLVED protocol. Intended carries it too — see Plan.Proto.
 	intended.Proto = resolved
+	// The renderer writes route_allowed_ips='0' on every peer, so that is what Intended says: an
+	// intended interface taken from a parse of the device must not carry the device's '1' into the
+	// post-write comparison, where it could never match. Copied, so the caller's peers stay as given.
+	intended.Peers = append([]AWGPeer(nil), intended.Peers...)
+	for i := range intended.Peers {
+		intended.Peers[i].RouteAllowedIPs = false
+	}
 
 	p := Plan{
 		Iface:          intended.Name,
@@ -216,6 +230,20 @@ func BuildPlanFor(intended AWGInterface, protos RouterProtos, zoneName, uciNetwo
 		}
 		p.Zone, p.ZoneRef = z.Name, z.Ref
 		p.Commands = append(p.Commands, ZoneAttachCmds(z, intended.Name)...)
+		// The plan writes this interface, so it is WayHop's (a create, or an update the caller holds
+		// ownership for): any other zone that lists it is a leftover of an earlier zone choice or a
+		// LuCI edit, and either way puts the tunnel under a policy nobody reviewed.
+		for _, other := range zones {
+			if other.Ref == z.Ref {
+				continue
+			}
+			if cmds := ZoneDetachCmds(other, intended.Name); len(cmds) > 0 {
+				p.Commands = append(p.Commands, cmds...)
+				p.Detach = append(p.Detach, Zone{Ref: other.Ref, Name: other.Name})
+				p.Warnings = append(p.Warnings, fmt.Sprintf("%s is also listed in firewall zone %s; "+
+					"applying takes it out of that zone", intended.Name, orAbsent(other.Name)))
+			}
+		}
 		p.Commit = append(p.Commit, FirewallCommitCmds()...)
 	} else {
 		p.Warnings = append(p.Warnings,
@@ -263,9 +291,14 @@ func (p Plan) PreflightAgainst(freshUCINetwork string) []Difference {
 }
 
 // StagesFirewall reports whether the plan writes to the firewall at all (an interface already in its
-// zone when the plan was built stages nothing there). Exported for the server's convergence check,
-// which holds a plan to its zone on the same terms as the checks below.
+// zone, and in no other, when the plan was built stages nothing there). Exported for the server's
+// convergence check, which holds a plan to its zone on the same terms as the checks below.
 func (p Plan) StagesFirewall() bool {
+	return p.stagesAttach() || len(p.Detach) > 0
+}
+
+// stagesAttach reports whether the plan adds the interface to its zone.
+func (p Plan) stagesAttach() bool {
 	for _, c := range p.Commands {
 		if strings.HasPrefix(c, "uci add_list firewall.") {
 			return true
@@ -275,42 +308,69 @@ func (p Plan) StagesFirewall() bool {
 }
 
 // ZonePreflightAgainst is the firewall half of the check before writing, against a fresh
-// `uci show firewall`. The plan addresses its zone by an index (ZoneRef), and an index moves when any
-// zone before it is added or deleted: the section must still hold the zone the plan meant.
+// `uci show firewall`. The plan addresses its zones by reference (ZoneRef, and each Detach Ref), and
+// an anonymous reference is an index that moves when any zone before it is added or deleted: each
+// section the plan writes to must still hold the zone the plan meant.
 //
-// Both zone checks are about what the plan itself ADDS to the firewall and nothing more. A plan that
-// stages nothing there (the tunnel was in its zone when the plan was built) makes no claim about the
-// firewall, and is not held to one: checked all the same, a zone the operator had since changed
+// Both zone checks are about what the plan itself CHANGES in the firewall and nothing more. A plan
+// that stages nothing there (the tunnel was in its zone when the plan was built) makes no claim about
+// the firewall, and is not held to one: checked all the same, a zone the operator had since changed
 // failed a stored plan at every boot, before the core's start.
 func (p Plan) ZonePreflightAgainst(freshFirewall string) []Difference {
 	if p.Zone == "" || !p.StagesFirewall() {
 		return nil
 	}
+	held := map[string]string{}
+	present := map[string]bool{}
 	for _, z := range ParseFirewallZones(freshFirewall) {
-		if z.Ref != p.ZoneRef {
-			continue
-		}
-		if z.Name != p.Zone {
-			return []Difference{{Field: "firewall zone " + p.ZoneRef, Want: p.Zone, Got: orAbsent(z.Name)}}
-		}
-		return nil
+		held[z.Ref], present[z.Ref] = z.Name, true
 	}
-	return []Difference{{Field: "firewall zone " + p.ZoneRef, Want: p.Zone, Got: "absent"}}
+	var refs []Zone
+	if p.stagesAttach() {
+		refs = append(refs, Zone{Ref: p.ZoneRef, Name: p.Zone})
+	}
+	refs = append(refs, p.Detach...)
+	var out []Difference
+	for _, want := range refs {
+		switch {
+		case !present[want.Ref]:
+			out = append(out, Difference{Field: "firewall zone " + want.Ref, Want: want.Name, Got: "absent"})
+		case held[want.Ref] != want.Name:
+			out = append(out, Difference{Field: "firewall zone " + want.Ref, Want: want.Name, Got: orAbsent(held[want.Ref])})
+		}
+	}
+	return out
 }
 
 // ZoneVerifyAgainst is the firewall half of the check after writing: the zone the plan NAMES lists
-// the interface. How many times is not this plan's business: a duplicate left by an older write is
-// not something it could take out, and refusing over one would refuse every later change.
+// the interface, and no zone the plan detached it from still does. How many times the named zone
+// lists it is not this plan's business: a duplicate left by an older write is not something it could
+// take out, and refusing over one would refuse every later change.
 func (p Plan) ZoneVerifyAgainst(freshFirewall string) []Difference {
 	if p.Zone == "" || !p.StagesFirewall() {
 		return nil
 	}
-	z, ok := FindZone(ParseFirewallZones(freshFirewall), p.Zone)
+	zones := ParseFirewallZones(freshFirewall)
+	var out []Difference
+	if d := p.zoneAttachedIn(zones); d != nil {
+		out = append(out, *d)
+	}
+	for _, gone := range p.Detach {
+		if z, ok := FindZone(zones, gone.Name); ok && contains(z.Networks, p.Iface) {
+			out = append(out, Difference{Field: "firewall zone " + gone.Name, Want: "no longer lists " + p.Iface, Got: "still lists it"})
+		}
+	}
+	return out
+}
+
+// zoneAttachedIn is nil when the zone the plan names lists the interface.
+func (p Plan) zoneAttachedIn(zones []Zone) *Difference {
+	z, ok := FindZone(zones, p.Zone)
 	if !ok {
-		return []Difference{{Field: "firewall zone " + p.Zone, Want: "present, listing " + p.Iface, Got: "absent"}}
+		return &Difference{Field: "firewall zone " + p.Zone, Want: "present, listing " + p.Iface, Got: "absent"}
 	}
 	if !contains(z.Networks, p.Iface) {
-		return []Difference{{Field: "firewall zone " + p.Zone, Want: "lists " + p.Iface, Got: "does not"}}
+		return &Difference{Field: "firewall zone " + p.Zone, Want: "lists " + p.Iface, Got: "does not"}
 	}
 	return nil
 }

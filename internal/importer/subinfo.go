@@ -4,15 +4,19 @@ import (
 	"encoding/json"
 	"net"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // PlaceholderServer reports a server no connection can be made to, which is what a provider puts in
 // a subscription entry that only carries a message ("Traffic left: 120 GB", "Expires 2026-12-31") in
-// its name: an empty or unspecified host, a loopback one, a bare number ("120"), or port 0 or 1.
+// its name: an empty, unspecified, loopback, multicast or broadcast host, a bare number ("120"), a
+// host that is not a host name at all ("n/a", "Traffic left", an emoji), or port 0, 1 or one past
+// 65535. -1 is "no port given" and leaves the host to decide.
 func PlaceholderServer(host string, port int) bool {
-	if port == 0 || port == 1 {
+	if port == 0 || port == 1 || port > 65535 || port < -1 {
 		return true
 	}
 	host = strings.TrimSpace(strings.Trim(strings.TrimSpace(host), "[]"))
@@ -20,9 +24,83 @@ func PlaceholderServer(host string, port int) bool {
 		return true
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		return ip.IsUnspecified() || ip.IsLoopback()
+		if v4 := ip.To4(); v4 != nil && (v4[0] == 0 || v4.Equal(net.IPv4bcast)) {
+			return true // 0.0.0.0/8 is "this network", 255.255.255.255 the local broadcast
+		}
+		return ip.IsUnspecified() || ip.IsLoopback() || ip.IsMulticast()
 	}
-	return strings.Trim(host, "0123456789.") == "" // "120", "1.2.3": neither an address nor a name
+	if strings.Trim(host, "0123456789.") == "" {
+		return true // "120", "1.2.3": neither an address nor a name
+	}
+	return !hostNameShaped(host)
+}
+
+// PlaceholderCredential reports the all-zero UUID, which provider panels (Remnawave among them) put
+// in the entries that only carry a message: no server accepts it as an account.
+func PlaceholderCredential(id string) bool {
+	id = strings.TrimSpace(id)
+	return len(id) == 36 && strings.Trim(id, "0-") == "" && strings.Count(id, "-") == 4
+}
+
+// hostNameShaped reports a string that can be a DNS name: dot-separated labels of 1 to 63 letters,
+// digits, '-' or '_' (an internationalized name may come unencoded, so any Unicode letter counts),
+// none starting or ending with '-', 253 bytes at most, one trailing dot allowed.
+func hostNameShaped(h string) bool {
+	h = strings.TrimSuffix(h, ".")
+	if h == "" || len(h) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(h, ".") {
+		if label == "" || len(label) > 63 || strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
+			return false
+		}
+		for _, r := range label {
+			if r == '-' || r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.Is(unicode.Mn, r) {
+				continue
+			}
+			return false
+		}
+	}
+	return true
+}
+
+// infoNamePatterns are the openings of a provider's status message sent as an entry's name: traffic
+// left or used, an expiry date, days left, a reset, in English and Russian, a name that is only a
+// date or only an amount of data, and a promotion. They are read after the name's leading emoji and
+// punctuation, so "📅 Expires 2026-12-31" is one and "🇩🇪 Germany | expires soon" (a server whose name
+// ends with the account's state, which some providers append to every entry) is not.
+var infoNamePatterns = []*regexp.Regexp{
+	regexp.MustCompile(`^(traffic|data|bandwidth)\s*(left|remaining|used|limit|:|\d)`),
+	regexp.MustCompile(`^(remaining|left|used)\s*(traffic|data|:|\d)`),
+	regexp.MustCompile(`^(expires?|expired|expiry|expiration|valid\s+(until|till|thru|through))\b`),
+	regexp.MustCompile(`^(subscription|plan|account)\s*(expires?|expired|ends?|until|valid|active\s+until|:)`),
+	regexp.MustCompile(`^(\d+\s*)?days?\s*(left|remaining)\b`),
+	regexp.MustCompile(`^(resets?|reset\s+in)\s*(in|on|at|:|\d)`),
+	regexp.MustCompile(`^(осталось|остаток|истекает|истек|истёк|действует\s+до|действительна\s+до|активна\s+до|до\s+окончания|окончание|сброс|использовано)`),
+	regexp.MustCompile(`^(трафик|подписка)\s*(:|\d|до|осталось|остаток|использ|истека|активна|действ)`),
+	regexp.MustCompile(`^\d+\s*(дн(ей|я|ь)|день)($|[^\p{L}])`),
+	regexp.MustCompile(`^\d{1,4}[./-]\d{1,2}[./-]\d{1,4}(\s+\d{1,2}:\d{2}(:\d{2})?)?$`),
+	regexp.MustCompile(`^[\d.,]+\s*([kmgt]i?b|[кмгт]б)(\s*(/|из|of)\s*[\d.,]+\s*([kmgt]i?b|[кмгт]б))?$`),
+	regexp.MustCompile(`^(promo|промо)`),
+	regexp.MustCompile(`t\.me/`),
+}
+
+// InfoName reports an entry name that is a provider's status message rather than a server's name
+// (infoNamePatterns). A subscription entry so named is the provider talking, whatever its address.
+func InfoName(name string) bool {
+	n := strings.ToLower(strings.TrimLeftFunc(strings.TrimSpace(name), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	}))
+	n = strings.TrimSpace(n)
+	if n == "" {
+		return false
+	}
+	for _, re := range infoNamePatterns {
+		if re.MatchString(n) {
+			return true
+		}
+	}
+	return false
 }
 
 // SubInfoLine is one share-link line of a subscription whose server is a placeholder: Line is its
@@ -78,19 +156,26 @@ func infoLineName(line string) (string, bool) {
 			Add  string          `json:"add"`
 			Port json.RawMessage `json:"port"`
 			PS   string          `json:"ps"`
+			ID   string          `json:"id"`
 		}
 		dec := decodeB64(body)
 		if dec == "" || json.Unmarshal([]byte(dec), &v) != nil {
 			return "", false
 		}
 		port, _ := strconv.Atoi(strings.Trim(string(v.Port), `"`))
-		if strings.TrimSpace(v.PS) == "" || !PlaceholderServer(v.Add, port) {
+		if strings.TrimSpace(v.PS) == "" || !(PlaceholderServer(v.Add, port) || PlaceholderCredential(v.ID) || InfoName(v.PS)) {
 			return "", false
 		}
 		return v.PS, true
 	}
 	u, err := url.Parse(line)
 	if err != nil {
+		// An authority no URL parser takes ("Traffic left" as the host) still has its name after '#'.
+		if j := strings.LastIndexByte(line, '#'); j >= 0 {
+			if name, uerr := url.PathUnescape(line[j+1:]); uerr == nil && InfoName(name) {
+				return name, true
+			}
+		}
 		return "", false
 	}
 	name := u.Fragment
@@ -111,7 +196,8 @@ func infoLineName(line string) (string, bool) {
 	if perr != nil {
 		port = -1 // no port given: the host alone decides
 	}
-	if strings.TrimSpace(name) == "" || !PlaceholderServer(host, port) {
+	zeroID := u.User != nil && PlaceholderCredential(u.User.Username())
+	if strings.TrimSpace(name) == "" || !(PlaceholderServer(host, port) || zeroID || InfoName(name)) {
 		return "", false
 	}
 	return name, true

@@ -167,3 +167,21 @@ func TestRemovalApply_RefusesWhenSomethingElseIsStaged(t *testing.T) {
 		}
 	}
 }
+
+// Removal must find the membership in a named zone too; missed, it left a stale `list network`
+// behind and VerifyRemoved still called the removal clean.
+func TestBuildRemovalPlan_DetachesANamedZone(t *testing.T) {
+	p, err := BuildRemovalPlan("wrprobe0", removeNetUCI, namedFirewallShow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(p.Commands, "\n"), "uci del_list firewall.vpn.network='wrprobe0'") {
+		t.Fatalf("named zone not detached:\n%s", strings.Join(p.Commands, "\n"))
+	}
+	if len(p.Zones) != 1 || p.Zones[0] != "vpn" {
+		t.Errorf("zones: %v", p.Zones)
+	}
+	if d := p.VerifyRemoved("", namedFirewallShow); len(d) != 1 || d[0].Field != "firewall zone vpn" {
+		t.Errorf("VerifyRemoved must see the named zone still listing it: %+v", d)
+	}
+}

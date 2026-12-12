@@ -120,7 +120,7 @@ func addNativeProtocolOperations(add func(Capability), caps Capabilities, rt Run
 	case hasInstall:
 		add(newCap(carryID, yes, yes, no, ReasonMissingKernelModule,
 			"the router cannot carry "+protocol+" natively until its platform component is installed",
-			"missing: "+installable, installRemedy(caps.PackageManager, installable), BlocksFeature))
+			"missing: "+installable, protoInstallRemedy(protocol, caps.PackageManager, installable), BlocksFeature))
 	default:
 		add(newCap(carryID, no, yes, no, ReasonPlatformUnsupported,
 			"this router reports no native "+protocol+" datapath", "", "", BlocksFeature))

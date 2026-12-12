@@ -252,3 +252,53 @@ func TestApply_RevertsFirewallOnlyWhenItWasInvolved(t *testing.T) {
 		t.Error("the firewall buffer was reverted although this plan never wrote to it")
 	}
 }
+
+// A zone move applied end to end: attach and detach both staged, both verified, firewall committed.
+// Replayed against a router where the move already happened, neither step is handed to uci again.
+// awg9 is listed in the vpn zone (left there by an earlier zone choice) and the plan names wan.
+func TestApply_ZoneMoveDetachesAndReplays(t *testing.T) {
+	before := strings.Replace(liveFirewallShow, "network='awg0' 'awg1'", "network='awg0' 'awg1' 'awg9'", 1)
+	moved := strings.Replace(liveFirewallShow, "network='wan'", "network='wan' 'awg9'", 1)
+	p, err := BuildPlanFor(newIface("awg9"), testRouterProtos, "wan", liveUCIShow, before)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rr := &RecordRunner{Responses: map[string]string{
+		"uci changes": "", "uci show network": liveUCIShow, "uci show firewall": before,
+	}}
+	rr.OnCommand = func(cmd string, r *RecordRunner) {
+		if strings.HasPrefix(cmd, "uci add_list network.awg9_peer1.allowed_ips") {
+			r.Responses["uci show network"] = afterWrite(p)
+		}
+		if strings.HasPrefix(cmd, "uci del_list firewall.") {
+			r.Responses["uci show firewall"] = moved
+		}
+	}
+	res, err := p.Apply(rr)
+	if err != nil || !res.Applied {
+		t.Fatalf("Apply: %v %+v", err, res.Verify)
+	}
+	joined := strings.Join(rr.Cmds, "\n")
+	for _, want := range []string{"uci add_list firewall.@zone[1].network='awg9'",
+		"uci del_list firewall.@zone[2].network='awg9'", "uci commit firewall"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("missing %q:\n%s", want, joined)
+		}
+	}
+
+	// The replay: the network side is as before the first run, the firewall already moved.
+	replay := &RecordRunner{Responses: map[string]string{
+		"uci changes": "", "uci show network": liveUCIShow, "uci show firewall": moved,
+	}}
+	replay.OnCommand = func(cmd string, r *RecordRunner) {
+		if strings.HasPrefix(cmd, "uci add_list network.awg9_peer1.allowed_ips") {
+			r.Responses["uci show network"] = afterWrite(p)
+		}
+	}
+	if _, err := p.Apply(replay); err != nil {
+		t.Fatalf("replay: %v", err)
+	}
+	if j := strings.Join(replay.Cmds, "\n"); strings.Contains(j, "del_list firewall.") || strings.Contains(j, "add_list firewall.") {
+		t.Errorf("a replay re-staged firewall steps that are already done:\n%s", j)
+	}
+}

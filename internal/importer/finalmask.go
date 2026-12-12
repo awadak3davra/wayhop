@@ -42,6 +42,10 @@ func hysteria2FinalMask(e *model.Endpoint, raw string) (string, error) {
 	if strings.TrimSpace(raw) == "" {
 		return raw, nil
 	}
+	raw, err := hysteria2FmObfs(e, raw)
+	if err != nil || strings.TrimSpace(raw) == "" {
+		return raw, err
+	}
 	s, rest, ok, err := model.TakeFinalMaskSalamander(raw)
 	if err != nil {
 		return "", fmt.Errorf("fm= (Xray finalmask) %v", err)
@@ -67,6 +71,60 @@ func hysteria2FinalMask(e *model.Endpoint, raw string) (string, error) {
 		e.Params["obfs_max_packet_size"] = s.MaxPacketSize
 	}
 	return rest, nil
+}
+
+// hysteria2FmObfs takes an "obfs" written at the top of a Hysteria2 link's fm= object out of it and
+// makes it the endpoint's obfs, returning the rest ("" when nothing is left). Some panels put the
+// link's own obfs settings there instead of Xray's tcp/udp mask lists, under the URI's names
+// ("obfs": "salamander", "obfs-password") or as sing-box's outbound has them ("obfs": {"type",
+// "password"}). Xray's finalmask has no such key, so it was ignored and the link imported without
+// its obfuscation: a connection the server never answers. A type other than salamander, or one
+// without a password, is refused, and a link naming another obfuscation in obfs= too is refused as
+// in hysteria2FinalMask.
+func hysteria2FmObfs(e *model.Endpoint, raw string) (string, error) {
+	var top map[string]json.RawMessage
+	if json.Unmarshal([]byte(raw), &top) != nil {
+		return raw, nil // not an object: ParseFinalMask says why
+	}
+	o, ok := top["obfs"]
+	if !ok {
+		return raw, nil
+	}
+	var typ, pw string
+	var obj struct {
+		Type     string `json:"type"`
+		Password string `json:"password"`
+	}
+	if json.Unmarshal(o, &typ) != nil {
+		if json.Unmarshal(o, &obj) != nil {
+			return "", fmt.Errorf(`fm= "obfs" is neither a name nor {"type", "password"}`)
+		}
+		typ, pw = obj.Type, obj.Password
+	} else if p, ok := top["obfs-password"]; ok && json.Unmarshal(p, &pw) != nil {
+		return "", fmt.Errorf(`fm= "obfs-password" is not a string`)
+	}
+	typ = strings.ToLower(strings.TrimSpace(typ))
+	if typ != "salamander" {
+		return "", fmt.Errorf("fm= names the %q obfuscation, which a Hysteria2 link carries as salamander only", typ)
+	}
+	if pw == "" {
+		return "", fmt.Errorf("fm= names salamander obfuscation without its password")
+	}
+	if have := asString(e.Params["obfs"]); have != "" &&
+		(!strings.EqualFold(have, typ) || asString(e.Params["obfs_password"]) != pw) {
+		return "", fmt.Errorf("obfs= and fm= name different obfuscation; a Hysteria2 connection has one")
+	}
+	e.Params["obfs"], e.Params["obfs_password"] = typ, pw
+	delete(top, "obfs")
+	delete(top, "obfs-password")
+	if len(top) == 0 {
+		return "", nil
+	}
+	rest, err := json.Marshal(top)
+	if err != nil {
+		return "", fmt.Errorf("fm=: %w", err)
+	}
+	return string(rest), nil
 }
 
 // linkQueryValue reads key from a share link's raw query as v2rayN reads it (Utils.ParseQueryString,

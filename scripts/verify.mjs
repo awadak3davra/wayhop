@@ -252,6 +252,14 @@ const checks = [
   // parsing plus capability-conditional signature refusal before install.sh can run.
   { name: 'bootstrap trust', cmd: 'sh', args: ['packaging/test/bootstrap_harness.sh'],
     evidence: { re: /(\d+) passed, 0 failed/, min: 19, what: 'bootstrap trust and handoff cases' } },
+  // Uninstall removes only what WayHop owns: its ip rules by priority, table and mask range, its nft
+  // tables, its dnsmasq snippets and loopback forward; foreign rules and tables must survive.
+  { name: 'openwrt uninstall', cmd: 'sh', args: ['packaging/test/openwrt_uninstall_harness.sh'],
+    evidence: { re: /(\d+) checks passed, 0 failed/, min: 21, what: 'openwrt uninstall cases' } },
+  // The same on KeeneticOS: routing switched off by the binary first, then the NDM hook, the rules it
+  // put in NDM's chains, WayHop's chains, sets and ip rules by name; foreign rules and sets survive.
+  { name: 'keenetic uninstall', cmd: 'sh', args: ['packaging/test/uninstall_harness.sh'],
+    evidence: { re: /(\d+) checks passed, 0 failed/, min: 47, what: 'keenetic uninstall cases' } },
   // Re-running the OpenWrt tarball installer is how a router upgrades, and the overlay it upgrades
   // on is small: these cases fill it to either side of each threshold, seed what earlier installs
   // left behind, and check the binary, the rollback copy and the daemon on the port after each.

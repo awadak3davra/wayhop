@@ -316,9 +316,15 @@ const owrtRules = `0:	from all lookup local
 30:	from 192.168.33.0/24 lookup 160
 50:	from all to 198.51.100.48 lookup main
 145:	from all fwmark 0x30000/0xff0000 lookup 153
-147:	from all to 10.0.0.0/8 lookup main
-148:	from all to 172.16.0.0/12 lookup main
-149:	from all to 192.168.0.0/16 lookup main
+146:	from all to 10.0.0.0/8 fwmark 0x10000/0xff0000 lookup main
+146:	from all to 10.0.0.0/8 fwmark 0x20000/0xff0000 lookup main
+146:	from all to 10.0.0.0/8 fwmark 0x30000/0xff0000 lookup main
+146:	from all to 172.16.0.0/12 fwmark 0x10000/0xff0000 lookup main
+146:	from all to 172.16.0.0/12 fwmark 0x20000/0xff0000 lookup main
+146:	from all to 172.16.0.0/12 fwmark 0x30000/0xff0000 lookup main
+146:	from all to 192.168.0.0/16 fwmark 0x10000/0xff0000 lookup main
+146:	from all to 192.168.0.0/16 fwmark 0x20000/0xff0000 lookup main
+146:	from all to 192.168.0.0/16 fwmark 0x30000/0xff0000 lookup main
 150:	from all fwmark 0x20000/0xff0000 lookup 151
 151:	from all fwmark 0x30000/0xff0000 lookup 152
 9000:	from all fwmark 0x2024 goto 9002

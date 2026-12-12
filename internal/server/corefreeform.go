@@ -25,8 +25,11 @@ import (
 //     listener and FakeIP go. DNS then goes to the router's own resolver.
 //   - What a kill switch kept in a tunnel stays out of the router's resolver (coreFreeRefusals): the
 //     names of a list or rule the form blocks, and the queries a DNS server reached through a
-//     kill-switched tunnel answered, are refused (NXDOMAIN) by the plane's dnsmasq file. What cannot
-//     be refused that way (a remote rule-set, geosite) keeps the committed configuration.
+//     kill-switched tunnel answered, are refused (NXDOMAIN) by the plane's dnsmasq file. A remote
+//     rule-set's names are refused from the content WayHop decoded itself (internal/srs, kept on flash
+//     by remotepersist.go) and its prefixes are dropped by the blocked list's zone. What cannot be
+//     refused that way (geosite, a remote rule-set whose content is not loaded or holds matchers
+//     dnsmasq cannot express) keeps the committed configuration.
 //
 // Whether the result really runs without the core is not decided here: the caller asks the same
 // predicate an Apply does (datapathRequiresCore) and refuses otherwise.
@@ -402,23 +405,53 @@ type coreFreeRefusal struct {
 	// more specific answers (the default DNS server was the kill-switched one).
 	Names []string
 	All   bool
+	// RemoteLists are remote rule-set lists (by id) whose names are refused from the daemon's RAM copy
+	// of their content (pbr Options.RefuseRemoteLists); the names stay out of the plan.
+	RemoteLists []string
 	// Moved are the daemon sentences for the guard's message; Subjects names what asked for a
 	// refusal, for the error when the plane cannot refuse.
 	Moved    []string
 	Subjects []string
 }
 
-func (r coreFreeRefusal) empty() bool { return len(r.Names) == 0 && !r.All }
+func (r coreFreeRefusal) empty() bool { return len(r.Names) == 0 && !r.All && len(r.RemoteLists) == 0 }
+
+// remoteContentOf finds a remote rule-set list's content as WayHop decoded it, false when none of the
+// list's current source is loaded.
+type remoteContentOf func(rl model.RoutingList) (pbr.RemoteSet, bool)
 
 // errNamesUnrefusable ends every refusal the resolver cannot give: the guard then keeps the committed
 // configuration (fail closed) and says why.
 const errNamesUnrefusable = "which the router's resolver cannot be told to refuse without sing-box, so the configuration is kept as it is (fail closed)"
 
 // coreFreeRefusals is what form, the core-free form of src, has its resolver refuse, or an error
-// naming what it could not refuse: a remote rule-set's names (fetched at run time, possibly holding
-// keyword or regex matchers dnsmasq cannot express), geosite categories, a name dnsmasq does not take.
-func coreFreeRefusals(src, form model.Profile) (coreFreeRefusal, error) {
+// naming what it could not refuse: a remote rule-set whose content is not loaded or holds keyword or
+// regex matchers dnsmasq cannot express, geosite categories (only sing-box fetches those), a name
+// dnsmasq does not take. remote finds a remote list's decoded content (nil: none is).
+func coreFreeRefusals(src, form model.Profile, remote remoteContentOf) (coreFreeRefusal, error) {
 	var out coreFreeRefusal
+	// addRemote refuses the names of remote list rl from its decoded content.
+	addRemote := func(subject string, rl model.RoutingList) error {
+		var set pbr.RemoteSet
+		ok := false
+		if remote != nil {
+			set, ok = remote(rl)
+		}
+		switch {
+		case !ok:
+			return fmt.Errorf("%s a remote rule-set (%s) whose content WayHop has not loaded (no copy on flash and no fetch yet), so its names cannot be refused without sing-box; the configuration is kept as it is (fail closed)",
+				subject, rl.Source)
+		case len(set.Unrepresentable) > 0:
+			return fmt.Errorf("%s a remote rule-set (%s) that holds %s, matchers the router's resolver cannot refuse without sing-box; the configuration is kept as it is (fail closed)",
+				subject, rl.Source, strings.Join(set.Unrepresentable, ", "))
+		}
+		if bad := pbr.UnrefusableNames(set.Domains); len(bad) > 0 {
+			return fmt.Errorf("%s a remote rule-set (%s) that matches names (%s) %s",
+				subject, rl.Source, strings.Join(shortList(bad, 3), ", "), errNamesUnrefusable)
+		}
+		out.RemoteLists = append(out.RemoteLists, rl.ID)
+		return nil
+	}
 	add := func(subject string, names []string) error {
 		if bad := pbr.UnrefusableNames(names); len(bad) > 0 {
 			return fmt.Errorf("%s is under a kill switch and matches names (%s) %s",
@@ -437,14 +470,24 @@ func coreFreeRefusals(src, form model.Profile) (coreFreeRefusal, error) {
 		}
 		subject := "list " + quoteName(listName(&rl))
 		if rl.Source != "" {
-			return out, fmt.Errorf("%s is under a kill switch and matches the names of a remote rule-set, %s", subject, errNamesUnrefusable)
+			if err := addRemote(subject+" is under a kill switch and matches", rl); err != nil {
+				return out, err
+			}
 		}
 		names := listNameEntries(rl)
-		if len(names) == 0 {
+		if len(names) == 0 && rl.Source == "" {
 			continue // a domain feed not fetched yet: no name is matched under either configuration
 		}
-		if err := add(subject, names); err != nil {
-			return out, err
+		if len(names) > 0 {
+			if err := add(subject, names); err != nil {
+				return out, err
+			}
+		} else {
+			out.Subjects = append(out.Subjects, subject)
+		}
+		if rl.Source != "" {
+			out.Moved = append(out.Moved, "the names of "+subject+" (its remote rule-set included) are refused by the router's resolver and its addresses dropped (kill switch)")
+			continue
 		}
 		out.Moved = append(out.Moved, "the names of "+subject+" are refused by the router's resolver (kill switch)")
 	}
@@ -458,7 +501,8 @@ func coreFreeRefusals(src, form model.Profile) (coreFreeRefusal, error) {
 		}
 		subject := "rule " + r.ID
 		if len(r.GeoSite) > 0 {
-			return out, fmt.Errorf("%s is under a kill switch and matches geosite categories, %s", subject, errNamesUnrefusable)
+			return out, fmt.Errorf("%s is under a kill switch and matches geosite categories (%s), whose content only sing-box downloads, %s",
+				subject, strings.Join(shortList(r.GeoSite, 3), ", "), errNamesUnrefusable)
 		}
 		if err := add(subject, append(append([]string(nil), r.Domain...), r.DomainSuffix...)); err != nil {
 			return out, err
@@ -499,15 +543,20 @@ func coreFreeRefusals(src, form model.Profile) (coreFreeRefusal, error) {
 				continue
 			}
 			if len(rule.GeoSite) > 0 {
-				return out, fmt.Errorf("%s is reached through a kill-switched tunnel and DNS rule %s sends it geosite categories, %s",
-					subject, rule.ID, errNamesUnrefusable)
+				return out, fmt.Errorf("%s is reached through a kill-switched tunnel and DNS rule %s sends it geosite categories (%s), whose content only sing-box downloads, %s",
+					subject, rule.ID, strings.Join(shortList(rule.GeoSite, 3), ", "), errNamesUnrefusable)
 			}
 			names := append(append([]string(nil), rule.Domain...), rule.DomainSuffix...)
 			for _, id := range rule.RuleSets {
 				rl := src.RoutingListByID(id)
-				if rl == nil || rl.Source != "" {
-					return out, fmt.Errorf("%s is reached through a kill-switched tunnel and DNS rule %s sends it the names of a remote rule-set, %s",
-						subject, rule.ID, errNamesUnrefusable)
+				if rl == nil {
+					return out, fmt.Errorf("%s is reached through a kill-switched tunnel and DNS rule %s sends it the names of rule-set %q, which is not a configured list, %s",
+						subject, rule.ID, id, errNamesUnrefusable)
+				}
+				if rl.Source != "" {
+					if err := addRemote(fmt.Sprintf("%s is reached through a kill-switched tunnel and DNS rule %s sends it", subject, rule.ID), *rl); err != nil {
+						return out, err
+					}
 				}
 				names = append(names, listNameEntries(*rl)...)
 			}
@@ -560,8 +609,28 @@ func listNameEntries(rl model.RoutingList) []string {
 // r asks: the kernel plane is installed and carries the refusal, and the dnsmasq file it writes holds
 // it (the KeeneticOS policy file, or the OpenWrt fast plane's snippet, which syncFastDNS writes for
 // every fast plan and verifies by its canary). "" when it does, otherwise why not.
-func formRefusesNames(m *executionMaterializationV1) string {
+func formRefusesNames(m *executionMaterializationV1, r coreFreeRefusal) string {
 	plan := m.kernelPlan()
+	if plan != nil && len(r.RemoteLists) > 0 {
+		// A remote list's names come from the RAM copy, which only the fast plane's snippet reads, and
+		// only for a list the plan carries (its zone, whose sets take the list's prefixes too).
+		if m.Kernel.Ipset != nil || !plan.FastDNS {
+			return "the names of a remote rule-set are refused only by the OpenWrt fast plane's dnsmasq file"
+		}
+		carried := map[string]bool{}
+		for _, id := range plan.RemoteLists() {
+			carried[id] = true
+		}
+		refused := map[string]bool{}
+		for _, id := range plan.RefusedRemoteLists {
+			refused[id] = true
+		}
+		for _, id := range r.RemoteLists {
+			if !carried[id] || !refused[id] {
+				return "the routing plane does not carry the content of remote list " + quoteName(id)
+			}
+		}
+	}
 	switch {
 	case plan == nil:
 		return "the router runs no kernel routing plane for it"

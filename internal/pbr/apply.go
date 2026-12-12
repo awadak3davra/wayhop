@@ -67,7 +67,9 @@ func (pl *Plan) Apply(r Runner, opt Options) error {
 	if _, err := r.Run(pl.RenderNft(), "nft", "-f", "-"); err != nil {
 		return fmt.Errorf("nft load: %w", err)
 	}
-	for _, c := range pl.ipTeardown(opt) { // clear stale rules/routes first (ignore errors)
+	// Clear stale rules/routes first (ignore errors), the unscoped private pins of an earlier build
+	// included: they must go BEFORE the install, as their del names no fwmark (LegacyPrivatePinDels).
+	for _, c := range append(pl.LegacyPrivatePinDels(opt), pl.ipTeardown(opt)...) {
 		name, args := splitCmd(c)
 		_, _ = r.Run("", name, args...)
 	}
@@ -148,7 +150,9 @@ func (t TeardownResult) Err() error {
 func (pl *Plan) TeardownVerified(r Runner, opt Options) TeardownResult {
 	opt.withDefaults()
 	var res TeardownResult
-	for _, c := range pl.RenderTeardown(opt) {
+	// An earlier build's unscoped private pins go with the plane too (a router upgraded and then
+	// switched off without an Apply in between).
+	for _, c := range append(pl.RenderTeardown(opt), pl.LegacyPrivatePinDels(opt)...) {
 		name, args := splitCmd(c)
 		res.Commands++
 		if _, err := r.Run("", name, args...); err != nil && !isAlreadyAbsentErr(err) {

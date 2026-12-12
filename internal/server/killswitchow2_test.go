@@ -462,7 +462,7 @@ func TestReviewAfterTheStage2Review(t *testing.T) {
 		t.Fatalf("addresses only: %+v", got)
 	}
 
-	if got := guardSizeFindings(plan); len(got) != 0 {
+	if got := guardSizeFindings(plan, 0); len(got) != 0 {
 		t.Fatalf("a small guard: %+v", got)
 	}
 	big := *plan
@@ -474,7 +474,7 @@ func TestReviewAfterTheStage2Review(t *testing.T) {
 			}
 		}
 	}
-	if got := guardSizeFindings(&big); len(got) != 1 || got[0].ID != findingGuardLarge || !strings.Contains(got[0].Detail, "20003 addresses and prefixes") {
+	if got := guardSizeFindings(&big, 0); len(got) != 1 || got[0].ID != findingGuardLarge || !strings.Contains(got[0].Detail, "20003 addresses and prefixes") {
 		t.Fatalf("a large guard: %+v", got)
 	}
 

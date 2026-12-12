@@ -71,6 +71,12 @@ type AWGPeer struct {
 	// intended it on, while the post-write comparison reported a perfect match — the check would be
 	// telling the truth about every field it looks at and still be wrong about whether the tunnel runs.
 	Disabled bool
+
+	// RouteAllowedIPs is the peer's route_allowed_ips as the DEVICE reports it. It is read, never
+	// rendered: the renderer always writes '0' (see the type comment), and a plan's Intended always
+	// carries false, so a box ticked in LuCI reads back as a difference and a re-apply turns it off.
+	// Left unread, netifd installed 0.0.0.0/0 in main from it while every check said converged.
+	RouteAllowedIPs bool
 }
 
 // AWGInterface is one AmneziaWG tunnel as WayHop wants it to exist in /etc/config/network.

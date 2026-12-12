@@ -2,13 +2,17 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
+	"wayhop/internal/atomicfile"
 	"wayhop/internal/config"
 	"wayhop/internal/core"
 )
@@ -22,8 +26,15 @@ import (
 // `version` and pins it to the binary's digest, and materialize passes it on. Generate, the preview
 // and the plugin sync build their options here instead, from the same configured binary.
 
-// coreVersionProbeTimeout bounds one `sing-box version` run; the capability probe allows the same.
-const coreVersionProbeTimeout = 4 * time.Second
+// coreVersionProbeTimeout bounds one `sing-box version` run. A cold start of a 45-65 MB core from a
+// compressed UBIFS overlay on a router with little free RAM was measured at 2.3 s on aarch64, and
+// a slower one passes 4 s: the old budget then read as "unknown core", which held every XHTTP
+// endpoint off and rendered the 1.12 schema.
+const coreVersionProbeTimeout = 15 * time.Second
+
+// coreVersionFile keeps the last good answer, with the binary identity it came from, across
+// restarts (in Config.DataDir): the first probe after a boot is the cold one.
+const coreVersionFile = "core-version.json"
 
 // coreVersionRetry is how long a failed probe of an unchanged binary is remembered before it is
 // tried again: long enough that a broken binary is not run on every preview, short enough that a
@@ -36,6 +47,18 @@ type coreVersionCache struct {
 	key      string
 	version  string
 	failedAt time.Time
+	// good is the last version a probe answered, for goodKey; loaded is whether coreVersionFile has
+	// been read since the daemon started.
+	good, goodKey string
+	loaded        bool
+	// retrying: a background retry of a binary that failed is running (coreVersion).
+	retrying bool
+}
+
+// coreVersionRecord is coreVersionFile's content.
+type coreVersionRecord struct {
+	Key     string `json:"key"`
+	Version string `json:"version"`
 }
 
 // coreVersion returns the configured sing-box's raw `version` output for the generator, or "" when
@@ -62,9 +85,37 @@ func (s *Server) coreVersion(c config.Config) string {
 
 	s.coreVer.mu.Lock()
 	defer s.coreVer.mu.Unlock()
-	if s.coreVer.key == key && (s.coreVer.version != "" || time.Since(s.coreVer.failedAt) < coreVersionRetry) {
+	if s.coreVer.key == key && s.coreVer.version != "" {
 		return s.coreVer.version
 	}
+	if s.coreVer.key == key && !s.coreVer.failedAt.IsZero() {
+		// This binary failed before. Its retry runs in the background: run here, under the lock, every
+		// save, preview and Apply waited out the probe's whole budget once a minute for as long as the
+		// binary kept failing. Until it answers, the answer is the last good one, or unknown.
+		if time.Since(s.coreVer.failedAt) >= coreVersionRetry && !s.coreVer.retrying {
+			s.coreVer.retrying = true
+			go func() {
+				out, err := s.runCoreVersionProbe(c, bin)
+				s.coreVer.mu.Lock()
+				defer s.coreVer.mu.Unlock()
+				s.coreVer.retrying = false
+				if s.coreVer.key == key { // not a binary replaced since
+					s.recordCoreVersion(c, key, out, err)
+				}
+			}()
+		}
+		if s.coreVer.goodKey == key {
+			return s.coreVer.good
+		}
+		return ""
+	}
+	// The first probe of a binary waits for its answer: the config being built needs it.
+	out, err := s.runCoreVersionProbe(c, bin)
+	return s.recordCoreVersion(c, key, out, err)
+}
+
+// runCoreVersionProbe runs the configured binary's `version` within coreVersionProbeTimeout.
+func (s *Server) runCoreVersionProbe(c config.Config, bin string) (string, error) {
 	probe := s.coreVersionOf
 	if probe == nil {
 		probe = func(ctx context.Context, bin string) (string, error) {
@@ -72,14 +123,47 @@ func (s *Server) coreVersion(c config.Config) string {
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), coreVersionProbeTimeout)
-	out, err := probe(ctx, bin)
-	cancel()
+	defer cancel()
+	return probe(ctx, bin)
+}
+
+// recordCoreVersion keeps a probe's answer for binary identity key and returns the version to use.
+// The caller holds s.coreVer.mu.
+func (s *Server) recordCoreVersion(c config.Config, key, out string, err error) string {
 	s.coreVer.key = key
-	if err != nil {
+	path := ""
+	if dir := strings.TrimSpace(c.DataDir); dir != "" {
+		if st, serr := os.Stat(dir); serr == nil && st.IsDir() { // never created here: not this daemon's to make
+			path = filepath.Join(dir, coreVersionFile)
+		}
+	}
+	if !s.coreVer.loaded && path != "" {
+		s.coreVer.loaded = true
+		var rec coreVersionRecord
+		if b, rerr := os.ReadFile(path); rerr == nil && json.Unmarshal(b, &rec) == nil {
+			s.coreVer.good, s.coreVer.goodKey = strings.TrimSpace(rec.Version), rec.Key
+		}
+	}
+	if err != nil || strings.TrimSpace(out) == "" {
+		// The same binary answered before (this run or an earlier one): a slow or busy start is not a
+		// different core. Retried after coreVersionRetry all the same.
 		s.coreVer.version, s.coreVer.failedAt = "", time.Now()
+		if s.coreVer.goodKey == key && s.coreVer.good != "" {
+			return s.coreVer.good
+		}
 		return ""
 	}
 	s.coreVer.version, s.coreVer.failedAt = strings.TrimSpace(out), time.Time{}
+	if s.coreVer.goodKey != key || s.coreVer.good != s.coreVer.version {
+		s.coreVer.good, s.coreVer.goodKey = s.coreVer.version, key
+		if path != "" {
+			if b, merr := json.Marshal(coreVersionRecord{Key: key, Version: s.coreVer.version}); merr == nil {
+				if werr := atomicfile.Write(path, b, 0o600); werr != nil {
+					log.Printf("core version: could not keep the answer for the next start: %v", werr)
+				}
+			}
+		}
+	}
 	return s.coreVer.version
 }
 

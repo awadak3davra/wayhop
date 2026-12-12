@@ -30,7 +30,23 @@ const liveChainBefore = `-A WR_PREROUTING -m set --match-set wr_bypass_4 dst -j 
 // marking chain and returns its mark (RETURN ends early; CONNMARK restores 0 for a new flow).
 func chainMark(t *testing.T, lines string, inSets map[string]bool) uint32 {
 	t.Helper()
-	var mark uint32
+	mark, _ := chainRun(t, lines, inSets, chainPacket{iif: "br0"})
+	return mark
+}
+
+// chainPacket is what chainRun knows of a packet besides its destination sets: the interface it came
+// in on, whether it travels in the reply direction, and the connmark its flow carries.
+type chainPacket struct {
+	iif     string
+	reply   bool
+	ctmark  uint32
+	ctstate string // "" = NEW
+}
+
+// chainRun is chainMark for any packet: it also returns the connmark the chain leaves on the flow.
+func chainRun(t *testing.T, lines string, inSets map[string]bool, pkt chainPacket) (mark, ctmark uint32) {
+	t.Helper()
+	ctmark = pkt.ctmark
 	for _, line := range strings.Split(lines, "\n") {
 		f := strings.Fields(line)
 		if len(f) < 2 || f[0] != "-A" {
@@ -53,6 +69,25 @@ func chainMark(t *testing.T, lines string, inSets map[string]bool) uint32 {
 					match = false
 				}
 				i++
+			case "--ctdir":
+				if (f[i+1] == "REPLY") != pkt.reply {
+					match = false
+				}
+				i++
+			case "--ctstate":
+				state := pkt.ctstate
+				if state == "" {
+					state = "NEW"
+				}
+				if f[i+1] != state {
+					match = false
+				}
+				i++
+			case "-i":
+				if f[i+1] != pkt.iif {
+					match = false
+				}
+				i++
 			case "-m":
 				i++
 			case "-j":
@@ -65,15 +100,23 @@ func chainMark(t *testing.T, lines string, inSets map[string]bool) uint32 {
 		}
 		switch target[0] {
 		case "RETURN":
-			return mark
+			return mark, ctmark
 		case "MARK":
 			v, m, _ := strings.Cut(target[2], "/")
 			val, _ := strconv.ParseUint(v, 0, 32)
 			msk, _ := strconv.ParseUint(m, 0, 32)
 			mark = mark&^uint32(msk) | uint32(val)
+		case "CONNMARK":
+			// --restore-mark / --save-mark --nfmask M --ctmask M (the plane always uses one mask).
+			msk, _ := strconv.ParseUint(target[len(target)-1], 0, 32)
+			if target[1] == "--restore-mark" {
+				mark = mark&^uint32(msk) | ctmark&uint32(msk)
+			} else {
+				ctmark = ctmark&^uint32(msk) | mark&uint32(msk)
+			}
 		}
 	}
-	return mark
+	return mark, ctmark
 }
 
 func dualLANProfile() *model.Profile {

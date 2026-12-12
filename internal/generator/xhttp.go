@@ -24,9 +24,14 @@ var extendedCoreRe = regexp.MustCompile(`\d+\.\d+\.\d+(?:-(?:alpha|beta|rc)(?:\.
 // is the sing-box-extended fork. An unknown version is not.
 func CoreIsExtended(coreVersion string) bool { return extendedCoreRe.MatchString(coreVersion) }
 
-// XHTTPNeedsExtended reports an XHTTP endpoint the core named by coreVersion cannot carry.
+// XHTTPNeedsExtended reports an XHTTP endpoint the core named by coreVersion cannot carry. An
+// unknown version ("") is not a core without XHTTP: a `sing-box version` that timed out on a cold
+// start used to hold every XHTTP endpoint off as if the core were stock, and nothing switched them
+// back on. Apply reads the version again (its host snapshot refuses an unidentified core) and its
+// review names an XHTTP endpoint the core it found cannot carry.
 func XHTTPNeedsExtended(e *model.Endpoint, coreVersion string) bool {
-	return e.UsesXHTTP() && transportCapable(e.Protocol) && !CoreIsExtended(coreVersion)
+	return e.UsesXHTTP() && transportCapable(e.Protocol) && strings.TrimSpace(coreVersion) != "" &&
+		!CoreIsExtended(coreVersion)
 }
 
 // XHTTPNeedsExtendedReason is the reason an XHTTP endpoint is kept disabled on such a core.
@@ -73,6 +78,37 @@ func xhttpTransportJSON(t *model.Transport) (map[string]any, error) {
 	if t.Mode != "" {
 		out["mode"] = t.Mode
 	}
+	xhttpBaseJSON(out, t.Host, t.Path, x)
+	if d := x.DownloadSettings; d != nil {
+		dl, err := xhttpDownloadJSON(d)
+		if err != nil {
+			return nil, err
+		}
+		out["download"] = dl
+	}
+	return out, nil
+}
+
+// xhttpDownloadJSON is the fork's V2RayXHTTPDownloadOptions for Xray's downloadSettings: the XHTTP
+// settings of the download connection (the fork checks them as it checks the upload's, so they get
+// the same default padding), its server and server_port, and its tls (option/v2ray_transport.go at
+// v1.14.6-extended-2.7.4; transport/v2rayxhttp/client.go NewClient takes none of them from the
+// upload side). The fork's detour has no counterpart in Xray's downloadSettings and is not written.
+func xhttpDownloadJSON(d *model.XHTTPDownload) (map[string]any, error) {
+	s, err := d.Settings()
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]any{"server": d.Address, "server_port": d.Port}
+	xhttpBaseJSON(out, s.Host, s.Path, s.XHTTPExtra)
+	if tl := tlsJSON(d.TLS()); tl != nil {
+		out["tls"] = tl
+	}
+	return out, nil
+}
+
+// xhttpBaseJSON writes the fork's V2RayXHTTPBaseOptions for host, path and x into out.
+func xhttpBaseJSON(out map[string]any, host, path string, x model.XHTTPExtra) {
 	setStr := func(k, v string) {
 		if v != "" {
 			out[k] = v
@@ -88,8 +124,8 @@ func xhttpTransportJSON(t *model.Transport) (map[string]any, error) {
 			m[k] = fmt.Sprintf("%d-%d", r.From, r.To)
 		}
 	}
-	setStr("host", t.Host)
-	setStr("path", t.Path)
+	setStr("host", host)
+	setStr("path", path)
 	if len(x.Headers) > 0 {
 		h := make(map[string]any, len(x.Headers))
 		for k, v := range x.Headers {
@@ -137,5 +173,4 @@ func xhttpTransportJSON(t *model.Transport) (map[string]any, error) {
 	if len(xm) > 0 {
 		out["xmux"] = xm
 	}
-	return out, nil
 }

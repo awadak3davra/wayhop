@@ -428,6 +428,10 @@ func (pl *Plan) RenderNftDNS() string {
 	}
 	b.WriteString("\tchain wd_mark {\n")
 	b.WriteString("\t\ttype filter hook prerouting priority mangle - 1; policy accept;\n")
+	// A reply is never classified by the names: its destination is the remote side of a flow, and a
+	// listed peer reaching a LAN server (a port forward) had its replies marked into a tunnel. A flow
+	// WayHop did mark gets its mark back from wr_mark's restore (inboundGuardLines).
+	b.WriteString("\t\tct direction reply return\n")
 	for _, l := range lines {
 		fmt.Fprintf(&b, "\t\t%s\n", l)
 	}
@@ -436,6 +440,7 @@ func (pl *Plan) RenderNftDNS() string {
 		b.WriteString("\tchain wd_mark_late {\n")
 		b.WriteString("\t\ttype filter hook prerouting priority dstnat + 3; policy accept;\n")
 		b.WriteString("\t\tmeta l4proto != { icmp, udp, ipv6-icmp } return\n")
+		b.WriteString("\t\tct direction reply return\n")
 		for _, l := range late {
 			fmt.Fprintf(&b, "\t\t%s\n", l)
 		}
@@ -818,7 +823,8 @@ func (pl *Plan) fastDnsmasq(remote map[string][]string) (string, []string) {
 	names := pl.FastNames(remote)
 	zoneOf := map[string]Zone{}
 	byName := map[string][]string{} // name -> zones holding it
-	refused := pl.refused()         // refused names fill no set: no line may contradict the refusal
+	refusedNames := pl.refusedWith(remote)
+	refused := nameSet(refusedNames) // refused names fill no set: no line may contradict the refusal
 	for _, z := range pl.fastZones() {
 		zoneOf[z.Name] = z
 		for _, d := range validNames(names[z.Name]) {
@@ -885,7 +891,7 @@ func (pl *Plan) fastDnsmasq(remote map[string][]string) (string, []string) {
 		sort.Strings(doms)
 		lines = append(lines, chunkNftset(doms, target, fastDnsmasqLineMax)...)
 	}
-	lines = append(lines, pl.refusalLines(fastDnsmasqLineMax)...)
+	lines = append(lines, pl.refusalLines(fastDnsmasqLineMax, refusedNames)...)
 	lines = append(lines, "address=/"+FastCanaryName+"/"+FastCanaryAddr)
 	return FastDnsmasqHeader + "\n" + strings.Join(lines, "\n") + "\n", overfull
 }

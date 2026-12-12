@@ -124,6 +124,9 @@ func (s *Server) rollbackLiveToOffLocked(ctx context.Context, live *appliedRevis
 	}
 	chain, keepErr := s.keepDNSChain(mark.DNSChain)
 	off.DNSChain = chain
+	forward, fwdErr := s.keepDNSForward(mark.DNSForward)
+	off.DNSForward = forward
+	keepErr = errors.Join(keepErr, fwdErr)
 	saveErr := s.publishRoutingOff(off, true)
 	defer s.kickNativeResolver()
 	defer s.kickFakeIP()

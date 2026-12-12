@@ -308,17 +308,7 @@ func (s *Server) productionExecOps() applyExecOps {
 		return *s.execOps
 	}
 	openwrt, _ := newExactOpenWrtNativeAdapter(exactOpenWrtContextRunner{})
-	keeneticRunner := newExactKeeneticNDMCRunner()
-	keeneticAdapter, _ := newExactKeeneticNativeAdapter(keeneticRunner)
-	if keeneticAdapter != nil && s.keeneticConfigReader != nil {
-		keeneticAdapter.readConfig = s.keeneticConfigReader
-	}
-	if keeneticAdapter != nil {
-		keeneticAdapter.reportLeft = s.noteKeeneticLeftAsIs
-		if s.keeneticInterfacesReader != nil {
-			keeneticAdapter.readInterfaces = s.keeneticInterfacesReader
-		}
-	}
+	keeneticAdapter := s.productionKeeneticAdapter()
 	native, _ := newExactNativePlatformAdapter(openwrt, keeneticAdapter)
 	ops := applyExecOps{
 		core:        s.coreStep,
@@ -348,6 +338,22 @@ func (s *Server) productionExecOps() applyExecOps {
 		ops.nativeRoutingSave = native.routingSave
 	}
 	return ops
+}
+
+// productionKeeneticAdapter is the NDM adapter productionExecOps binds, or nil.
+func (s *Server) productionKeeneticAdapter() *exactKeeneticNativeAdapter {
+	keeneticAdapter, _ := newExactKeeneticNativeAdapter(newExactKeeneticNDMCRunner())
+	if keeneticAdapter == nil {
+		return nil
+	}
+	if s.keeneticConfigReader != nil {
+		keeneticAdapter.readConfig = s.keeneticConfigReader
+	}
+	keeneticAdapter.reportLeft = s.noteKeeneticLeftAsIs
+	if s.keeneticInterfacesReader != nil {
+		keeneticAdapter.readInterfaces = s.keeneticInterfacesReader
+	}
+	return keeneticAdapter
 }
 
 // reloadResolverAfterTeardown restarts Keenetic's dnsmasq once the plane that wrote its ipset=
@@ -660,6 +666,7 @@ func (s *Server) kernelStep(ctx context.Context, target executionKernelArtifactV
 	// reads the same ones (killswitchlocal.go).
 	s.noteGuardTunnels(target.Plan)
 	s.refreshGuardLocal(true)
+	s.refreshGuardRemote(target.Plan)
 	adapter.hold = s.namesHold
 	adapter.learned = s.learnedNamesProgram
 	adapter.guardTx = &s.ksGuardTx
@@ -736,34 +743,65 @@ func (s *Server) kernelTeardownSparing(ctx context.Context, artifact executionKe
 			return fmt.Errorf("%w: adapter: %v", errExactProductionKernelApply, err)
 		}
 		hookErr := removeKeeneticPBRHook()
-		if err := adapter.teardownSparing(ctx, *artifact.Ipset, spare); err != nil {
-			return err
-		}
+		// The steps after the program run whatever it returned, as on the nft plane: a failed
+		// command there would otherwise leave the backstop's routes, the mirror's extra rules and
+		// the fast plane's DNS state behind with routing off. A partial teardown is reported as such.
+		planErr := keeneticTeardownRun(ctx, adapter, *artifact.Ipset, spare)
 		// The backstop's rules went with the program; its routes go after them.
 		if spare == nil {
 			s.dropExtraIfaces(ctx, artifact.Plan, *artifact.Ipset, nil)
 			s.clearKillSwitchBackstop(ctx)
 			s.keeneticFastLeft() // its policy file went with the hook; so does a watch of it
 		}
-		return hookErr
+		if planErr == nil {
+			return hookErr
+		}
+		errs := []error{fmt.Errorf("partial teardown: the routing plane: %w", planErr)}
+		if hookErr != nil {
+			errs = append(errs, fmt.Errorf("the netfilter.d hook: %w", hookErr))
+		}
+		return errors.Join(errs...)
 	}
-	adapter, err := newExactKernelAdapter(exactKernelToolRunner{nft: artifact.NFTTool, ip: artifact.IPTool})
+	adapter, err := newExactKernelAdapter(kernelTeardownRunner(artifact))
 	if err != nil {
 		return fmt.Errorf("%w: adapter: %v", errExactProductionKernelApply, err)
 	}
-	if err := adapter.teardown(ctx, kernelTeardownOf(artifact)); err != nil {
-		return err
-	}
+	// Every step below runs even when the plane's own teardown failed on a command (it goes on past
+	// one itself): the snippet, with its address=/#/ refusal, and the guard, reloaded from flash at
+	// every boot, would otherwise stay with routing off. A partial teardown is reported as such.
+	planErr := adapter.teardown(ctx, kernelTeardownOf(artifact))
 	// The dlist sets went with the table: the snippet that fills them goes too, and a watch of it.
 	s.stopFastDNSWatch()
-	if err := s.syncFastDNS(ctx, nil); err != nil {
-		log.Printf("apply: kernel teardown: %v", err)
+	dnsErr := s.syncFastDNS(ctx, nil)
+	if dnsErr != nil {
+		log.Printf("apply: kernel teardown: %v", dnsErr)
 	}
 	// A plane taken down with nothing to replace it (routing switched off, an Apply with no baseline
 	// to return to): the guard would hold the kill-switched addresses with no tunnel route left to
 	// take. It goes after the plane, as the Keenetic backstop's routes do.
 	s.syncBootGuard(nil)
-	return adapter.dropGuard(ctx)
+	guardErr := adapter.dropGuard(ctx)
+	if planErr == nil {
+		return guardErr // a snippet that was not removed is logged, as before
+	}
+	errs := []error{fmt.Errorf("partial teardown: the routing plane: %w", planErr)}
+	if dnsErr != nil {
+		errs = append(errs, fmt.Errorf("the fast path's dnsmasq snippet: %w", dnsErr))
+	}
+	if guardErr != nil {
+		errs = append(errs, fmt.Errorf("the kill switch guard: %w", guardErr))
+	}
+	return errors.Join(errs...)
+}
+
+// keeneticTeardownRun runs the Keenetic plane's teardown program; tests replace it.
+var keeneticTeardownRun = func(ctx context.Context, adapter *exactKeeneticKernelAdapter, artifact executionKernelIpsetArtifactV1, spare []byte) error {
+	return adapter.teardownSparing(ctx, artifact, spare)
+}
+
+// kernelTeardownRunner is the runner an nft plane is taken down with; tests replace it.
+var kernelTeardownRunner = func(artifact executionKernelArtifactV1) exactKernelRunner {
+	return exactKernelToolRunner{nft: artifact.NFTTool, ip: artifact.IPTool}
 }
 
 // kernelPostcheck proves the plane is in the kernel, not merely that a command succeeded: NDM
@@ -794,7 +832,8 @@ func (s *Server) renewKernelNamesHold(ctx context.Context, artifact executionKer
 		return
 	}
 	s.noteGuardTunnels(artifact.Plan)
-	if s.refreshGuardLocal(false) {
+	routes := s.refreshGuardLocal(false)
+	if remote := s.refreshGuardRemote(artifact.Plan); routes || remote {
 		s.reloadGuardForRoutes(ctx, artifact)
 	}
 	s.noteStoredPlan(artifact.Plan)
@@ -810,8 +849,9 @@ func (s *Server) renewKernelNamesHold(ctx context.Context, artifact executionKer
 }
 
 // reloadGuardForRoutes loads the guard again when the router's own routes changed what it says (a
-// new segment inside a private network a kill-switched list names). Only the guard:
-// the plane does not read those routes. With the learned addresses and the hold's remaining time, as
+// new segment inside a private network a kill-switched list names), or a kill-switched remote list's
+// prefixes did (killswitchremote.go). Only the guard: the plane does not read those routes, and
+// fills its remote sets by itself. With the learned addresses and the hold's remaining time, as
 // every load. A plan whose guard does not depend on the routes renders the same program and is left
 // alone. A failed load is logged; the next tick's postcheck then finds the guard is not this one and
 // reinstalls.
@@ -829,10 +869,10 @@ func (s *Server) reloadGuardForRoutes(ctx context.Context, artifact executionKer
 		return
 	}
 	if err := adapter.loadGuard(ctx, guard, artifact.Plan); err != nil {
-		log.Printf("kill switch: the guard was not reloaded for the router's changed routes: %v", strings.TrimSpace(err.Error()))
+		log.Printf("kill switch: the guard was not reloaded for what it holds: %v", strings.TrimSpace(err.Error()))
 		return
 	}
-	log.Printf("kill switch: the guard was reloaded: the router's own routes into private addresses a kill-switched list covers changed")
+	log.Printf("kill switch: the guard was reloaded: the router's own routes into private addresses a kill-switched list covers, or a kill-switched remote list's prefixes, changed")
 }
 
 // keeneticProductionNativeOperations names the exact NDM operations the Keenetic adapter implements,

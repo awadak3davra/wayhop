@@ -2184,6 +2184,7 @@
   "Change": "更改",
   "Not listening": "未在监听",
   "Show all {0}": "显示全部 {0} 个",
+  "Show working exits only": "仅显示正常的出口",
   "Validates": "验证",
   "Does not validate": "不验证",
   "Not yet": "尚未",
@@ -3800,5 +3801,11 @@
   "the uplink is {0}": "互联网出口为 {0}",
   "Apply and switch routing on": "应用并开启路由",
   "Routing is switched off": "路由已关闭",
-  "Apply and switch routing on applies the saved configuration and switches routing on only if it works; otherwise routing stays off.": "“应用并开启路由”会应用已保存的配置，仅在成功时开启路由；否则路由保持关闭。"
+  "Apply and switch routing on applies the saved configuration and switches routing on only if it works; otherwise routing stays off.": "“应用并开启路由”会应用已保存的配置，仅在成功时开启路由；否则路由保持关闭。",
+  "Subscription: filter and auto-refresh": "订阅：过滤与自动刷新",
+  "Taken out of automatic groups: {0}": "已移出自动分组：{0}",
+  "Left out but still stored: {0}": "已排除但仍保存：{0}",
+  "XHTTP switched on: {0}": "已启用 XHTTP：{0}",
+  "XHTTP kept off: {0}. {1}": "XHTTP 保持关闭：{0}。{1}",
+  "XHTTP off: {0}. This core carries it: switch them on in Connections.": "XHTTP 已关闭：{0}。此核心支持它：请在「连接」中启用。"
 }

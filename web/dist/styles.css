@@ -409,6 +409,7 @@ details.form-adv > summary, details.import-adv > summary { cursor:pointer; color
    (bottom). A wrapping flex surface lets every line use the available width while centring a partial
    final line; this is the piece CSS grid's auto-fill cannot do without placeholder cells. */
 .exit-grid { display:flex; flex-wrap:wrap; justify-content:center; gap:var(--sp-3); margin-bottom:var(--sp-4); }
+.exit-more { flex-basis:100%; text-align:center; }
 .exit-tile { background:var(--card); border:1px solid var(--divider); border-radius:var(--radius);
   padding:12px 10px; box-shadow:var(--shadow); min-width:0; box-sizing:border-box;
   /* The 2180px Keenetic screenshot is a scaled 1280-CSS-pixel viewport and leaves 947.33px for
@@ -1696,6 +1697,9 @@ span.insp-pick { cursor:default; width:calc(var(--sp-3) + 16px); }
 .fo-chain.rows > *, .fo-chain.rows .fo-hop-more > * { grid-column:1 / -1; }
 .fo-chain.rows .fo-hop-more { display:grid; grid-template-columns:subgrid; }
 .fo-chain.rows .fo-hop-more::details-content { display:contents; }
+/* display:contents drops the closed state's content-visibility (Chrome 13x+), so a closed fold
+   showed every member; hide the rows themselves until it is opened. */
+.fo-chain.rows .fo-hop-more:not([open]) > :not(summary) { display:none; }
 .fo-chain.rows .fo-hop { display:grid; grid-template-columns:subgrid;
   align-items:baseline; gap:var(--sp-2); padding:8px var(--sp-3);
   border:1px solid var(--divider); border-bottom:0; border-radius:0; }

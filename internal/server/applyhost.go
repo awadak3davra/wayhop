@@ -23,7 +23,7 @@ import (
 const HostSnapshotSchemaV1 = 1
 
 const (
-	coreIdentityProbeTimeout = 8 * time.Second
+	coreIdentityProbeTimeout = coreVersionProbeTimeout // a cold core on a slow router (coreversion.go)
 	coreVersionOutputLimit   = 16 << 10
 	hostCommandWaitDelay     = time.Second
 )

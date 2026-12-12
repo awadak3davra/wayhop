@@ -105,17 +105,61 @@ func (f subFilter) keep(e model.Endpoint) bool {
 	return f.exclude.empty() || !hit(f.exclude)
 }
 
-// subInfoNode reports an entry that cannot be a connection: providers put the traffic left or the
-// expiry date into a subscription as a fake server ("0.0.0.0:1", a server named "120") whose name is
-// the message. Imported, it was an exit that never connects, and an urltest group holding it kept
-// testing it. The importer refuses most of them already (no address); this catches the rest (port 1,
-// loopback) and those in a Clash or sing-box document. A realm connection has no host or port of its
-// own and is never one.
+// subInfoNode reports an entry of a subscription's answer that cannot be a connection: providers put
+// the traffic left or the expiry date into a subscription as a fake server ("0.0.0.0:1", a server
+// named "120", the all-zero UUID) whose name is the message. Imported, it was an exit that never
+// connects, and an urltest group holding it kept testing it. The importer refuses most of them
+// already (no address); this catches the rest (port 0 or 1, loopback, a host that is no host name,
+// the placeholder account, a name that is a status message) and those in a Clash or sing-box
+// document. A realm connection has no host or port of its own and is never one.
 func subInfoNode(e model.Endpoint) bool {
-	if e.Engine == model.EngineExternal || e.UsesRealm() {
+	return subPlaceholder(e) || (subInfoCapable(e) && importer.InfoName(e.Name))
+}
+
+// subPlaceholder is subInfoNode by address and account alone, without the name: what no connection
+// can be, whoever stored it.
+func subPlaceholder(e model.Endpoint) bool {
+	if !subInfoCapable(e) {
 		return false
 	}
-	return importer.PlaceholderServer(e.Server, e.Port)
+	if importer.PlaceholderServer(e.Server, e.Port) {
+		return true
+	}
+	for _, k := range []string{"uuid", "password"} {
+		if v, _ := e.Params[k].(string); importer.PlaceholderCredential(v) {
+			return true
+		}
+	}
+	return false
+}
+
+func subInfoCapable(e model.Endpoint) bool {
+	return e.Engine != model.EngineExternal && !e.UsesRealm()
+}
+
+// subStoredReject reports a stored endpoint that a refresh of the subscription origin keeps out of
+// the automatic groups (and, with removal on, removes like a dropped one).
+//
+// For one of this subscription's own (Origin == origin): one whose content the answer lists as an
+// info entry or one the filter leaves out (rejected), a placeholder, or, while the answer no longer
+// lists it as a server (present), one whose name is a status message. A name the operator gave a
+// server the provider still lists decides nothing.
+//
+// For one with no origin (pasted, or stored before origins): only one whose content the answer lists
+// and rejects. A local exit of the operator's looks like a placeholder (ByeDPI has no address, a SOCKS
+// to 127.0.0.1:9050 is loopback) and has nothing to do with the subscription. Such an entry is only
+// taken out of the automatic groups: it is adopted, and so removable, only as an info entry
+// (subMergeExtra.infoKeys), never for what the filter says.
+// byName is false when the answer's names are its servers' (subNamesAreServers).
+func subStoredReject(e model.Endpoint, origin string, rejected, present map[string]bool, byName bool) bool {
+	ck := importer.ContentKey(e)
+	if origin == "" || e.Origin != origin {
+		return e.Origin == "" && origin != "" && rejected[ck]
+	}
+	if rejected[ck] || subPlaceholder(e) {
+		return true
+	}
+	return byName && !present[ck] && subInfoCapable(e) && importer.InfoName(e.Name)
 }
 
 // maxInfoLines and maxInfoLen cap what a provider's info entries can put into the panel.
@@ -147,6 +191,30 @@ type subSplit struct {
 	info     []string // the info entries' text, at most maxInfoLines
 	infoN    int      // how many info entries there were
 	filtered int      // entries the include/exclude setting left out
+	// rejected holds the ContentKeys of the parsed entries left out as info entries or by the filter:
+	// a stored endpoint with one of them is this subscription's entry that it no longer offers.
+	rejected map[string]bool
+	// infoKeys is the part of rejected left out as info entries, not by the filter.
+	infoKeys map[string]bool
+	// namesAreServers: most entries' names read as status messages (subNamesAreServers), so a name
+	// decides nothing for this answer; only the address and account do.
+	namesAreServers bool
+}
+
+// subNamesAreServers reports a subscription whose names match a status pattern for most entries
+// whose address and account are real: a provider that ends every server's name with its channel
+// ("Germany | t.me/provider") or a promotion. Those are its servers, not messages, and judging them by
+// name took the whole subscription out of its automatic group. A real message is one or two entries,
+// so three or more decide it whatever else the answer holds: a share of the answer flipped as the
+// provider added untagged servers, and the tagged ones it had imported were then pruned as messages.
+func subNamesAreServers(eps []model.Endpoint) bool {
+	byName := 0
+	for _, e := range eps {
+		if subInfoCapable(e) && !subPlaceholder(e) && importer.InfoName(e.Name) {
+			byName++
+		}
+	}
+	return byName >= 3
 }
 
 // splitSubscription separates the provider's info entries from the parsed endpoints (eps) and parse
@@ -182,16 +250,26 @@ func splitSubscription(text string, eps []model.Endpoint, errs []string, f subFi
 		}
 		out.errs = append(out.errs, e)
 	}
+	out.rejected, out.infoKeys = map[string]bool{}, map[string]bool{}
+	out.namesAreServers = subNamesAreServers(eps)
 	for _, e := range eps {
-		if subInfoNode(e) {
+		if subPlaceholder(e) || (!out.namesAreServers && subInfoNode(e)) {
 			note(e.Name)
+			out.rejected[importer.ContentKey(e)] = true
+			out.infoKeys[importer.ContentKey(e)] = true
 			continue
 		}
 		if !f.keep(e) {
 			out.filtered++
+			out.rejected[importer.ContentKey(e)] = true
 			continue
 		}
 		out.keep = append(out.keep, e)
+	}
+	// An entry listed twice, once kept, is kept.
+	for _, e := range out.keep {
+		delete(out.rejected, importer.ContentKey(e))
+		delete(out.infoKeys, importer.ContentKey(e))
 	}
 	return out
 }
@@ -207,11 +285,17 @@ func endpointInUse(p *model.Profile, c config.Config, id string) string {
 // endpointInUseOutside is endpointInUse that does not count membership of the group named: the
 // subscription's own target group, whose members the refresh adds by itself (mergeSubscription).
 func endpointInUseOutside(p *model.Profile, c config.Config, id, group string) string {
+	return endpointInUseSkipping(p, c, id, func(g *model.Group) bool { return group != "" && g.ID == group })
+}
+
+// endpointInUseSkipping is endpointInUse that does not count membership of the groups skip names.
+func endpointInUseSkipping(p *model.Profile, c config.Config, id string, skip func(*model.Group) bool) string {
 	if id == "" {
 		return ""
 	}
-	for _, g := range p.Groups {
-		if group != "" && g.ID == group {
+	for i := range p.Groups {
+		g := &p.Groups[i]
+		if skip(g) {
 			continue
 		}
 		for _, m := range g.Members {

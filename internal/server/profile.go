@@ -49,7 +49,7 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
 	// An XHTTP link on a core without XHTTP is previewed disabled, so saving it keeps it rather than
 	// being refused (gateEndpoint says why).
 	if generator.XHTTPNeedsExtended(e, s.coreVersion(s.config())) {
-		e.Enabled = false
+		e.HoldXHTTP()
 	}
 	writeJSON(w, http.StatusOK, e)
 }
@@ -239,7 +239,13 @@ func (s *Server) handlePatchEndpoint(w http.ResponseWriter, r *http.Request) {
 		}
 		e := *cur // a value copy: only Enabled changes, so nothing it shares with the profile is written
 		e.Enabled = enabled
-		status, out = s.saveEndpoint(r.Context(), e, r.URL.Query(), store.At(model.EndpointRev(*cur)))
+		ctx := r.Context()
+		if !enabled {
+			// Switching it off is the operator's answer to the hold: a refresh on sing-box-extended
+			// must not switch it back on (model.Endpoint.XHTTPHeld).
+			ctx = context.WithValue(ctx, dropXHTTPHoldKey{}, true)
+		}
+		status, out = s.saveEndpoint(ctx, e, r.URL.Query(), store.At(model.EndpointRev(*cur)))
 	}
 	if saved, ok := out.(savedRev[model.Endpoint]); ok {
 		// was and rev let a page whose copy had was keep it, its switch flipped, as rev.
@@ -247,6 +253,9 @@ func (s *Server) handlePatchEndpoint(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, status, out)
 }
+
+// dropXHTTPHoldKey marks a save in which the operator switched the endpoint off themselves.
+type dropXHTTPHoldKey struct{}
 
 // saveEndpoint is the save behind POST /api/endpoints and PATCH /api/endpoints/{id}, committed only
 // while the stored connection is still at rev. It returns the status and the body to answer with: on
@@ -265,6 +274,15 @@ func (s *Server) saveEndpoint(ctx context.Context, e model.Endpoint, q url.Value
 		importer.ContentKey(*cur) == importer.ContentKey(e) {
 		e.Origin = cur.Origin
 	}
+	// The same for the XHTTP hold: the form does not send it, and an edit that leaves the endpoint off
+	// keeps it, so the refresh on sing-box-extended still switches it on (model.Endpoint.XHTTPHeld).
+	if cur := stored.EndpointByID(e.ID); cur != nil && cur.XHTTPHeld {
+		e.XHTTPHeld = true
+	}
+	if drop, _ := ctx.Value(dropXHTTPHoldKey{}).(bool); drop {
+		e.XHTTPHeld = false
+	}
+	e.SettleXHTTPHeld()
 	// Asked first: an empty id read as a disabled exit further down, and the answer was a 409 naming
 	// every list that downloads directly as its dependents.
 	if strings.TrimSpace(e.ID) == "" {
@@ -1371,7 +1389,7 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 	held := 0
 	for i := range eps {
 		if generator.XHTTPNeedsExtended(&eps[i], coreVer) {
-			eps[i].Enabled = false
+			eps[i].HoldXHTTP()
 			held++
 		}
 	}
@@ -1634,7 +1652,13 @@ func (s *Server) bulkImport(ctx context.Context, existing, incoming []model.Endp
 	// Unknown is different and refuses the batch: the host has not finished answering, so disabling
 	// would be a guess in one direction and enabling a guess in the other.
 	gated, notes := make([]string, 0), importNotes
+	extended := generator.CoreIsExtended(s.coreVersion(s.config()))
 	for i := range eps {
+		// Held off in the preview for want of XHTTP, and the core has it now (it was installed, or
+		// identified, since): it goes in on, through the same gate as any other.
+		if eps[i].XHTTPHeld && !eps[i].Enabled && eps[i].UsesXHTTP() && extended {
+			eps[i].Enabled = true
+		}
 		code, msg := s.gateEndpoint(ctx, eps[i])
 		switch code {
 		case 0:
@@ -1644,6 +1668,9 @@ func (s *Server) bulkImport(ctx context.Context, existing, incoming []model.Endp
 				"so this import would be a guess: "+msg)
 		default:
 			eps[i].Enabled = false
+			if generator.XHTTPNeedsExtended(&eps[i], s.coreVersion(s.config())) {
+				eps[i].HoldXHTTP() // a refresh on sing-box-extended switches it on (model.Endpoint.XHTTPHeld)
+			}
 			gated = append(gated, eps[i].Name+" ("+string(eps[i].Protocol)+"): "+msg)
 		}
 		// The same holds for an entry that cannot load at all (for example a sing-box openvpn-client
@@ -1658,6 +1685,7 @@ func (s *Server) bulkImport(ctx context.Context, existing, incoming []model.Endp
 		if generator.ECHConfigOnReality(&eps[i]) {
 			notes = append(notes, eps[i].Name+" ("+string(eps[i].Protocol)+"): "+echOnRealityNote)
 		}
+		eps[i].SettleXHTTPHeld()
 	}
 	// Persist the whole deduped set in ONE write. A per-endpoint UpsertEndpoint loop rewrites the
 	// entire growing profile and fsyncs once per endpoint — O(N^2) bytes + a multi-minute wmu stall +

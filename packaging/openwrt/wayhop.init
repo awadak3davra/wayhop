@@ -82,6 +82,11 @@ start_service() {
 	# the script stops parsing and WayHop does not start.
 	procd_set_param limits nofile="16384 16384"
 
+	# Stop budget: procd sends SIGTERM, then SIGKILL after term_timeout seconds (default 5). The
+	# daemon's shutdown drains the HTTP server (up to 5s for an in-flight Apply), stops the core and
+	# the engine plugins and flushes its caches; the 5s default could SIGKILL it part way through.
+	procd_set_param term_timeout 20
+
 	# Route the daemon's stdout/stderr into the system log (logd).
 	procd_set_param stdout 1
 	procd_set_param stderr 1

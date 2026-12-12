@@ -258,6 +258,14 @@ type Plan struct {
 	// Apply renders byte for byte as before.
 	RefusedNames   []string `json:"refused_names,omitempty"`
 	RefuseAllNames bool     `json:"refuse_all_names,omitempty"`
+	// RefusedRemoteLists names the remote rule-set lists whose names the resolver refuses as well. Only
+	// the ids are in the plan (as Zone.RemoteList): the names are the daemon's RAM copy, the same
+	// content the zone's sets are filled from, passed to RenderFastDnsmasq. Fast DNS plane only.
+	RefusedRemoteLists []string `json:"refused_remote_lists,omitempty"`
+	// RefuseAllExcept are names the router itself needs to recover while every name is refused (its
+	// NTP servers, its package feeds): `server=/name/#` keeps them on dnsmasq's ordinary servers. Only
+	// with RefuseAllNames; a refused name, or one under a refused name, stays refused.
+	RefuseAllExcept []string `json:"refuse_all_except,omitempty"`
 }
 
 // GuardNameSet is one kill-switched list or rule whose names only the core can match.
@@ -314,6 +322,12 @@ type Options struct {
 	// Plan.RefuseAllNames; refuse.go). Only the core guard's form sets them.
 	RefuseNames    []string
 	RefuseAllNames bool
+	// RefuseRemoteLists are remote lists (by id) whose names the resolver refuses
+	// (Plan.RefusedRemoteLists). Only the core guard's form sets it.
+	RefuseRemoteLists []string
+	// RefuseAllExcept are names kept answered while RefuseAllNames refuses every other one
+	// (Plan.RefuseAllExcept).
+	RefuseAllExcept []string
 	// KillSwitchBlocks names the "block" lists and rules that stand in for kill-switched ones
 	// (Zone.KillSwitchBlock), keyed ZoneFromList+":"+id or ZoneFromRule+":"+id. Only the core guard's
 	// form sets it.
@@ -571,6 +585,14 @@ func Compile(p *model.Profile, opt Options) (*Plan, []Warning, error) {
 	plan.RefusedNames, plan.RefuseAllNames = RefusableNames(opt.RefuseNames), opt.RefuseAllNames
 	if len(plan.RefusedNames) == 0 {
 		plan.RefusedNames = nil
+	}
+	if len(opt.RefuseRemoteLists) > 0 {
+		plan.RefusedRemoteLists = sortedUnique(opt.RefuseRemoteLists)
+	}
+	if opt.RefuseAllNames {
+		if except := RefusableNames(opt.RefuseAllExcept); len(except) > 0 {
+			plan.RefuseAllExcept = except
+		}
 	}
 	var warns []Warning
 	warn := func(scope, msg string) { warns = append(warns, Warning{Scope: scope, Msg: msg}) }

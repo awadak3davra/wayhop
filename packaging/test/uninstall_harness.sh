@@ -1,14 +1,34 @@
 #!/bin/sh
-# uninstall_harness.sh — offline test for the WayHop network cleanup in uninstall.sh.
+# uninstall_harness.sh - offline test of packaging/uninstall.sh (Entware / KeeneticOS).
 #
-# The file-removal steps no-op here (the /opt paths don't exist off-router); mock `nft` + `ip` let us
-# assert the network cleanup: it deletes ONLY `nft table inet wayhop_pbr` and EVERY WayHop fwmark ip
-# rule (one per egress in a multi-tunnel setup), in BOTH families (ip -4 AND ip -6), plus the tables
-# those rules point at — while never touching a foreign table/rule. Run: sh packaging/test/uninstall_harness.sh
+# The script runs against a temporary root (WAYHOP_TEST_ROOT) with stateful stubs of `ip`, `nft`,
+# `iptables`, `ip6tables`, `ipset`, the WayHop binary and the init scripts on PATH or in the root. The
+# `ip` stub holds one rule list per family and deletes a rule only when every selector given to
+# `rule del` matches it (like the kernel); the iptables stub holds `-S` listings per tool and table.
+# The checks see exactly what the script removed:
+#   - `wayhop routing-off` runs after the service stopped, with the installed config; a failure is
+#     reported and the shell cleanup still runs;
+#   - the NDM hook goes first, and the rules its check-then-add lines put in NDM's chains go with it
+#     (the jumps, the DNS redirect and DoT refusals in both families), never a foreign rule beside them;
+#   - WayHop's chains (WR_PREROUTING, its _S copy, WH_FAKEIP) go with every jump to them;
+#   - its sets (the boot restore file's and wr_/wd_ ones named as internal/pbr names them) go, foreign
+#     sets stay; the restore and learned files and wayhop-policy.conf go, and dnsmasq restarts once;
+#   - every WayHop ip rule goes, in both families: egress tables, the backstop's `fwmark 0/0xff0000`
+#     form, the private excludes at 147..149, the unpin carve-out, the NDM policy backstop
+#     `fwmark <mark> type blackhole` at 146, the fail-closed blackhole at 450, the stage copy at 449, a
+#     duplicate; no foreign rule goes (NDM's policies and their blackhole at other priorities, a
+#     non-"from all" rule, a WayHop table at a foreign priority); only tables of deleted rules flush;
+#   - a second run changes nothing.
+# Then the router-DNS cases: the dnsmasq upstream chain the DNS page writes is put back.
+# Run: sh packaging/test/uninstall_harness.sh
 set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
 UNINST="$HERE/../uninstall.sh"
 [ -f "$UNINST" ] || { echo "uninstall.sh not found at $UNINST" >&2; exit 1; }
+
+# The shell under test, by absolute path: a busybox built to prefer its applets would run its own `ip`
+# for a bare `sh`, past the stubs. Set TEST_SH to run it under another shell.
+TEST_SH="${TEST_SH:-/bin/sh}"
 
 PASS=0; FAIL=0
 ok()  { PASS=$((PASS+1)); printf '  PASS %s\n' "$1"; }
@@ -16,86 +36,274 @@ bad() { FAIL=$((FAIL+1)); printf '  FAIL %s\n' "$1"; [ -n "${2:-}" ] && printf '
 
 WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
 MOCKS="$WORK/bin"; mkdir -p "$MOCKS"
-export NFT_LOG="$WORK/nft.log" IP_LOG="$WORK/ip.log" IP_STATE="$WORK/state"
+export IP_STATE="$WORK/state" STUB_LOG="$WORK/log"
 mkdir -p "$IP_STATE"
 
+cat > "$MOCKS/ip" <<'EOF'
+#!/bin/sh
+fam="$1"; shift
+rules="$IP_STATE/rules$fam"
+[ -f "$rules" ] || : > "$rules"
+case "$1 $2" in
+  "rule show") cat "$rules" ;;
+  "rule del")
+    shift 2
+    printf 'ip %s rule del %s\n' "$fam" "$*" >> "$STUB_LOG"
+    # Delete the first rule every given selector matches (`table main` is printed `lookup main`, a
+    # blackhole rule `lookup main blackhole` by BusyBox, and taken back as `type blackhole`).
+    awk -v want="$*" '
+      function sel(s, out,   n, a, i, t) {
+        n = split(s, a, " "); out["pref"] = ""
+        for (i = 1; i <= n; i++) {
+          t = a[i]
+          if (t ~ /^[0-9]+:$/) out["pref"] = substr(t, 1, length(t) - 1)
+          else if (t == "priority") out["pref"] = a[++i]
+          else if (t == "iif" || t == "to" || t == "fwmark" || t == "suppress_prefixlength") { out[t] = a[i + 1]; i++ }
+          else if (t == "lookup" || t == "table") out["table"] = a[++i]
+          else if (t == "blackhole") out["table"] = "blackhole"
+        }
+      }
+      BEGIN { sel(want, w) }
+      {
+        if (done) { print; next }
+        delete l; sel($0, l); m = 1
+        for (k in w) if (w[k] != l[k]) m = 0
+        if (m) { done = 1; next }
+        print
+      }
+      END { exit done ? 0 : 2 }' "$rules" > "$rules.n"
+    rc=$?
+    mv "$rules.n" "$rules"
+    exit "$rc" ;;
+  "route flush") printf 'ip %s route flush %s\n' "$fam" "$4" >> "$STUB_LOG" ;;
+esac
+EOF
 cat > "$MOCKS/nft" <<'EOF'
 #!/bin/sh
-printf '%s\n' "$*" >> "$NFT_LOG"
-case "$*" in
-  "list table inet wayhop_pbr") [ "${NFT_HAS_WAYHOP:-1}" = 1 ] && exit 0 || exit 1 ;;
+printf 'nft %s\n' "$*" >> "$STUB_LOG"
+case "$1 $2 $3" in
+  "list table inet") [ -f "$IP_STATE/nft-$4" ] ;;
+  "delete table inet") [ -f "$IP_STATE/nft-$4" ] && rm -f "$IP_STATE/nft-$4" ;;
   *) exit 0 ;;
 esac
 EOF
-# Family-aware, stateful `ip` mock: the script now calls `ip -4 …` and `ip -6 …`. First arg is the
-# family flag; rules live in a per-family file (rules-4 / rules-6) seeded per run. `rule del fwmark M`
-# removes the matching line; `route flush table N` is just logged (asserted separately).
-cat > "$MOCKS/ip" <<'EOF'
+# iptables/ip6tables: one `-S` listing per tool and table. -D deletes the first identical rule, -F
+# empties a chain that exists, -X removes a chain nothing jumps to.
+cat > "$MOCKS/iptables" <<'EOF'
 #!/bin/sh
-printf '%s\n' "$*" >> "$IP_LOG"
-FAM="$1"; shift
-RULES="$IP_STATE/rules$FAM"
-case "$1 $2" in
-  "rule show")
-    printf '0:\tfrom all lookup local\n'
-    [ -f "$RULES" ] && cat "$RULES"
-    printf '32766:\tfrom all lookup main\n'
-    ;;
-  "rule del")
-    if [ "$2" = "del" ] && [ "$3" = "fwmark" ] && [ -f "$RULES" ]; then
-      grep -v "fwmark $4 " "$RULES" > "$RULES.tmp" 2>/dev/null || : > "$RULES.tmp"
-      mv "$RULES.tmp" "$RULES"
-    fi ;;
-  *) : ;;
+tool="$(basename "$0")"; table=filter
+if [ "$1" = -t ]; then table="$2"; shift 2; fi
+f="$IP_STATE/ipt-$tool-$table"
+[ -f "$f" ] || : > "$f"
+printf '%s -t %s %s\n' "$tool" "$table" "$*" >> "$STUB_LOG"
+op="$1"; shift
+case "$op" in
+  -S) cat "$f" ;;
+  -D) want="-A $*"
+      awk -v w="$want" '!d && $0 == w { d = 1; next } { print } END { exit d ? 0 : 1 }' "$f" > "$f.n"; rc=$?
+      mv "$f.n" "$f"; exit "$rc" ;;
+  -F) grep -qxF -- "-N $1" "$f" || exit 1
+      awk -v c="-A $1 " 'index($0, c) != 1' "$f" > "$f.n"; mv "$f.n" "$f" ;;
+  -X) grep -qxF -- "-N $1" "$f" || exit 1
+      if grep -qE -- "-j $1( |\$)" "$f"; then exit 1; fi
+      grep -vxF -- "-N $1" "$f" > "$f.n" || :; mv "$f.n" "$f" ;;
+  *) exit 1 ;;
 esac
 EOF
-chmod +x "$MOCKS/nft" "$MOCKS/ip"
+cp "$MOCKS/iptables" "$MOCKS/ip6tables"
+cat > "$MOCKS/ipset" <<'EOF'
+#!/bin/sh
+f="$IP_STATE/sets"
+[ -f "$f" ] || : > "$f"
+case "$1" in
+  list) cat "$f" ;;
+  destroy) printf 'ipset destroy %s\n' "$2" >> "$STUB_LOG"
+           grep -qxF -- "$2" "$f" || exit 1
+           grep -vxF -- "$2" "$f" > "$f.n" || :; mv "$f.n" "$f" ;;
+  *) exit 1 ;;
+esac
+EOF
+chmod +x "$MOCKS/ip" "$MOCKS/nft" "$MOCKS/iptables" "$MOCKS/ip6tables" "$MOCKS/ipset"
 export PATH="$MOCKS:$PATH"
 
-seed4() { printf '%b' "$1" > "$IP_STATE/rules-4"; }
-seed6() { printf '%b' "$1" > "$IP_STATE/rules-6"; }
-clear_rules() { : > "$IP_STATE/rules-4"; : > "$IP_STATE/rules-6"; }
+# A root with what a policy plane leaves on a Keenetic: the hook, the restore and learned files, the
+# dnsmasq policy file, the init scripts, an installed binary and config (with_binary), and the kernel
+# state: rules in NDM's chains and WayHop's own, sets, ip rules (BusyBox's format) in both families.
+mkroot() { # NAME [with_binary]
+  ROOT="$WORK/$1"
+  mkdir -p "$ROOT/opt/etc/ndm/netfilter.d" "$ROOT/opt/etc/dnsmasq.d" "$ROOT/opt/etc/init.d" \
+    "$ROOT/opt/etc/wayhop" "$ROOT/opt/sbin" "$ROOT/opt/var/wayhop"
+  cat > "$ROOT/opt/etc/ndm/netfilter.d/50-wayhop-policy.sh" <<'EOF'
+#!/opt/bin/sh
+case "$table:$type" in
+	mangle:iptables|nat:iptables|mangle:ip6tables|filter:iptables|filter:ip6tables) ;;
+	*) exit 0 ;;
+esac
+iptables -t mangle -N WR_PREROUTING 2>/dev/null || iptables -t mangle -F WR_PREROUTING
+iptables -t mangle -C PREROUTING -j WR_PREROUTING 2>/dev/null || iptables -t mangle -A PREROUTING -j WR_PREROUTING
+ip6tables -t mangle -C PREROUTING -j WR_PREROUTING 2>/dev/null || ip6tables -t mangle -A PREROUTING -j WR_PREROUTING
+iptables -t nat -C PREROUTING -i br0 -p udp --dport 53 -j REDIRECT --to-ports 53 2>/dev/null || iptables -t nat -A PREROUTING -i br0 -p udp --dport 53 -j REDIRECT --to-ports 53
+if [ ! -e /tmp/wayhop-dns-open ]; then
+	iptables -C FORWARD -i br0 -p tcp --dport 853 -j REJECT --reject-with tcp-reset 2>/dev/null || iptables -I FORWARD -i br0 -p tcp --dport 853 -j REJECT --reject-with tcp-reset
+	ip6tables -C FORWARD -i br0 -p udp --dport 53 -j REJECT --reject-with icmp6-port-unreachable 2>/dev/null || ip6tables -I FORWARD -i br0 -p udp --dport 53 -j REJECT --reject-with icmp6-port-unreachable
+fi
+iptables -t nat -C POSTROUTING -o "$wr_dev" -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -o "$wr_dev" -j MASQUERADE
+exit 0
+EOF
+  chmod +x "$ROOT/opt/etc/ndm/netfilter.d/50-wayhop-policy.sh"
+  printf '# wayhop-restore key=1 count=2\ncreate wr_bypass_4 hash:net family inet\nadd wr_bypass_4 203.0.113.0/24\ncreate wr_ru_4 hash:net family inet\n' \
+    > "$ROOT/opt/etc/ndm/wayhop-policy.ipset"
+  printf 'create wr_ks_4 hash:ip family inet timeout 86400\n' > "$ROOT/opt/etc/ndm/wayhop-learned.ipset"
+  printf 'ipset=/example.com/wr_ru_4,wr_ru_6\nserver=/example.org/127.0.0.1#5353\n' > "$ROOT/opt/etc/dnsmasq.d/wayhop-policy.conf"
+  printf 'server=192.0.2.53\n' > "$ROOT/opt/etc/dnsmasq.d/other.conf"
+  printf '#!/bin/sh\necho "S56dnsmasq $*" >> "$STUB_LOG"\n' > "$ROOT/opt/etc/init.d/S56dnsmasq"
+  printf '#!/bin/sh\necho "S99wayhop $*" >> "$STUB_LOG"\n' > "$ROOT/opt/etc/init.d/S99wayhop"
+  chmod +x "$ROOT/opt/etc/init.d/S56dnsmasq" "$ROOT/opt/etc/init.d/S99wayhop"
+  if [ "${2:-}" = with_binary ]; then
+    printf '#!/bin/sh\necho "wayhop $*" >> "$STUB_LOG"\n[ "${WAYHOP_RC:-0}" = 0 ] || echo "routing-off: the running configuration could not be read" >&2\nexit "${WAYHOP_RC:-0}"\n' > "$ROOT/opt/sbin/wayhop"
+    chmod +x "$ROOT/opt/sbin/wayhop"
+    printf '{}\n' > "$ROOT/opt/etc/wayhop/config.json"
+  fi
+  printf '%s\n' '-P PREROUTING ACCEPT' '-N WR_PREROUTING' '-N WR_PREROUTING_S' '-N NDM_MARK' \
+    '-A PREROUTING -j NDM_MARK' '-A PREROUTING -j WR_PREROUTING' '-A PREROUTING -j WR_PREROUTING' \
+    '-A PREROUTING -j WR_PREROUTING_S' '-A WR_PREROUTING -m set --match-set wr_ru_4 dst -j MARK --set-xmark 0x10000/0xff0000' \
+    > "$IP_STATE/ipt-iptables-mangle"
+  printf '%s\n' '-N WR_PREROUTING' '-A PREROUTING -j WR_PREROUTING' > "$IP_STATE/ipt-ip6tables-mangle"
+  printf '%s\n' '-N WH_FAKEIP' '-A PREROUTING -i br0 -p udp --dport 53 -j REDIRECT --to-ports 53' \
+    '-A PREROUTING -i br1 -p udp --dport 53 -j REDIRECT --to-ports 53' \
+    '-A PREROUTING -i br+ -d 198.18.0.0/15 -j WH_FAKEIP' '-A WH_FAKEIP -j DNAT --to-destination 192.0.2.1' \
+    > "$IP_STATE/ipt-iptables-nat"
+  printf '%s\n' '-A FORWARD -i br0 -p tcp --dport 853 -j REJECT --reject-with tcp-reset' '-A FORWARD -i br0 -j ACCEPT' \
+    > "$IP_STATE/ipt-iptables-filter"
+  printf '%s\n' '-A FORWARD -i br0 -p udp --dport 53 -j REJECT --reject-with icmp6-port-unreachable' \
+    > "$IP_STATE/ipt-ip6tables-filter"
+  printf '%s\n' wr_bypass_4 wr_ru_4 wr_ru_6 wd_ru_4 wr_dev_s4 wr_ks_4 _NDM_BFD wr_notours mylist_4 > "$IP_STATE/sets"
+  printf '%s\n' \
+    '0:	from all lookup local' \
+    '2:	from all iif br0 fwmark 0/0xff0000 lookup 407' \
+    '3:	from all iif br0 fwmark 0xff0000/0xff0000 lookup 407' \
+    '100:	from all fwmark 0xffffd00 lookup 42' \
+    '101:	from all fwmark 0xffffd00 lookup main blackhole' \
+    '144:	from all to 10.0.0.0/8 fwmark 0x20000/0xff0000 lookup main' \
+    '146:	from all fwmark 0xffffd00 lookup main blackhole' \
+    '147:	from all to 10.0.0.0/8 lookup main' \
+    '148:	from all to 172.16.0.0/12 lookup main' \
+    '149:	from all to 192.168.0.0/16 lookup main' \
+    '150:	from all fwmark 0x10000/0xff0000 lookup 151' \
+    '150:	from all fwmark 0x10000/0xff0000 lookup 151' \
+    '151:	from all fwmark 0x20000/0xff0000 lookup 152' \
+    '151:	from 192.0.2.5 lookup 151' \
+    '160:	from all fwmark 0x5/0xff lookup 160' \
+    '449:	from all fwmark 0x10000/0xff0000 lookup 151' \
+    '450:	from all fwmark 0x10000/0xff0000 lookup main blackhole' \
+    '1000:	from all fwmark 0x10000/0xff0000 lookup 152' \
+    '32766:	from all lookup main' \
+    '32767:	from all lookup default' > "$IP_STATE/rules-4"
+  printf '%s\n' \
+    '0:	from all lookup local' \
+    '2:	from all iif br0 fwmark 0/0xff0000 lookup 407' \
+    '146:	from all fwmark 0xffffd00 lookup main blackhole' \
+    '150:	from all fwmark 0x10000/0xff0000 lookup 151' \
+    '30000:	from all fwmark 0x10000/0xff0000 lookup 30000' \
+    '32766:	from all lookup main' > "$IP_STATE/rules-6"
+  rm -f "$IP_STATE"/nft-*
+  : > "$STUB_LOG"
+}
 
-echo "== uninstall.sh network-cleanup harness =="
+run_uninstall() { # runs the script against $ROOT with the stubs first on PATH
+  WAYHOP_TEST_ROOT="$ROOT" "$TEST_SH" "$UNINST" </dev/null > "$WORK/out" 2>&1
+}
 
-# --- run 1: one WayHop v4 rule + a foreign rule -> WayHop removed, foreign left ---
-: > "$NFT_LOG"; : > "$IP_LOG"; clear_rules
-seed4 '100:\tfrom all fwmark 0x1234/0xffff lookup 42\n150:\tfrom all fwmark 0x20000/0xff0000 lookup 151\n'
-NFT_HAS_WAYHOP=1 sh "$UNINST" </dev/null >"$WORK/out1.txt" 2>&1 || true
+want4='0:	from all lookup local
+100:	from all fwmark 0xffffd00 lookup 42
+101:	from all fwmark 0xffffd00 lookup main blackhole
+151:	from 192.0.2.5 lookup 151
+160:	from all fwmark 0x5/0xff lookup 160
+1000:	from all fwmark 0x10000/0xff0000 lookup 152
+32766:	from all lookup main
+32767:	from all lookup default'
+want6='0:	from all lookup local
+30000:	from all fwmark 0x10000/0xff0000 lookup 30000
+32766:	from all lookup main'
 
-grep -q 'delete table inet wayhop_pbr' "$NFT_LOG" && ok "removes nft table inet wayhop_pbr" || bad "nft delete not issued" "$(cat "$NFT_LOG")"
-grep -q 'rule del fwmark 0x20000/0xff0000' "$IP_LOG" && ok "removes the WayHop fwmark ip rule" || bad "ip rule del not issued" "$(cat "$IP_LOG")"
-if grep -qE 'delete table inet (foreign|[^w]|w[^a])' "$NFT_LOG" || grep -q 'rule del fwmark 0x1234' "$IP_LOG"; then bad "touched a FOREIGN table/rule"; else ok "foreign table/rule untouched"; fi
-if grep -E 'delete table' "$NFT_LOG" | grep -qv 'wayhop_pbr'; then bad "deleted a non-wayhop nft table"; else ok "only wayhop_pbr deleted"; fi
+echo "== no binary: the shell removes the kernel side by name =="
+mkroot k1
+run_uninstall || bad "uninstall exits 0" "$(cat "$WORK/out")"
+H="$ROOT/opt/etc/ndm/netfilter.d/50-wayhop-policy.sh"
+if [ -e "$H" ]; then bad "the NDM hook removed"; else ok "the NDM hook removed"; fi
+first="$(grep -n -m1 -E '^(iptables|ip6tables|ipset|ip -[46]) ' "$STUB_LOG" | cut -d: -f1)"
+[ -n "$first" ] && ok "the hook goes before any rule is touched" || bad "no kernel command ran" "$(cat "$STUB_LOG")"
+if [ "$(cat "$IP_STATE/rules-4")" = "$want4" ]; then ok "IPv4: every WayHop rule removed, every foreign rule kept"
+else bad "IPv4 rules left" "$(cat "$IP_STATE/rules-4")"; fi
+if [ "$(cat "$IP_STATE/rules-6")" = "$want6" ]; then ok "IPv6: every WayHop rule removed, every foreign rule kept"
+else bad "IPv6 rules left" "$(cat "$IP_STATE/rules-6")"; fi
+flushed="$(grep 'route flush' "$STUB_LOG" | sort | tr '\n' ' ')"
+if [ "$flushed" = "ip -4 route flush 151 ip -4 route flush 152 ip -4 route flush 407 ip -6 route flush 151 ip -6 route flush 407 " ]; then
+  ok "only the tables of deleted rules are flushed"
+else bad "flushed tables" "$flushed"; fi
+if grep -q 'rule del.*fwmark 0xffffd00 type blackhole' "$STUB_LOG"; then ok "the NDM policy backstop is taken back as BusyBox takes it (type blackhole)"
+else bad "NDM policy backstop delete" "$(grep 'rule del' "$STUB_LOG")"; fi
+want_m='-P PREROUTING ACCEPT
+-N NDM_MARK
+-A PREROUTING -j NDM_MARK'
+if [ "$(cat "$IP_STATE/ipt-iptables-mangle")" = "$want_m" ]; then ok "mangle: WayHop's chains and every jump to them gone, NDM's kept"
+else bad "iptables mangle left" "$(cat "$IP_STATE/ipt-iptables-mangle")"; fi
+if [ ! -s "$IP_STATE/ipt-ip6tables-mangle" ]; then ok "ip6tables mangle: WayHop's chain and jump gone"
+else bad "ip6tables mangle left" "$(cat "$IP_STATE/ipt-ip6tables-mangle")"; fi
+if [ "$(cat "$IP_STATE/ipt-iptables-nat")" = '-A PREROUTING -i br1 -p udp --dport 53 -j REDIRECT --to-ports 53' ]; then
+  ok "nat: the DNS redirect on WayHop's LAN and WH_FAKEIP gone, a foreign redirect kept"
+else bad "iptables nat left" "$(cat "$IP_STATE/ipt-iptables-nat")"; fi
+if [ "$(cat "$IP_STATE/ipt-iptables-filter")" = '-A FORWARD -i br0 -j ACCEPT' ] && [ ! -s "$IP_STATE/ipt-ip6tables-filter" ]; then
+  ok "filter: the DoT and IPv6 DNS refusals gone in both families, a foreign rule kept"
+else bad "filter left" "$(cat "$IP_STATE/ipt-iptables-filter" "$IP_STATE/ipt-ip6tables-filter")"; fi
+if grep -q 'MASQUERADE' "$STUB_LOG"; then bad "a hook line with a variable was run"; else ok "a hook line with a variable is not run"; fi
+if [ "$(cat "$IP_STATE/sets")" = "$(printf '%s\n' _NDM_BFD wr_notours mylist_4)" ]; then ok "WayHop's sets destroyed, foreign sets kept"
+else bad "sets left" "$(cat "$IP_STATE/sets")"; fi
+left=""
+for f in opt/etc/ndm/wayhop-policy.ipset opt/etc/ndm/wayhop-learned.ipset opt/etc/dnsmasq.d/wayhop-policy.conf; do
+  [ -e "$ROOT/$f" ] && left="$left $f"
+done
+if [ -z "$left" ]; then ok "the restore, learned and dnsmasq policy files removed"; else bad "files left:$left"; fi
+if [ -f "$ROOT/opt/etc/dnsmasq.d/other.conf" ]; then ok "a foreign dnsmasq file kept"; else bad "a foreign dnsmasq file kept"; fi
+if [ "$(grep -c '^S56dnsmasq restart' "$STUB_LOG")" = 1 ]; then ok "dnsmasq restarted once"; else bad "dnsmasq restarted once" "$(cat "$STUB_LOG")"; fi
+grep -q 'no WayHop binary or config' "$WORK/out" && ok "says the routing switch was not available" || bad "no word on the missing binary" "$(cat "$WORK/out")"
 
-# --- run 2: nothing present -> idempotent, no deletes/flushes ---
-: > "$NFT_LOG"; : > "$IP_LOG"; clear_rules
-NFT_HAS_WAYHOP=0 sh "$UNINST" </dev/null >"$WORK/out2.txt" 2>&1 || true
-if grep -q 'delete table' "$NFT_LOG" || grep -q 'rule del' "$IP_LOG" || grep -q 'route flush' "$IP_LOG"; then bad "not idempotent (acted when nothing present)" "$(cat "$NFT_LOG" "$IP_LOG")"; else ok "idempotent: no deletes/flushes when nothing is present"; fi
+echo "== idempotent =="
+: > "$STUB_LOG"
+run_uninstall || bad "second run exits 0"
+if grep -qE 'rule del|ipset destroy| -D ' "$STUB_LOG"; then bad "second run deletes nothing" "$(cat "$STUB_LOG")"; else ok "second run deletes nothing"; fi
+if [ "$(cat "$IP_STATE/rules-4")" = "$want4" ]; then ok "second run leaves the foreign rules"; else bad "second run changed rules"; fi
+if grep -q '^S56dnsmasq restart' "$STUB_LOG"; then bad "second run leaves dnsmasq alone"; else ok "second run leaves dnsmasq alone"; fi
 
-# --- run 3: THREE v4 egress marks + ONE v6 mark + foreign rules in both families -> ALL WayHop marks
-#            removed in BOTH families, ALL their tables flushed, foreigns untouched ---
-: > "$NFT_LOG"; : > "$IP_LOG"; clear_rules
-seed4 '90:\tfrom all fwmark 0xffff/0xffff lookup 7\n150:\tfrom all fwmark 0x10000/0xff0000 lookup 151\n151:\tfrom all fwmark 0x20000/0xff0000 lookup 152\n152:\tfrom all fwmark 0x30000/0xff0000 lookup 153\n'
-seed6 '95:\tfrom all fwmark 0xaaaa/0xffff lookup 9\n150:\tfrom all fwmark 0x10000/0xff0000 lookup 151\n'
-NFT_HAS_WAYHOP=1 sh "$UNINST" </dev/null >"$WORK/out3.txt" 2>&1 || true
-_miss=""
-for m in 0x10000 0x20000 0x30000; do grep -q "rule del fwmark $m/0xff0000" "$IP_LOG" || _miss="$_miss $m"; done
-[ -z "$_miss" ] && ok "removes EVERY v4 egress mark (0x10000/0x20000/0x30000)" || bad "missed v4 egress mark(s):$_miss" "$(cat "$IP_LOG")"
-_tmiss=""
-for t in 151 152 153; do grep -q "route flush table $t" "$IP_LOG" || _tmiss="$_tmiss $t"; done
-[ -z "$_tmiss" ] && ok "flushes EVERY per-egress table (151/152/153)" || bad "missed table flush(es):$_tmiss" "$(cat "$IP_LOG")"
-if grep -q '\-6 rule del fwmark 0x10000/0xff0000' "$IP_LOG" && grep -q '\-6 route flush table 151' "$IP_LOG"; then ok "tears down the IPv6 plane too (ip -6 rule del + route flush)"; else bad "IPv6 plane NOT torn down" "$(grep -- '-6' "$IP_LOG")"; fi
-if grep -q 'rule del fwmark 0xffff/0xffff' "$IP_LOG" || grep -q 'rule del fwmark 0xaaaa/0xffff' "$IP_LOG"; then bad "touched a foreign (0xffff mask) rule"; else ok "foreign masks (v4 0xffff + v6 0xaaaa) left alone"; fi
+echo "== the binary switches routing off first =="
+mkroot k2 with_binary
+run_uninstall || bad "uninstall exits 0" "$(cat "$WORK/out")"
+order="$(grep -E '^(S99wayhop|wayhop) ' "$STUB_LOG" | tr '\n' '|')"
+if [ "$order" = "S99wayhop stop|wayhop --config $ROOT/opt/etc/wayhop/config.json routing-off|" ]; then
+  ok "routing-off runs once, after the service stopped, with the installed config"
+else bad "routing-off call" "$order"; fi
+grep -q 'routing switched off' "$WORK/out" && ok "reports routing switched off" || bad "no report" "$(cat "$WORK/out")"
+if [ "$(cat "$IP_STATE/rules-4")" = "$want4" ] && [ ! -e "$ROOT/opt/etc/ndm/netfilter.d/50-wayhop-policy.sh" ]; then
+  ok "the shell cleanup still runs after it"
+else bad "shell cleanup after routing-off"; fi
+if [ ! -e "$ROOT/opt/sbin/wayhop" ]; then ok "the binary removed after it ran"; else bad "the binary removed"; fi
+
+echo "== routing-off fails =="
+mkroot k3 with_binary
+WAYHOP_RC=1 run_uninstall || bad "uninstall exits 0 when routing-off fails" "$(cat "$WORK/out")"
+grep -q 'could not switch its routing off: routing-off: the running configuration could not be read' "$WORK/out" && ok "the failure is reported with its reason" || bad "failure report" "$(cat "$WORK/out")"
+if [ "$(cat "$IP_STATE/rules-4")" = "$want4" ] && [ ! -e "$ROOT/opt/etc/ndm/netfilter.d/50-wayhop-policy.sh" ]; then
+  ok "the kernel side is still removed by name"
+else bad "kernel cleanup after a failed routing-off"; fi
+
+clear_rules() { : > "$IP_STATE/rules-4"; : > "$IP_STATE/rules-6"; rm -f "$IP_STATE"/ipt-* "$IP_STATE/sets"; }
 
 # ---------------------------------------------------------------------------------------------
 # Router DNS: the dnsmasq upstream chain the DNS page writes is put back at uninstall. These runs
-# use a copy of the script with /opt moved under a sandbox, a stub dnsmasq and a stub init script.
+# use the temporary root, a stub dnsmasq and a stub init script.
 # ---------------------------------------------------------------------------------------------
 echo "== uninstall.sh router-DNS harness =="
 ROOT="$WORK/root"
-SANDBOXED="$WORK/uninstall-sandboxed.sh"
-sed "s#/opt/#$ROOT/opt/#g" "$UNINST" > "$SANDBOXED"
 export DNS_LOG="$WORK/dns.log"
 MAIN="$ROOT/opt/etc/dnsmasq.conf"; UP="$ROOT/opt/etc/dnsmasq.d/00-upstream.conf"; KEPT="$ROOT/opt/var/wayhop/native-dns"
 
@@ -121,7 +329,7 @@ dns_reset() {
   printf '#!/bin/sh\nprintf "init %%s\\n" "$*" >> "$DNS_LOG"\nexit 0\n' > "$ROOT/opt/etc/init.d/S56dnsmasq"
   chmod +x "$ROOT/opt/sbin/dnsmasq" "$ROOT/opt/etc/init.d/S56dnsmasq"
 }
-dns_run() { NFT_HAS_WAYHOP=0 sh "$SANDBOXED" "$@" </dev/null >"$WORK/dns-out.txt" 2>&1 || true; }
+dns_run() { WAYHOP_TEST_ROOT="$ROOT" "$TEST_SH" "$UNINST" "$@" </dev/null >"$WORK/dns-out.txt" 2>&1 || true; }
 
 # --- D1: chain written, files from before kept -> main as before, the operator's upstream file back ---
 dns_reset; clear_rules
@@ -192,5 +400,6 @@ dns_run
 [ "$(cat "$UP")" = "$(printf '# by hand\nserver=198.51.100.53\n')" ] && ok "an upstream file written by hand since stays" || bad "removed a file WayHop did not write" "$(cat "$UP" 2>&1)"
 [ "$(cat "$MAIN")" = "$(printf '%s' "$MAIN_BEFORE")" ] && ok "its main config is still restored" || bad "main config not restored" "$(cat "$MAIN")"
 
-printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
+echo
+echo "keenetic uninstall: $PASS checks passed, $FAIL failed"
 [ "$FAIL" = 0 ]

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"wayhop/internal/config"
+	"wayhop/internal/generator"
 	"wayhop/internal/importer"
 	"wayhop/internal/model"
 )
@@ -61,6 +62,24 @@ type subRefreshResult struct {
 	InfoN     int      `json:"info_count"` // entries that are the provider's messages, not servers
 	Info      []string `json:"info"`       // their text (traffic left, expiry)
 	Pruned    bool     `json:"pruned"`     // removing dropped endpoints was on and ran
+	// Ungrouped counts the memberships of fastest and in-order groups taken from stored endpoints this
+	// subscription no longer offers as servers: its info entries (traffic left, expiry), placeholders,
+	// and the entries its filter leaves out. Such an endpoint never connects, or the operator asked
+	// for it not to be used, and a group that tests it kept failing. A group they would leave empty
+	// keeps them.
+	Ungrouped int `json:"ungrouped,omitempty"`
+	// FilteredStored is how many stored endpoints of this subscription the filter (or the info
+	// detector) now leaves out and that stay because removal is off or something else uses them.
+	FilteredStored int `json:"filtered_stored,omitempty"`
+	// XHTTPReleased are XHTTP endpoints WayHop had held off for want of XHTTP (model.Endpoint.XHTTPHeld)
+	// that this refresh switched on, the core being sing-box-extended now. XHTTPHeld are those still
+	// held, XHTTPHeldWhy the reason; XHTTPOff are this subscription's XHTTP endpoints that are off
+	// without that mark (switched off by the operator, or held by a build before the mark existed),
+	// which the refresh leaves off and names.
+	XHTTPReleased int    `json:"xhttp_released,omitempty"`
+	XHTTPHeld     int    `json:"xhttp_held,omitempty"`
+	XHTTPHeldWhy  string `json:"xhttp_held_reason,omitempty"`
+	XHTTPOff      int    `json:"xhttp_off,omitempty"`
 	// AddedToGroup is how many of the new servers went into Group (config.Subscription.TargetGroup);
 	// GroupSkipped says why none could (a manual group, a group that no longer exists).
 	AddedToGroup int    `json:"added_to_group,omitempty"`
@@ -276,24 +295,39 @@ func (s *Server) refreshSubscriptionOnce(ctx context.Context) (added int, err er
 	}
 	// A stored endpoint the answer lists is this subscription's from here on, whoever stored it: one
 	// from before origins existed, or from this subscription under an earlier URL (a reset token).
-	// Without that, a refresh could only ever remove what a refresh of this very URL had added.
-	adopt := false
-	for i := range existing {
-		if existing[i].Origin != origin && present[importer.ContentKey(existing[i])] {
-			adopt = true
-			break
-		}
-	}
+	// Without that, a refresh could only ever remove what a refresh of this very URL had added
+	// (mergeSubscriptionWith).
 	// Removal runs only on an answer that listed servers: an empty one is a provider error or a
 	// block page, and one the filter emptied is a filter that no longer matches the provider's names.
 	// Either way "nothing is listed any more" is not what happened, and deleting on it would empty the
 	// profile on the provider's bad day.
 	prune := c.Subscription.PruneOn() && len(present) > 0
-	// Persist all content-new endpoints in ONE write, not one-per-endpoint: a per-endpoint
-	// UpsertEndpoint loop rewrites the whole growing profile and fsyncs each time (O(N^2) + flash
-	// wear), which a large or content-rotating subscription would drive on every refresh tick.
-	if len(toAdd) == 0 && !prune && !adopt {
-		return 0, nil
+	// XHTTP endpoints of this subscription held off for want of XHTTP go back on once the core has it,
+	// through the same gate as a save; those still held, and those off without the mark, are said on
+	// every refresh, not only the one that stored them.
+	coreVer := s.coreVersion(c)
+	extended := generator.CoreIsExtended(coreVer)
+	release := map[string]string{} // id -> the ContentKey it was checked with
+	for i := range existing {
+		e := existing[i]
+		if e.Enabled || !e.UsesXHTTP() || !(e.Origin == origin || present[importer.ContentKey(e)]) {
+			continue
+		}
+		switch {
+		case !e.XHTTPHeld:
+			if extended {
+				res.XHTTPOff++
+			}
+		case extended:
+			on := e
+			on.Enabled = true
+			if code, _ := s.gateEndpoint(ctx, on); code == 0 && model.EndpointParamProblem(&on) == "" {
+				release[e.ID] = importer.ContentKey(e)
+			}
+		case generator.XHTTPNeedsExtended(&e, coreVer):
+			res.XHTTPHeld++
+			res.XHTTPHeldWhy = generator.XHTTPNeedsExtendedReason(coreVer)
+		}
 	}
 	// The same line the manual paths hold, on the path that needs it most: this runs on a timer,
 	// so a provider rotating in a protocol this router cannot carry would otherwise arrive
@@ -313,6 +347,9 @@ func (s *Server) refreshSubscriptionOnce(ctx context.Context) (added int, err er
 			return 0, fmt.Errorf("capabilities are still unknown, so this refresh would be a guess")
 		default:
 			toAdd[i].Enabled = false
+			if generator.XHTTPNeedsExtended(&toAdd[i], coreVer) {
+				toAdd[i].HoldXHTTP() // switched on by a refresh once the core is sing-box-extended
+			}
 			skip(toAdd[i].Name + ": stored disabled: " + msg)
 		}
 		// One the core cannot load at all would fail model.Validate and so every Apply.
@@ -320,12 +357,22 @@ func (s *Server) refreshSubscriptionOnce(ctx context.Context) (added int, err er
 			toAdd[i].Enabled = false
 			skip(toAdd[i].Name + ": stored disabled: " + p)
 		}
+		if toAdd[i].XHTTPHeld {
+			res.XHTTPHeld++
+			res.XHTTPHeldWhy = generator.XHTTPNeedsExtendedReason(coreVer)
+		}
 	}
+	// Persist everything in ONE write, not one-per-endpoint: a per-endpoint UpsertEndpoint loop
+	// rewrites the whole growing profile and fsyncs each time (O(N^2) + flash wear), which a large or
+	// content-rotating subscription would drive on every refresh tick. A refresh that changes nothing
+	// writes nothing (store.Reconcile).
 	if uerr := s.store.Reconcile(func(p *model.Profile) bool {
-		return s.mergeSubscription(p, c, toAdd, origin, present, filter.keep, prune, &res)
+		return s.mergeSubscriptionWith(p, c, toAdd, origin, present, filter.keep, prune, &res,
+			subMergeExtra{rejected: split.rejected, infoKeys: split.infoKeys, release: release, namesAreServers: split.namesAreServers})
 	}); uerr != nil {
 		res.Removed, res.KeptInUse, res.KeptNames, res.Pruned = 0, 0, nil, false
 		res.Updated, res.HeldBack, res.added, res.updatedOff = 0, 0, 0, nil
+		res.Ungrouped, res.FilteredStored, res.XHTTPReleased = 0, 0, 0
 		return 0, fmt.Errorf("persist subscription endpoints: %w", uerr)
 	}
 	res.Unchanged += res.Updated
@@ -348,6 +395,12 @@ func (s *Server) refreshSubscriptionOnce(ctx context.Context) (added int, err er
 	}
 	if res.AddedToGroup > 0 {
 		log.Printf("subscription refresh: %d new server(s) added to group %q (staged for Apply)", res.AddedToGroup, res.Group)
+	}
+	if res.XHTTPReleased > 0 {
+		log.Printf("subscription refresh: %d XHTTP server(s) switched on: the core is sing-box-extended (staged for Apply)", res.XHTTPReleased)
+	}
+	if res.Ungrouped > 0 {
+		log.Printf("subscription refresh: %d info or filtered entr(ies) taken out of automatic groups (staged for Apply)", res.Ungrouped)
 	}
 	return res.added, nil
 }
@@ -392,6 +445,33 @@ func subCollapse(listed, owned int) bool {
 // URL is that subscription's business.
 func (s *Server) mergeSubscription(p *model.Profile, c config.Config, toAdd []model.Endpoint, origin string,
 	present map[string]bool, wanted func(model.Endpoint) bool, prune bool, res *subRefreshResult) bool {
+	return s.mergeSubscriptionWith(p, c, toAdd, origin, present, wanted, prune, res, subMergeExtra{})
+}
+
+// subMergeExtra is what mergeSubscriptionWith takes beyond mergeSubscription.
+type subMergeExtra struct {
+	// rejected are the ContentKeys of the answer's entries left out as info entries or by the filter
+	// (subSplit.rejected).
+	rejected map[string]bool
+	// infoKeys is the part of rejected the answer lists as info entries (subSplit.infoKeys): a stored
+	// endpoint with no origin is adopted for one of these, never for what the filter leaves out.
+	infoKeys map[string]bool
+	// release maps the id of a held XHTTP endpoint the core can now carry to the ContentKey it was
+	// checked with; it is switched on only while it is still that, and still held.
+	release map[string]string
+	// namesAreServers is subSplit.namesAreServers: a stored endpoint's name then decides nothing.
+	namesAreServers bool
+}
+
+// mergeSubscriptionWith is mergeSubscription, and also:
+//   - a stored endpoint whose content the answer lists but leaves out (x.rejected) takes this origin,
+//     as one it lists does;
+//   - the endpoints subStoredReject names are taken out of the fastest and in-order groups, unless a
+//     group would be left empty, and with removal on they are removed like dropped ones (unless
+//     anything else uses them); with removal off they are counted;
+//   - the held XHTTP endpoints of x.release are switched on and join the target group.
+func (s *Server) mergeSubscriptionWith(p *model.Profile, c config.Config, toAdd []model.Endpoint, origin string,
+	present map[string]bool, wanted func(model.Endpoint) bool, prune bool, res *subRefreshResult, x subMergeExtra) bool {
 	changed := false
 	live := make(map[string]bool, len(p.Endpoints))
 	byID := make(map[string]int, len(p.Endpoints))
@@ -399,10 +479,26 @@ func (s *Server) mergeSubscription(p *model.Profile, c config.Config, toAdd []mo
 		ck := importer.ContentKey(p.Endpoints[i])
 		live[ck] = true
 		byID[p.Endpoints[i].ID] = i
-		if origin != "" && present[ck] && p.Endpoints[i].Origin != origin {
+		if origin != "" && (present[ck] || x.infoKeys[ck]) && p.Endpoints[i].Origin != origin {
 			p.Endpoints[i].Origin = origin
 			changed = true
 		}
+	}
+	var released []model.Endpoint
+	for i := range p.Endpoints {
+		e := &p.Endpoints[i]
+		if ck, ok := x.release[e.ID]; ok && e.XHTTPHeld && !e.Enabled && importer.ContentKey(*e) == ck {
+			e.Enabled, e.XHTTPHeld = true, false
+			released = append(released, *e)
+			res.XHTTPReleased++
+			changed = true
+		}
+	}
+	if len(released) > 0 {
+		addToTargetGroup(p, c.Subscription.TargetGroup, released, res)
+	}
+	if ungroupRejected(p, origin, x.rejected, present, !x.namesAreServers, res) {
+		changed = true
 	}
 	var fresh []model.Endpoint
 	for _, e := range toAdd {
@@ -439,7 +535,8 @@ func (s *Server) mergeSubscription(p *model.Profile, c config.Config, toAdd []mo
 		if origin == "" || p.Endpoints[i].Origin != origin {
 			continue
 		}
-		if wanted == nil || wanted(p.Endpoints[i]) || present[importer.ContentKey(p.Endpoints[i])] {
+		ck := importer.ContentKey(p.Endpoints[i])
+		if present[ck] || ((wanted == nil || wanted(p.Endpoints[i])) && !subStoredReject(p.Endpoints[i], origin, x.rejected, present, !x.namesAreServers)) {
 			res.wanted++
 		}
 	}
@@ -456,6 +553,11 @@ func (s *Server) mergeSubscription(p *model.Profile, c config.Config, toAdd []mo
 		changed = changed || len(fresh) > 0
 	}
 	if !prune || origin == "" {
+		for _, e := range p.Endpoints {
+			if origin != "" && subStoredReject(e, origin, x.rejected, present, !x.namesAreServers) {
+				res.FilteredStored++
+			}
+		}
 		return changed
 	}
 	var dropped []int
@@ -493,6 +595,9 @@ func (s *Server) mergeSubscription(p *model.Profile, c config.Config, toAdd []mo
 		e := p.Endpoints[i]
 		if why := endpointInUseOutside(p, c, e.ID, targetID); why != "" {
 			keep(e, why)
+			if subStoredReject(e, origin, x.rejected, present, !x.namesAreServers) {
+				res.FilteredStored++
+			}
 			continue
 		}
 		gone[e.ID] = true
@@ -534,6 +639,42 @@ func (s *Server) mergeSubscription(p *model.Profile, c config.Config, toAdd []mo
 	}
 	p.Endpoints = kept
 	return true
+}
+
+// ungroupRejected takes the endpoints subStoredReject names for origin out of every fastest and
+// in-order group, and reports whether it changed p. A manual group's member is the operator's pick
+// and stays; a group that would be left with no member keeps them, since an empty group fails every
+// Apply. Their own entry is not touched here: removing it is the removal setting's (mergeSubscription).
+func ungroupRejected(p *model.Profile, origin string, rejected, present map[string]bool, byName bool, res *subRefreshResult) bool {
+	out := map[string]bool{}
+	for _, e := range p.Endpoints {
+		if subStoredReject(e, origin, rejected, present, byName) {
+			out[e.ID] = true
+		}
+	}
+	if len(out) == 0 {
+		return false
+	}
+	changed := false
+	for i := range p.Groups {
+		g := &p.Groups[i]
+		if g.Type == model.GroupSelector {
+			continue
+		}
+		stay := make([]string, 0, len(g.Members))
+		for _, m := range g.Members {
+			if !out[m] {
+				stay = append(stay, m)
+			}
+		}
+		if len(stay) == len(g.Members) || len(stay) == 0 {
+			continue
+		}
+		res.Ungrouped += len(g.Members) - len(stay)
+		g.Members = stay
+		changed = true
+	}
+	return changed
 }
 
 func memberOf(members []string, id string) bool {
@@ -676,13 +817,16 @@ func (s *Server) handleSubRefreshNow(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleSubOptions saves the subscription's include/exclude filter and whether a refresh removes the
-// endpoints it dropped. A filter that does not compile is refused, so a refresh never meets one.
+// endpoints it dropped. A filter that does not compile is refused, so a refresh never meets one. The
+// filter can be set before the first import (the preview applies it); prune absent keeps the removal
+// setting as it is, so a filter saved before any subscription leaves the new import to turn removal
+// on (config.Subscription.Prune).
 func (s *Server) handleSubOptions(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Include     string `json:"include"`
 		Exclude     string `json:"exclude"`
 		MatchServer bool   `json:"match_server"`
-		Prune       bool   `json:"prune"`
+		Prune       *bool  `json:"prune"`
 	}
 	if err := decodeJSONBody(r.Body, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON body")
@@ -694,11 +838,15 @@ func (s *Server) handleSubOptions(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	prune := body.Prune
 	s.cfgMu.Lock()
 	sub := &s.cfg.Subscription
 	prev := *sub
-	sub.Include, sub.Exclude, sub.MatchServer, sub.Prune = next.Include, next.Exclude, next.MatchServer, &prune
+	sub.Include, sub.Exclude, sub.MatchServer = next.Include, next.Exclude, next.MatchServer
+	if body.Prune != nil {
+		prune := *body.Prune
+		sub.Prune = &prune
+	}
+	prune := sub.PruneOn()
 	err := s.cfg.Save()
 	if err != nil {
 		*sub = prev // keep memory == disk

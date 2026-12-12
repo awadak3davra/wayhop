@@ -247,12 +247,14 @@ func desiredProfileInputsV1(profile model.Profile) model.Profile {
 	}
 	// Endpoint.Import is a parse's format on its way to a save and is never stored; it says nothing
 	// about what runs, so it stays outside the revision. So does Endpoint.Origin, the subscription
-	// that brought the endpoint, which only a refresh reads. Copied first: the slice is the store's.
+	// that brought the endpoint, which only a refresh reads, and Endpoint.XHTTPHeld, why a refresh may
+	// switch it on later (Enabled, which is what runs, stays in). Copied first: the slice is the store's.
 	for i := range profile.Endpoints {
-		if profile.Endpoints[i].Import != "" || profile.Endpoints[i].Origin != "" {
+		if profile.Endpoints[i].Import != "" || profile.Endpoints[i].Origin != "" || profile.Endpoints[i].XHTTPHeld {
 			profile.Endpoints = append([]model.Endpoint(nil), profile.Endpoints...)
 			for j := range profile.Endpoints {
 				profile.Endpoints[j].Import, profile.Endpoints[j].Origin = "", ""
+				profile.Endpoints[j].XHTTPHeld = false
 			}
 			break
 		}

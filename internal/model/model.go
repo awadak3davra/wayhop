@@ -308,6 +308,12 @@ type Endpoint struct {
 	// no honest way to tell afterwards which of them came from a subscription. omitempty, so an
 	// existing profile stays byte-identical.
 	Origin string `json:"origin,omitempty"`
+	// XHTTPHeld marks an XHTTP endpoint WayHop itself stored switched off because the core it found
+	// had no XHTTP (stock sing-box, or a core it could not identify). A subscription refresh on
+	// sing-box-extended switches such an endpoint back on; one the operator switched off carries no
+	// mark and is left alone. Cleared once the endpoint is on or no longer XHTTP. omitempty, so an
+	// existing profile stays byte-identical.
+	XHTTPHeld bool `json:"xhttp_held,omitempty"`
 }
 
 // ElectionMode selects the measurements an automatic election optimizes for.

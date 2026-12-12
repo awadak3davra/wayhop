@@ -17,7 +17,7 @@ import (
 )
 
 // testdata holds real rule-sets as published (the public tree leaves out geoip-ru and ru-bundle,
-// see publish/scrub-rules.json; the test reads whatever pairs are present): itdoginfo twitter v3, SagerNet geoip-ru and
+// see publish/scrub-rules.json (development repository); the test reads whatever pairs are present): itdoginfo twitter v3, SagerNet geoip-ru and
 // geosite-netflix v1, legiz-ru ru-bundle and discord-voice-ip-list v1, vernette telegram-voice-chats
 // v2) and synthetic ones compiled by sing-box itself (syn-v1..3 by 1.12.17, syn-v4/5 by 1.14.9,
 // syn-adguard by 1.14.9's `rule-set convert --type adguard`). Each <name>.json beside a <name>.srs is

@@ -70,7 +70,8 @@ func parseRuleLine(s string) (ruleLine, bool) {
 //     mwan3/pbr/user rules differ in mask, table range, or both. Swept tables also get their
 //     routes flushed (the stale `default dev`/blackhole entries).
 //   - private-exclude rules: a `to <CIDR> lookup main` rule whose priority sits in wayhop's
-//     exclude band [RulePref-sweepTableSpan, RulePref). Stock systems place nothing there.
+//     exclude band [RulePref-sweepTableSpan, RulePref). Stock systems place nothing there. The nft
+//     plane's scoped pin (`to <CIDR> fwmark <m>/<wayhop mask> lookup main`) is swept in the same band.
 //
 // Everything else — local/main/default, named-table lookups, foreign fwmark schemes — is never
 // touched. Best-effort: keeps going on per-command errors and returns the first one with the
@@ -102,6 +103,19 @@ func SweepStrandedRules(r Runner, opt Options) (int, error) {
 			}
 			// fwmark strand: wayhop mask + numeric table inside the wayhop window.
 			if rl.fwmask != 0 && rl.fwmask == uint64(opt.MarkMask) {
+				// The nft plane's private pin (privatePinRules): wayhop mask, a to-CIDR, main, in the
+				// exclude band.
+				if rl.toCIDR != "" && rl.lookup == "main" && rl.pref >= opt.RulePref-sweepTableSpan && rl.pref < opt.RulePref {
+					del := fmt.Sprintf("ip %srule del to %s fwmark %s/%s lookup main priority %d",
+						famFlag, rl.toCIDR, hexMark(uint32(rl.fwmark)), hexMark(uint32(rl.fwmask)), rl.pref)
+					name, args := splitCmd(del)
+					if _, err := r.Run("", name, args...); err != nil {
+						note(err)
+					} else {
+						swept++
+					}
+					continue
+				}
 				if n, err := strconv.Atoi(rl.lookup); err == nil && (n >= opt.TableBase && n < opt.TableBase+sweepTableSpan || n == BackstopTable(opt)) {
 					del := fmt.Sprintf("ip %srule del fwmark %s/%s table %d priority %d",
 						famFlag, hexMark(uint32(rl.fwmark)), hexMark(uint32(rl.fwmask)), n, rl.pref)

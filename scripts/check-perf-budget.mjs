@@ -319,7 +319,17 @@ const DIST = 'web/dist';
 // ("Running without sing-box" / "sing-box cannot run"), "Apply and switch routing on" on the
 // routing-off card and banner, and their Russian strings, which the banner shows before any page file
 // loads. 52 CSS rules nothing rendered were removed to pay for most of it.
-const BUDGET = 266 * 1000 + 12105 + 4200 + 4000 + 400 + 100 + 300 + 200 + 200;
+// +800 B after 0.6.2 (287846 B locally, 803 B over the 0.6.2 payload; CI read about 400 B more than
+// local for 0.6.2, so the raise keeps that margin): healthOrder, which orders a fastest group's chain
+// and the Dashboard exit grid by health and folds what does not work, the grid's "Show all" button,
+// and its Russian string. A 54-exit subscription put 47 failed exits above the working ones on both.
+// +500 B (287560 B measured locally, +517 B): the subscription card in Settings shows its filter
+// before any import (so the first import's preview already applies it) and says what a refresh did
+// with info and filtered entries (taken out of automatic groups, still stored) and with XHTTP
+// connections (switched on on sing-box-extended, kept off and why, off by the operator). Five short
+// strings and their Russian, which the card shows without a page file; the long wording was cut to
+// fit and the toast reuses an existing string.
+const BUDGET = 266 * 1000 + 12105 + 4200 + 4000 + 400 + 100 + 300 + 200 + 200 + 800 + 500;
 
 const gz = (buf) => zlib.gzipSync(buf, { level: 9 }).length;
 

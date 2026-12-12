@@ -67,16 +67,34 @@ func UnrefusableNames(in []string) []string {
 
 // RefusesNames reports a plan whose resolver refuses names.
 func (pl *Plan) RefusesNames() bool {
-	return pl != nil && (len(pl.RefusedNames) > 0 || pl.RefuseAllNames)
+	return pl != nil && (len(pl.RefusedNames) > 0 || pl.RefuseAllNames || len(pl.RefusedRemoteLists) > 0)
+}
+
+// refusedWith is every name the plan refuses, normalized: RefusedNames and the names of the remote
+// lists it refuses (remote: names by list id, the daemon's RAM copy). A remote name dnsmasq does not
+// take is left out (the guard refuses a form whose content holds one when it engages).
+func (pl *Plan) refusedWith(remote map[string][]string) []string {
+	if pl == nil {
+		return nil
+	}
+	if len(pl.RefusedRemoteLists) == 0 {
+		return pl.RefusedNames
+	}
+	names := append([]string(nil), pl.RefusedNames...)
+	for _, id := range pl.RefusedRemoteLists {
+		names = append(names, remote[id]...)
+	}
+	return RefusableNames(names)
 }
 
 // refused is the set of refused names, for leaving them out of the other lines.
 func (pl *Plan) refused() map[string]bool {
-	out := map[string]bool{}
-	if pl == nil {
-		return out
-	}
-	for _, d := range pl.RefusedNames {
+	return nameSet(pl.refusedWith(nil))
+}
+
+func nameSet(names []string) map[string]bool {
+	out := make(map[string]bool, len(names))
+	for _, d := range names {
 		out[d] = true
 	}
 	return out
@@ -85,21 +103,39 @@ func (pl *Plan) refused() map[string]bool {
 // refusalLines renders the refusal section: the header, `address=/a/b/.../` lines of at most
 // fastDnsmasqLineNames names and maxLine bytes, then `address=/#/` when every name is refused. Nil
 // when the plan refuses nothing.
-func (pl *Plan) refusalLines(maxLine int) []string {
+func (pl *Plan) refusalLines(maxLine int, refused []string) []string {
 	if !pl.RefusesNames() {
 		return nil
 	}
 	out := []string{RefuseHeader}
-	var cur []string
+	out = append(out, chunkNames("address=/", "/", refused, maxLine)...)
+	if pl.RefuseAllNames {
+		out = append(out, "address=/#/")
+		if keep := exceptRefused(pl.RefuseAllExcept, refused); len(keep) > 0 {
+			out = append(out, RefuseExceptHeader)
+			out = append(out, chunkNames("server=/", "/#", keep, maxLine)...)
+		}
+	}
+	return out
+}
+
+// RefuseExceptHeader starts the lines that keep the router's own recovery names answered while every
+// other name is refused (Plan.RefuseAllExcept).
+const RefuseExceptHeader = "# Kill switch: the router's own recovery names (NTP, package feeds) keep dnsmasq's ordinary servers."
+
+// chunkNames packs sorted names into prefix+a/b/c+suffix lines of at most fastDnsmasqLineNames names
+// and maxLine bytes (a single longer name still gets a line of its own).
+func chunkNames(prefix, suffix string, in []string, maxLine int) []string {
+	var out, cur []string
 	size := 0
 	flush := func() {
 		if len(cur) > 0 {
-			out = append(out, "address=/"+strings.Join(cur, "/")+"/")
+			out = append(out, prefix+strings.Join(cur, "/")+suffix)
 			cur, size = nil, 0
 		}
 	}
-	fixed := len("address=/") + len("/")
-	names := append([]string(nil), pl.RefusedNames...)
+	fixed := len(prefix) + len(suffix)
+	names := append([]string(nil), in...)
 	sort.Strings(names)
 	for _, d := range names {
 		add := len(d)
@@ -114,8 +150,31 @@ func (pl *Plan) refusalLines(maxLine int) []string {
 		size += add
 	}
 	flush()
-	if pl.RefuseAllNames {
-		out = append(out, "address=/#/")
+	return out
+}
+
+// exceptRefused is except without the names a refusal covers: a name refused itself or under a
+// refused name stays refused (a server= line for it would win over the refusal, dnsmasq matching the
+// longest name).
+func exceptRefused(except, refused []string) []string {
+	if len(except) == 0 {
+		return nil
+	}
+	ref := nameSet(refused)
+	var out []string
+	for _, d := range except {
+		covered := false
+		for n := d; n != "" && !covered; {
+			covered = ref[n]
+			i := strings.IndexByte(n, '.')
+			if i < 0 {
+				break
+			}
+			n = n[i+1:]
+		}
+		if !covered {
+			out = append(out, d)
+		}
 	}
 	return out
 }

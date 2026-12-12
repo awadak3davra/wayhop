@@ -3,6 +3,50 @@
 All notable changes to WayHop are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.6.3] — 2026-12-12
+
+Fixes from the first public bug report (issue #1) and a review of both routers' install, uninstall
+and routing planes.
+
+### Added
+- **XHTTP import from more formats.** Clash/mihomo `network: xhttp` with `xhttp-opts` is imported
+  instead of refused, a sing-box-extended JSON `xhttp` transport is read back in full, and Xray's
+  `downloadSettings` (a separate download server) is carried as the fork's `download`. The download
+  server gets its own anti-loop bypass route.
+- **`wayhop routing-off`** (KeeneticOS) takes WayHop's routing off; the package removal runs it.
+
+### Changed
+- **Working exits first.** A fastest group's card and the Dashboard list the exits that answer
+  first, in their saved order; the rest fold under "Show all".
+- **Subscription filter is easier to reach.** The card is now "Subscription: filter and
+  auto-refresh", shows the filter before the first import, and the import dialog links to it.
+- **Provider info entries** (placeholder addresses such as 127.0.0.1 or 0.0.0.0, the all-zero UUID,
+  status-message names) and entries the filter leaves out are taken out of fastest and in-order
+  groups; with "Remove entries that disappeared" they are removed. A manual group is never changed,
+  a group is never emptied, and an endpoint you added yourself is never removed.
+- **XHTTP endpoints held off on a stock core are marked**, and a refresh switches them on once
+  sing-box-extended is installed. Switching one off yourself keeps it off.
+- **Installers:** `install.sh -y` no longer installs sing-box on a fresh install; `--with-sing-box`
+  opts in. OpenWrt sysupgrade keeps the binary, its service and the feed files.
+
+### Fixed
+- **Subscription filter could not be saved.** Settings dropped the card's Save filter, Refresh now
+  and checkbox controls on most page loads.
+- **XHTTP disabled and Apply blocked on a slow core.** A 4 s `sing-box version` probe timed out on a
+  cold KeeneticOS core, so XHTTP endpoints could not be saved and Apply refused. One shared 15 s
+  probe now serves every check, its last answer is kept across restarts, and a retry no longer
+  stalls the panel.
+- **hysteria2 `fm=`** with top-level obfs was dropped on import.
+- **Uninstall** removes WayHop's ip rules, nftables/iptables plane, DNS forward and fast-path files,
+  and only WayHop's, on both OpenWrt and KeeneticOS.
+- **Routing planes:** replies and router-addressed flows are never marked into a tunnel; IPv6 is
+  masqueraded out of tunnel devices of a dual-stack plan; teardown finishes past a failed command.
+- **OpenWrt:** kill-switched remote rule-set lists are protected while the core is absent; with
+  "IPv4 only" / "IPv6 only" the dropped family is answered locally; routing off sets dnsmasq's
+  forward to WayHop's resolver aside; named firewall zones are parsed and a tunnel is moved out of
+  its old zone.
+- **Shutdown** saves state before the HTTP drain; the traffic stream backs off while the core is down.
+
 ## [0.6.2] — 2026-12-11
 
 WayHop no longer depends on sing-box unless a connection needs it. Removing sing-box from a router

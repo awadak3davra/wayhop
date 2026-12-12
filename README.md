@@ -5,7 +5,7 @@
 **A router web panel for modern VPN and proxy protocols, with failover, selective routing and an Apply that undoes itself.**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-22a06b?style=flat-square)](LICENSE)
-[![Release](https://img.shields.io/badge/release-v0.6.2-0097dc?style=flat-square)](../../releases/latest)
+[![Release](https://img.shields.io/badge/release-v0.6.3-0097dc?style=flat-square)](../../releases/latest)
 [![Go](https://img.shields.io/badge/go-1.22+-00ADD8?style=flat-square&logo=go&logoColor=white)](go.mod)
 [![Platforms](https://img.shields.io/badge/router-OpenWrt%20%C2%B7%20Keenetic%20%C2%B7%20Entware-151c28?style=flat-square)](#supported-platforms-and-cpus)
 [![Arches](https://img.shields.io/badge/arch-mipsle%20%C2%B7%20mips%20%C2%B7%20arm%20%C2%B7%20arm64%20%C2%B7%20amd64-555?style=flat-square)](#supported-platforms-and-cpus)
@@ -55,20 +55,17 @@ installer takes a backup before it swaps the binary.
 
 </details>
 
-## What's new in 0.6.2
+## What's new in 0.6.3
 
-sing-box is now optional unless a connection needs it. The highlights:
+Fixes from the first public bug report, and cleaner install and removal on both platforms:
 
-- **Runs without sing-box.** On OpenWrt, as on KeeneticOS, WayHop's own resolver serves DoH, DoT and
-  plain DNS in `fast` mode, and applies the "IPv4 only" / "IPv6 only" strategy. Remote `.srs` lists
-  are read by WayHop itself and kept on flash, so they are filled at boot with no core.
-- **Safe when the core goes away.** If sing-box is removed or stays down, WayHop moves what it carried
-  to a core-free form and puts it back when the core returns; kill-switched lists stay blocked. It
-  also removes the nftables redirect and routing rules a dead core leaves behind.
-- **Routing off means off.** Switching routing off also stops WayHop's DNS steering, and **Apply and
-  switch routing on** applies the saved configuration instead of replaying the last one.
-- **Clearer panel and installers.** Components and Diagnostics name what needs sing-box, a failed
-  switch shows its reason and remedy, and upgrades no longer reinstall a removed core.
+- **Working exits first** on fastest groups and the Dashboard, in their saved order.
+- **Subscriptions:** the filter is reachable from the import dialog and can be saved again; provider
+  info entries (127.0.0.1, zero UUID, status lines) stay out of automatic groups.
+- **XHTTP:** imported from Clash/mihomo and sing-box JSON, `downloadSettings` included; a slow core
+  start no longer disables XHTTP or blocks Apply.
+- **Install and uninstall:** `-y` no longer pulls in sing-box, and uninstall removes WayHop's
+  routing and DNS plane, and only WayHop's.
 
 Everything else is in the [changelog](CHANGELOG.md).
 
@@ -225,9 +222,10 @@ sh bootstrap.sh -- --port 8089
 It runs pre-flight checks (free flash, RAM, clock/NTP, internet reachability, and the `ip` / `ipset`
 / `iptables` routing dependencies), then scans for conflicts (whatever already listens on the UI
 port, `keen-pbr`, a stray `sing-box`, a previous install) and offers to resolve each one. Piped from
-`curl` there is no TTY, so every prompt takes its default. Two of those defaults are yes, because
-they are the install rather than a change to the router's own setup: the missing routing packages,
-and sing-box. The rest stay conservative - it moves WayHop to a free port (8089, 8090, 8091, 8099
+`curl` there is no TTY, so every prompt takes its default. One of those defaults is yes, because
+it is the install rather than a change to the router's own setup: the missing routing packages.
+sing-box defaults to no (fast mode needs none); add `--with-sing-box` to install it. The rest stay
+conservative - it moves WayHop to a free port (8089, 8090, 8091, 8099
 or 18088) rather than disturbing whatever holds `:8088`, and it never disables a foreign service. It then installs the binary with an atomic swap and a single rolling
 backup, installs the init script and a default config, starts the service and health-checks the UI.
 
@@ -257,8 +255,8 @@ The exit code reflects the real outcome: a UI that did not come up exits non-zer
      account exists, this flag is ignored.
 
 2. **sing-box** is what carries the proxy protocols, and the installer already offered to install
-   it - piped from `curl` it installs it without asking, except on an OpenWrt overlay too small to
-   hold it. If you declined or the router had no package for it, add it later with `opkg install
+   it - piped from `curl` it skips it unless you pass `--with-sing-box` (and on an OpenWrt overlay
+   too small to hold it). If you declined or the router had no package for it, add it later with `opkg install
    sing-box`, or from the **Components** page, which can install and update sing-box and
    `amneziawg-go` on the router. WayHop detects the core and enables Apply. (WireGuard
    and AmneziaWG route natively in the kernel and need none of this, except an AmneziaWG 3
@@ -538,7 +536,7 @@ One arch by hand:
 
 ```sh
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath \
-  -ldflags "-s -w -X wayhop/internal/version.Version=0.6.2" \
+  -ldflags "-s -w -X wayhop/internal/version.Version=0.6.3" \
   -o wayhop-arm64 ./cmd/wayhop
 ```
 

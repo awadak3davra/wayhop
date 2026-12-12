@@ -735,6 +735,40 @@ func writeMangleChain(b *strings.Builder, ipt, hook, match, ch string, specs []s
 	b.WriteString("}\n")
 }
 
+// iptablesInboundGuardSpecs keep the marking chain's classification to the original direction of flows
+// that start at the LAN, as inboundGuardLines do on the nft plane. They sit after the connmark restore
+// and before the first zone rule, so a flow WayHop marked keeps its restored mark in both directions.
+//
+//   - A reply-direction packet is never classified. The reply of a flow that came in from outside (a
+//     port forward to a LAN server, a listed peer reaching it) has that remote peer as its
+//     destination, and a zone naming the peer (or a device-scoped list naming the LAN server as its
+//     source) marked it into a tunnel: it left by the tunnel with the wrong source and the save pinned
+//     the flow there. A reply WayHop's restore did set still gets an access policy's whole mark, as
+//     the slot rewrite at the bottom of the chain gave it before.
+//   - Every original-direction packet arriving on the WAN uplink returns unmarked. That is the
+//     inbound side of a port forward (addressed to the router, ahead of its DNAT) and any other flow
+//     the outside opened, so a 0.0.0.0/0 list or an "everyone except" zone no longer marks it and
+//     saves a tunnel into its connmark; its connmark stays clear and its replies, returned above,
+//     route by the main table. The nft plane matches `fib daddr type local` instead; its iptables
+//     form, `-m addrtype --dst-type LOCAL`, cannot be used here: KeeneticOS does not load xt_addrtype
+//     (see dnsFastRedirectRules), and a rule the kernel refuses fails the whole restore commit.
+//     Without a valid WAN interface name only the reply guard is rendered.
+//
+// Both need xt_conntrack, which the plane already relies on (the dynamic sets' refresh, FakeIP's
+// gap drop).
+func (pl *Plan) iptablesInboundGuardSpecs(io IpsetOptions) []string {
+	var out []string
+	for _, ps := range pl.NDMPolicySlots() {
+		out = append(out, fmt.Sprintf("-m conntrack --ctdir REPLY -m mark --mark %s/%s -j MARK --set-xmark %s/0xffffffff",
+			hexMark(ps.Slot), hexMark(pl.Mask), hexMark(ps.Mark)))
+	}
+	out = append(out, "-m conntrack --ctdir REPLY -j RETURN")
+	if ValidIfaceName(io.WanIface) {
+		out = append(out, "-i "+io.WanIface+" -j RETURN")
+	}
+	return out
+}
+
 // renderMangleAndNat writes the marking chains, the NAT and MSS rules and the DNS redirect.
 func (pl *Plan) renderMangleAndNat(b *strings.Builder, io IpsetOptions) {
 	mask := hexMark(pl.Mask)
@@ -773,6 +807,7 @@ func (pl *Plan) renderMangleAndNat(b *strings.Builder, io IpsetOptions) {
 		// ipset — e.g. a DNS-populated domain entry expiring after its timeout — instead of
 		// silently falling back to the WAN default mid-connection (a censored-traffic leak).
 		add("-j CONNMARK --restore-mark --nfmask %s --ctmask %s", mask, mask)
+		specs = append(specs, pl.iptablesInboundGuardSpecs(io)...)
 		for _, z := range pl.Zones {
 			if z.SrcScoped {
 				// Source-scoped zone: the bypass RETURN above already exited peer-dst traffic, so a
@@ -1371,7 +1406,7 @@ func (pl *Plan) DnsmasqIpsetConfig(io IpsetOptions, maxLine int) string {
 			batch("server", pinned, "/"+io.KillSwitchDNS)
 		}
 	}
-	for _, line := range pl.refusalLines(maxLine) {
+	for _, line := range pl.refusalLines(maxLine, pl.RefusedNames) {
 		b.WriteString(line + "\n")
 	}
 	return b.String()

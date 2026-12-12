@@ -9,6 +9,9 @@ import (
 	"sync"
 	"time"
 
+	"wayhop/internal/config"
+	"wayhop/internal/model"
+	"wayhop/internal/pbr"
 	"wayhop/internal/platform"
 )
 
@@ -202,6 +205,8 @@ func (s *Server) publishCoreGuard(g *coreGuardRecord) {
 	s.applyState.mu.Lock()
 	defer s.applyState.mu.Unlock()
 	s.applyState.guard = g
+	s.syncGuardFormLiveLocked()
+	s.guardBypass.Store(nil) // set again by an engage whose form refuses every name (setGuardBypass)
 }
 
 // coreGuardApplies reports a committed revision the guard can stand in for: a recorded, non-demo
@@ -379,6 +384,7 @@ func (s *Server) engageCoreGuard(ctx context.Context, committed *appliedRevision
 	g := &coreGuardRecord{Committed: committed, Form: form.Rev, Reason: reason, Since: time.Now(),
 		Moved: form.Moved, Message: coreGuardMessage(reason, form.Moved)}
 	s.publishCoreGuard(g)
+	s.setGuardBypass(g)
 	s.coreGuard.mu.Lock()
 	s.coreGuard.lastErr, s.coreGuard.lastAlert, s.coreGuard.nextTry = "", "", time.Time{}
 	s.coreGuard.lifts, s.coreGuard.corelessFor = 0, nil
@@ -575,6 +581,9 @@ func (s *Server) buildCoreGuardForm(ctx context.Context, committed *appliedRevis
 	if committed.Desired == nil {
 		return nil, errors.New("the applied configuration does not record what was asked for, so no form without the core can be derived from it")
 	}
+	if why := openwrtModeWithoutForm(s.detectedPlatform(), committed.Desired.Config); why != "" {
+		return nil, errors.New(why)
+	}
 	capset := s.capabilitySet(ctx, false)
 	caps := s.planCapabilities(capset)
 	nativeResolver := s.detectedPlatform() == platform.Keenetic && keeneticNativeResolver(committed.Desired.Config)
@@ -582,12 +591,15 @@ func (s *Server) buildCoreGuardForm(ctx context.Context, committed *appliedRevis
 	if err != nil {
 		return nil, err
 	}
-	refusal, err := coreFreeRefusals(committed.Desired.Profile, prof)
+	refusal, err := coreFreeRefusals(committed.Desired.Profile, prof, s.guardRemoteContent)
 	if err != nil {
 		return nil, err
 	}
 	if err := prof.Validate(); err != nil {
 		return nil, fmt.Errorf("its form without the core is not a valid configuration: %w", err)
+	}
+	if why := killSwitchedDefault(prof); why != "" {
+		return nil, errors.New(why)
 	}
 	if s.datapathRequiresCore(cfg, prof) {
 		why := ""
@@ -612,6 +624,12 @@ func (s *Server) buildCoreGuardForm(ctx context.Context, committed *appliedRevis
 	kernelOptions, _ := s.applyKernelOptions(desired, ndm, host)
 	if kernelOptions != nil {
 		kernelOptions.RefuseNames, kernelOptions.RefuseAllNames = refusal.Names, refusal.All
+		kernelOptions.RefuseRemoteLists = refusal.RemoteLists
+		if refusal.All {
+			if except := s.guardRecoveryOptions(ctx); len(except) > 0 {
+				kernelOptions.RefuseAllExcept = except
+			}
+		}
 		kernelOptions.KillSwitchBlocks = killSwitchBlocks(committed.Desired.Profile, prof)
 	}
 	m, _, err := materialize(materializeInput{
@@ -625,15 +643,108 @@ func (s *Server) buildCoreGuardForm(ctx context.Context, committed *appliedRevis
 		return nil, errors.New("its form without the core still materializes a core")
 	}
 	if !refusal.empty() {
-		if why := formRefusesNames(&m); why != "" {
+		if why := formRefusesNames(&m, refusal); why != "" {
 			return nil, fmt.Errorf("%s must have names refused while sing-box is away, and here they cannot be (%s), so the configuration is kept as it is (fail closed)",
 				strings.Join(refusal.Subjects, ", "), why)
 		}
 		moved = append(moved, refusal.Moved...)
+		if line := guardRecoveryLine(m.kernelPlan(), s.guardBypassApplies(m.kernelPlan())); line != "" {
+			moved = append(moved, line)
+		}
 	}
 	rev := &appliedRevision{Rev: committed.Rev, At: committed.At, Desired: committed.Desired,
 		Materialization: m, Build: s.engineBuild()}
 	return &coreGuardForm{Rev: rev, Moved: moved}, nil
+}
+
+// guardRecoveryLine says what keeps the router able to recover while plan refuses every name: the
+// exceptions it keeps answered, and the bypass of WayHop's own lookups when setGuardBypass puts one in
+// place for this form. The bypass reads dnsmasq's upstreams when a lookup needs them, so it is worded
+// as working once dnsmasq has some. "" when the plan refuses only some names or nothing keeps it
+// recoverable.
+func guardRecoveryLine(plan *pbr.Plan, bypass bool) string {
+	if plan == nil || !plan.RefuseAllNames {
+		return ""
+	}
+	var keeps []string
+	if len(plan.RefuseAllExcept) > 0 {
+		keeps = append(keeps, "the router's NTP servers and package feeds still resolve")
+	}
+	if bypass {
+		keeps = append(keeps, "WayHop's own downloads ask the upstream DNS servers in dnsmasq's configuration directly, once it has any")
+	}
+	if len(keeps) == 0 {
+		return ""
+	}
+	return strings.Join(keeps, ", and ") + ", so the router can recover"
+}
+
+// guardRemoteContent is a remote list's content as WayHop decoded it (internal/srs) or read back from
+// its copy on flash at boot (remotepersist.go): the RAM copy the fast plane's compile and its snippet
+// use, of the list's current source.
+func (s *Server) guardRemoteContent(rl model.RoutingList) (pbr.RemoteSet, bool) {
+	s.fastDNS.mu.Lock()
+	defer s.fastDNS.mu.Unlock()
+	e, ok := s.fastDNS.remote[rl.ID]
+	if !ok || e.fetched.IsZero() || rl.Source == "" || e.set.Source != rl.Source {
+		return pbr.RemoteSet{}, false
+	}
+	return e.set, true
+}
+
+// openwrtModeWithoutForm says why the guard has no core-free form for an OpenWrt configuration in a
+// routing mode other than fast ("" for fast, another platform, or the demo).
+//
+// Only the fast mode has a datapath without sing-box (generator DatapathNativeOnly): the kernel plane
+// with the fast DNS plane (dnsmasq nftset) for the lists' names. The other modes hand the LAN, or what
+// their kernel plane does not match, to the core. Their core-free equivalent would be the fast mode,
+// but switching modes changes how every flow is routed and rewrites dnsmasq's configuration, which
+// needs a dnsmasq built with nftset; an Apply's review checks that, the guard runs none. So the guard
+// does not switch modes by itself and keeps the committed configuration, naming why and the remedy.
+func openwrtModeWithoutForm(p platform.Platform, cfg config.Config) string {
+	if p != platform.OpenWrt || cfg.Demo {
+		return ""
+	}
+	const tail = " WayHop does not switch the routing mode by itself (that changes how every flow is routed and " +
+		"rewrites dnsmasq's configuration, which only an Apply's review checks), so the configuration is kept as it is; " +
+		"switch the routing mode to fast to run the router without sing-box."
+	switch mode := desiredRoutingMode(cfg); mode {
+	case "fast":
+		return ""
+	case "hybrid":
+		return "in the hybrid routing mode sing-box's TUN carries the lists' names and whatever the kernel plane does not match, " +
+			"and only the fast mode matches names without it." + tail
+	case "tun":
+		return "in the tun routing mode every LAN flow goes through sing-box's TUN and WayHop installs no kernel routing plane, " +
+			"so there is nothing on the router to move the lists to." + tail
+	default:
+		return fmt.Sprintf("in the %q routing mode the LAN reaches the tunnels through sing-box's own proxy and WayHop installs "+
+			"no kernel routing plane, so there is nothing on the router to move the lists to.", mode) + tail
+	}
+}
+
+// killSwitchedDefault says why a form whose default route is blocked by a kill switch cannot stand in
+// for the committed configuration ("" when the default is not blocked).
+//
+// The kernel plane has no catch-all: it routes the lists' and rules' destinations, and everything else
+// takes the router's main table, the provider (pbr Compile skips a default rule; generator
+// DatapathNativeOnly refuses one that is not direct). Blocking the default without the core would
+// need a new fail-closed chain: drop every forwarded LAN flow that leaves by the provider's devices,
+// except to private and link-local destinations and to the destinations of the lists that keep a
+// direct or tunnel exit, for IPv4 and IPv6 and on both fw4 (nft) and fw3 (iptables). Packets to and
+// from the router itself (the panel, ssh, DHCP, DNS) are never forwarded, so such a chain could not
+// lock anyone out of the router; it is not built because it would be the plane's first rule that
+// matches traffic by what NO list names, and getting its exceptions wrong cuts the LAN off the
+// internet. Until it exists the guard keeps the committed configuration and says so.
+func killSwitchedDefault(form model.Profile) string {
+	for _, r := range form.Rules {
+		if r.Default && !r.Disabled && r.Outbound == model.OutboundBlock {
+			return "the default route is under a kill switch, and without sing-box the router has no way to block it: " +
+				"the kernel routing plane carries only the lists' and rules' destinations and sends everything else to the provider, " +
+				"so the configuration is kept as it is (fail closed)"
+		}
+	}
+	return ""
 }
 
 // coreGuardOnBoot is coreGuardBootLocked under applyMu, for boot converge.

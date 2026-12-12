@@ -393,3 +393,76 @@ func TestSubRefresh_TwoAtOnceAddEachServerOnce(t *testing.T) {
 		t.Fatalf("%d endpoints after four refreshes at once, want 3", got)
 	}
 }
+
+// Info entries and entries the filter leaves out that a fastest group already holds (stored by an
+// older build, before an origin or the filter existed) leave the automatic groups on the next
+// refresh, with removal on or off; a manual group's pick stays, and so does a group's only member.
+// With removal on they are removed unless anything else uses them.
+func TestSubRefresh_RejectedLeaveAutomaticGroups(t *testing.T) {
+	const burst = "vless://00000000-0000-0000-0000-000000000000@198.51.100.20:443?security=none#%F0%9F%93%A2%20Burst%3A%20promo"
+	for _, prune := range []bool{false, true} {
+		s, p := subprune_setup(t, prune)
+		s.cfg.Subscription.Exclude = "RU"
+		var a, c, d model.Endpoint
+		for dst, link := range map[*model.Endpoint]string{&a: subprune_a, &c: subprune_c, &d: burst} {
+			e, err := importer.Parse(link)
+			if err != nil {
+				t.Fatalf("%s: %v", link, err)
+			}
+			*dst = *e // no origin: stored by a build before origins, or pasted
+		}
+		lone := model.Endpoint{ID: "lone", Name: "Expires 2026-12-31", Engine: model.EngineSingBox, Protocol: model.ProtoTrojan,
+			Server: "120", Port: 443, Enabled: true, Params: map[string]any{"password": "pw-l"}}
+		if err := s.store.Reconcile(func(pr *model.Profile) bool {
+			pr.Endpoints = append(pr.Endpoints, a, c, d, lone)
+			pr.Groups = append(pr.Groups,
+				model.Group{ID: "auto", Name: "Auto", Type: model.GroupURLTest, Members: []string{a.ID, c.ID, d.ID}},
+				model.Group{ID: "pick", Name: "Pick", Type: model.GroupSelector, Members: []string{c.ID}},
+				model.Group{ID: "only", Name: "Only", Type: model.GroupFallback, Members: []string{"lone"}})
+			return true
+		}); err != nil {
+			t.Fatal(err)
+		}
+		p.set(subprune_a, subprune_c, burst)
+		_, res := subprune_refresh(t, s)
+
+		prof := s.store.Profile()
+		members := func(id string) []string {
+			for _, g := range prof.Groups {
+				if g.ID == id {
+					return g.Members
+				}
+			}
+			return nil
+		}
+		if got := members("auto"); len(got) != 1 || got[0] != a.ID {
+			t.Errorf("prune=%v: Auto = %v, want only %s", prune, got, a.ID)
+		}
+		if got := members("pick"); len(got) != 1 || got[0] != c.ID {
+			t.Errorf("prune=%v: a manual group's pick changed: %v", prune, got)
+		}
+		if got := members("only"); len(got) != 1 {
+			t.Errorf("prune=%v: a group was emptied: %v", prune, got)
+		}
+		if res.Ungrouped != 2 || res.InfoN != 1 || res.Filtered != 1 {
+			t.Errorf("prune=%v: result %+v", prune, res)
+		}
+		has := map[string]bool{}
+		for _, e := range prof.Endpoints {
+			has[e.ID] = true
+		}
+		if !has[a.ID] || !has[c.ID] || !has["lone"] {
+			t.Errorf("prune=%v: removed a server in use or the operator's own: %v", prune, has)
+		}
+		if prune {
+			if has[d.ID] || res.Removed != 1 {
+				t.Errorf("prune on: the info entry stays (removed %d)", res.Removed)
+			}
+		} else if !has[d.ID] || res.FilteredStored != 2 {
+			t.Errorf("prune off: removed something or did not say (filtered_stored %d)", res.FilteredStored)
+		}
+		if err := prof.Validate(); err != nil {
+			t.Errorf("prune=%v: profile does not validate: %v", prune, err)
+		}
+	}
+}

@@ -318,8 +318,12 @@ func TestClashRealWorldShapes(t *testing.T) {
     encryption: mlkem768x25519plus.native.0rtt.SYNTHETICKEYMATERIAL
 `
 	eps, errs := ParseClash(yaml)
-	if len(eps) != 2 {
-		t.Fatalf("want 2 endpoints (up, plainws), got %d; errs=%v", len(eps), errs)
+	// xh imports as XHTTP now (clash_xhttp.go): sing-box-extended carries it.
+	if len(eps) != 3 {
+		t.Fatalf("want 3 endpoints (up, plainws, xh), got %d; errs=%v", len(eps), errs)
+	}
+	if got := eps[2].Transport; !eps[2].UsesXHTTP() || got.Path != "/x" {
+		t.Errorf("xhttp-opts: transport = %+v, want xhttp /x", got)
 	}
 	if got := eps[0].Transport; got == nil || got.Type != "httpupgrade" || got.Path != "/up" || got.Host != "up.example.com" {
 		t.Errorf("ws-opts.v2ray-http-upgrade: transport = %+v, want httpupgrade /up up.example.com", got)
@@ -328,8 +332,8 @@ func TestClashRealWorldShapes(t *testing.T) {
 		t.Errorf("plain ws became %+v", got)
 	}
 	joined := strings.Join(errs, "\n")
-	if len(errs) != 2 || !strings.Contains(joined, "XHTTP") || !strings.Contains(joined, "VLESS encryption") {
-		t.Errorf("want an XHTTP and a VLESS-encryption refusal, got %v", errs)
+	if len(errs) != 1 || !strings.Contains(joined, "VLESS encryption") {
+		t.Errorf("want a VLESS-encryption refusal alone, got %v", errs)
 	}
 	if strings.Contains(joined, "SYNTHETICKEYMATERIAL") {
 		t.Errorf("refusal echoes the encryption key: %v", errs)

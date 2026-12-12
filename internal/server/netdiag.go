@@ -98,7 +98,9 @@ func (s *Server) handleNetDiagStream(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "data: %s\n\n", line)
 		flusher.Flush()
 	}
-	ctx := r.Context()
+	// Cancelled on shutdown too, so a running traceroute does not hold the HTTP drain for its 70 s.
+	ctx, stopStream := s.streamContext(r)
+	defer stopStream()
 	dns := func(c context.Context) {
 		// The lookup does NOT take the selected exit, and the section it sits in is titled "one tool,
 		// one exit". DNSLookup resolves through the router's own resolver path, whatever the operator

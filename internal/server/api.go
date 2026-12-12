@@ -159,6 +159,10 @@ func (s *Server) handleTrafficStream(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
+		case <-s.streamsDone():
+			// The daemon is shutting down: end the stream so the HTTP drain is not held by a
+			// dashboard that stays open (the browser's EventSource reconnects to the new daemon).
+			return
 		case <-ping.C:
 			if !send(": ping\n\n") {
 				return

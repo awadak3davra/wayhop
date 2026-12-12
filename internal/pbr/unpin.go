@@ -35,8 +35,9 @@ var unpinnablePrivate = []netip.Prefix{
 	netip.MustParsePrefix("fc00::/7"),
 }
 
-// unpinGuardPref and unpinRoutePref sit ahead of the private excludes (RulePref-3..-1) and of the
-// KeeneticOS policy backstop (RulePref-4).
+// unpinGuardPref and unpinRoutePref sit ahead of the private excludes (RulePref-3..-1 on the ipset
+// plane, the nft plane's mark-scoped pin at RulePref-4: privatePinRules) and of the KeeneticOS policy
+// backstop (RulePref-4).
 func unpinGuardPref(opt Options) int { return opt.RulePref - 6 }
 func unpinRoutePref(opt Options) int { return opt.RulePref - 5 }
 

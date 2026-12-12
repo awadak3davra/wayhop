@@ -89,7 +89,7 @@ func (s *Server) openwrtPlaneFindings(ctx context.Context, cfg config.Config, pr
 		out = append(out, offloadHWFindings(cfg, plan)...)
 	}
 	out = append(out, s.fastDNSReview(ctx, cfg, prof, plan)...)
-	out = append(out, guardSizeFindings(plan)...)
+	out = append(out, guardSizeFindings(plan, s.guardRemoteCount(plan))...)
 	out = append(out, s.namesHoldFindings(cfg, plan)...)
 	out = append(out, killSwitchResolverFindings(cfg, prof)...)
 	out = append(out, resetUnavailableFindings(prof)...)
@@ -422,8 +422,8 @@ func uciFlowOffloading(firewall string) bool {
 // rewrite and a few MB of nft's memory; a 256 MB router may have about 68 MB free.
 const ksGuardCeiling = 20000
 
-func guardSizeFindings(plan *pbr.Plan) []PlanFinding {
-	n := plan.GuardedElements()
+func guardSizeFindings(plan *pbr.Plan, remote int) []PlanFinding {
+	n := plan.GuardedElements() + remote
 	if n <= ksGuardCeiling {
 		return nil
 	}

@@ -302,8 +302,12 @@ func TestInstallCmdsByPackageManager(t *testing.T) {
 	if apk.PackageManager != "apk" {
 		t.Errorf("PackageManager = %q, want apk", apk.PackageManager)
 	}
-	if apk.InstallCmds["amneziawg"] != "apk add kmod-amneziawg" || apk.InstallCmds["wireguard"] != "apk add kmod-wireguard" {
+	if apk.InstallCmds["wireguard"] != "apk add kmod-wireguard" {
 		t.Errorf("apk install cmds = %v, want apk-add forms", apk.InstallCmds)
+	}
+	// kmod-amneziawg is not in OpenWrt's feeds: no bare command, the Components page installs it.
+	if cmd, ok := apk.InstallCmds["amneziawg"]; ok {
+		t.Errorf("amneziawg must get no bare install command, got %q", cmd)
 	}
 	// opkg present → "opkg install".
 	opkg := decideOpenWrt(hostInputs{tools: map[string]bool{"opkg": true}})

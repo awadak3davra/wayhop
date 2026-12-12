@@ -214,10 +214,13 @@ func (adapter *exactOpenWrtNativeAdapter) targetConverged(
 	if err != nil {
 		return false, errExactOpenWrtOperation
 	}
-	if zone, ok := netvpn.FindZone(netvpn.ParseFirewallZones(firewall), plan.Zone); ok {
+	zones := netvpn.ParseFirewallZones(firewall)
+	if zone, ok := netvpn.FindZone(zones, plan.Zone); ok {
 		for _, iface := range zone.Networks {
 			if iface == plan.Iface {
-				return true, nil
+				// In its zone, and out of every zone the plan takes it out of: a tunnel in two
+				// zones answers to the old zone's rules.
+				return len(plan.ZoneVerifyAgainst(firewall)) == 0, nil
 			}
 		}
 	}

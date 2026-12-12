@@ -105,6 +105,21 @@ func (pl *Plan) guardedZones() []guardedZone {
 	return out
 }
 
+// GuardedRemoteLists is the remote rule-set lists of the zones the guard covers, by list id, each
+// with the source the plan was reviewed with (Zone.RemoteSource). Their prefixes are not in the
+// plan; the daemon tells the guard them (NamesHold.Remote).
+func (pl *Plan) GuardedRemoteLists() map[string]string {
+	out := map[string]string{}
+	for _, g := range pl.guardedZones() {
+		if id := g.zone.RemoteList; id != "" {
+			if _, seen := out[id]; !seen {
+				out[id] = g.zone.RemoteSource
+			}
+		}
+	}
+	return out
+}
+
 // HasNftGuard reports whether the plan has anything for the guard to hold.
 func (pl *Plan) HasNftGuard() bool {
 	return pl != nil && (len(pl.guardedZones()) > 0 || len(pl.GuardV6) > 0 || len(pl.GuardNameSets) > 0)
@@ -196,6 +211,127 @@ type NamesHold struct {
 	// Only tunnels that are not the provider's side are told. Like Local, it is not part of the names
 	// hold and every plan gets it.
 	Source []GuardSource
+	// Remote is the prefixes of the kill-switched remote rule-set lists (Zone.RemoteList), by list
+	// id: the content the plane's rlist sets are filled from, which the plan itself never carries.
+	// Without it such a list's zone has no address set the guard can match, and its prefixes were
+	// held by nothing from the boot until WayHop had loaded the list, nor whenever wayhop_pbr was
+	// lost. An entry is used only for a zone whose RemoteSource it is of (GuardSourceSum); a zone
+	// without one renders no remote match. The daemon fills it from the RAM copy, or from the
+	// guard's own boot copy when the RAM copy has nothing of that source (GuardRemoteFromProgram).
+	Remote map[string]GuardRemote
+}
+
+// GuardRemote is the prefixes of one remote rule-set list as the guard holds them.
+type GuardRemote struct {
+	// Source is GuardSourceSum of the URL the prefixes were fetched from.
+	Source string
+	CIDRs  []string
+}
+
+// GuardSourceSum names a remote list's source in the guard's program without writing the URL (it
+// may carry a token) to flash.
+func GuardSourceSum(source string) string {
+	sum := sha256.Sum256([]byte(source))
+	return fmt.Sprintf("%x", sum[:12])
+}
+
+// guardRemoteTag starts the comment line that says which list and source a zone's remote sets
+// (`<zone>_r4`, `<zone>_r6`) are of, so the daemon can read them back from the boot copy.
+const guardRemoteTag = "# wayhop remote "
+
+// remoteFor is the prefixes the guard holds for a zone's remote list, by family; ok is false when the
+// hold carries none of the zone's source.
+func (hold NamesHold) remoteFor(z Zone) (v4, v6 []string, ok bool) {
+	if z.RemoteList == "" {
+		return nil, nil, false
+	}
+	r, has := hold.Remote[z.RemoteList]
+	if !has || r.Source != GuardSourceSum(z.RemoteSource) {
+		return nil, nil, false
+	}
+	v4, v6, _ = classifyCIDRs(r.CIDRs)
+	return v4, v6, true
+}
+
+// remoteMatches is zoneMatches for the zone's remote prefixes (the rlist lines of the marking
+// chain), on the guard's own copies of them. IPv6 is matched even where the plane does not carry it
+// (DNSNoV6: the list's tunnel is IPv4-only): no tunnel of the list can take it, so it is dropped,
+// as GuardV6 does for a static list.
+func remoteMatches(z Zone, v4, v6 []string) []string {
+	pre := z.srcMatchPrefix()
+	neg := ""
+	if z.SrcNegate {
+		neg = "!= "
+	}
+	var out []string
+	if len(v4) > 0 && (z.SrcNegate || len(z.SrcV4) > 0 || len(z.SrcV6) == 0) {
+		src := ""
+		if len(z.SrcV4) > 0 {
+			src = fmt.Sprintf("ip saddr %s@%s_s4 ", neg, z.Name)
+		}
+		out = append(out, fmt.Sprintf("%s%sip daddr @%s_r4", pre, src, z.Name))
+	}
+	if len(v6) > 0 && (z.SrcNegate || len(z.SrcV6) > 0 || len(z.SrcV4) == 0) {
+		src := ""
+		if len(z.SrcV6) > 0 {
+			src = fmt.Sprintf("ip6 saddr %s@%s_s6 ", neg, z.Name)
+		}
+		out = append(out, fmt.Sprintf("%s%sip6 daddr @%s_r6", pre, src, z.Name))
+	}
+	return out
+}
+
+// GuardRemoteFromProgram reads back the remote prefixes a guard program holds (RenderNftGuardWith),
+// by list id: what the boot copy on flash held when the daemon last wrote it.
+func GuardRemoteFromProgram(program string) map[string]GuardRemote {
+	out := map[string]GuardRemote{}
+	var id, zone string
+	var cur GuardRemote
+	flush := func() {
+		if id != "" && len(cur.CIDRs) > 0 {
+			out[id] = cur
+		}
+		id, zone, cur = "", "", GuardRemote{}
+	}
+	for _, line := range strings.Split(program, "\n") {
+		line = strings.TrimSpace(line)
+		if rest, ok := strings.CutPrefix(line, guardRemoteTag); ok {
+			flush()
+			// zone <name> list <quoted id> source <sum>
+			f := strings.Fields(rest)
+			if len(f) != 6 || f[0] != "zone" || f[2] != "list" || f[4] != "source" {
+				continue
+			}
+			q, err := strconv.Unquote(f[3])
+			if err != nil || q == "" {
+				continue
+			}
+			id, zone, cur.Source = q, f[1], f[5]
+			continue
+		}
+		if id == "" {
+			continue
+		}
+		if !strings.HasPrefix(line, "set "+zone+"_r4 ") && !strings.HasPrefix(line, "set "+zone+"_r6 ") {
+			flush()
+			continue
+		}
+		_, elems, ok := strings.Cut(line, "elements = { ")
+		if !ok {
+			flush()
+			continue
+		}
+		elems, _, _ = strings.Cut(elems, " }")
+		for _, e := range strings.Split(elems, ",") {
+			if p, err := netip.ParsePrefix(strings.TrimSpace(e)); err == nil {
+				cur.CIDRs = append(cur.CIDRs, p.String())
+			} else if a, err := netip.ParseAddr(strings.TrimSpace(e)); err == nil {
+				cur.CIDRs = append(cur.CIDRs, netip.PrefixFrom(a, a.BitLen()).String())
+			}
+		}
+	}
+	flush()
+	return out
 }
 
 // GuardLocal is one route of the router's own: a prefix and the device it is reached by.
@@ -529,6 +665,15 @@ func (pl *Plan) RenderNftGuardWith(hold NamesHold) string {
 	fmt.Fprintf(&b, "table inet %s {\n", GuardTable)
 	for _, g := range zones {
 		z := g.zone
+		if r4, r6, ok := hold.remoteFor(z); ok && len(r4)+len(r6) > 0 {
+			fmt.Fprintf(&b, "\t%szone %s list %q source %s\n", guardRemoteTag, z.Name, z.RemoteList, GuardSourceSum(z.RemoteSource))
+			if len(r4) > 0 {
+				fmt.Fprintf(&b, "\tset %s_r4 { type ipv4_addr; flags interval; elements = { %s } }\n", z.Name, nftElements(r4))
+			}
+			if len(r6) > 0 {
+				fmt.Fprintf(&b, "\tset %s_r6 { type ipv6_addr; flags interval; elements = { %s } }\n", z.Name, nftElements(r6))
+			}
+		}
 		for _, set := range []struct {
 			suffix, typ string
 			elems       []string
@@ -570,6 +715,9 @@ func (pl *Plan) RenderNftGuardWith(hold NamesHold) string {
 	n := 0
 	for _, g := range zones {
 		matches := zoneMatches(g.zone)
+		if r4, r6, ok := hold.remoteFor(g.zone); ok {
+			matches = append(matches, remoteMatches(g.zone, r4, r6)...)
+		}
 		if len(matches) == 0 {
 			continue
 		}

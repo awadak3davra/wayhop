@@ -21,7 +21,6 @@ import (
 	"wayhop/internal/binstore"
 	"wayhop/internal/changeset"
 	"wayhop/internal/config"
-	"wayhop/internal/core"
 	"wayhop/internal/dnsaudit"
 	"wayhop/internal/generator"
 	"wayhop/internal/keenetic"
@@ -273,13 +272,15 @@ func (s *Server) runtimeFacts(ctx context.Context) platform.RuntimeFacts {
 
 	// A binary somewhere on PATH is not proof the CONFIGURED core can run. Check the configured
 	// path, that it is executable, and that it actually answers a version query.
+	// The answer comes from coreVersion, the one probe the generator also reads: its own 4 s budget
+	// here read a cold 45-65 MB core on a low-RAM router as not runnable, so for five minutes every
+	// connection save was stored disabled and Apply refused "core unavailable", while the generator's
+	// longer probe of the same binary succeeded.
 	if bin := strings.TrimSpace(c.SingBox.Bin); bin != "" {
 		if st, err := os.Stat(bin); err == nil && !st.IsDir() && st.Mode()&0o111 != 0 {
-			vctx, cancel := context.WithTimeout(ctx, 4*time.Second)
-			if v, err := core.New(bin, c.SingBox.Config).Version(vctx); err == nil {
-				rt.SingboxRunnable, rt.SingboxVersion = true, strings.TrimSpace(v)
+			if v := s.coreVersion(c); v != "" {
+				rt.SingboxRunnable, rt.SingboxVersion = true, v
 			}
-			cancel()
 		}
 	}
 
@@ -612,7 +613,7 @@ func (s *Server) datapathRequiresCore(cfg config.Config, prof model.Profile) boo
 		return false
 	}
 	if s.detectedPlatform() == platform.OpenWrt && !cfg.Demo && mode == "fast" {
-		nativeDNS := openwrtNativeDNS(platform.OpenWrt, cfg, prof)
+		nativeDNS := openwrtNativeDNS(platform.OpenWrt, cfg, prof, openwrtResolverBindings(&prof, nil))
 		opts := s.pbrCompileOptions(cfg)
 		held := remoteHeld(&prof, opts.RemoteSets)
 		if generator.FastPlaneCoreFreeHeld(&prof, nativeDNS, held) && !telegramNeedsCore(cfg) {

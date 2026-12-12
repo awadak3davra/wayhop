@@ -1,9 +1,12 @@
 package server
 
 import (
+	"strings"
+
 	"wayhop/internal/config"
 	"wayhop/internal/keenetic"
 	"wayhop/internal/model"
+	"wayhop/internal/nativeplan"
 	"wayhop/internal/pbr"
 	"wayhop/internal/platform"
 )
@@ -34,26 +37,66 @@ func nativeResolverHere(plat platform.Platform, cfg config.Config) bool {
 
 // openwrtNativeDNS reports an OpenWrt DNS plane WayHop's own resolver carries whole, so that serving
 // clients is no reason to run the core. False on any other platform and whenever any part of the DNS
-// block still needs the core.
-func openwrtNativeDNS(plat platform.Platform, cfg config.Config, prof model.Profile) bool {
-	if plat != platform.OpenWrt || !nativeResolverHere(plat, cfg) {
-		return false
-	}
-	return len(keenetic.DNSPlaneCoreReasons(&prof, keenetic.RoutePlanes{NativeResolver: true})) == 0
+// block still needs the core. bindings is openwrtResolverBindings of the plan in question: a plane that
+// serves clients is carried only when the forwarder built from those bindings has an upstream
+// (nativeResolverUpstreams). The keenetic walk counts any enabled tunnel as routable, while the
+// forwarder can bind only to a device the plan names; judged apart, an Apply stopped sing-box for a
+// resolver the forwarder then could not reach, nothing listened on ports.dns and the LAN lost DNS.
+// Apply, Review and the resolver's loop all ask this one question with the same bindings.
+func openwrtNativeDNS(plat platform.Platform, cfg config.Config, prof model.Profile, bindings map[string]string) bool {
+	ok, _ := openwrtNativeDNSWhy(plat, cfg, prof, bindings)
+	return ok
 }
 
-// openwrtKernelBindings maps each endpoint the applied OpenWrt kernel plan routes through an interface
-// to that interface: a resolver whose detour is a WireGuard or AmneziaWG connection is dialled bound
-// to it (dnsfwd binds with SO_BINDTODEVICE), as KeeneticOS does with its own devices.
-func openwrtKernelBindings(plan *pbr.Plan) (map[string]string, bool) {
-	if plan == nil {
-		return nil, false
+// openwrtNativeDNSWhy is openwrtNativeDNS with, when the plane is otherwise the forwarder's and only
+// the bindings fail it, what the forwarder is missing (the Apply says so, since the core then keeps
+// answering the LAN's DNS).
+func openwrtNativeDNSWhy(plat platform.Platform, cfg config.Config, prof model.Profile, bindings map[string]string) (bool, string) {
+	if plat != platform.OpenWrt || !nativeResolverHere(plat, cfg) {
+		return false, ""
 	}
-	out := make(map[string]string, len(plan.Egresses))
-	for _, e := range plan.Egresses {
-		if e.Kind == pbr.EgressInterface && e.Tag != "" && e.Iface != "" {
-			out[e.Tag] = e.Iface
+	if len(keenetic.DNSPlaneCoreReasons(&prof, keenetic.RoutePlanes{NativeResolver: true})) != 0 {
+		return false, ""
+	}
+	if prof.DNS == nil || !prof.DNS.Enabled || !prof.DNS.ServeClients {
+		return true, ""
+	}
+	ups, skipped := nativeResolverUpstreams(&prof, bindings)
+	if len(ups) == 0 {
+		return false, strings.Join(skipped, "; ")
+	}
+	return true, ""
+}
+
+// openwrtResolverBindings maps each enabled connection the OpenWrt plan gives a device to that device:
+// a resolver whose detour is a WireGuard or AmneziaWG connection is dialled bound to it (dnsfwd binds
+// with SO_BINDTODEVICE), as KeeneticOS does with its own devices. The source is the native plan's
+// endpoint decisions, which bring every enabled tunnel up whether or not a list routes through it; the
+// kernel plan names only the egresses lists use, and a group's egress by the group's id, so a detour
+// through a tunnel no list used (or through a group) found no device. A group detour is expanded to its
+// members by nativeResolverIfaces. Without a native plan (the generic path, or a Review before one is
+// compiled) the device is the one the engine plugin or the adopted interface carries (pbr.KernelIface).
+func openwrtResolverBindings(prof *model.Profile, native *nativeplan.Plan) map[string]string {
+	out := make(map[string]string)
+	if native != nil {
+		for _, d := range native.Decisions {
+			if d.EndpointID != "" && d.Interface != "" {
+				out[d.EndpointID] = d.Interface
+			}
+		}
+		return out
+	}
+	if prof == nil {
+		return out
+	}
+	for i := range prof.Endpoints {
+		e := &prof.Endpoints[i]
+		if !e.Enabled {
+			continue
+		}
+		if dev := pbr.KernelIface(e); dev != "" {
+			out[e.ID] = dev
 		}
 	}
-	return out, true
+	return out
 }

@@ -2148,6 +2148,7 @@
   "Change": "Cambiar",
   "Not listening": "No escucha",
   "Show all {0}": "Mostrar todos ({0})",
+  "Show working exits only": "Mostrar solo las salidas que funcionan",
   "Validates": "Valida",
   "Does not validate": "No valida",
   "Not yet": "Todavía no",
@@ -3800,5 +3801,11 @@
   "the uplink is {0}": "el enlace ascendente es {0}",
   "Apply and switch routing on": "Aplicar y activar el enrutamiento",
   "Routing is switched off": "El enrutamiento está desactivado",
-  "Apply and switch routing on applies the saved configuration and switches routing on only if it works; otherwise routing stays off.": "«Aplicar y activar el enrutamiento» aplica la configuración guardada y activa el enrutamiento solo si funciona; si no, el enrutamiento sigue desactivado."
+  "Apply and switch routing on applies the saved configuration and switches routing on only if it works; otherwise routing stays off.": "«Aplicar y activar el enrutamiento» aplica la configuración guardada y activa el enrutamiento solo si funciona; si no, el enrutamiento sigue desactivado.",
+  "Subscription: filter and auto-refresh": "Suscripción: filtro y actualización automática",
+  "Taken out of automatic groups: {0}": "Quitadas de los grupos automáticos: {0}",
+  "Left out but still stored: {0}": "Excluidas pero aún guardadas: {0}",
+  "XHTTP switched on: {0}": "XHTTP activado: {0}",
+  "XHTTP kept off: {0}. {1}": "XHTTP mantenido desactivado: {0}. {1}",
+  "XHTTP off: {0}. This core carries it: switch them on in Connections.": "XHTTP desactivado: {0}. Este núcleo lo admite: actívelas en Conexiones."
 }

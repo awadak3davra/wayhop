@@ -2186,6 +2186,7 @@
   "Change": "Изменить",
   "Not listening": "Не принимает запросы",
   "Show all {0}": "Показать все {0}",
+  "Show working exits only": "Показать только рабочие выходы",
   "Validates": "Проверяет",
   "Does not validate": "Не проверяет",
   "Not yet": "Ещё нет",
@@ -4484,5 +4485,11 @@
   "the uplink is {0}": "выход в интернет через {0}",
   "Apply and switch routing on": "Применить и включить маршрутизацию",
   "Routing is switched off": "Маршрутизация выключена",
-  "Apply and switch routing on applies the saved configuration and switches routing on only if it works; otherwise routing stays off.": "«Применить и включить маршрутизацию» применяет сохранённую конфигурацию и включает маршрутизацию, только если это удалось; иначе маршрутизация остаётся выключенной."
+  "Apply and switch routing on applies the saved configuration and switches routing on only if it works; otherwise routing stays off.": "«Применить и включить маршрутизацию» применяет сохранённую конфигурацию и включает маршрутизацию, только если это удалось; иначе маршрутизация остаётся выключенной.",
+  "Subscription: filter and auto-refresh": "Подписка: фильтр и автообновление",
+  "Taken out of automatic groups: {0}": "Убрано из автоматических групп: {0}",
+  "Left out but still stored: {0}": "Отсеяно, но ещё сохранено: {0}",
+  "XHTTP switched on: {0}": "XHTTP включено: {0}",
+  "XHTTP kept off: {0}. {1}": "XHTTP оставлено выключенным: {0}. {1}",
+  "XHTTP off: {0}. This core carries it: switch them on in Connections.": "XHTTP выключено: {0}. Это ядро его поддерживает: включите их в «Подключениях»."
 }

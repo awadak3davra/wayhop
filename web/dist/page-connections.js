@@ -1649,6 +1649,11 @@ function openAddConnection() {
         // and entries the subscription's filter (Settings) leaves out are counted.
         if (r.info_count > 0) list.appendChild(skippedLines(r.info || [], tn("{0} info line from the provider, not a server|{0} info lines from the provider, not servers", r.info_count)));
         if (r.filtered > 0) list.appendChild(el("div", { class: "hint" }, tn("{0} entry left out by the subscription filter|{0} entries left out by the subscription filter", r.filtered)));
+        // The filter lives in Settings; from here it was nowhere to be seen.
+        if (fetchedUrl) {
+          const card = t("Subscription: filter and auto-refresh");
+          list.appendChild(el("div", { class: "hint" }, el("a", { href: "#settings?q=" + encodeURIComponent(card) }, card)));
+        }
         if (!found.length) { list.appendChild(r.errors && r.errors.length ? skippedLines(r.errors, t("No connections found ({0} line errors).", r.errors.length)) : el("div", { class: "hint" }, t("No connections found."))); return; }
         if (r.name) list.appendChild(el("div", { class: "hint", style: "color:var(--ink-2);margin-bottom:8px" }, t("From: {0}", r.name)));
         found.forEach((e, i) => {

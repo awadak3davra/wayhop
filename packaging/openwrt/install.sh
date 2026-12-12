@@ -12,6 +12,7 @@
 #       --no-start   install but do not start the service
 #       --dry-run    run every check and print what WOULD change; change nothing
 #       --with-awg[=auto|kmod|userspace]  then install AmneziaWG 3.1 (install-awg.sh)
+#       --with-sing-box  also install sing-box on a fresh install (-y alone does not: fast mode needs none)
 #       --cleanup    only reclaim space: remove what earlier WayHop installs and updates left
 #                    behind (with --dry-run: list it), keep one rollback copy, compressed
 #       --drop-rollback  with --cleanup: remove the rollback copy as well
@@ -50,6 +51,9 @@ Usage: sh ./install.sh [options] [arch]
       --dry-run  run all checks, print what WOULD change, change nothing
       --with-awg[=auto|kmod|userspace]
                  then install AmneziaWG 3.1 with install-awg.sh (exit 2 if it is refused)
+      --with-sing-box
+                 also install sing-box on a fresh install; -y alone does not, since
+                 WireGuard/AmneziaWG in routing mode fast need no sing-box
       --cleanup  only reclaim space: remove what earlier installs and updates left behind,
                  keep one rollback copy (compressed); with --dry-run, list it and change nothing
       --drop-rollback
@@ -60,12 +64,13 @@ USAGE
 }
 
 ASSUME=""; DRY_RUN=0; NO_START=0; PORT=8088; FORCE_ARCH=""
-WITH_AWG=0; AWG_MODE=auto; CLEANUP=0; DROP_ROLLBACK=0
+WITH_AWG=0; AWG_MODE=auto; CLEANUP=0; DROP_ROLLBACK=0; WITH_SB=0
 while [ $# -gt 0 ]; do
   case "$1" in
     -y|--yes) ASSUME=yes ;;
     --cleanup) CLEANUP=1 ;;
     --drop-rollback) DROP_ROLLBACK=1 ;;
+    --with-sing-box) WITH_SB=1 ;;
     --with-awg) WITH_AWG=1 ;; --with-awg=*) WITH_AWG=1; AWG_MODE="${1#*=}" ;;
     --port) shift; PORT="$1"; PORT_EXPLICIT=1 ;; --port=*) PORT="${1#*=}"; PORT_EXPLICIT=1 ;;
     --arch) shift; FORCE_ARCH="$1" ;; --arch=*) FORCE_ARCH="${1#*=}" ;;
@@ -682,15 +687,23 @@ else
   # a silent auto-install is how an installer fills someone's flash and takes the router down.
   # An upgrade never offers it: on a router WayHop already runs, an absent sing-box is the operator's
   # choice (removed on the Components page, or never needed), and -y would otherwise put it back.
+  # A fresh install does not take it by default either: routing mode fast (native WireGuard/
+  # AmneziaWG, native DNS forwarder, persisted rule lists) runs without it, so -y alone skips it
+  # and only --with-sing-box (or a "y" typed at the prompt) installs it.
   if [ -x "$INITD/wayhop" ]; then
     info "sing-box: not installed -- left as it is on an upgrade"
   elif [ -n "$PKG" ] && [ -n "$avail_kb" ] && [ "$avail_kb" -ge 25000 ] &&
-     ask "Install sing-box via $PKG now (only needed for VLESS, Hysteria2, Trojan and other proxy protocols) ?" n; then
+     { [ "$WITH_SB" = 1 ] || { [ "$ASSUME" != yes ] &&
+       ask "Install sing-box via $PKG now (only needed for VLESS, Hysteria2, Trojan and other proxy protocols) ?" n; }; }; then
     run sh -c "$PMINST sing-box" || warn "$PMINST sing-box failed -- install it later"
     if [ -x "$SB" ]; then ok "sing-box: $SB"
     elif command -v sing-box >/dev/null 2>&1; then SB="$(command -v sing-box)"; ok "sing-box: $SB"; fi
   elif [ -n "$PKG" ] && [ -n "$avail_kb" ] && [ "$avail_kb" -lt 25000 ]; then
     info "sing-box: not auto-installed -- only $((avail_kb/1024)) MB free on the overlay"
+  elif [ "$WITH_SB" = 1 ] && [ -z "$PKG" ]; then
+    warn "--with-sing-box ignored: no package manager (opkg/apk) found -- install sing-box by hand"
+  elif [ "$WITH_SB" = 1 ] && [ -z "$avail_kb" ]; then
+    warn "--with-sing-box ignored: free space on the overlay could not be read -- install it later ($PMINST sing-box)"
   fi
   [ -x "$SB" ] || info "sing-box: not installed -- not needed for WireGuard/AmneziaWG tunnels in routing mode fast; the Components page installs it when a proxy connection needs it ($PMINST sing-box)"
 fi

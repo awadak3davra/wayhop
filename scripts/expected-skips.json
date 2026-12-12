@@ -134,6 +134,11 @@
       "when": "cap:nft",
       "reason_re": "nft not in PATH.*|nft -c cannot run here.*"
     },
+    "TestGuardRemoteProgramParses": {
+      "why": "nft or unshare not on PATH, or no unprivileged user namespace to run nft -c in - either way this host cannot syntax-check the guard with remote-list prefixes",
+      "when": "cap:nft",
+      "reason_re": "no nft|no unshare|no user namespace.*"
+    },
     "TestRenderNft_NftCheck": {
       "why": "nft not on PATH, or nft -c cannot initialize its netlink cache here (an unprivileged runner) - either way this host cannot syntax-check a ruleset",
       "when": "cap:nft",

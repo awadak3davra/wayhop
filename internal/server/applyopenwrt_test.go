@@ -409,3 +409,29 @@ func TestExactOpenWrtNativeAdapterReplayOfAPlanThatNeverAttachedIsNotHeldToTheZo
 		})
 	}
 }
+
+// A plan that moves its tunnel out of another zone is converged only once that zone no longer lists
+// it: in two zones, the old zone's fw4 rules still apply.
+func TestExactOpenWrtTargetConvergedNeedsTheOldZoneLeft(t *testing.T) {
+	desired, host, capture := executionNativeTestTuple(t)
+	artifact, err := buildExecutionNativeArtifactV1(desired, host, capture, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := artifact.Plan.OpenWrt[0]
+	plan.Detach = []netvpn.Zone{{Ref: "@zone[1]", Name: "wan"}}
+	both := "firewall.@zone[0]=zone\nfirewall.@zone[0].name='vpn'\nfirewall.@zone[0].network='" + plan.Iface + "'\n" +
+		"firewall.@zone[1]=zone\nfirewall.@zone[1].name='wan'\nfirewall.@zone[1].network='wan' '" + plan.Iface + "'\n"
+	runner := &exactOpenWrtRunner{network: capture.NetworkUCI + renderExactOpenWrtStaged(plan.Commands), firewall: both}
+	adapter, err := newExactOpenWrtNativeAdapter(runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := adapter.targetConverged(context.Background(), plan); err != nil || ok {
+		t.Fatalf("in both zones = converged %v, %v", ok, err)
+	}
+	runner.firewall = strings.Replace(both, "'wan' '"+plan.Iface+"'", "'wan'", 1)
+	if ok, err := adapter.targetConverged(context.Background(), plan); err != nil || !ok {
+		t.Fatalf("moved = converged %v, %v", ok, err)
+	}
+}

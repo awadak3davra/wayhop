@@ -36,8 +36,13 @@ const (
 	// remotePersistEvery is the shortest gap between two writes that only refresh content every list
 	// already has a copy of (the refresh interval itself is at least 6h, model.MinCIDRRefreshHours).
 	remotePersistEvery = 6 * time.Hour
-	// remotePersistMax bounds the copy read back (compressed file and its JSON).
-	remotePersistMax    = 64 << 20
+	// remotePersistMax bounds the copy (compressed file and its JSON), read back at boot before the
+	// HTTP listen under the daemon's 64 MiB soft memory limit. It is twice what one list's own copy may
+	// be (fastRemoteMaxJSON): the names fast mode carries are bounded across every list (fastNamesMax,
+	// about 1.5 MiB of JSON at typical lengths), and a list at its prefix bound (fastRemoteMaxCIDRs) is
+	// about 2.5 MiB, so a setup of several large lists fits. A larger copy is not written, and one
+	// found on flash is not read: those lists are fetched again.
+	remotePersistMax    = 2 * fastRemoteMaxJSON
 	remotePersistSchema = 1
 )
 
@@ -94,15 +99,27 @@ func readRemoteLists(path string) (sets map[string]pbr.RemoteSet, sum [32]byte, 
 		log.Printf("fast path: %s is unreadable (%v); the remote lists will be fetched again", path, err)
 		return nil, sum, mod, false
 	}
-	raw, err := io.ReadAll(io.LimitReader(zr, remotePersistMax+1))
-	if err == nil && len(raw) > remotePersistMax {
+	// Decoded as it is read, never held whole: the JSON and the sets built from it at once would be
+	// twice the copy at the boot's memory peak. The hash is taken over the same bytes as they pass.
+	h := sha256.New()
+	n := &countingReader{r: io.LimitReader(zr, remotePersistMax+1)}
+	dec := json.NewDecoder(io.TeeReader(n, h))
+	var doc remoteListsDoc
+	err = dec.Decode(&doc)
+	if err == nil {
+		// One JSON document and nothing after it, as json.Unmarshal required; this also reads the
+		// rest through the hash.
+		if _, terr := dec.Token(); terr != io.EOF {
+			err = errors.New("data after the JSON document")
+		}
+	}
+	if n.n > remotePersistMax {
 		err = errTooLargeCopy
 	}
-	var doc remoteListsDoc
-	if err == nil {
-		err = json.Unmarshal(raw, &doc)
-	}
 	if err != nil || doc.Schema != remotePersistSchema {
+		if errors.Is(err, errTooLargeCopy) {
+			doc = remoteListsDoc{} // a partly decoded document says nothing about the copy
+		}
 		log.Printf("fast path: %s is unreadable (%v, schema %d); the remote lists will be fetched again", path, err, doc.Schema)
 		return nil, sum, mod, false
 	}
@@ -112,10 +129,23 @@ func readRemoteLists(path string) (sets map[string]pbr.RemoteSet, sum [32]byte, 
 			sets[c.ID] = c.Set
 		}
 	}
-	return sets, sha256.Sum256(raw), st.ModTime(), true
+	copy(sum[:], h.Sum(nil))
+	return sets, sum, st.ModTime(), true
 }
 
 var errTooLargeCopy = errors.New("larger than the copy may be")
+
+// countingReader counts the bytes read through it.
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	k, err := c.r.Read(p)
+	c.n += int64(k)
+	return k, err
+}
 
 // persistRemoteLists writes the loaded content of the profile's enabled remote lists to flash when it
 // differs from the copy there: at once when a list's copy is missing or of another source, otherwise
@@ -153,6 +183,11 @@ func (s *Server) persistRemoteLists(now time.Time) {
 	// The sets are never changed in place (a refresh replaces them), so they are read unlocked.
 	raw, err := json.Marshal(doc)
 	if err != nil {
+		return
+	}
+	if len(raw) > remotePersistMax {
+		// It could not be read back at boot (readRemoteLists): a copy kept would only cost flash.
+		log.Printf("fast path: the remote lists (%d MiB) exceed the copy kept on flash (%d MiB); they are fetched again after a reboot", len(raw)>>20, remotePersistMax>>20)
 		return
 	}
 	sum := sha256.Sum256(raw)

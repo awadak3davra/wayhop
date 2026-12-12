@@ -200,6 +200,23 @@ if [ -f "$ROOT/packaging/openwrt/wayhop.keep" ]; then
 else
   bad_ 'packaging/openwrt/wayhop.keep is missing, so a sysupgrade would drop the config'
 fi
+# The binary, its init script and boot link, and the feed files install-awg.sh writes (the names
+# read from the installer, so a rename there cannot leave the keep list naming the old file): a
+# sysupgrade that keeps only the config leaves a router with no WayHop and a feed it cannot verify.
+if [ -f "$ROOT/packaging/openwrt/wayhop.keep" ] && [ -f "$ROOT/packaging/awg/install-awg.sh" ]; then
+  _awg="$ROOT/packaging/awg/install-awg.sh"
+  _fp="$(sed -n 's/^AWG_USIGN_FINGERPRINT="\([0-9a-f]*\)"$/\1/p' "$_awg" | head -n1)"
+  _miss=""
+  for _p in /usr/sbin/wayhop /etc/init.d/wayhop /etc/rc.d/S95wayhop /lib/upgrade/keep.d/wayhop \
+            "$(sed -n 's/.*KEY_FILE=\(\/etc\/apk\/keys\/[^;[:space:]]*\).*/\1/p' "$_awg" | head -n1)" \
+            "$(sed -n 's/.*FL_FILE=\(\/etc\/apk\/repositories\.d\/[^;[:space:]]*\).*/\1/p' "$_awg" | head -n1)" \
+            "/etc/opkg/keys/$_fp"; do
+    case "$_p" in /etc/apk/keys/|/etc/apk/repositories.d/|/etc/opkg/keys/|'') _miss="$_miss <unparsed:$_p>"; continue ;; esac
+    grep -qxF "$_p" "$ROOT/packaging/openwrt/wayhop.keep" || _miss="$_miss $_p"
+  done
+  if [ -z "$_miss" ]; then ok_ 'the keep list names the binary, its init script and the feed files install-awg.sh writes'
+  else bad_ "the keep list misses:$_miss"; fi
+fi
 
 # The MANUAL OpenWrt install path needs the same keep entry the packages ship. It went without one
 # for a long time: a tarball install looked identical and healthy, and the first sysupgrade deleted

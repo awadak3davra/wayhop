@@ -190,3 +190,43 @@ func TestParseVMess_InsecureKey(t *testing.T) {
 		}
 	}
 }
+
+// A Hysteria2 link whose fm= carries the link's own obfs settings at its top (the URI's names, or
+// sing-box's {"type","password"}) gets that obfuscation; it used to be ignored, leaving a connection
+// the server never answers. The rest of fm stays a finalmask.
+func TestHysteria2FmTopLevelObfs(t *testing.T) {
+	for _, c := range []struct {
+		name, fm, wantRest, wantErr string
+	}{
+		{"uri names", `{"obfs":"salamander","obfs-password":"invented-sal"}`, "", ""},
+		{"uri names and a mask", `{"obfs":"salamander","obfs-password":"invented-sal","quicParams":{"congestion":"bbr"}}`,
+			`{"quicParams":{"congestion":"bbr"}}`, ""},
+		{"sing-box object", `{"obfs":{"type":"salamander","password":"invented-sal"}}`, "", ""},
+		{"no password", `{"obfs":"salamander"}`, "", "without its password"},
+		{"other type", `{"obfs":"gecko","obfs-password":"invented-sal"}`, "", "salamander only"},
+	} {
+		link := "hysteria2://invented-pw@192.0.2.136:8443/?sni=example.com&fm=" + url.QueryEscape(c.fm) + "#h"
+		e, err := Parse(link)
+		if c.wantErr != "" {
+			if err == nil || !strings.Contains(err.Error(), c.wantErr) {
+				t.Errorf("%s: err = %v, want %q", c.name, err, c.wantErr)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: %v", c.name, err)
+			continue
+		}
+		if e.Params["obfs"] != "salamander" || e.Params["obfs_password"] != "invented-sal" {
+			t.Errorf("%s: obfs %v / %v", c.name, e.Params["obfs"], e.Params["obfs_password"])
+		}
+		if got, _ := e.Params[model.ParamFinalMask].(string); got != c.wantRest {
+			t.Errorf("%s: fm kept %q, want %q", c.name, got, c.wantRest)
+		}
+	}
+	// obfs= naming another password than fm= is two obfuscations.
+	if _, err := Parse("hysteria2://invented-pw@192.0.2.136:8443/?sni=example.com&obfs=salamander&obfs-password=other&fm=" +
+		url.QueryEscape(`{"obfs":"salamander","obfs-password":"invented-sal"}`) + "#h"); err == nil {
+		t.Error("obfs= and fm= with different passwords imported")
+	}
+}

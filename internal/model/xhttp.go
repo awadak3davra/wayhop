@@ -25,6 +25,19 @@ func (e *Endpoint) UsesXHTTP() bool {
 	return e != nil && e.Transport != nil && strings.EqualFold(e.Transport.Type, TransportXHTTP)
 }
 
+// HoldXHTTP switches e off as held for want of an XHTTP-capable core (Endpoint.XHTTPHeld).
+func (e *Endpoint) HoldXHTTP() {
+	e.Enabled = false
+	e.XHTTPHeld = true
+}
+
+// SettleXHTTPHeld drops an XHTTPHeld mark that no longer applies: the endpoint is on, or not XHTTP.
+func (e *Endpoint) SettleXHTTPHeld() {
+	if e.Enabled || !e.UsesXHTTP() {
+		e.XHTTPHeld = false
+	}
+}
+
 // XHTTPModes are the modes Xray and the fork accept; "" is auto.
 var XHTTPModes = map[string]bool{"": true, "auto": true, "packet-up": true, "stream-up": true, "stream-one": true}
 
@@ -57,7 +70,7 @@ type XHTTPXmux struct {
 // XHTTPExtra is the part of SplitHTTPConfig a client reads, as extra= carries it. Server-only fields
 // (scMaxBufferedPosts, scStreamUpServerSecs, serverMaxHeaderBytes) are decoded so their type is
 // checked, and not carried. DownloadSettings is a second connection for the download direction, a
-// whole stream config of its own; it is refused (ParseXHTTPExtra), not dropped.
+// whole stream config of its own (XHTTPDownload).
 type XHTTPExtra struct {
 	Mode                 string            `json:"mode"`
 	Headers              map[string]string `json:"headers"`
@@ -85,7 +98,7 @@ type XHTTPExtra struct {
 	ScStreamUpServerSecs XHTTPRange        `json:"scStreamUpServerSecs"`
 	ServerMaxHeaderBytes int32             `json:"serverMaxHeaderBytes"`
 	Xmux                 XHTTPXmux         `json:"xmux"`
-	DownloadSettings     json.RawMessage   `json:"downloadSettings"`
+	DownloadSettings     *XHTTPDownload    `json:"downloadSettings"`
 }
 
 // xhttpSessionTables are the fork's (and Xray's) named session ID tables.
@@ -116,24 +129,30 @@ func ParseXHTTPExtra(raw, mode string) (XHTTPExtra, error) {
 	if err := json.Unmarshal([]byte(raw), &x); err != nil {
 		return XHTTPExtra{}, errors.New("extra= is not Xray's XHTTP settings")
 	}
-	if len(bytes.TrimSpace(x.DownloadSettings)) > 0 && string(bytes.TrimSpace(x.DownloadSettings)) != "null" {
-		return XHTTPExtra{}, errors.New("extra= sends downloads over a separate connection (downloadSettings), which WayHop does not carry yet")
+	if err := x.check(mode, "extra="); err != nil {
+		return XHTTPExtra{}, err
 	}
-	return x, x.check(mode)
+	if x.DownloadSettings != nil {
+		if err := x.DownloadSettings.check(mode); err != nil {
+			return XHTTPExtra{}, err
+		}
+	}
+	return x, nil
 }
 
-// check is checkV2RayXHTTPBaseOptions of the fork (and SplitHTTPConfig.Build of Xray) for mode.
-func (x XHTTPExtra) check(mode string) error {
+// check is checkV2RayXHTTPBaseOptions of the fork (and SplitHTTPConfig.Build of Xray) for mode. where
+// names the settings in an error: "extra=", or the download connection's.
+func (x XHTTPExtra) check(mode, where string) error {
 	if mode == "" {
 		mode = "auto"
 	}
 	for k := range x.Headers {
 		if strings.EqualFold(k, "host") {
-			return errors.New(`extra= headers name "Host", which XHTTP takes from host=`)
+			return errors.New(where + ` headers name "Host", which XHTTP takes from host=`)
 		}
 	}
 	if x.XPaddingBytes.Set && (x.XPaddingBytes.From <= 0 || x.XPaddingBytes.To <= 0) {
-		return errors.New("extra= turns off xPaddingBytes, which XHTTP cannot do without")
+		return errors.New(where + " turns off xPaddingBytes, which XHTTP cannot do without")
 	}
 	oneOf := func(field, v string, allowed ...string) error {
 		for _, a := range append(allowed, "") {
@@ -141,7 +160,7 @@ func (x XHTTPExtra) check(mode string) error {
 				return nil
 			}
 		}
-		return fmt.Errorf("extra= has a %s XHTTP does not know", field)
+		return fmt.Errorf("%s has a %s XHTTP does not know", where, field)
 	}
 	if err := oneOf("xPaddingPlacement", x.XPaddingPlacement, "cookie", "header", "query", "queryInHeader"); err != nil {
 		return err
@@ -153,13 +172,13 @@ func (x XHTTPExtra) check(mode string) error {
 	case "", "auto", "body":
 	case "cookie", "header":
 		if mode != "packet-up" {
-			return errors.New("extra= places upload data in a " + x.UplinkDataPlacement + ", which only packet-up mode can")
+			return errors.New(where + " places upload data in a " + x.UplinkDataPlacement + ", which only packet-up mode can")
 		}
 	default:
-		return errors.New("extra= has an uplinkDataPlacement XHTTP does not know")
+		return errors.New(where + " has an uplinkDataPlacement XHTTP does not know")
 	}
 	if strings.EqualFold(x.UplinkHTTPMethod, "GET") && mode != "packet-up" {
-		return errors.New("extra= uploads with GET, which only packet-up mode can")
+		return errors.New(where + " uploads with GET, which only packet-up mode can")
 	}
 	if err := oneOf("sessionIDPlacement", x.SessionIDPlacement, "path", "cookie", "header", "query"); err != nil {
 		return err
@@ -173,7 +192,7 @@ func (x XHTTPExtra) check(mode string) error {
 			table = t
 		}
 		if x.SessionIDLength.From <= 0 {
-			return errors.New("extra= has a sessionIDTable without a sessionIDLength")
+			return errors.New(where + " has a sessionIDTable without a sessionIDLength")
 		}
 		// Stops at the first length that gives room enough: a subscription can name lengths up to
 		// 4096, and summing them all cost tens of milliseconds per entry on every save.
@@ -182,25 +201,25 @@ func (x XHTTPExtra) check(mode string) error {
 			room.Add(room, new(big.Int).Exp(big.NewInt(int64(len(table))), big.NewInt(int64(n)), nil))
 		}
 		if room.Cmp(enough) < 0 {
-			return errors.New("extra= has a sessionIDTable or sessionIDLength too small for distinct sessions")
+			return errors.New(where + " has a sessionIDTable or sessionIDLength too small for distinct sessions")
 		}
 		for i := 0; i < len(table); i++ {
 			if table[i] >= 0x80 {
-				return errors.New("extra= has a sessionIDTable that is not ASCII")
+				return errors.New(where + " has a sessionIDTable that is not ASCII")
 			}
 		}
 	}
 	if x.ServerMaxHeaderBytes < 0 {
-		return errors.New("extra= has a negative serverMaxHeaderBytes")
+		return errors.New(where + " has a negative serverMaxHeaderBytes")
 	}
 	if x.Xmux.MaxConnections.To > 0 && x.Xmux.MaxConcurrency.To > 0 {
-		return errors.New("extra= sets xmux maxConnections together with maxConcurrency")
+		return errors.New(where + " sets xmux maxConnections together with maxConcurrency")
 	}
 	for _, r := range []XHTTPRange{x.XPaddingBytes, x.SessionIDLength, x.UplinkChunkSize, x.ScMaxEachPostBytes,
 		x.ScMinPostsIntervalMs, x.ScStreamUpServerSecs, x.Xmux.MaxConcurrency, x.Xmux.MaxConnections,
 		x.Xmux.CMaxReuseTimes, x.Xmux.HMaxRequestTimes, x.Xmux.HMaxReusableSecs} {
 		if r.From > r.To {
-			return errors.New("extra= has a range whose start is past its end")
+			return errors.New(where + " has a range whose start is past its end")
 		}
 	}
 	return nil

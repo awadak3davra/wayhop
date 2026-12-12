@@ -1445,6 +1445,11 @@ globalThis.run = setDefault;`, context);
   // textContent, never the control VALUES — a typed password must not be matchable, nor revealed by
   // the fact that it matched.
   check(!/r\.hay[^\n]*settingValueOf/.test(src), 'the haystack never carries a control value');
+  // A card child that wraps fields AND other controls (the subscription card's async body) must still
+  // reach the "rest of this card" row: filtering out every child that contains a field dropped its Save
+  // filter, Refresh now and checkboxes whenever the body was in place before indexing (2 of 3 loads).
+  check(/const loose = ch =>/.test(indexBody) && /\|\| loose\(ch\)/.test(indexBody),
+    'settingsIndex keeps the loose controls of a child that also wraps fields');
 }
 
 // Every config path the Settings index claims must exist in the daemon's config struct.
@@ -4322,6 +4327,50 @@ globalThis.filterRaw = dnsCheckText(DNS_FAST_FILTER_TEXT, "future_filter");`, ra
   // Cache-busting: a chunk and its stylesheet are requested with the build in the URL.
   check(/s\.src = chunkURL\(name \+ "\.js"\);/.test(app) && /uiBuild\(\)\.then\(/.test(app), 'chunks: loadChunk asks for the build and puts it in the chunk URL');
   check(/href: chunkURL\("page-telegram\.css"\)/.test(fs.readFileSync('web/dist/page-telegram.js', 'utf8')), 'chunks: the Telegram chunk stylesheet carries the build');
+}
+
+// A fastest group of a 54-node subscription (7 working, 42 failed, 5 switched off) listed the current
+// member and then the rest in SAVED order, so the eight rows in view were mostly failed members and
+// the working ones sat inside "Show all 54"; the Dashboard drew all 54 exit tiles above the graph.
+// Both lists now share healthOrder: current, working, not yet checked, failed, switched off; saved order
+// within each, never by delay (rows jumped on every tick when they were).
+{
+  const ctx = vm.createContext({});
+  vm.runInContext(`${functionSource(app, 'healthRank')}\n${functionSource(app, 'healthOrder')}\n${functionSource(app, 'healthyHead')}\n`
+    + `${functionSource(app, 'foOrderedMembers')}\nglobalThis.order = healthOrder; globalThis.head = healthyHead; globalThis.fom = foOrderedMembers;`, ctx);
+  const kinds = { d1: 'down', a300: 'ok', off1: 'off', d2: 'down', c1: 'checking', a40: 'ok', cur: 'ok', a0: 'ok', a40b: 'ok', d3: 'down' };
+  const lat = { a300: 300, a40: 40, a40b: 40, cur: 900, d1: 20 };
+  const ids = Object.keys(kinds);
+  const kindOf = id => kinds[id], latOf = id => lat[id];
+  const got = [...ctx.order(ids, ['cur'], kindOf, latOf)];
+  const want = ['cur', 'a300', 'a40', 'a0', 'a40b', 'c1', 'd1', 'd2', 'd3', 'off1'];
+  check(JSON.stringify(got) === JSON.stringify(want),
+    'healthOrder: current, working in saved order (not by delay), not checked, failed, off', JSON.stringify(got));
+  check(JSON.stringify(ids) === JSON.stringify(Object.keys(kinds)), 'healthOrder does not sort the caller\'s array in place');
+  check(ctx.head(got, ['cur'], kindOf) === 5, 'healthyHead counts the current and working members only', String(ctx.head(got, ['cur'], kindOf)));
+  const deadCur = [...ctx.order(['x', 'cur'], ['cur'], id => (id === 'cur' ? 'down' : 'ok'), () => 50)];
+  check(deadCur[0] === 'x', 'a failed elected member is not put above a working one', JSON.stringify(deadCur));
+  // foOrderedMembers: a fastest group follows healthOrder; in order and manual keep the saved list.
+  ctx.healthMap = { a40: { latency_ms: 40 }, a300: { latency_ms: 300 } };
+  ctx.exitState = id => ({ kind: kinds[id] || 'checking' });
+  ctx.foElected = () => 'cur';
+  const fast = [...ctx.fom({ type: 'urltest', members: ['d1', 'a300', 'cur', 'off1', 'a40'] })];
+  check(JSON.stringify(fast) === JSON.stringify(['cur', 'a300', 'a40', 'd1', 'off1']),
+    'a fastest group lists current, then working in saved order, then failed and switched off', JSON.stringify(fast));
+  for (const type of ['fallback', 'selector']) {
+    const kept = [...ctx.fom({ type, members: ['d1', 'a300', 'cur'] }, 'cur')];
+    check(JSON.stringify(kept) === JSON.stringify(['d1', 'a300', 'cur']), `a ${type} group keeps the saved order`, JSON.stringify(kept));
+  }
+  const card = functionSource(app, 'foChainCard');
+  check(/healthyHead\(members,/.test(card) && /mi >= shown/.test(card),
+    'the chain fold keeps the current and working members in view and folds the rest');
+  check(/now\.open = was\.open/.test(functionSource(app, 'renderFailover')),
+    'a card rebuilt by a reorder keeps its open "Show all" open');
+  const grid = functionSource(app, 'paintExitGrid');
+  check(/exits\.length > EXITS_VISIBLE/.test(grid) && /healthOrder\(/.test(grid) && /healthyHead\(/.test(grid),
+    'the Dashboard exit grid orders a long list by health and folds past what works');
+  check(/n\.hidden = !exitGridAll/.test(grid) && /aria-expanded/.test(grid),
+    'and one button shows the folded tiles in the same grid');
 }
 
 if (failures.length) {

@@ -1386,6 +1386,7 @@ func endpointBypass(p *model.Profile) []string {
 		if eip, ok := e.Params["endpoint_ip"].(string); ok {
 			add(eip)
 		}
+		add(e.XHTTPDownloadAddress()) // an XHTTP download connection dials a server of its own
 	}
 	return out
 }

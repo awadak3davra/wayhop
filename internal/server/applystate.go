@@ -108,6 +108,8 @@ type liveFromOff struct {
 	Rev      string               `json:"rev"`
 	At       int64                `json:"at"`
 	DNSChain []nativedns.ChainRow `json:"dns_chain,omitempty"`
+	// DNSForward is the off state's kept OpenWrt dnsmasq forward, kept again when the Test is undone.
+	DNSForward *nativedns.OpenWrtForward `json:"dns_forward,omitempty"`
 }
 
 // liveFromOffLocked is the record's LiveFromOff when it names the current Live, nil otherwise.
@@ -312,6 +314,7 @@ func (s *Server) stateLocked() *applyStateRecord {
 // in force — but it is recorded so /api/state can say the record will not survive a reboot.
 func (s *Server) persistLocked() {
 	st := &s.applyState
+	s.syncGuardFormLiveLocked() // every change to the record goes through here
 	// Blobs first, then the record that names them, then the sweep of blobs nothing names any more
 	// (applystateblobs.go has the crash-safety argument).
 	b, keep, err := s.encodeApplyState()
@@ -327,6 +330,20 @@ func (s *Server) persistLocked() {
 		return
 	}
 	st.saveErr = ""
+}
+
+// syncGuardFormLiveLocked publishes the guard record whose core-free form the router runs now: the
+// engaged guard of the committed revision while no Test runs over it and routing is on. A Test
+// replaces the form with a configuration whose DNS may go through the very tunnel the form
+// kill-switched, so WayHop's own lookups must not bypass dnsmasq then (routerResolverAddr); a
+// rollback to the form makes it live again. Caller holds applyState.mu.
+func (s *Server) syncGuardFormLiveLocked() {
+	rec := s.stateLocked()
+	g := s.applyState.guard
+	if g == nil || rec.Live != nil || rec.RoutingOff != nil || !sameRevision(g.Committed, rec.Committed) {
+		g = nil
+	}
+	s.guardFormLive.Store(g)
 }
 
 // appliedBaseline is what the router currently runs as far as WayHop knows: the live (Test) state
@@ -526,7 +543,7 @@ func (s *Server) recordAppliedFrom(save bool, rev *appliedRevision, fromOff *rou
 	var mark *liveFromOff
 	if fromOff != nil {
 		rec.RoutingOff = nil
-		mark = &liveFromOff{DNSChain: fromOff.DNSChain}
+		mark = &liveFromOff{DNSChain: fromOff.DNSChain, DNSForward: fromOff.DNSForward}
 	} else if prev := liveFromOffLocked(rec); prev != nil {
 		inherited := *prev
 		mark = &inherited
@@ -536,6 +553,7 @@ func (s *Server) recordAppliedFrom(save bool, rev *appliedRevision, fromOff *rou
 		rec.Committed = rev
 		rec.Live = nil
 		s.applyState.guard = nil // a new committed revision; the core guard judges it afresh
+		s.guardBypass.Store(nil)
 	} else {
 		live := *rev
 		live.BootID = s.bootID()
@@ -577,6 +595,7 @@ func (s *Server) recordCommit() {
 		rec.Committed = rec.Live
 		rec.Live = nil
 		s.applyState.guard = nil // a new committed revision; the core guard judges it afresh
+		s.guardBypass.Store(nil)
 	}
 	rec.RollbackOutstanding = nil
 	rec.LiveFromOff = nil

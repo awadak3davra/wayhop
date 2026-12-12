@@ -360,6 +360,16 @@ func (s *Server) runApply(ctx context.Context, req applyRequest) (*applyResult, 
 			return nil, s.failApplyFromOff(ctx, ops, fromOff, previous, &m, desired.DesiredRev, true, "dns_chain", err)
 		}
 	}
+	if fromOff != nil && execErr == nil && fromOff.DNSForward != nil {
+		// OpenWrt dnsmasq's forward to WayHop's resolver, set aside while routing was off: back once the
+		// configuration that answers on its port runs.
+		s.setStage("dns_forward")
+		if err := s.restoreDNSForwardFor(ctx, fromOff.DNSForward, &appliedRevision{Rev: desired.DesiredRev,
+			Desired: &appliedDesired{Profile: desired.Profile, Config: desired.Config}, Materialization: m}); err != nil {
+			s.stopNativeResolver() // started for the forward; routing stays off
+			return nil, s.failApplyFromOff(ctx, ops, fromOff, previous, &m, desired.DesiredRev, true, "dns_forward", err)
+		}
+	}
 	if execErr != nil && fromOff != nil {
 		return nil, s.failApplyFromOff(ctx, ops, fromOff, previous, &m, desired.DesiredRev, res.Mutated, "execute", execErr)
 	}

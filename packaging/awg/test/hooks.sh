@@ -278,6 +278,9 @@ for inst in "$PKG/install.sh" "$PKG/openwrt/install.sh"; do
   check "an invalid mode is not named" grep -q "invalid --with-awg mode 'everything'" "$WORK/out"
   PATH="$MOCKS" $SHX "$inst" --with-awg=kmod --bogus > "$WORK/out" 2>&1
   check "--with-awg=kmod is not accepted by the parser" grep -q 'unknown option: --bogus' "$WORK/out"
+  check "--help does not mention --with-sing-box" grep -q -- '--with-sing-box' "$WORK/help"
+  PATH="$MOCKS" $SHX "$inst" --with-sing-box --bogus > "$WORK/out" 2>&1
+  check "--with-sing-box is not accepted by the parser" grep -q 'unknown option: --bogus' "$WORK/out"
   done_case
 done
 

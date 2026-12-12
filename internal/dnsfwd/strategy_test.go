@@ -73,9 +73,10 @@ func TestStrategyFiltersTheOtherFamily(t *testing.T) {
 		wantAnswer, wantAdditional map[uint16]int
 		wantSOA                    int
 	}{
-		{StrategyIPv4Only, typeAAAA, map[uint16]int{}, map[uint16]int{typeA: 1}, 1},
+		// The family left out is answered locally: empty, nothing from the upstream.
+		{StrategyIPv4Only, typeAAAA, map[uint16]int{}, map[uint16]int{}, 0},
 		{StrategyIPv4Only, typeA, map[uint16]int{typeA: 1}, map[uint16]int{}, 0},
-		{StrategyIPv6Only, typeA, map[uint16]int{}, map[uint16]int{typeAAAA: 1}, 0},
+		{StrategyIPv6Only, typeA, map[uint16]int{}, map[uint16]int{}, 0},
 		{StrategyIPv6Only, typeAAAA, map[uint16]int{typeAAAA: 1}, map[uint16]int{}, 1},
 	}
 	for _, c := range cases {
@@ -129,31 +130,73 @@ func TestStrategyPreferPassesThrough(t *testing.T) {
 	}
 }
 
-// A query for the family left out gets an empty NOERROR when the upstreams fail, not SERVFAIL; an
-// NXDOMAIN stays NXDOMAIN with its SOA.
-func TestStrategyDroppedQueryEdgeCases(t *testing.T) {
-	fail := &fakeExchanger{handler: func(_ context.Context, q []byte, _ int) ([]byte, error) { return testResponse(q, 2, nil, nil), nil }}
-	cfg := coreConfig(1)
-	cfg.Strategy = StrategyIPv4Only
-	s := newCoreServer(t, cfg, fail)
-	reply, err := s.Resolve(context.Background(), testQuery(1, "www.example.com", typeAAAA, 1))
-	if err != nil {
-		t.Fatal(err)
+// A query for the family left out is answered NODATA locally, whatever the upstream would have said:
+// no upstream call, NOERROR, the client's ID and question (its own spelling) echoed, nothing else.
+// The other family still goes upstream.
+func TestStrategyDroppedQueryAnsweredLocally(t *testing.T) {
+	for _, c := range []struct {
+		strategy      string
+		dropped, kept uint16
+	}{
+		{StrategyIPv4Only, typeAAAA, typeA},
+		{StrategyIPv6Only, typeA, typeAAAA},
+	} {
+		for _, upstreamRcode := range []byte{0, 2, 3} {
+			fake := &fakeExchanger{handler: func(_ context.Context, q []byte, _ int) ([]byte, error) {
+				if upstreamRcode == 0 {
+					return strategyUpstreamReply(q), nil
+				}
+				return testResponse(q, upstreamRcode, nil, []testRR{testSOA("example.com", 300, 60)}), nil
+			}}
+			cfg := coreConfig(1)
+			cfg.CacheEntries = 16
+			cfg.Strategy = c.strategy
+			s := newCoreServer(t, cfg, fake)
+			query := testQuery(0x1234, "WwW.ExAmPlE.com", c.dropped, 1)
+			reply, err := s.Resolve(context.Background(), query)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rcode, answer, authority, additional := strategySections(t, reply)
+			if rcode != 0 || len(answer)+len(authority)+len(additional) != 0 {
+				t.Errorf("%s/%d: rcode=%d answer=%v authority=%v additional=%v", c.strategy, upstreamRcode, rcode, answer, authority, additional)
+			}
+			info, _ := parseQuery(query)
+			if !bytes.Equal(reply[:2], query[:2]) || binary.BigEndian.Uint16(reply[4:6]) != 1 ||
+				!bytes.Equal(reply[dnsHeaderLen:], query[dnsHeaderLen:info.questionEnd]) {
+				t.Errorf("%s: the reply does not echo the client's ID and question", c.strategy)
+			}
+			if reply[2]&0x80 == 0 || reply[3]&0x80 == 0 {
+				t.Errorf("%s: QR/RA not set: %#x %#x", c.strategy, reply[2], reply[3])
+			}
+			if n := fake.callCount(); n != 0 {
+				t.Errorf("%s: %d upstream calls for the dropped family, want none", c.strategy, n)
+			}
+			if _, err := s.Resolve(context.Background(), testQuery(2, "www.example.com", c.kept, 1)); err != nil {
+				t.Fatal(err)
+			}
+			if n := fake.callCount(); n != 1 {
+				t.Errorf("%s: the kept family made %d upstream calls, want 1", c.strategy, n)
+			}
+		}
 	}
-	if rcode, answer, authority, _ := strategySections(t, reply); rcode != 0 || len(answer)+len(authority) != 0 {
-		t.Fatalf("upstreams failing: rcode=%d answer=%v authority=%v", rcode, answer, authority)
-	}
+}
 
-	nx := &fakeExchanger{handler: func(_ context.Context, q []byte, _ int) ([]byte, error) {
-		return testResponse(q, 3, nil, []testRR{testSOA("example.com", 300, 60)}), nil
-	}}
-	s = newCoreServer(t, cfg, nx)
-	reply, err = s.Resolve(context.Background(), testQuery(2, "nope.example.com", typeAAAA, 1))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rcode, _, authority, _ := strategySections(t, reply); rcode != 3 || authority[6] != 1 {
-		t.Fatalf("NXDOMAIN: rcode=%d authority=%v", rcode, authority)
+// Without an address-family-only strategy, AAAA and A both go upstream as asked.
+func TestStrategyNoneAsksUpstreamForBothFamilies(t *testing.T) {
+	for _, strategy := range []string{"", StrategyPreferIPv4, StrategyPreferIPv6} {
+		fake := &fakeExchanger{handler: func(_ context.Context, q []byte, _ int) ([]byte, error) { return strategyUpstreamReply(q), nil }}
+		cfg := coreConfig(1)
+		cfg.Strategy = strategy
+		s := newCoreServer(t, cfg, fake)
+		for _, qtype := range []uint16{typeA, typeAAAA} {
+			if _, err := s.Resolve(context.Background(), testQuery(3, "www.example.com", qtype, 1)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if n := fake.callCount(); n != 2 {
+			t.Errorf("strategy %q: %d upstream calls, want 2", strategy, n)
+		}
 	}
 }
 
@@ -346,7 +389,7 @@ func TestStrategyOverTheListenersWithEncryptedUpstreams(t *testing.T) {
 			}
 			for transport, send := range ask {
 				rcode, answer, authority, _ := strategySections(t, send(testQuery(0x4242, "www.example.com", typeAAAA, 1)))
-				if rcode != 0 || len(answer) != 0 || authority[6] != 1 {
+				if rcode != 0 || len(answer) != 0 || len(authority) != 0 {
 					t.Errorf("%s AAAA: rcode=%d answer=%v authority=%v", transport, rcode, answer, authority)
 				}
 				rcode, answer, _, additional := strategySections(t, send(testQuery(0x4343, "www.example.com", typeA, 1)))

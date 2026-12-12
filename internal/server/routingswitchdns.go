@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
+	"os/exec"
+	"strings"
 
 	"wayhop/internal/nativedns"
 )
@@ -82,6 +85,18 @@ func (s *Server) restoreDNSChainFor(ctx context.Context, rows []nativedns.ChainR
 	if len(rows) == 0 || !s.dnsChainHere() {
 		return nil
 	}
+	if rev == nil {
+		rev = s.committedRevision()
+	}
+	kept := len(rows)
+	rows = s.liveChainRows(rows, rev)
+	if len(rows) == 0 {
+		log.Printf("routing: the DNS page's upstream chain stays aside: the configuration switched on no longer runs the resolver or the tunnels its rows use")
+		return nil
+	}
+	if len(rows) < kept {
+		log.Printf("routing: %d of the DNS page's %d kept upstreams are left out: the configuration switched on no longer runs the resolver or the tunnel they use", kept-len(rows), kept)
+	}
 	// A row may name WayHop's own resolver on loopback. With a core that is the core's DNS inbound,
 	// which the converge just started; on a plan without one it is the native resolver, which its loop
 	// starts only once the switch is cleared. The chain's trial asks it now.
@@ -94,6 +109,36 @@ func (s *Server) restoreDNSChainFor(ctx context.Context, rows []nativedns.ChainR
 	return nil
 }
 
+// liveChainRows is the part of a kept chain the configuration rev switches on can still serve, as
+// restoreDNSForwardFor judges the OpenWrt forward: a loopback row on WayHop's resolver port only when
+// rev answers there, a row bound to an interface only when that interface exists. A row the trial
+// would find dead made the whole switch fail and routing stay off. Other rows (a plain upstream, the
+// router's own https-dns-proxy on loopback) are WayHop's to keep as they were.
+func (s *Server) liveChainRows(rows []nativedns.ChainRow, rev *appliedRevision) []nativedns.ChainRow {
+	served := 0
+	ours := map[int]bool{}
+	if p := s.config().Ports.DNS; p > 0 {
+		ours[p] = true
+	}
+	if rev != nil && rev.Desired != nil {
+		served = servedDNSPort(rev.Desired.Config, rev.Desired.Profile)
+		if p := rev.Desired.Config.Ports.DNS; p > 0 {
+			ours[p] = true
+		}
+	}
+	out := make([]nativedns.ChainRow, 0, len(rows))
+	for _, r := range rows {
+		if ip := net.ParseIP(r.Address); ip != nil && ip.IsLoopback() && ours[r.Port] && r.Port != served {
+			continue
+		}
+		if r.Iface != "" && s.ifindex(r.Iface) == 0 {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
 // withDNSChain is off with its kept chain replaced.
 func withDNSChain(off *routingOffRecord, rows []nativedns.ChainRow) *routingOffRecord {
 	next := *off
@@ -101,7 +146,127 @@ func withDNSChain(off *routingOffRecord, rows []nativedns.ChainRow) *routingOffR
 	return &next
 }
 
-// removeRoutingAndDNS is removeRouting followed by the DNS chain's removal; failures are joined.
+// removeRoutingAndDNS is removeRouting followed by the DNS chain's removal and, on OpenWrt, setting
+// dnsmasq's forward to WayHop's resolver aside; failures are joined.
 func (s *Server) removeRoutingAndDNS(ctx context.Context, ops applyExecOps, revs ...*appliedRevision) error {
-	return errors.Join(removeRouting(ctx, ops, revs...), s.removeDNSChain(ctx))
+	return errors.Join(removeRouting(ctx, ops, revs...), s.removeDNSChain(ctx), s.removeDNSForward(ctx))
+}
+
+// The OpenWrt half (nativedns/openwrt_aside.go). WayHop does not write OpenWrt's dnsmasq, but the
+// DNS page's remedy for "devices do not ask WayHop's resolver" (dns.serve_clients.not_wired) has the
+// operator forward it to 127.0.0.1#<ports.dns> and ignore the resolv file. Routing off stops the core
+// and the native resolver, so that forward then pointed at nothing and every lookup in the house
+// failed, after a reboot into the off state too. Routing off turns WayHop's DNS off with it, as on
+// KeeneticOS:
+//
+//   - Off: the forward is read back and kept in the routing-off record (DNSForward), which reaches the
+//     disk first; then it is removed from dnsmasq, noresolv goes off when nothing else was left to
+//     forward to, and dnsmasq restarts on the router's own upstreams. A forward already set aside by
+//     an earlier pass keeps what the record holds. The boot pass (reassertRoutingOff) does the same.
+//   - On: after the committed configuration is back (and WayHop's resolver with it), the forward is
+//     put back, unless the configuration switched on no longer serves clients on that port: a forward
+//     to a port nothing answers would be the outage again, so it stays aside and the log says so.
+
+// dnsForwardHere reports whether this router has an OpenWrt dnsmasq the switch has to handle.
+func (s *Server) dnsForwardHere() bool {
+	return !s.config().Demo && s.dnsPlatform() == "openwrt"
+}
+
+// runDNSForwardCmds runs uci argument lists in order. A `uci -q` step may fail (the value is already
+// gone); any other failure reverts the uncommitted dhcp changes and stops.
+func (s *Server) runDNSForwardCmds(cmds [][]string) error {
+	run := s.dnsRunner()
+	for _, c := range cmds {
+		out, err := run(c[0], c[1:]...)
+		if err != nil && !(len(c) > 1 && c[1] == "-q") {
+			_, _ = run("uci", "revert", "dhcp")
+			return fmt.Errorf("%s: %w: %s", strings.Join(c, " "), err, strings.TrimSpace(out))
+		}
+	}
+	return nil
+}
+
+// keepDNSForward is the forward the record should keep: the one in force now, else the one an earlier
+// pass kept. err says dnsmasq could not be read; nothing is set aside then.
+func (s *Server) keepDNSForward(prev *nativedns.OpenWrtForward) (*nativedns.OpenWrtForward, error) {
+	if !s.dnsForwardHere() {
+		return prev, nil
+	}
+	dhcp, err := s.dnsRunner()("uci", "show", "dhcp")
+	if errors.Is(err, exec.ErrNotFound) {
+		return prev, nil // no uci: no dnsmasq configuration WayHop could have been pointed at
+	}
+	if err != nil {
+		return prev, fmt.Errorf("dnsmasq's configuration could not be read, so a forward to WayHop's resolver could not be set aside: %w", err)
+	}
+	f, ok := nativedns.ReadOpenWrtForward(dhcp, s.config().Ports.DNS)
+	if !ok {
+		return prev, nil
+	}
+	return &f, nil
+}
+
+// removeDNSForward sets dnsmasq's forward to WayHop's resolver aside when it is in force.
+func (s *Server) removeDNSForward(_ context.Context) error {
+	if !s.dnsForwardHere() {
+		return nil
+	}
+	dhcp, err := s.dnsRunner()("uci", "show", "dhcp")
+	if errors.Is(err, exec.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("dnsmasq's configuration could not be read, so its forward to WayHop's resolver may still be in force: %w", err)
+	}
+	f, ok := nativedns.ReadOpenWrtForward(dhcp, s.config().Ports.DNS)
+	if !ok {
+		return nil
+	}
+	cmds, err := f.SetAsideCmds()
+	if err == nil {
+		err = s.runDNSForwardCmds(cmds)
+	}
+	if err != nil {
+		return fmt.Errorf("dnsmasq still forwards to WayHop's resolver, which does not answer with routing off: %w", err)
+	}
+	log.Printf("routing: dnsmasq's forward to WayHop's resolver (%s) was set aside; dnsmasq asks the router's own upstreams", strings.Join(f.Servers, ", "))
+	return nil
+}
+
+// restoreDNSForwardFor puts a kept forward back for the revision rev runs (nil: the record's own).
+// Caller holds applyMu.
+func (s *Server) restoreDNSForwardFor(_ context.Context, f *nativedns.OpenWrtForward, rev *appliedRevision) error {
+	if f == nil || !s.dnsForwardHere() {
+		return nil
+	}
+	if rev == nil {
+		rev = s.committedRevision()
+	}
+	if rev == nil || rev.Desired == nil || servedDNSPort(rev.Desired.Config, rev.Desired.Profile) != f.Port {
+		log.Printf("routing: dnsmasq's forward to WayHop's resolver (%s) stays aside: the configuration switched on does not answer there", strings.Join(f.Servers, ", "))
+		return nil
+	}
+	// With a core its DNS inbound answers on the port; on a plan without one the native resolver
+	// does, which its loop starts only once the switch is cleared. Start it before dnsmasq asks it.
+	s.reconcileNativeResolverFor(rev, true)
+	dhcp, err := s.dnsRunner()("uci", "show", "dhcp")
+	if err != nil {
+		return fmt.Errorf("dnsmasq's forward to WayHop's resolver could not be put back: %w", err)
+	}
+	cmds, err := f.PutBackCmds(nativedns.OpenWrtServers(dhcp))
+	if err == nil {
+		err = s.runDNSForwardCmds(cmds)
+	}
+	if err != nil {
+		return fmt.Errorf("dnsmasq's forward to WayHop's resolver could not be put back: %w", err)
+	}
+	log.Printf("routing: dnsmasq forwards to WayHop's resolver again (%s)", strings.Join(f.Servers, ", "))
+	return nil
+}
+
+// withDNSForward is off with its kept forward replaced.
+func withDNSForward(off *routingOffRecord, f *nativedns.OpenWrtForward) *routingOffRecord {
+	next := *off
+	next.DNSForward = f
+	return &next
 }

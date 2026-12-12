@@ -2399,6 +2399,8 @@ function flagOf(cc) {
 // tunnel with its name (top), the public WAN exit IP (center) beside its country flag, and the
 // provider (bottom). Hidden when no exits are available (demo / core down / no endpoints). Async +
 // cached server-side, so it's cheap to call on each dashboard render.
+const EXITS_VISIBLE = 10; // two rows of five at 947px
+let exitGridAll = false;
 function paintExitGrid() {
   const grid = document.getElementById("exit-grid");
   if (!grid) return;
@@ -2418,7 +2420,20 @@ function paintExitGrid() {
     // CSS distributes them across the available width and centres any partially-filled final row.
     // The old four-card <details> fold created a second, narrow grid when opened, which is precisely
     // the awkward left-aligned stack this layout is meant to avoid.
-    exits.forEach(x => {
+    // Past ten (a subscription, mostly failed) the grid is in healthOrder and shows what carries
+    // traffic or works; one button unhides the rest in this same grid, so the graph stays in view.
+    const kindOf = id => findEndpoint(id) ? exitState(id).kind : ({ alive: "ok", down: "down" })[stateById[id]] || "checking";
+    let order = exits, shown = exits.length;
+    if (exits.length > EXITS_VISIBLE) {
+      // Active: a group's elected member or a rule's own exit.
+      const active = Object.values(failoverState.elected || {}).concat((state.profile.rules || []).map(r => r.outbound));
+      const ids = healthOrder(exits.map(x => x.id), active, kindOf);
+      const byId = new Map(exits.map(x => [x.id, x]));
+      order = ids.map(id => byId.get(id));
+      shown = Math.min(healthyHead(ids, active, kindOf) || EXITS_VISIBLE, EXITS_VISIBLE);
+    }
+    const folded = [];
+    order.forEach((x, xi) => {
       const flag = flagOf(x.cc);
       const provider = x.isp || x.asn || countryName(x.cc, x.country);
       // The tile speaks exitState's words, like the rows and the health chip above it (D3-01): an exit
@@ -2456,8 +2471,20 @@ function paintExitGrid() {
           el("span", { class: "exit-ip" }, x.ip || "")),
         el("div", { class: "exit-prov" }, provider || " "),
         rateRow);
+      if (xi >= shown) folded.push(tile);
       grid.appendChild(tile);
     });
+    if (folded.length) {
+      const more = el("button", { class: "btn btn-sm", type: "button" });
+      const set = () => {
+        folded.forEach(n => { n.hidden = !exitGridAll; });
+        more.textContent = exitGridAll ? t("Show working exits only") : t("Show all {0}", order.length);
+        more.setAttribute("aria-expanded", String(exitGridAll));
+      };
+      more.onclick = () => { exitGridAll = !exitGridAll; set(); };
+      set();
+      grid.appendChild(el("div", { class: "exit-more" }, more));
+    }
     show(true);
   }).catch(() => { grid.innerHTML = ""; show(false); });
 }
@@ -3745,6 +3772,8 @@ async function renderFailover(view) {
       const key = foCardKey(fresh);
       if (key === entry.key) { foPatchCard(card, fresh); return; }
       fresh.style.display = card.style.display; // keep the filter's verdict
+      const was = card.querySelector(".fo-hop-more"), now = fresh.querySelector(".fo-hop-more");
+      if (was && now) now.open = was.open; // a reorder does not close the list being read
       card.replaceWith(fresh);
       entry.card = fresh;
       entry.key = key;
@@ -6018,6 +6047,24 @@ function exitFixLink(st, cls) {
   if (!st || !st.fix) return null;
   return el("a", { class: cls || "btn btn-sm", href: st.fix.href, title: st.fix.title || null, "aria-label": st.fix.aria || null }, st.fix.label);
 }
+// healthOrder orders exits where position decides nothing: active, working, not checked, failed,
+// off; saved order within each. Not by delay: that made rows jump on every health tick (ada83abc).
+// Pure: kindOf gives exitState's kind.
+function healthRank(id, act, kindOf) {
+  const k = kindOf(id);
+  return k === "off" ? 4 : k === "down" ? 3 : act.has(id) ? 0 : k === "ok" ? 1 : 2;
+}
+function healthOrder(ids, active, kindOf) {
+  const act = new Set(active || []), pos = new Map(ids.map((id, i) => [id, i]));
+  return ids.slice().sort((a, b) => (healthRank(a, act, kindOf) - healthRank(b, act, kindOf)) || (pos.get(a) - pos.get(b)));
+}
+// healthyHead counts the active and working ids heading a healthOrder list.
+function healthyHead(ordered, active, kindOf) {
+  const act = new Set(active || []);
+  let n = 0;
+  while (n < ordered.length && healthRank(ordered[n], act, kindOf) <= 1) n++;
+  return n;
+}
 function pillFor(e) {
   const span = el("span", { class: "pill", "data-health": e.id, style: "margin-left:8px" });
   paintPill(span, e);
@@ -7755,8 +7802,14 @@ function settingsIndex(view, defaults, opts) {
       });
       // Anything in the card that is not a .field — checkboxes, textareas, buttons, hints — moves as
       // one "rest of this card" row so no control is left behind in a card about to be removed.
+      // A child that wraps fields together with other controls (the subscription card builds its whole
+      // body in one div) moves too: its fields still go to their own rows, since a row's node is moved
+      // out when the list is drawn, and what is left of it stays here. Leaving it out lost the card's
+      // Save, Refresh now and its checkboxes whenever its async body was in place before this ran.
+      const loose = ch => [...ch.querySelectorAll("input, select, textarea, button")].some(c => !fields.some(f => f.contains(c)));
       const leftovers = [...card.children].filter(ch =>
-        ch !== titleEl && !ch.classList.contains("card-title") && !fields.some(f => ch.contains(f) || ch === f));
+        ch !== titleEl && !ch.classList.contains("card-title") && !fields.includes(ch) &&
+        (!fields.some(f => ch.contains(f)) || loose(ch)));
       if (leftovers.some(l => l.querySelector("input, select, textarea, button") || l.tagName === "BUTTON")) {
         const wrap = el("div", { class: "sx-rest" });
         leftovers.forEach(l => wrap.appendChild(l));
@@ -7939,6 +7992,9 @@ function settingsIndex(view, defaults, opts) {
   box.appendChild(empty);
   box.appendChild(list);
   view.appendChild(box);
+  // "#settings?q=…" opens the index already searched (the import dialog links the subscription filter).
+  const hq = new URLSearchParams((location.hash.split("?")[1]) || "").get("q");
+  if (hq) search.value = hq;
   apply();
   const changedRows = () => rows.filter(r => !r.ownSave && settingValueOf(r.node) !== r.initial);
   // The save bar counts changed settings from these rows: the same source the "changed by you"
@@ -8296,21 +8352,55 @@ async function renderSettings(view) {
     markDirty();
   }));
 
-  // Subscription auto-refresh — opt-in periodic re-fetch of an imported subscription URL
-  // (additive: it only ADDS the provider's newly-rotated servers, never deletes). Self-
-  // contained: fetches /api/subscription/info + drives the dedicated control endpoints.
+  // Subscription filter and auto-refresh: the include/exclude filter (shown before any import too, so
+  // the first import's preview already applies it), and the opt-in periodic re-fetch of an imported
+  // subscription URL. Self-contained: fetches /api/subscription/info + drives the dedicated control
+  // endpoints.
   (function subRefreshCard() {
     // Built imperatively rather than in one el() call, which is why it was missed when the other
     // Settings cards were assigned sections — it rendered orphaned below the navigator.
     const card = el("div", { class: "card", "data-section": "Maintenance", "data-own-save": "" });
-    card.appendChild(el("div", { class: "card-title", style: "margin-bottom:12px" }, t("Subscription auto-refresh")));
+    card.appendChild(el("div", { class: "card-title", style: "margin-bottom:12px" }, t("Subscription: filter and auto-refresh")));
     const bodyDiv = el("div", {}, el("div", { class: "hint" }, t("loading…")));
     card.appendChild(bodyDiv);
     view.appendChild(card);
     api.get("/api/subscription/info").then(info => {
       bodyDiv.innerHTML = "";
-      if (!info || !info.configured) {
-        bodyDiv.appendChild(el("div", { class: "hint" }, t("No imported subscription. Import a subscription URL under Connections to enable periodic auto-refresh.")));
+      const configured = !!(info && info.configured);
+      info = info || {};
+      if (!configured) bodyDiv.appendChild(el("div", { class: "hint" }, t("No imported subscription. Import a subscription URL under Connections to enable periodic auto-refresh.")));
+      const filterBlock = () => {
+        // Filter and cleanup: which of the provider's entries are imported, and whether a refresh
+        // removes the connections it created once the provider stops listing them. Before the first
+        // import only the filter is shown: removal is turned on by that import (prune is not sent).
+        const inc = el("input", { type: "text", value: info.include || "", maxlength: "512", spellcheck: "false", placeholder: t("e.g. Germany, NL or /^(de|nl)/") });
+        const exc = el("input", { type: "text", value: info.exclude || "", maxlength: "512", spellcheck: "false", placeholder: t("e.g. Russia, test") });
+        const byServer = el("input", { type: "checkbox" }); byServer.checked = !!info.match_server;
+        const prune = el("input", { type: "checkbox" }); prune.checked = !!info.prune;
+        const saveOpts = el("button", { class: "btn btn-sm" }, t("Save filter"));
+        saveOpts.addEventListener("click", async () => {
+          saveOpts.disabled = true;
+          try {
+            const body = { include: inc.value, exclude: exc.value, match_server: byServer.checked };
+            if (configured) body.prune = prune.checked;
+            await api.post("/api/subscription/options", body);
+            toast(t("Subscription filter saved. It applies from the next refresh."), "ok");
+          } catch (e) { toast(e.message, "err"); }
+          finally { saveOpts.disabled = false; }
+        });
+        return el("div", { style: "margin-top:14px" },
+          el("div", { style: "display:flex;gap:14px;flex-wrap:wrap" },
+            el("div", { class: "field", style: "margin-bottom:0;flex:1 1 220px" }, el("label", {}, t("Only names containing")), inc),
+            el("div", { class: "field", style: "margin-bottom:0;flex:1 1 220px" }, el("label", {}, t("Skip names containing")), exc)),
+          el("div", { class: "hint", style: "margin-top:4px" }, t("Comma-separated words, any case, or one regular expression between slashes.")),
+          el("label", { class: "check", style: "margin-top:8px" }, byServer, el("span", {}, t("Also match the server address"))),
+          configured ? el("label", { class: "check", style: "margin-top:8px" }, prune, el("span", {}, t("Remove entries that disappeared"))) : null,
+          configured ? el("div", { class: "hint" }, t("On refresh, connections this subscription added and no longer lists are removed; ones a group, rule, list or DNS server uses are kept and named below.")) : null,
+          el("div", { style: "margin-top:8px" }, saveOpts));
+      };
+      if (!configured) {
+        bodyDiv.appendChild(filterBlock());
+        associateLabels(bodyDiv);
         return;
       }
       // `source` is a display-only scheme+host identity from the server. The raw provider URL
@@ -8351,6 +8441,14 @@ async function renderSettings(view) {
           statusLine.appendChild(el("div", {}, tn("Skipped {0} info line from the provider:|Skipped {0} info lines from the provider:", res.info_count)));
           (res.info || []).forEach(line => statusLine.appendChild(el("div", { class: "mono", style: "word-break:break-word;padding-left:12px" }, line)));
         }
+        // Stored entries the filter or the info detector now leaves out: out of the automatic groups,
+        // and still stored when removal is off or something else uses them.
+        if (res.ungrouped > 0) statusLine.appendChild(el("div", {}, t("Taken out of automatic groups: {0}", res.ungrouped)));
+        if (res.filtered_stored > 0) statusLine.appendChild(el("div", {}, t("Left out but still stored: {0}", res.filtered_stored)));
+        // XHTTP runs on sing-box-extended only: what the refresh switched on, and what stays off and why.
+        if (res.xhttp_released > 0) statusLine.appendChild(el("div", {}, t("XHTTP switched on: {0}", res.xhttp_released)));
+        if (res.xhttp_held > 0) statusLine.appendChild(el("div", { style: "word-break:break-word" }, t("XHTTP kept off: {0}. {1}", res.xhttp_held, res.xhttp_held_reason || "")));
+        if (res.xhttp_off > 0) statusLine.appendChild(el("div", {}, t("XHTTP off: {0}. This core carries it: switch them on in Connections.", res.xhttp_off)));
       };
       renderStatus(info.last_refresh_unix || 0, info.last_added || 0, info.last_error || "", info.last_skipped || 0, info.last_skipped_reason || "", info.last_result);
       save.addEventListener("click", async () => {
@@ -8370,30 +8468,7 @@ async function renderSettings(view) {
         el("label", { class: "check" }, enable, el("span", {}, t("Auto-refresh"))),
         el("div", { class: "field", style: "margin-bottom:0" }, el("label", {}, t("Every (hours)")), hours),
         save, now));
-      // Filter and cleanup: which of the provider's entries are imported, and whether a refresh
-      // removes the connections it created once the provider stops listing them.
-      const inc = el("input", { type: "text", value: info.include || "", maxlength: "512", spellcheck: "false", placeholder: t("e.g. Germany, NL or /^(de|nl)/") });
-      const exc = el("input", { type: "text", value: info.exclude || "", maxlength: "512", spellcheck: "false", placeholder: t("e.g. Russia, test") });
-      const byServer = el("input", { type: "checkbox" }); byServer.checked = !!info.match_server;
-      const prune = el("input", { type: "checkbox" }); prune.checked = !!info.prune;
-      const saveOpts = el("button", { class: "btn btn-sm" }, t("Save filter"));
-      saveOpts.addEventListener("click", async () => {
-        saveOpts.disabled = true;
-        try {
-          await api.post("/api/subscription/options", { include: inc.value, exclude: exc.value, match_server: byServer.checked, prune: prune.checked });
-          toast(t("Subscription filter saved. It applies from the next refresh."), "ok");
-        } catch (e) { toast(e.message, "err"); }
-        finally { saveOpts.disabled = false; }
-      });
-      bodyDiv.appendChild(el("div", { style: "margin-top:14px" },
-        el("div", { style: "display:flex;gap:14px;flex-wrap:wrap" },
-          el("div", { class: "field", style: "margin-bottom:0;flex:1 1 220px" }, el("label", {}, t("Only names containing")), inc),
-          el("div", { class: "field", style: "margin-bottom:0;flex:1 1 220px" }, el("label", {}, t("Skip names containing")), exc)),
-        el("div", { class: "hint", style: "margin-top:4px" }, t("Comma-separated words, any case, or one regular expression between slashes.")),
-        el("label", { class: "check", style: "margin-top:8px" }, byServer, el("span", {}, t("Also match the server address"))),
-        el("label", { class: "check", style: "margin-top:8px" }, prune, el("span", {}, t("Remove entries that disappeared"))),
-        el("div", { class: "hint" }, t("On refresh, connections this subscription added and no longer lists are removed; ones a group, rule, list or DNS server uses are kept and named below.")),
-        el("div", { style: "margin-top:8px" }, saveOpts)));
+      bodyDiv.appendChild(filterBlock());
       bodyDiv.appendChild(statusLine);
       associateLabels(bodyDiv); // this card's fields are built in an async .then, AFTER route()'s one-shot associateLabels ran
     }).catch(() => { bodyDiv.innerHTML = ""; bodyDiv.appendChild(el("div", { class: "hint" }, t("Could not load subscription info."))); });
@@ -10111,16 +10186,13 @@ function foElected(g) {
   return foElection(g).id;
 }
 
-// foOrderedMembers is the order a card lists members in, and it must be STABLE: sorting a fastest
-// group by live latency made rows jump on every health tick (measured on the router: "#1 falls to
-// czech, #3 current regiona, #4 then AmneziaWG, #2 then sweden"). A fallback group and a selector
-// take the list exactly as written; a fastest (urltest) group shows the current member first and the
-// rest in the operator's order, because there the position does not decide anything.
+// foOrderedMembers: fallback and selector keep the saved list (the position decides); a fastest group
+// is in healthOrder, as "current, then the saved order" buried 7 working of 54 under dead ones.
 function foOrderedMembers(g, electedId) {
   const ids = (g.members || []).slice();
   if (g.type === "fallback" || g.type === "selector") return ids;
   if (electedId === undefined) electedId = foElected(g);
-  return electedId && ids.includes(electedId) ? [electedId].concat(ids.filter(id => id !== electedId)) : ids;
+  return healthOrder(ids, electedId ? [electedId] : [], id => exitState(id).kind);
 }
 
 function foTraffic(id) {
@@ -10315,7 +10387,11 @@ function foChainCard(g, defRule) {
   // eight rows is already more than the question needs, and folding at four hid the middle of a
   // five-member group behind a summary that then floated over the strip.
   const HOPS_VISIBLE = 8;
-  const hopMore = members.length > HOPS_VISIBLE + 1
+  // A fastest group (healthOrder) folds after its current and working members, else at eight.
+  let shown = members.length > HOPS_VISIBLE + 1 ? HOPS_VISIBLE : members.length;
+  const working = fastest && shown < members.length ? healthyHead(members, electedId ? [electedId] : [], id => exitState(id).kind) : 0;
+  if (working) shown = Math.min(working, HOPS_VISIBLE);
+  const hopMore = shown < members.length
     ? el("details", { class: "fo-hop-more" },
         el("summary", { class: "hint" }, t("Show all {0}", members.length)))
     : null;
@@ -10374,7 +10450,7 @@ function foChainCard(g, defRule) {
       // cannot run says why, with the fix (Install) where there is one.
       el("span", { class: "fo-hop-l" }, down ? (mst.kind === "off" ? mst.text : mst.reason || mst.short) : mst.short,
         tpNote(id) ? " · " : null, tpSpan(id), fix, use));
-    if (hopMore && mi >= HOPS_VISIBLE) hopMore.appendChild(hop); else track.appendChild(hop);
+    if (hopMore && mi >= shown) hopMore.appendChild(hop); else track.appendChild(hop);
   });
   if (hopMore) track.appendChild(hopMore);
   if (hasFix) editBtn.className = "btn btn-sm";

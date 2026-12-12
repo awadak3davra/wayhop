@@ -1044,3 +1044,43 @@ func TestFastDNSBackout_AWindowThatAlreadyRolledBackDoesNotSkipTheSnippet(t *tes
 		t.Error("the back-out was not recorded")
 	}
 }
+
+// A refresh of a list whose names the core guard's form refuses is kept out when it holds a name
+// dnsmasq cannot refuse (a single label): RefusableNames would drop it from the refusal and it would
+// resolve. The content in force stays and Diagnostics says why; a list not refused takes it.
+func TestFastRemoteRefusedListKeepsOutUnrefusableRefresh(t *testing.T) {
+	s, _, _ := fastSyncServer(t)
+	plan := &pbr.Plan{Table: "wayhop_pbr", FastDNS: true, RefusedRemoteLists: []string{"a"},
+		Egresses: []pbr.Egress{{Tag: "awg2", Kind: pbr.EgressInterface, Iface: "awg2", Mark: 0x20000, Table: 151}},
+		Zones: []pbr.Zone{
+			{Name: "list_a", EgressTag: "awg2", Mark: 0x20000, RemoteList: "a", RemoteSource: "https://example.test/a.srs"},
+			{Name: "list_b", EgressTag: "awg2", Mark: 0x20000, RemoteList: "b", RemoteSource: "https://example.test/b.srs"},
+		}}
+	setA := pbr.RemoteSet{Source: "https://example.test/a.srs", Domains: []string{"a.example"}}
+	setB := pbr.RemoteSet{Source: "https://example.test/b.srs", Domains: []string{"b.example"}}
+	entry := func(set pbr.RemoteSet) fastRemoteEntry { return fastRemoteEntry{set: set, fetched: time.Now()} }
+	s.fastDNS.remote = map[string]fastRemoteEntry{"a": entry(setA), "b": entry(setB)}
+	s.markRemoteLive(map[string]pbr.RemoteSet{"a": setA, "b": setB})
+
+	badA, badB := setA, setB
+	badA.Domains = []string{"a.example", "new.example", "example"}
+	badB.Domains = []string{"b.example", "example"}
+	s.fastDNS.remote["a"], s.fastDNS.remote["b"] = entry(badA), entry(badB)
+	names, sets, _ := s.planRemote(plan)
+	if len(sets["a"].Domains) != 1 || sets["a"].Domains[0] != "a.example" || len(names["a"]) != 1 {
+		t.Fatalf("a refused list took an unrefusable refresh: %+v", sets["a"])
+	}
+	if why := s.fastDNS.rejected["a"]; !strings.Contains(why, "example") || !strings.Contains(why, "core guard") {
+		t.Fatalf("rejected = %q", why)
+	}
+	if len(sets["b"].Domains) != 2 || s.fastDNS.rejected["b"] != "" {
+		t.Fatalf("a list the form does not refuse lost its refresh: %+v rejected %q", sets["b"], s.fastDNS.rejected["b"])
+	}
+	// A refusable refresh of the refused list goes live and clears the reason.
+	okA := setA
+	okA.Domains = []string{"a.example", "new.example"}
+	s.fastDNS.remote["a"] = entry(okA)
+	if _, sets, _ := s.planRemote(plan); len(sets["a"].Domains) != 2 || s.fastDNS.rejected["a"] != "" {
+		t.Fatalf("a refusable refresh: %+v rejected %q", sets["a"], s.fastDNS.rejected["a"])
+	}
+}

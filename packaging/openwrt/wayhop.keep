@@ -1,3 +1,11 @@
 /etc/wayhop
 /etc/init.d/wayhop-guard
 /etc/rc.d/S18wayhop-guard
+/usr/sbin/wayhop
+/usr/sbin/wayhop.bak.gz
+/etc/init.d/wayhop
+/etc/rc.d/S95wayhop
+/lib/upgrade/keep.d/wayhop
+/etc/apk/keys/wayhop.pem
+/etc/apk/repositories.d/wayhop.list
+/etc/opkg/keys/4f22205b1687318e

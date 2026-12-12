@@ -90,3 +90,62 @@ func TestFirewallCommit_ReloadsRatherThanRestarts(t *testing.T) {
 		t.Fatal("restarting fw4 drops every established connection through the router, including this session")
 	}
 }
+
+// Named zones, as the OpenWrt WireGuard guide leaves them (`uci rename firewall.@zone[1]=wan`,
+// `uci set firewall.vpn=zone`), mixed with an anonymous one and a named rule that also has a name.
+const namedFirewallShow = `firewall.@defaults[0]=defaults
+firewall.@zone[0]=zone
+firewall.@zone[0].name='lan'
+firewall.@zone[0].network='lan'
+firewall.wan=zone
+firewall.wan.name='wan'
+firewall.wan.network='wan' 'wan6'
+firewall.allow_ping=rule
+firewall.allow_ping.name='Allow-Ping'
+firewall.vpn=zone
+firewall.vpn.name='vpn'
+firewall.vpn.network='awg0' 'wrprobe0'
+`
+
+func TestParseFirewallZones_ReadsNamedZones(t *testing.T) {
+	zones := ParseFirewallZones(namedFirewallShow)
+	if got := strings.Join(zoneNames(zones), ","); got != "lan,wan,vpn" {
+		t.Fatalf("zones: want lan,wan,vpn in device order, got %q (%+v)", got, zones)
+	}
+	vpn, ok := FindZone(zones, "vpn")
+	if !ok || vpn.Ref != "vpn" {
+		t.Fatalf("the named vpn zone must be addressed as firewall.vpn: %+v", vpn)
+	}
+	if len(vpn.Networks) != 2 || vpn.Networks[1] != "wrprobe0" {
+		t.Errorf("named zone networks: %v", vpn.Networks)
+	}
+	if cmds := ZoneAttachCmds(vpn, "awg2"); len(cmds) != 1 || cmds[0] != "uci add_list firewall.vpn.network='awg2'" {
+		t.Errorf("attach to a named zone: %v", cmds)
+	}
+	if cmds := ZoneDetachCmds(vpn, "awg0"); len(cmds) != 1 || cmds[0] != "uci del_list firewall.vpn.network='awg0'" {
+		t.Errorf("detach from a named zone: %v", cmds)
+	}
+}
+
+// A named section only becomes a zone by its declaration: an option line for a named section of any
+// other type, or a name that could not be a uci section, must not produce one.
+func TestParseFirewallZones_NamedNonZonesIgnored(t *testing.T) {
+	out := "firewall.allow_ping=rule\nfirewall.allow_ping.name='vpn'\nfirewall.x.network='a'\n" +
+		"firewall.bad;rm=zone\nfirewall.bad;rm.name='evil'\n"
+	if zones := ParseFirewallZones(out); len(zones) != 0 {
+		t.Fatalf("no zone is declared here, got %+v", zones)
+	}
+}
+
+func TestBuildPlan_AttachesToANamedZone(t *testing.T) {
+	p, err := BuildPlanFor(newIface("awg2"), testRouterProtos, "wan", liveUCIShow, namedFirewallShow)
+	if err != nil {
+		t.Fatalf("a named zone must be usable: %v", err)
+	}
+	if p.ZoneRef != "wan" || !strings.Contains(strings.Join(p.Commands, "\n"), "uci add_list firewall.wan.network='awg2'") {
+		t.Fatalf("ref %q, commands:\n%s", p.ZoneRef, strings.Join(p.Commands, "\n"))
+	}
+	if d := p.ZonePreflightAgainst(namedFirewallShow); len(d) != 0 {
+		t.Errorf("preflight against the same snapshot: %v", d)
+	}
+}

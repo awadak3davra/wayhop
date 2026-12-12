@@ -2152,6 +2152,7 @@
   "Change": "تغییر",
   "Not listening": "گوش نمی‌دهد",
   "Show all {0}": "نمایش همه {0}",
+  "Show working exits only": "فقط خروجی‌های سالم را نشان بده",
   "Validates": "اعتبارسنجی می‌کند",
   "Does not validate": "اعتبارسنجی نمی‌کند",
   "Not yet": "هنوز نه",
@@ -3804,5 +3805,11 @@
   "the uplink is {0}": "خروجی اینترنت {0} است",
   "Apply and switch routing on": "اعمال و روشن کردن مسیریابی",
   "Routing is switched off": "مسیریابی خاموش است",
-  "Apply and switch routing on applies the saved configuration and switches routing on only if it works; otherwise routing stays off.": "«اعمال و روشن کردن مسیریابی» پیکربندی ذخیره‌شده را اعمال می‌کند و فقط در صورت موفقیت مسیریابی را روشن می‌کند؛ وگرنه مسیریابی خاموش می‌ماند."
+  "Apply and switch routing on applies the saved configuration and switches routing on only if it works; otherwise routing stays off.": "«اعمال و روشن کردن مسیریابی» پیکربندی ذخیره‌شده را اعمال می‌کند و فقط در صورت موفقیت مسیریابی را روشن می‌کند؛ وگرنه مسیریابی خاموش می‌ماند.",
+  "Subscription: filter and auto-refresh": "اشتراک: فیلتر و به‌روزرسانی خودکار",
+  "Taken out of automatic groups: {0}": "از گروه‌های خودکار خارج شد: {0}",
+  "Left out but still stored: {0}": "کنار گذاشته شده اما هنوز ذخیره است: {0}",
+  "XHTTP switched on: {0}": "XHTTP روشن شد: {0}",
+  "XHTTP kept off: {0}. {1}": "XHTTP خاموش نگه داشته شد: {0}. {1}",
+  "XHTTP off: {0}. This core carries it: switch them on in Connections.": "XHTTP خاموش: {0}. این هسته از آن پشتیبانی می‌کند: آن‌ها را در «اتصال‌ها» روشن کنید."
 }

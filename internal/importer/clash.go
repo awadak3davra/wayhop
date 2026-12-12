@@ -937,11 +937,16 @@ func clashTransport(p proxyMap) (*model.Transport, error) {
 			Path: p["ws-opts.path"],
 			Host: wsHost(p),
 		}, nil
+	case "xhttp":
+		// mihomo's XHTTP (xhttp-opts), as a share link's (clash_xhttp.go). It was refused as a
+		// transport sing-box lacks, so a Clash subscription lost every XHTTP node even on
+		// sing-box-extended.
+		return clashXHTTP(p)
 	case "", "tcp", "raw":
 		return nil, nil
 	default:
-		// xhttp (mihomo xhttp-opts), kcp (mkcp-opts) and the like: importing them as raw TCP made an
-		// endpoint the server cannot accept.
+		// kcp (mkcp-opts) and the like: importing them as raw TCP made an endpoint the server cannot
+		// accept.
 		return nil, unsupportedTransport(network)
 	}
 }

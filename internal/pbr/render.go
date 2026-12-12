@@ -67,6 +67,34 @@ func (pl *Plan) connmarkSaveLines() []string {
 	return out
 }
 
+// inboundGuardLines keep the classification of wr_mark/wr_mark_late to the original direction of
+// flows that start at the LAN. They sit after the L2 restore and before the first zone line, so a flow
+// WayHop marked keeps its restored mark in both directions exactly as before.
+//
+//   - A reply-direction packet the restore did not take belongs to a flow WayHop never marked: one that
+//     came in from outside (a port forward, a peer reaching a LAN server). Its destination is that
+//     remote peer, and a zone naming the peer (or a device-scoped list naming the LAN server as its
+//     source) used to mark it into a tunnel: the reply left by the tunnel with the wrong source and the
+//     save below pinned the whole flow there. It is left unmarked and routes by the main table.
+//   - The first packet of a flow addressed to the router itself is pinned to the WAN mark in the
+//     connmark, as a bypass is. A port forward is addressed to the router here, ahead of its DNAT
+//     (mangle runs before dstnat), so a 0.0.0.0/0 list or an "everyone except" source zone no longer
+//     marks it and saves a tunnel into its connmark; every later packet, both directions and the
+//     post-DNAT pass of wr_mark_late included, takes the WAN mark from the restore. Routing to a local
+//     address is unchanged (the local table comes first). `ct state new` keeps the fib lookup to one
+//     per flow.
+//
+// A plan without a WAN egress mark (none Compile builds) only returns for such packets.
+func (pl *Plan) inboundGuardLines() []string {
+	out := []string{"ct direction reply return"}
+	wan := pl.markByKind(EgressWAN)
+	if wan == 0 {
+		return append(out, "fib daddr type local return")
+	}
+	return append(out, fmt.Sprintf("ct state new fib daddr type local %s ct mark set ct mark & %s | %s accept",
+		pl.markSet(wan), hexMark(^pl.Mask), hexMark(wan)))
+}
+
 func nftElements(cidrs []string) string { return strings.Join(cidrs, ", ") }
 
 // nftStrSet renders an anonymous nft set of quoted strings (iface names). nft accepts trailing-*
@@ -187,6 +215,9 @@ func (pl *Plan) RenderNft() string {
 	for _, line := range pl.connmarkRestoreLines() {
 		fmt.Fprintf(&mb, "\t\t%s\n", line)
 	}
+	// The classification lines go to zb first: the inbound guard (inboundGuardLines) is written
+	// between the restore and them only when there is something to classify.
+	mbHead := mb.Len()
 	sourceOnly := false
 	for _, z := range pl.Zones {
 		// An access-policy zone is KeeneticOS's, which has no nftables; Compile only builds one from
@@ -291,6 +322,15 @@ func (pl *Plan) RenderNft() string {
 			fmt.Fprintf(&mb, "\t\tip6 daddr @bypass6 %s\n", pl.markSet(wanMark))
 		}
 	}
+	if mb.Len() > mbHead {
+		cls := mb.String()
+		mb.Reset()
+		mb.WriteString(cls[:mbHead])
+		for _, l := range pl.inboundGuardLines() {
+			fmt.Fprintf(&mb, "\t\t%s\n", l)
+		}
+		mb.WriteString(cls[mbHead:])
+	}
 	// Save the chosen egress fwmark into the connmark so the connection's exit is visible in
 	// /proc/net/nf_conntrack (the Dashboard reads `mark=` to attribute each connection to its
 	// tunnel/WAN). Informational only — it does not affect routing (the meta mark above does).
@@ -373,8 +413,11 @@ func (pl *Plan) RenderNft() string {
 	// and only rewrites forwarded LAN flows. One line per UNIQUE iface so a failover re-election
 	// to another member dev stays NATed. The chain lives in THIS plan's own self-flushing table,
 	// so RenderTeardown's `delete table inet <pl.Table>` removes it automatically (fail-safe).
-	// v4 ONLY: mirror render_ipset.go's fail-closed posture — no v6 MASQUERADE (no v6 LAN on
-	// target; v6 forwarded flows stay in the tunnel table rather than leak).
+	// IPv6: a plan that marks IPv6 (hasV6: its fwmark rules and tunnel tables carry v6 too) also
+	// masquerades v6 out of the tunnel devices. With a delegated prefix on the LAN and a dual-stack
+	// tunnel, a marked v6 flow otherwise left the tunnel with the client's own public address: the
+	// tunnel's peer saw it and had no route back. A tunnel with no v6 address drops such a packet
+	// (masquerade finds no source), which is the fail-closed outcome. A v4-only plan renders as before.
 	// WAN-fallback MASQUERADE companion to the tunnel-iface lines above. If a failover/
 	// no-kill-switch policy ever routes WR-marked forwarded traffic OUT the WAN uplink dev (an
 	// EgressWAN egress that carries a concrete Iface — e.g. a "direct" fallback that hands
@@ -393,6 +436,11 @@ func (pl *Plan) RenderNft() string {
 		b.WriteString("\t\ttype nat hook postrouting priority srcnat; policy accept;\n")
 		for _, ifc := range tunIfaces {
 			fmt.Fprintf(&b, "\t\tmeta nfproto ipv4 oifname \"%s\" masquerade\n", ifc)
+		}
+		if pl.hasV6() {
+			for _, ifc := range tunIfaces {
+				fmt.Fprintf(&b, "\t\tmeta nfproto ipv6 oifname \"%s\" masquerade\n", ifc)
+			}
 		}
 		for _, ifc := range wanIfaces {
 			fmt.Fprintf(&b, "\t\tmeta nfproto ipv4 oifname \"%s\" masquerade\n", ifc)
@@ -457,6 +505,9 @@ type ipRuleExclude struct {
 // back out the tunnel instead of reaching it — a real SYN_RECV stall seen live on the
 // Keenetic. RFC1918 dsts never belong on a tunnel egress (the censored sets are public),
 // so this is safe; priorities sit just under RulePref so they win over the fwmark rules.
+//
+// These unscoped rules remain the KeeneticOS ipset plane's. The nft plane scopes its pin to its own
+// marks (privatePinRules) and only names these to remove them (LegacyPrivatePinDels).
 func privateExcludes(opt Options) []ipRuleExclude {
 	return excludesFor(opt, planePrivateV4)
 }
@@ -481,6 +532,80 @@ func excludesFor(opt Options, cidrs []string) []ipRuleExclude {
 	out := make([]ipRuleExclude, len(cidrs))
 	for j, c := range cidrs {
 		out[j] = ipRuleExclude{c, opt.RulePref - len(cidrs) + j}
+	}
+	return out
+}
+
+// privatePinPref is where the nft plane pins the private destinations to the main table: ahead of
+// the egress rules (RulePref+i), after the unpin carve-out (RulePref-6, -5). The KeeneticOS policy
+// backstop's RulePref-4 is an ipset-plane rule and never on this plane.
+//
+// It is NOT the legacy pins' RulePref-3..-1 on purpose: a legacy del (`ip rule del to <cidr> lookup
+// main priority <p>`, carried by an older build's teardown and run as a retire AFTER this build's
+// install) names no fwmark, and the kernel matches an unnamed selector as a wildcard, so at a shared
+// priority it would delete the scoped pin it was meant to leave.
+func privatePinPref(opt Options) int { return opt.RulePref - 4 }
+
+// privatePinMarks are the marks the private pin applies to: every mark of this plan's egresses (the
+// WAN's included, so a packet the plane marked direct routes exactly as before) and the device-scoped
+// direct names' mark. Sorted, without 0.
+func (pl *Plan) privatePinMarks() []uint32 {
+	seen := map[uint32]bool{}
+	var out []uint32
+	add := func(m uint32) {
+		if m != 0 && !seen[m] {
+			seen[m] = true
+			out = append(out, m)
+		}
+	}
+	for _, e := range pl.Egresses {
+		add(e.Mark)
+	}
+	if pl.scopedDirectNames() {
+		add(ScopedDirectMark)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
+// privatePinRules renders the private-destination pin for one family as `ip [-6] rule add|del`.
+//
+// The pin keeps a private destination of a packet this plane MARKED on the main table: the
+// L2 restore re-marks a tunnel flow's replies, and an egress table holds only `default dev <tunnel>`,
+// so a reply to a LAN client would loop back out the tunnel (see privateExcludes). It used to take
+// every packet (`to <cidr> lookup main`, no fwmark) and so overrode foreign routing for private
+// destinations the plane never touched: netifd's ip4table rules, mwan3, the pbr package. Scoped to
+// the plane's marks (one rule per mark: `ip rule` has no "any bit of the mask" test), an unmarked
+// packet now meets whatever rules the router has, exactly as without WayHop, and a marked one takes
+// the main table at the same point as before.
+func (pl *Plan) privatePinRules(opt Options, v6 bool, verb string) []string {
+	opt.withDefaults()
+	ip, cidrs := "ip", planePrivateV4
+	if v6 {
+		ip, cidrs = "ip -6", planePrivateV6
+	}
+	var out []string
+	for _, c := range cidrs {
+		for _, m := range pl.privatePinMarks() {
+			out = append(out, fmt.Sprintf("%s rule %s to %s fwmark %s/%s lookup main priority %d",
+				ip, verb, c, hexMark(m), hexMark(pl.Mask), privatePinPref(opt)))
+		}
+	}
+	return out
+}
+
+// LegacyPrivatePinDels removes the unscoped private pins an earlier build installed (`to <cidr>
+// lookup main` at RulePref-3..-1, no fwmark). Apply runs them before its install; the exact-artifact
+// path retires them from the stored teardown. Absent is the normal outcome.
+func (pl *Plan) LegacyPrivatePinDels(opt Options) []string {
+	var out []string
+	for _, x := range privateExcludes(opt) {
+		out = append(out, fmt.Sprintf("ip rule del to %s lookup main priority %d", x.CIDR, x.Priority))
+	}
+	if pl.hasV6() {
+		for _, x := range privateExcludesV6(opt) {
+			out = append(out, fmt.Sprintf("ip -6 rule del to %s lookup main priority %d", x.CIDR, x.Priority))
+		}
 	}
 	return out
 }
@@ -531,13 +656,9 @@ func (pl *Plan) RenderIP(opt Options) []string {
 	opt.withDefaults()
 	v6 := pl.hasV6()
 	var cmds []string
-	for _, x := range privateExcludes(opt) {
-		cmds = append(cmds, fmt.Sprintf("ip rule add to %s lookup main priority %d", x.CIDR, x.Priority))
-	}
+	cmds = append(cmds, pl.privatePinRules(opt, false, "add")...)
 	if v6 {
-		for _, x := range privateExcludesV6(opt) {
-			cmds = append(cmds, fmt.Sprintf("ip -6 rule add to %s lookup main priority %d", x.CIDR, x.Priority))
-		}
+		cmds = append(cmds, pl.privatePinRules(opt, true, "add")...)
 	}
 	cmds = append(cmds, pl.unpinCommands(opt, false, "add")...)
 	if v6 {
@@ -633,13 +754,9 @@ func (pl *Plan) ipTeardown(opt Options) []string {
 	if v6 {
 		cmds = append(cmds, pl.unpinCommands(opt, true, "del")...)
 	}
-	for _, x := range privateExcludes(opt) {
-		cmds = append(cmds, fmt.Sprintf("ip rule del to %s lookup main priority %d", x.CIDR, x.Priority))
-	}
+	cmds = append(cmds, pl.privatePinRules(opt, false, "del")...)
 	if v6 {
-		for _, x := range privateExcludesV6(opt) {
-			cmds = append(cmds, fmt.Sprintf("ip -6 rule del to %s lookup main priority %d", x.CIDR, x.Priority))
-		}
+		cmds = append(cmds, pl.privatePinRules(opt, true, "del")...)
 	}
 	return cmds
 }

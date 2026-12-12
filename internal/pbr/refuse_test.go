@@ -82,6 +82,71 @@ func TestRefuseNamesFastSnippet(t *testing.T) {
 	mustContain(t, snip, "address=/"+FastCanaryName+"/")
 }
 
+// A remote rule-set list the guard's form blocked: only its id goes into the plan, its names come
+// from the daemon's RAM copy at render time and are refused (and fill no set), its prefixes still fill
+// the zone's rlist sets, and the other remote list's names keep their nftset lines.
+func TestRefuseRemoteListNamesFastSnippet(t *testing.T) {
+	src := "https://example.com/bank.srs"
+	p := &model.Profile{RoutingLists: []model.RoutingList{
+		{ID: "bank", Enabled: true, Outbound: model.OutboundBlock, Source: src},
+		{ID: "other", Enabled: true, Outbound: model.OutboundBlock, Source: "https://example.com/other.srs"},
+	}}
+	sets := map[string]RemoteSet{
+		"bank":  {Source: src, Domains: []string{"Bank.example", "pay.example"}, CIDRs: []string{"198.18.70.0/24"}},
+		"other": {Source: "https://example.com/other.srs", Domains: []string{"ads.example"}},
+	}
+	plan, _, err := Compile(p, Options{FastDNS: true, RemoteSets: sets, RefuseRemoteLists: []string{"bank", "bank"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(plan.RefusedRemoteLists, []string{"bank"}) || !plan.RefusesNames() || plan.RefusedNames != nil {
+		t.Fatalf("refused lists = %v names = %v", plan.RefusedRemoteLists, plan.RefusedNames)
+	}
+	names := map[string][]string{"bank": sets["bank"].Domains, "other": sets["other"].Domains}
+	snip := plan.RenderFastDnsmasq(names)
+	mustContain(t, snip, RefuseHeader+"\naddress=/bank.example/pay.example/\n")
+	mustContain(t, snip, "nftset=/ads.example/")
+	for _, line := range strings.Split(snip, "\n") {
+		if strings.Contains(line, "bank.example") && !IsRefusalLine(line) {
+			t.Fatalf("a refused remote name is still resolved by %q:\n%s", line, snip)
+		}
+	}
+	if el := plan.RenderRemoteElements(sets); !strings.Contains(el, "198.18.70.0/24") {
+		t.Fatalf("the refused list's prefixes left its sets:\n%s", el)
+	}
+	// Content not loaded: the header and the canary, no name (nothing to resolve either).
+	if snip := plan.RenderFastDnsmasq(nil); !strings.Contains(snip, RefuseHeader) || strings.Contains(snip, "bank.example") {
+		t.Fatalf("without content:\n%s", snip)
+	}
+}
+
+// Gap D: refusing every name keeps the router's own recovery names (NTP, package feeds) on dnsmasq's
+// ordinary servers, after the catch-all (dnsmasq matches the longest name), except a name a refusal
+// covers. Without RefuseAllNames the exceptions are not even kept in the plan.
+func TestRefuseAllKeepsRecoveryNames(t *testing.T) {
+	plan, _, err := Compile(refuseProfile(), Options{FastDNS: true, RefuseNames: []string{"bank.example"}, RefuseAllNames: true,
+		RefuseAllExcept: []string{"0.openwrt.pool.ntp.org", "Downloads.OpenWrt.org", "dl.bank.example", "bank.example", "intranet"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snip := plan.RenderFastDnsmasq(nil)
+	mustContain(t, snip, "\naddress=/#/\n"+RefuseExceptHeader+"\nserver=/0.openwrt.pool.ntp.org/downloads.openwrt.org/#\n")
+	if strings.Contains(snip, "server=/bank.example") || strings.Contains(snip, "dl.bank.example/#") || strings.Contains(snip, "intranet") {
+		t.Fatalf("an exception overrides a refusal:\n%s", snip)
+	}
+	// The same for the KeeneticOS policy file.
+	dq := plan.DnsmasqIpsetConfig(IpsetOptions{}, 1024)
+	mustContain(t, dq, "server=/0.openwrt.pool.ntp.org/downloads.openwrt.org/#\n")
+	// A plan that refuses only some names keeps no exception (nothing else is refused).
+	some, _, err := Compile(refuseProfile(), Options{FastDNS: true, RefuseNames: []string{"bank.example"}, RefuseAllExcept: []string{"ntp.example"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if some.RefuseAllExcept != nil || strings.Contains(some.RenderFastDnsmasq(nil), "ntp.example") {
+		t.Fatalf("exceptions without refusing every name: %v", some.RefuseAllExcept)
+	}
+}
+
 // Many names: chunked into lines of at most fastDnsmasqLineNames names and maxLine bytes.
 func TestRefuseNamesChunked(t *testing.T) {
 	var names []string
@@ -92,7 +157,7 @@ func TestRefuseNamesChunked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lines := plan.refusalLines(300)
+	lines := plan.refusalLines(300, plan.RefusedNames)
 	total := 0
 	for _, l := range lines[1:] {
 		if len(l) > 300 || !IsRefusalLine(l) {

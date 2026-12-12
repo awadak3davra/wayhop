@@ -128,8 +128,10 @@ start() {
 stop() {
 	printf 'Shutting down %s... ' "$NAME"
 	killall "$NAME" 2>/dev/null || true
+	# Same budget as the OpenWrt init's procd term_timeout: the daemon's shutdown drains the HTTP
+	# server (up to 5s), stops the core and the engine plugins and flushes its caches.
 	counter=0
-	limit=10
+	limit=20
 	while is_running && [ "$counter" -le "$limit" ]; do
 		sleep 1
 		counter=$((counter + 1))

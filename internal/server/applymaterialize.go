@@ -378,11 +378,20 @@ func materialize(in materializeInput) (executionMaterializationV1, []string, err
 		}
 	}
 
+	// WayHop's own resolver carries the DNS plane only when it has a device for the default server's
+	// detour in this very plan: the record keeps the native plan, and the resolver's loop reads the same
+	// bindings back from it (nativeResolverWantedFor).
+	nativeDNS, nativeDNSWhy := openwrtNativeDNSWhy(gotPlatform, desired.Config, desired.Profile,
+		openwrtResolverBindings(&desired.Profile, nativeTargetOf(nativeMaterialization)))
+	if nativeDNSWhy != "" && !desired.Config.Demo {
+		warnings = append(warnings, "WayHop's own resolver cannot answer the DNS plane's clients ("+nativeDNSWhy+
+			"); sing-box keeps answering them")
+	}
 	if desired.Config.Demo {
 		coreAction = ExecutionDemoNoop
 	} else if !keeneticNative && !coreEndpoint && generator.DatapathNativeOnly(&profile, mode) {
 		coreAction = ExecutionEnsureAbsent
-	} else if !keeneticNative && !coreEndpoint && gotPlatform == platform.OpenWrt && openwrtFastCoreFree(kernelPlan, &profile, mode, openwrtNativeDNS(gotPlatform, desired.Config, profile), kernelHeld) &&
+	} else if !keeneticNative && !coreEndpoint && gotPlatform == platform.OpenWrt && openwrtFastCoreFree(kernelPlan, &profile, mode, nativeDNS, kernelHeld) &&
 		!telegramNeedsCore(desired.Config) {
 		// The fast plane pins nothing to the core: it has no TUN and carries nothing (FastPlaneCoreFree).
 		coreAction = ExecutionEnsureAbsent
@@ -714,4 +723,14 @@ func fitFallbackCore(config []byte, coreVersion, override string, ifaceFor map[s
 		return nil, err
 	}
 	return json.MarshalIndent(decoded, "", "  ")
+}
+
+// nativeTargetOf is the native plan a materialization being built installs, or nil: the plan the
+// native resolver's loop later reads back from the record (executionMaterializationV1.nativeTarget), so
+// the Apply's DNS decision and the resolver's bindings come from the same decisions.
+func nativeTargetOf(m *executionNativeMaterializationV1) *nativeplan.Plan {
+	if m == nil {
+		return nil
+	}
+	return m.Delta.Reconcile.Target
 }

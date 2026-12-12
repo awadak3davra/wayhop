@@ -428,6 +428,15 @@ func TestSubOptions_Handler(t *testing.T) {
 	if sub.Include != "de" || sub.Exclude != "ru" || !sub.MatchServer || sub.Prune == nil || *sub.Prune {
 		t.Fatalf("stored = %+v", sub)
 	}
+	// The panel saves a filter before any subscription without "prune": removal stays as it was, so
+	// the first import of a URL still turns it on (handleSubscription: Prune nil).
+	s.cfg.Subscription.Prune = nil
+	if rec := post(map[string]any{"include": "nl"}); rec.Code != http.StatusOK {
+		t.Fatalf("save without prune: %d %s", rec.Code, rec.Body)
+	}
+	if sub := s.config().Subscription; sub.Include != "nl" || sub.Prune != nil {
+		t.Fatalf("filter without prune stored = %+v", sub)
+	}
 }
 
 // Old files are read and written back unchanged: the new fields are all omitempty and nil/"" when

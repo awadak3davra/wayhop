@@ -220,10 +220,12 @@ func TestEvaluate_SingboxPresentButNotRunnableIsUnknown(t *testing.T) {
 // manager — opkg wording on an apk box is a wrong instruction.
 func TestEvaluate_InstallRemedyUsesDetectedPackageManager(t *testing.T) {
 	caps := openwrtCapsFull(true)
+	caps.Native = map[string]bool{}
+	caps.Installable["wireguard"] = "kmod-wireguard"
 	rt := readyRuntime()
 	set := Evaluate(caps, rt)
 
-	c := set.Get(CapProtocolPrefix + "amneziawg")
+	c := set.Get(CapProtocolPrefix + "wireguard")
 	if c.State != CapAvailableAfterInstall {
 		t.Fatalf("state = %q, want %q", c.State, CapAvailableAfterInstall)
 	}
@@ -232,8 +234,25 @@ func TestEvaluate_InstallRemedyUsesDetectedPackageManager(t *testing.T) {
 	}
 	// And opkg wording where opkg is what exists.
 	caps.PackageManager = "opkg"
-	if r := Evaluate(caps, rt).Get(CapProtocolPrefix + "amneziawg").Remedy; !contains(r, "opkg") {
+	if r := Evaluate(caps, rt).Get(CapProtocolPrefix + "wireguard").Remedy; !contains(r, "opkg") {
 		t.Errorf("remedy must use opkg on an opkg host, got %q", r)
+	}
+}
+
+// kmod-amneziawg is only in WayHop's feed: a bare `apk add` fails until that feed is added, so every
+// AmneziaWG remedy points at the Components page installer, which adds it.
+func TestEvaluate_AmneziaWGRemedyPointsToComponents(t *testing.T) {
+	for _, mgr := range []string{"apk", "opkg"} {
+		caps := openwrtCapsFull(true)
+		caps.PackageManager = mgr
+		set := Evaluate(caps, readyRuntime())
+		for _, id := range []string{CapProtocolPrefix + "amneziawg", CapEngineAmneziaWG,
+			NativeOperationCapabilityID("amneziawg", NativeCarry)} {
+			c := set.Get(id)
+			if !contains(c.Remedy, "Components page") || contains(c.Remedy, mgr+" add") || contains(c.Remedy, mgr+" install") {
+				t.Errorf("%s/%s remedy = %q, want the Components page installer", mgr, id, c.Remedy)
+			}
+		}
 	}
 }
 
@@ -418,5 +437,58 @@ func TestEvaluate_AnUnidentifiedPlatformIsNotCalledCapable(t *testing.T) {
 		if set.Usable(id) {
 			t.Errorf("%s was offered on a host whose platform is unknown", id)
 		}
+	}
+}
+
+// OpenWrt in fast mode with the native resolver runs domain lists and remote rule-sets without
+// sing-box, so the matrix must not ask for it there; DoQ/DoH3 and fake-IP still need the core.
+func TestEvaluate_OpenWrtFastNativeNeedsNoCoreForLists(t *testing.T) {
+	caps := openwrtCapsFull(true)
+	caps.SingboxPresent = false
+	rt := readyRuntime()
+	rt.SingboxRunnable, rt.SingboxVersion = false, ""
+	rt.NativeResolver = true
+
+	set := Evaluate(caps, rt)
+	for _, id := range []string{CapMatcherDomain, CapRemoteRuleset, CapDNSDoH, CapDNSDoT} {
+		if !set.Usable(id) {
+			t.Errorf("%s should be usable natively in fast mode: %+v", id, set.Get(id))
+		}
+	}
+	for _, id := range []string{CapDNSDoQ, CapDNSDoH3, CapDNSFakeIP, CapDNSProxyPlane, CapProtocolPrefix + "vless"} {
+		if set.Usable(id) {
+			t.Errorf("%s must still need the core", id)
+		}
+	}
+	if r := set.Get(CapDNSProxyPlane).Remedy; !strings.Contains(r, "native resolver") {
+		t.Errorf("DNS plane remedy should name the native resolver already in use, got %q", r)
+	}
+	if r := set.Get(CapDNSDoQ).Remedy; !strings.Contains(r, "DoH or DoT") {
+		t.Errorf("DoQ remedy should name the native alternative, got %q", r)
+	}
+}
+
+// Off fast mode on an OpenWrt that could run it, the remedy names fast mode next to installing.
+func TestEvaluate_OpenWrtNonFastRemedyNamesFastMode(t *testing.T) {
+	caps := openwrtCapsFull(true)
+	caps.SingboxPresent = false
+	rt := readyRuntime()
+	rt.SingboxRunnable, rt.SingboxVersion = false, ""
+
+	set := Evaluate(caps, rt)
+	for _, id := range []string{CapMatcherDomain, CapRemoteRuleset, CapDNSDoH, CapDNSDoT} {
+		c := set.Get(id)
+		if c.State.Usable() {
+			t.Errorf("%s must not be usable without the core outside fast mode", id)
+		}
+		if !strings.Contains(c.Remedy, "fast") {
+			t.Errorf("%s remedy should name routing mode fast, got %q", id, c.Remedy)
+		}
+	}
+	// Keenetic has no such mode switch: plain install wording stays.
+	k := keeneticCapsFull()
+	k.SingboxPresent = false
+	if r := Evaluate(k, RuntimeFacts{}).Get(CapRemoteRuleset).Remedy; r != "Install sing-box." {
+		t.Errorf("keenetic remedy = %q", r)
 	}
 }

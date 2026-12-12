@@ -306,7 +306,7 @@ func TestOpenWrtLaneSaysWhatTheModuleLacks(t *testing.T) {
 		!strings.Contains(u.Reason, "(header_protection_key, random_trailers, rekey_timeout)") ||
 		!strings.Contains(u.Reason, "kernel module is generation 2") || u.Code != platform.ReasonMissingKernelModule ||
 		!strings.Contains(u.Remedy, "Install AmneziaWG 3.1 or newer for OpenWrt (kmod-amneziawg with amneziawg-tools)") ||
-		!strings.Contains(u.Remedy, "two Applies") {
+		!strings.Contains(u.Remedy, "Components page") || !strings.Contains(u.Remedy, "two Applies") {
 		t.Errorf("generation-2 module: %+v", u)
 	}
 	u = OpenWrtUserspaceFor(profile, caps, awg.Gen30)[gen31AWG().ID]

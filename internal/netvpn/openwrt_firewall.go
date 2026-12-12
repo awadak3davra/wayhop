@@ -9,8 +9,8 @@ import (
 // tunnel usable rather than merely present: without a zone, fw4 has no policy for traffic entering
 // or leaving it and the interface sits there doing nothing.
 //
-// Zones are ANONYMOUS uci sections — the device addresses them as @zone[0], @zone[1], @zone[2] — so
-// the only stable handle is the `name` option. Writing to a remembered index is the bug this file
+// Zones are usually ANONYMOUS uci sections (the device addresses them as @zone[0], @zone[1],
+// @zone[2]), so the only stable handle is the `name` option. Writing to a remembered index is the bug this file
 // exists to avoid: adding or deleting any zone shifts every index after it, and a plan built
 // yesterday would attach the tunnel to whichever zone happens to occupy that slot today. The live
 // router illustrates the risk exactly: its zones are lan, wan and vpn at indices 0, 1, 2, and the
@@ -21,13 +21,20 @@ import (
 
 // Zone is one firewall zone as the device reports it.
 type Zone struct {
-	Ref      string   // uci section reference, e.g. "@zone[2]"
+	Ref      string   // uci section reference, e.g. "@zone[2]", or "wan" for a named zone
 	Name     string   // the stable handle, e.g. "vpn"
 	Networks []string // interfaces attached to it
 	Devices  []string // raw devices attached to it, netifd or not (see openwrt_bind.go)
 }
 
 // ParseFirewallZones reads `uci show firewall` into the zones it declares, in device order.
+//
+// A zone is either anonymous, printed as firewall.@zone[N], or NAMED, printed as firewall.<name>
+// (`uci rename firewall.@zone[1]=wan`, or `uci set firewall.vpn=zone` as the OpenWrt WireGuard guide
+// does). Ref is whichever of the two the device printed, so a command built from it addresses the
+// same section. A named section is a zone only by its declaration line, firewall.<name>=zone, which
+// uci show prints before the section's options; a named rule or forwarding is skipped like an
+// anonymous one.
 func ParseFirewallZones(out string) []Zone {
 	idx := map[string]*Zone{}
 	var order []string
@@ -41,13 +48,28 @@ func ParseFirewallZones(out string) []Zone {
 			continue
 		}
 		lhs, rhs := ln[len("firewall."):eq], ln[eq+1:]
-		// A zone reference is "@zone[N]" and an option adds ".name" / ".network" after it. The
-		// bracket, not a dot, is what ends the section reference.
-		close := strings.Index(lhs, "]")
-		if !strings.HasPrefix(lhs, "@zone[") || close < 0 {
-			continue
+		var ref, opt string
+		if strings.HasPrefix(lhs, "@") {
+			// An anonymous reference is "@zone[N]" and an option adds ".name" / ".network" after it.
+			// The bracket, not a dot, is what ends the section reference.
+			close := strings.Index(lhs, "]")
+			if !strings.HasPrefix(lhs, "@zone[") || close < 0 {
+				continue
+			}
+			ref, opt = lhs[:close+1], strings.TrimPrefix(lhs[close+1:], ".")
+		} else {
+			ref, opt, _ = strings.Cut(lhs, ".")
+			if !validSectionName(ref) {
+				continue
+			}
+			if opt == "" && strings.Trim(rhs, "'") == "zone" && idx[ref] == nil {
+				idx[ref] = &Zone{Ref: ref}
+				order = append(order, ref)
+			}
+			if idx[ref] == nil {
+				continue // a named section of another type
+			}
 		}
-		ref, opt := lhs[:close+1], strings.TrimPrefix(lhs[close+1:], ".")
 		z := idx[ref]
 		if z == nil {
 			z = &Zone{Ref: ref}
@@ -70,6 +92,21 @@ func ParseFirewallZones(out string) []Zone {
 		out2 = append(out2, *idx[r])
 	}
 	return out2
+}
+
+// validSectionName reports whether s is a named uci section, which uci limits to letters, digits and
+// underscore. The check keeps anything else out of the commands a Ref is interpolated into.
+func validSectionName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 // FindZone returns the zone with the given name. Found is false when it is absent, which the caller

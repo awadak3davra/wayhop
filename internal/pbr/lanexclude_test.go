@@ -48,9 +48,9 @@ func TestRenderIPScript_LANExclude(t *testing.T) {
 	if !strings.Contains(down, "ip rule del to 192.168.0.0/16 lookup main priority 149") {
 		t.Errorf("RenderTeardownScript missing the LAN-exclusion removal:\n%s", down)
 	}
-	// nft renderer (OpenWrt) carries it too.
+	// nft renderer (OpenWrt) carries it too, scoped to the plane's marks (TestPrivatePinScoped).
 	ip := strings.Join(pl.RenderIP(Options{}), "\n")
-	if !strings.Contains(ip, "ip rule add to 192.168.0.0/16 lookup main priority 149") {
+	if !strings.Contains(ip, "ip rule add to 192.168.0.0/16 fwmark 0x00020000/0x00ff0000 lookup main priority 146") {
 		t.Errorf("RenderIP (nft path) missing the LAN exclusion:\n%s", ip)
 	}
 }

@@ -11,11 +11,10 @@ import (
 // block's "strategy" (generator.dnsBlock) and this forwarder applies to the answers it relays, so a
 // plane carried by WayHop's own resolver keeps the family the operator chose:
 //
-//   - ipv4_only: a query for AAAA is answered NOERROR (NXDOMAIN when the upstream says the name does
-//     not exist) with an empty answer section; the upstream's authority section stays, so its SOA
-//     still gives the client a negative-caching time, and nothing when the upstream could not be
-//     reached (the query wanted nothing the plane would hand out). Every other answer loses its AAAA
-//     records, in the answer and the additional section.
+//   - ipv4_only: a query for AAAA is answered locally, before the cache and the upstreams, with an
+//     empty NOERROR (NODATA) that echoes the client's question, as the core does for this strategy:
+//     no upstream round trip for an answer the client would never get. Every other answer loses its
+//     AAAA records, in the answer and the additional section.
 //   - ipv6_only: the same for A.
 //   - prefer_ipv4, prefer_ipv6: passed through unchanged. They order the two families for a resolver
 //     that looks a name up for itself (the core dialling a domain); a client asks for A and AAAA in
@@ -67,21 +66,22 @@ func applyStrategy(strategy string, query []byte, info queryInfo, msg []byte) []
 		return msg
 	}
 	if info.qtype == drop {
-		if rcode := msg[3] & 0x0f; rcode != 0 && rcode != 3 {
-			// The upstreams failed (SERVFAIL): the query asked for nothing the plane hands out.
-			return emptyAnswer(query, info)
-		}
+		// Resolve answers these before asking anyone; this keeps the function whole on its own.
+		return emptyAnswer(query, info)
 	}
-	out, err := filterRecords(msg, drop, info.qtype == drop)
+	out, err := filterRecords(msg, drop, false)
 	if err != nil {
 		return emptyAnswer(query, info)
 	}
 	return out
 }
 
-// emptyAnswer is NOERROR with the question and nothing else.
+// emptyAnswer is NOERROR with the question and nothing else (NODATA), recursion available set as a
+// recursive resolver's answer carries it.
 func emptyAnswer(query []byte, info queryInfo) []byte {
-	return errorResponse(query, info.questionEnd, 0)
+	msg := errorResponse(query, info.questionEnd, 0)
+	msg[3] |= 0x80
+	return msg
 }
 
 var errNoRewrite = errors.New("dnsfwd: reply cannot be rewritten")

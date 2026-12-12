@@ -2148,6 +2148,7 @@
   "Change": "Alterar",
   "Not listening": "Não está a escutar",
   "Show all {0}": "Mostrar todos os {0}",
+  "Show working exits only": "Mostrar apenas as saídas que funcionam",
   "Validates": "Valida",
   "Does not validate": "Não valida",
   "Not yet": "Ainda não",
@@ -3800,5 +3801,11 @@
   "the uplink is {0}": "o uplink é {0}",
   "Apply and switch routing on": "Aplicar e ligar o roteamento",
   "Routing is switched off": "O roteamento está desligado",
-  "Apply and switch routing on applies the saved configuration and switches routing on only if it works; otherwise routing stays off.": "«Aplicar e ligar o roteamento» aplica a configuração salva e liga o roteamento só se funcionar; caso contrário, o roteamento continua desligado."
+  "Apply and switch routing on applies the saved configuration and switches routing on only if it works; otherwise routing stays off.": "«Aplicar e ligar o roteamento» aplica a configuração salva e liga o roteamento só se funcionar; caso contrário, o roteamento continua desligado.",
+  "Subscription: filter and auto-refresh": "Assinatura: filtro e atualização automática",
+  "Taken out of automatic groups: {0}": "Retiradas dos grupos automáticos: {0}",
+  "Left out but still stored: {0}": "Excluídas mas ainda salvas: {0}",
+  "XHTTP switched on: {0}": "XHTTP ativado: {0}",
+  "XHTTP kept off: {0}. {1}": "XHTTP mantido desativado: {0}. {1}",
+  "XHTTP off: {0}. This core carries it: switch them on in Connections.": "XHTTP desativado: {0}. Este núcleo o suporta: ative-as em Conexões."
 }

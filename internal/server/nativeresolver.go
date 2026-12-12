@@ -183,12 +183,13 @@ func (s *Server) nativeResolverWantedFor(rev *appliedRevision, evenOff bool) (cf
 		}
 		bindings, _ = s.currentNativeInterfaceBindings()
 	case platform.OpenWrt:
-		// The same test the Apply that made this plan core-free passed (openwrtFastCoreFree): read
-		// again from the applied revision, so a setting saved since cannot start or stop it.
-		if !openwrtNativeDNS(plat, applied, prof) {
+		// The same test, with the same bindings, the Apply that made this plan core-free passed
+		// (openwrtFastCoreFree): read again from the applied revision, so a setting saved since cannot
+		// start or stop it.
+		bindings = openwrtResolverBindings(&prof, base.Materialization.nativeTarget())
+		if !openwrtNativeDNS(plat, applied, prof, bindings) {
 			return dnsfwd.Config{}, "", nil, false
 		}
-		bindings, _ = openwrtKernelBindings(base.Materialization.kernelPlan())
 	}
 	port := servedDNSPort(applied, prof)
 	if port <= 0 {

@@ -15,10 +15,13 @@
 # (ip/ipset/iptables/nft/sing-box) are NEVER removed. POSIX sh / busybox-safe.
 
 # --- native OpenWrt paths --------------------------------------------------
-SBIN=/usr/sbin
-INITD=/etc/init.d
-ETC=/etc/wayhop
-VAR=/var/lib/wayhop
+# WAYHOP_TEST_ROOT prefixes every file path (packaging/test/openwrt_uninstall.sh runs the script
+# against a temporary tree); unset on a router, so every path is the real one.
+R="${WAYHOP_TEST_ROOT:-}"
+SBIN="$R/usr/sbin"
+INITD="$R/etc/init.d"
+ETC="$R/etc/wayhop"
+VAR="$R/var/lib/wayhop"
 INIT="$INITD/wayhop"
 BINARY="$SBIN/wayhop"
 BACKUP="$SBIN/wayhop.bak"
@@ -116,34 +119,122 @@ fi
 # ===========================================================================
 hdr "Network rules"
 CLEANED=0
-if command -v nft >/dev/null 2>&1 && nft list table inet wayhop_pbr >/dev/null 2>&1; then
-  if nft delete table inet wayhop_pbr 2>/dev/null; then ok "removed nft table inet wayhop_pbr"; CLEANED=1; fi
+DNS_CHANGED=0
+# WayHop's nft tables, by exact name (internal/pbr: wayhop_pbr the routing plane, wayhop_dns the fast
+# DNS plane's sets, Plan.DNSTable; wayhop_ks the kill switch guard, GuardTable). No other table is
+# touched. The kill switch guard goes after the routing table, so a kill-switched list is held until
+# its marks are gone too; left behind it would go on dropping those lists' addresses with no WayHop
+# to route them. dnsmasq fills wayhop_dns from the fast-path snippet, so its removal restarts dnsmasq.
+if command -v nft >/dev/null 2>&1; then
+  for _t in wayhop_pbr wayhop_dns wayhop_ks; do
+    nft list table inet "$_t" >/dev/null 2>&1 || continue
+    if nft delete table inet "$_t" 2>/dev/null; then
+      ok "removed nft table inet $_t"; CLEANED=1
+      [ "$_t" = wayhop_dns ] && DNS_CHANGED=1
+    else
+      warn "could not remove nft table inet $_t"
+    fi
+  done
 fi
-# The kill switch guard: its own table, and the copy the router loads at boot (S18, before the
-# firewall). After the routing table, so a kill-switched list is held until its marks are gone too.
-# Left behind, the guard would go on dropping those lists' addresses with no WayHop to route them.
-if command -v nft >/dev/null 2>&1 && nft list table inet wayhop_ks >/dev/null 2>&1; then
-  if nft delete table inet wayhop_ks 2>/dev/null; then ok "removed nft table inet wayhop_ks (kill switch guard)"; CLEANED=1; fi
-fi
-rm -f /etc/rc.d/S18wayhop-guard "$INITD/wayhop-guard" "$ETC/ks-guard.nft" "$ETC/ks-learned.nft"
+# The guard's boot loader (S18, before the firewall) and its rule files.
+rm -f "$R/etc/rc.d/S18wayhop-guard" "$INITD/wayhop-guard" "$ETC/ks-guard.nft" "$ETC/ks-learned.nft"
+# WayHop's ip rules, told apart the way the daemon's own sweep tells them (internal/pbr:
+# sweep.go SweepStrandedRules, backstop.go foreignRulePrefs) with its fixed defaults (pbr.go
+# withDefaults: RulePref 150, TableBase 151, mark mask 0x00ff0000; the server never overrides them):
+#   - a fwmark rule whose mask is WayHop's (0xff0000, optionally with the hand-off bits 0x10000000 /
+#     0x20000000) and whose numeric table is WayHop's: egress tables 151.., backstop 407 (base+256),
+#     hand-off 408/409, the large lists' tables 411..442 (base+260, at most 32), at priority 2..450
+#     (the backstop is placed ahead of foreign rules, down to 2; the fail-closed rules end at
+#     RulePref+300);
+#   - in the band below RulePref (86..149): a `to <cidr> lookup main` pin with or without WayHop's
+#     mask (private pin 146, legacy excludes 147..149, unpin guard 144) and the hand-off return
+#     blackhole (143);
+#   - the device-scoped direct mark 0xfe0000/0xff0000 -> main at RulePref and above.
+# A rule must start "from all" and carry no selector WayHop never writes. The backstop's zero mark
+# prints as `fwmark 0/0xff0000`. Each rule is deleted by its full selector AND priority, so a foreign
+# rule at the same priority (OpenWrt's pbr package marks with 0xff0000 too, at other priorities and
+# named tables) is never the one removed; only tables a deleted rule pointed at are flushed.
+WH_RULE_PREF=150; WH_TABLE_BASE=151; WH_TABLE_MAX=442; WH_PREF_MAX=450
+wayhop_rules() { # FAMILY -> "R <ip rule del args>" per WayHop rule, "T <table>" per table it used
+  ip "$1" rule show 2>/dev/null | awk -v rp="$WH_RULE_PREF" -v tb="$WH_TABLE_BASE" -v tmax="$WH_TABLE_MAX" -v pmax="$WH_PREF_MAX" '
+    function num(s,   n, i, c) {
+      s = tolower(s)
+      if (s ~ /^[0-9]+$/) return s + 0
+      if (s !~ /^0x[0-9a-f]+$/) return -1
+      n = 0
+      for (i = 3; i <= length(s); i++) { c = index("0123456789abcdef", substr(s, i, 1)); n = n * 16 + c - 1 }
+      return n
+    }
+    {
+      if ($1 !~ /^[0-9]+:$/) next
+      p = substr($1, 1, length($1) - 1) + 0
+      if ($2 != "from" || $3 != "all") next
+      iif = ""; to = ""; fw = ""; tbl = ""; bh = 0; sup = ""; bad = 0
+      for (i = 4; i <= NF; i++) {
+        t = $i
+        if (t == "iif" || t == "dev") iif = $(++i)
+        else if (t == "to") to = $(++i)
+        else if (t == "fwmark") fw = $(++i)
+        else if (t == "lookup" || t == "table") tbl = $(++i)
+        else if (t == "blackhole") bh = 1
+        else if (t == "suppress_prefixlength") sup = $(++i)
+        else if (t == "proto") i++
+        else if (t ~ /^\[.*\]$/) continue
+        else bad = 1
+      }
+      if (bad || p < 2 || p > pmax) next
+      mark = -1; mask = -1
+      if (fw != "") {
+        if (split(fw, mm, "/") != 2) next
+        mark = num(mm[1]); mask = num(mm[2])
+        if (mark < 0 || mask <= 0) next
+        lo = mask % 16777216; hi = int(mask / 16777216)
+        # only WayHop mask bits: the egress byte whole or not at all, plus the hand-off bits
+        if (mask % 65536 != 0 || (lo != 0 && lo != 16711680) || (hi != 0 && hi != 16 && hi != 32 && hi != 48)) next
+      }
+      band = (p >= rp - 64 && p < rp)
+      ours = 0; flush = ""
+      if (tbl ~ /^[0-9]+$/ && fw != "" && !bh && sup == "") {
+        n = tbl + 0
+        if (n >= tb && n <= tmax && (n < 253 || n > 255)) { ours = 1; flush = n }
+      } else if (tbl == "main" && to != "" && band && !bh && iif == "") {
+        ours = 1
+      } else if (tbl == "main" && fw != "" && to == "" && !bh && iif == "" && sup == "" && mark == 16646144 && lo == 16711680 && p >= rp) {
+        ours = 1
+      } else if (bh && tbl == "" && fw != "" && band && to == "" && iif == "" && (hi == 16 || hi == 48)) {
+        ours = 1
+      }
+      if (!ours) next
+      a = "priority " p
+      if (iif != "") a = a " iif " iif
+      if (to != "") a = a " to " to
+      if (fw != "") a = a " fwmark " fw
+      if (bh) a = a " blackhole"; else a = a " table " tbl
+      if (sup != "") a = a " suppress_prefixlength " sup
+      print "R " a
+      if (flush != "") print "T " flush
+    }'
+}
 if command -v ip >/dev/null 2>&1; then
-  # WayHop marks its traffic with fwmark <N>/0x00ff0000 — one mark PER egress, so a multi-tunnel
-  # failover setup has several (0x10000, 0x20000, 0x30000, …), each routed via its OWN table. The
-  # 0xff0000 mask is WayHop's signature: remove EVERY rule carrying it (not just 0x20000) and flush
-  # the tables those rules pointed at, so no orphaned routes survive. Do BOTH families — the daemon
-  # installs IPv4 AND IPv6 (ip -6) rules/routes, so a v4-only teardown would leave the v6 plane
-  # behind. Parse-act one rule at a time, with a guard cap against any loop.
+  # Both families: the daemon installs IPv4 AND IPv6 (ip -6) rules and routes.
   for _fam in -4 -6; do
-    _tables=""; _n=0
-    while [ "$_n" -lt 64 ]; do
-      _line="$(ip "$_fam" rule show 2>/dev/null | grep -m1 '/0xff0000')"
-      [ -z "$_line" ] && break
-      _mark="$(printf '%s\n' "$_line" | grep -oE '0x[0-9a-f]+/0xff0000' | head -n1)"
-      [ -z "$_mark" ] && break
-      _tbl="$(printf '%s\n' "$_line" | grep -oE 'lookup [0-9]+' | grep -oE '[0-9]+' | head -n1)"
-      ip "$_fam" rule del fwmark "$_mark" 2>/dev/null || break
-      CLEANED=1; _n=$((_n+1))
-      case " $_tables " in *" $_tbl "*) ;; *) [ -n "$_tbl" ] && _tables="$_tables $_tbl" ;; esac
+    _tables=""; _pass=0
+    # A rule can exist twice (a make-before-break copy left by a killed rewrite): re-read and delete
+    # until a pass finds none, capped so a rule the kernel refuses to delete cannot loop forever.
+    while [ "$_pass" -lt 4 ]; do
+      _pass=$((_pass+1)); _found=0
+      _list="$(wayhop_rules "$_fam")"
+      [ -n "$_list" ] || break
+      while IFS=' ' read -r _k _rest; do
+        case "$_k" in
+          R) # shellcheck disable=SC2086  # the selector is split into ip's arguments on purpose
+             if ip "$_fam" rule del $_rest 2>/dev/null; then CLEANED=1; _found=1; fi ;;
+          T) case " $_tables " in *" $_rest "*) ;; *) _tables="$_tables $_rest" ;; esac ;;
+        esac
+      done <<EOF_RULES
+$_list
+EOF_RULES
+      [ "$_found" = 1 ] || break
     done
     for _t in $_tables; do
       ip "$_fam" route flush table "$_t" 2>/dev/null && CLEANED=1
@@ -151,6 +242,95 @@ if command -v ip >/dev/null 2>&1; then
   done
 fi
 if [ "$CLEANED" = 1 ]; then ok "WayHop routing rules cleared"; else info "no WayHop routing rules present (already clean)"; fi
+
+# ===========================================================================
+# 1c. DNS: WayHop's dnsmasq fast-path snippet and the forward to its resolver, then one dnsmasq
+#     restart (SIGHUP does not drop nftset= lines). Only WayHop's own file names and its own
+#     forward are removed.
+# ===========================================================================
+hdr "DNS"
+# The snippet (internal/server/fastdns.go writeFastSnippet): wayhop-fastpath.conf in every dnsmasq
+# conf-dir it was written to (the default /tmp/dnsmasq.d, an instance's /tmp/dnsmasq.<name>.d, a
+# conf-dir named in a running /var/etc/dnsmasq.conf.*, /etc/dnsmasq.d on 25.12) and, where the
+# conf-dir is on flash, the RAM copy /var/run/dnsmasq/*.wayhop-fastpath it points at.
+_dirs="$R/tmp/dnsmasq.d $R/etc/dnsmasq.d"
+for _d in "$R"/tmp/dnsmasq.*.d; do [ -d "$_d" ] && _dirs="$_dirs $_d"; done
+for _c in "$R"/var/etc/dnsmasq.conf.*; do
+  [ -f "$_c" ] || continue
+  for _d in $(sed -n 's/^conf-dir=\([^,]*\).*/\1/p' "$_c"); do
+    case "$_d" in /*) _dirs="$_dirs $R$_d" ;; esac
+  done
+done
+for _f in $(for _d in $_dirs; do printf '%s\n' "$_d/wayhop-fastpath.conf"; done | sort -u) \
+          "$R"/var/run/dnsmasq/*.wayhop-fastpath; do
+  [ -f "$_f" ] || continue
+  if rm -f "$_f"; then ok "removed ${_f#"$R"}"; DNS_CHANGED=1; else warn "could not remove ${_f#"$R"}"; fi
+done
+# The fast DNS plane's RAM work dir (decompiled rule-sets, the carry-over copy of the sets).
+rm -rf "$R/tmp/wayhop"
+
+# The forward the DNS page asks for: dnsmasq -> 127.0.0.1#<ports.dns> (or ::1). Mirrors
+# internal/nativedns/openwrt_aside.go SetAsideCmds: the first dnsmasq section's server entries that
+# send every name to a loopback address on WayHop's port go; a split-DNS (/domain/...) or bound
+# (...@iface) entry is the operator's and stays; noresolv is switched off only when it was on and no
+# other upstream is left, so the router resolves through its WAN resolvers again.
+_port=""
+if [ -f "$ETC/config.json" ]; then
+  if command -v jsonfilter >/dev/null 2>&1; then
+    _port="$(jsonfilter -i "$ETC/config.json" -e '@.ports.dns' 2>/dev/null)"
+  fi
+  if [ -z "$_port" ]; then
+    _port="$(tr -d '\n\r\t ' < "$ETC/config.json" | sed -n 's/.*"ports":{[^}]*"dns":\([0-9][0-9]*\).*/\1/p')"
+  fi
+fi
+case "$_port" in ''|*[!0-9]*) _port=5353 ;; esac   # config.Default: Ports.DNS 5353
+if command -v uci >/dev/null 2>&1; then
+  _sec="$(uci -q show dhcp 2>/dev/null | sed -n 's/^dhcp\.\([A-Za-z0-9_]*\)=dnsmasq$/\1/p' | head -n1)"
+  [ -n "$_sec" ] || _sec='@dnsmasq[0]'
+  _ucichanged=0; _others=0
+  for _v in $(uci -q get "dhcp.$_sec.server" 2>/dev/null); do
+    case "$_v" in
+      /*) continue ;;   # split DNS: neither WayHop's forward nor an upstream for every name
+      *@*) _others=1; continue ;;
+    esac
+    _host="${_v%%#*}"; _p=""
+    [ "$_host" != "$_v" ] && _p="${_v#*#}"
+    _host="${_host#[}"; _host="${_host%]}"
+    case "$_host" in
+      127.*.*.*|::1|0:0:0:0:0:0:0:1) _lo=1 ;;
+      *) _lo=0 ;;
+    esac
+    if [ "$_lo" = 1 ] && [ "$_p" = "$_port" ]; then
+      if uci -q del_list "dhcp.$_sec.server=$_v"; then
+        ok "removed the dnsmasq forward to WayHop's resolver ($_v)"; _ucichanged=1
+      else
+        warn "could not remove the dnsmasq forward $_v"
+      fi
+    else
+      _others=1
+    fi
+  done
+  if [ "$_ucichanged" = 1 ] && [ "$_others" = 0 ]; then
+    case "$(uci -q get "dhcp.$_sec.noresolv" 2>/dev/null | tr 'A-Z' 'a-z')" in
+      1|on|true|yes|enabled)
+        uci -q set "dhcp.$_sec.noresolv=0" && ok "dnsmasq reads the resolv file again (noresolv=0)" ;;
+    esac
+  fi
+  if [ "$_ucichanged" = 1 ]; then
+    uci -q commit dhcp || warn "uci commit dhcp failed"
+    DNS_CHANGED=1
+  fi
+fi
+if [ "$DNS_CHANGED" = 1 ]; then
+  if [ -x "$R/etc/init.d/dnsmasq" ]; then
+    if "$R/etc/init.d/dnsmasq" restart >/dev/null 2>&1; then ok "dnsmasq restarted"
+    else warn "dnsmasq restart failed -- run: /etc/init.d/dnsmasq restart"; fi
+  else
+    warn "no /etc/init.d/dnsmasq -- restart dnsmasq yourself"
+  fi
+else
+  info "no WayHop DNS settings present"
+fi
 
 # ===========================================================================
 # 2. REMOVE binary, procd init script and the single rolling backup.

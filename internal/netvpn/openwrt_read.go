@@ -138,6 +138,7 @@ func ParseUCIShow(out string) map[string]AWGInterface {
 			EndpointPort:        port,
 			PersistentKeepalive: ka,
 			Disabled:            first(s.opts["disabled"]) == "1",
+			RouteAllowedIPs:     uciTrue(first(s.opts["route_allowed_ips"])),
 			AllowedIPs:          s.opts["allowed_ips"],
 			Ref:                 name,
 			PeerType:            s.typ,
@@ -208,6 +209,15 @@ func RoutesOwnedByNetifd(out string) []string {
 		}
 	}
 	return bad
+}
+
+// uciTrue reads a uci boolean the way netifd's config_get_bool does: absent is false.
+func uciTrue(v string) bool {
+	switch strings.ToLower(v) {
+	case "1", "true", "yes", "on", "enabled":
+		return true
+	}
+	return false
 }
 
 // splitUCIValues splits the right-hand side into values. A list arrives as several single-quoted
