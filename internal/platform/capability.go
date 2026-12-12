@@ -446,8 +446,8 @@ func Evaluate(caps Capabilities, rt RuntimeFacts) CapabilitySet {
 			add(newCap(enc, yes, yes, yes, ReasonNone, "", "", "", BlocksNothing))
 			continue
 		}
-		switch {
-		case enc == CapDNSDoQ || enc == CapDNSDoH3:
+		switch enc {
+		case CapDNSDoQ, CapDNSDoH3:
 			// No native path for these anywhere: the core is the only way, DoH/DoT the alternative.
 			remedy := "Install sing-box, or use a DoH or DoT server."
 			if openwrt && pbr && !rt.NativeResolver {
