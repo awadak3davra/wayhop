@@ -8373,8 +8373,10 @@ async function renderSettings(view) {
         // Filter and cleanup: which of the provider's entries are imported, and whether a refresh
         // removes the connections it created once the provider stops listing them. Before the first
         // import only the filter is shown: removal is turned on by that import (prune is not sent).
-        const inc = el("input", { type: "text", value: info.include || "", maxlength: "512", spellcheck: "false", placeholder: t("e.g. Germany, NL or /^(de|nl)/") });
-        const exc = el("input", { type: "text", value: info.exclude || "", maxlength: "512", spellcheck: "false", placeholder: t("e.g. Russia, test") });
+        // Named on the control itself: when this body arrives after the Settings index was built, the
+        // fields stay in the card's rest row, where a field's own <label> is hidden.
+        const inc = el("input", { type: "text", value: info.include || "", maxlength: "512", spellcheck: "false", placeholder: t("e.g. Germany, NL or /^(de|nl)/"), "aria-label": t("Only names containing") });
+        const exc = el("input", { type: "text", value: info.exclude || "", maxlength: "512", spellcheck: "false", placeholder: t("e.g. Russia, test"), "aria-label": t("Skip names containing") });
         const byServer = el("input", { type: "checkbox" }); byServer.checked = !!info.match_server;
         const prune = el("input", { type: "checkbox" }); prune.checked = !!info.prune;
         const saveOpts = el("button", { class: "btn btn-sm" }, t("Save filter"));
