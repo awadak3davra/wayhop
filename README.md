@@ -55,19 +55,20 @@ installer takes a backup before it swaps the binary.
 
 </details>
 
-## What's new in 0.6.1
+## What's new in 0.6.2
 
-A fix release after a review loop over 0.6.0, security first. The highlights:
+sing-box is now optional unless a connection needs it. The highlights:
 
-- **Security.** The subscription download guard also refuses LAN neighbours, one LAN host can no
-  longer use up the panel's connection budget, and the change review masks AmneziaWG 3 keys and URL
-  credentials.
-- **Failover.** A group of groups now fails over in the kernel plane, a clock set back no longer
-  stalls the cycles, and an all-down list no longer rides a re-seeded dead tunnel.
-- **Safer installs and rollbacks.** An engine's old binary stays until the new one is in place, Safe
-  Test windows survive clock steps, and uninstall puts dnsmasq back as it was.
-- **Newer components.** Built with Go 1.27.5; the AmneziaWG userspace engine is amneziawg-go
-  v3.1.20261116; CI checks sing-box 1.14.9.
+- **Runs without sing-box.** On OpenWrt, as on KeeneticOS, WayHop's own resolver serves DoH, DoT and
+  plain DNS in `fast` mode, and applies the "IPv4 only" / "IPv6 only" strategy. Remote `.srs` lists
+  are read by WayHop itself and kept on flash, so they are filled at boot with no core.
+- **Safe when the core goes away.** If sing-box is removed or stays down, WayHop moves what it carried
+  to a core-free form and puts it back when the core returns; kill-switched lists stay blocked. It
+  also removes the nftables redirect and routing rules a dead core leaves behind.
+- **Routing off means off.** Switching routing off also stops WayHop's DNS steering, and **Apply and
+  switch routing on** applies the saved configuration instead of replaying the last one.
+- **Clearer panel and installers.** Components and Diagnostics name what needs sing-box, a failed
+  switch shows its reason and remedy, and upgrades no longer reinstall a removed core.
 
 Everything else is in the [changelog](CHANGELOG.md).
 
@@ -95,9 +96,10 @@ Everything else is in the [changelog](CHANGELOG.md).
 
 - **No dependencies until you Apply.** The binary has no runtime dependencies; the UI, diagnostics,
   import and configuration all work before sing-box is installed. sing-box is needed to actually run
-  a proxy config. A purely kernel-native WireGuard/AmneziaWG datapath does not need it, and on
-  KeeneticOS in `fast` mode neither does encrypted DNS: WayHop's own forwarder serves DoH, DoT and
-  plain resolvers, so the core starts only when a list or a connection actually needs it.
+  a proxy config. A purely kernel-native WireGuard/AmneziaWG datapath does not need it, and in `fast`
+  mode (KeeneticOS and OpenWrt) neither do encrypted DNS nor remote `.srs` lists: WayHop's own
+  forwarder serves DoH, DoT and plain resolvers and reads rule-sets itself, so the core starts only
+  when a connection or a feature only it has actually needs it.
 
 - **FakeIP for a list where shared addresses get in the way** (KeeneticOS `fast` mode). Each name of
   the list gets an address of its own from `198.18.0.0/15`, resolved through the list's own tunnel, so
@@ -404,8 +406,9 @@ The DNS page sets the resolver chain, with DoH, DoT, DoQ and DoH3 upstreams, opt
 leak-protection mode that requires encrypted upstreams and refuses to leave a plaintext local
 resolver as the final answer. It draws the query path so you can see which resolver answers what and
 whether it is encrypted, and it states the limit plainly: a client running its own DoH or DoT
-resolver bypasses every row above it, and nothing here blocks that. Encrypted DNS and fake-IP need
-the proxy core.
+resolver bypasses every row above it, and nothing here blocks that. In `fast` mode WayHop's own forwarder
+carries plain, DoH and DoT upstreams with no core; DoQ, DoH3, fake-IP and a client subnet need the
+proxy core.
 
 ## Exit groups, health and diagnostics
 
