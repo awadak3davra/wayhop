@@ -315,7 +315,11 @@ const DIST = 'web/dist';
 // local Node does): the Failover card's kernel depth line counts the exits a group reaches through a
 // nested group (foReachedExits), as the daemon's kernel elector now does. Code, not comments: those
 // were trimmed and the payload moved by 4 B.
-const BUDGET = 266 * 1000 + 12105 + 4200 + 4000 + 400 + 100 + 300 + 200;
+// +200 B for 0.6.2 (287439 B measured by CI, 287043 B locally): the routing banner's core-guard state
+// ("Running without sing-box" / "sing-box cannot run"), "Apply and switch routing on" on the
+// routing-off card and banner, and their Russian strings, which the banner shows before any page file
+// loads. 52 CSS rules nothing rendered were removed to pay for most of it.
+const BUDGET = 266 * 1000 + 12105 + 4200 + 4000 + 400 + 100 + 300 + 200 + 200;
 
 const gz = (buf) => zlib.gzipSync(buf, { level: 9 }).length;
 

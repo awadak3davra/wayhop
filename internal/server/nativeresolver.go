@@ -150,16 +150,12 @@ func nativeResolverIfaces(p *model.Profile, detour string, bindings map[string]s
 	return nil, false
 }
 
-// nativeResolverWanted is the forwarder config the applied revision calls for, with its identity, or
+// nativeResolverWantedFor is the forwarder config the applied revision calls for, with its identity, or
 // ok false when none should run: not KeeneticOS or OpenWrt, routing switched off, the setting off in
 // that revision, a plan that runs a core, a DNS plane that does not serve clients, or a default server
-// it cannot carry. evenOff leaves the routing switch out, for switching on before it is cleared.
-func (s *Server) nativeResolverWanted(evenOff bool) (cfg dnsfwd.Config, key string, skipped []string, ok bool) {
-	return s.nativeResolverWantedFor(nil, evenOff)
-}
-
-// nativeResolverWantedFor is nativeResolverWanted for rev, a revision just executed and not yet in the
-// record (switching routing on by an Apply); nil reads the record.
+// it cannot carry. evenOff leaves the routing switch out, for switching on before it is cleared. rev
+// is a revision just executed and not yet in the record (switching routing on by an Apply); nil reads
+// the record.
 func (s *Server) nativeResolverWantedFor(rev *appliedRevision, evenOff bool) (cfg dnsfwd.Config, key string, skipped []string, ok bool) {
 	free := s.coreFreeDatapath()
 	if evenOff {
@@ -239,7 +235,7 @@ func (s *Server) NativeResolverLoop(ctx context.Context) {
 	}
 }
 
-// reconcileNativeResolver starts, restarts or stops the forwarder so it matches nativeResolverWanted.
+// reconcileNativeResolver starts, restarts or stops the forwarder so it matches nativeResolverWantedFor.
 // An Apply in progress owns the port (it may be starting a core on it), so a tick that finds applyMu
 // held does nothing; the Apply's record kicks the loop when it is done.
 func (s *Server) reconcileNativeResolver() {
@@ -251,7 +247,7 @@ func (s *Server) reconcileNativeResolver() {
 }
 
 // reconcileNativeResolverLocked is reconcileNativeResolver's work; caller holds applyMu. evenOff is
-// the routing switch's (nativeResolverWanted).
+// the routing switch's (nativeResolverWantedFor).
 func (s *Server) reconcileNativeResolverLocked(evenOff bool) {
 	s.reconcileNativeResolverFor(nil, evenOff)
 }

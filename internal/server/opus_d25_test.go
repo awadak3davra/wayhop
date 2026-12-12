@@ -94,7 +94,7 @@ func TestOpusD25ElectorUsesTheTestedDevicesAfterRollback(t *testing.T) {
 }
 
 // nativeresolver.go:173 (and the health monitor, applyboot.go:85; exit IPs, speedtest, throughput):
-// currentNativeInterfaceBindings reads appliedBaseline. nativeResolverWanted takes the committed
+// currentNativeInterfaceBindings reads appliedBaseline. nativeResolverWantedFor takes the committed
 // profile (supervisedBaseline, since 0b21c1e8) but binds its upstream by the Test's native plan. A
 // Test that dropped the committed DNS detour's NDM tunnel (or re-created it) leaves the committed
 // detour with no device: no upstream, the forwarder is not started, household DNS has no listener

@@ -43,7 +43,7 @@ func opusD24Server(t *testing.T) *Server {
 // failed on the abort of the Test's NDM tunnels or the postcheck: rollbackTo returns plane
 // "committed" with an error, noteRollbackFailed keeps Live. supervisedBaseline (kernel reconcile,
 // FakeIP, kill switch, fail-safe) now follows the committed plane, but coreFreeDatapath and
-// nativeResolverWanted read appliedBaseline = Live (core present, resolver off): the forwarder is
+// nativeResolverWantedFor read appliedBaseline = Live (core present, resolver off): the forwarder is
 // not started, sing-box is stopped, and dnsmasq forwards every client query to a port nobody holds.
 func TestOpusD24FailedRollbackPastCoreLeavesNoResolver(t *testing.T) {
 	s := opusD24Server(t)
