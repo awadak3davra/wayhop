@@ -76,7 +76,7 @@ func TestCoreOverrideCannotMoveTheRedirectMarks(t *testing.T) {
 func TestMarkValueRejectsValuesPast32Bits(t *testing.T) {
 	cases := []struct {
 		in   any
-		want int
+		want uint32
 		ok   bool
 	}{
 		{"0x2024", 0x2024, true},

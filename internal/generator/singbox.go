@@ -2637,7 +2637,7 @@ func checkRedirectMarks(cfg map[string]any) error {
 				}
 				continue
 			}
-			if got, ok := markValue(have); !ok || got != want {
+			if got, ok := markValue(have); !ok || got != uint32(want) {
 				return fmt.Errorf("core override: %s is %v, and WayHop's own probes carry %s to get past the redirect; "+
 					"with another value every tunnel would measure alive. Remove %s from the override", key, have, redirectMark(want), key)
 			}
@@ -2647,23 +2647,26 @@ func checkRedirectMarks(cfg map[string]any) error {
 }
 
 // markValue reads a mark as sing-box accepts it: a number, or a string in any base strconv knows.
-// A mark is 32 bits. Anything outside 0..MaxUint32 is not one: on a 32-bit router int(n) would
-// otherwise cut 0x100002000 down to 0x2000 and let a wrong override pass as WayHop's own mark.
-func markValue(v any) (int, bool) {
+// A mark is 32 bits. Anything outside 0..MaxUint32 is not one: casting to int used to cut
+// 0x100002000 down to 0x2000 on a 32-bit router and let a wrong override pass as WayHop's own mark.
+func markValue(v any) (uint32, bool) {
 	switch x := v.(type) {
 	case float64:
 		if x < 0 || x > math.MaxUint32 || x != math.Trunc(x) {
 			return 0, false
 		}
-		return int(uint32(x)), true
+		return uint32(x), true
 	case int:
-		return x, x >= 0 && uint64(x) <= math.MaxUint32
+		if x < 0 || uint64(x) > math.MaxUint32 {
+			return 0, false
+		}
+		return uint32(x), true
 	case fmt.Stringer: // json.Number, when the config was decoded with UseNumber
 		n, err := strconv.ParseUint(strings.TrimSpace(x.String()), 0, 32)
-		return int(uint32(n)), err == nil
+		return uint32(n), err == nil
 	case string:
 		n, err := strconv.ParseUint(strings.TrimSpace(x), 0, 32)
-		return int(uint32(n)), err == nil
+		return uint32(n), err == nil
 	}
 	return 0, false
 }
