@@ -4,9 +4,11 @@
 
 **A router web panel for modern VPN and proxy protocols, with failover, selective routing and an Apply that undoes itself.**
 
+**English** · [Русский](README.ru.md) · [Українська](readme/README.uk.md) · [Беларуская](readme/README.be.md) · [Deutsch](readme/README.de.md) · [Español](readme/README.es.md) · [Français](readme/README.fr.md) · [Português](readme/README.pt.md) · [Türkçe](readme/README.tr.md) · [فارسی](readme/README.fa.md) · [简体中文](readme/README.zh-CN.md)
+
 [![License: MIT](https://img.shields.io/badge/license-MIT-22a06b?style=flat-square)](LICENSE)
 [![Release](https://img.shields.io/badge/release-v0.6.3-0097dc?style=flat-square)](../../releases/latest)
-[![Go](https://img.shields.io/badge/go-1.22+-00ADD8?style=flat-square&logo=go&logoColor=white)](go.mod)
+[![Go](https://img.shields.io/badge/go-1.25+-00ADD8?style=flat-square&logo=go&logoColor=white)](go.mod)
 [![Platforms](https://img.shields.io/badge/router-OpenWrt%20%C2%B7%20Keenetic%20%C2%B7%20Entware-151c28?style=flat-square)](#supported-platforms-and-cpus)
 [![Arches](https://img.shields.io/badge/arch-mipsle%20%C2%B7%20mips%20%C2%B7%20arm%20%C2%B7%20arm64%20%C2%B7%20amd64-555?style=flat-square)](#supported-platforms-and-cpus)
 
@@ -116,7 +118,7 @@ Everything else is in the [changelog](CHANGELOG.md).
 | **Snell** | v4 (optional HTTP obfuscation) and v6 (traffic shaping); v5 from a Clash or Surge config runs as v4 | sing-box 1.14+ |
 | **WireGuard** | kernel interface where available, otherwise a sing-box endpoint | kernel / sing-box |
 | **AmneziaWG** | WireGuard plus junk-packet obfuscation (1.x, 2.0 and 3.x parameters) | kernel / `amneziawg-go` |
-| **ByeDPI** | not a tunnel: a local proxy on the router that reshapes the start of each connection so DPI cannot read the site name; send a routing list to it like to any exit (not yet on KeeneticOS) | `ciadpi` (Components) |
+| **ByeDPI** | not a tunnel: a local proxy on the router that reshapes the start of each connection (packet splitting and similar techniques); send a routing list to it like to any exit (not yet on KeeneticOS) | `ciadpi` (Components) |
 | **OpenConnect** | Cisco AnyConnect / ocserv, GlobalProtect, Fortinet, F5, Pulse and NC: user + password, group, TOTP, a server certificate pin; entered in the form (there is no profile format) | sing-box 1.14+ |
 | **SSH** | any server that takes an SSH login, with nothing installed on it: user + password or a private key (and its passphrase), the server's host keys pinned - without them any server is accepted, and the Apply review says so. TCP only: no UDP, so calls, games and DNS over UDP do not pass through it | sing-box |
 | **OpenVPN** | client profiles (`.ovpn`) with inline certificates: UDP or TCP, several servers, `tls-auth` / `tls-crypt` / `tls-crypt-v2`, user + password or a client certificate, static key | sing-box 1.14+ |
@@ -370,7 +372,7 @@ Lists match by domain, IP/CIDR, GeoSite/GeoIP, source IP, source port, source MA
 interface. MAC and ingress-interface matching exist only on the kernel plane; domain and geo
 matching need the proxy core.
 
-About forty-five curated rule-set presets ship with the panel, drawn from public censorship-list and
+About forty-five curated rule-set presets ship with the panel, drawn from public domain-list and
 service-IP feeds. Presets built on plain IP/CIDR or plain domain feeds need no proxy core at all;
 compiled `.srs` rule-sets do. IP carve-outs can refresh themselves from an HTTPS prefix feed or from
 RIPEstat announced-prefixes for a list of ASNs.
@@ -431,7 +433,7 @@ scrape at `GET /metrics`.
 
 A bot you create yourself answers from your phone: the router's status, its exits and failover log,
 alerts as they happen, and a few controls. The router long-polls the Bot API, so nothing listens for
-Telegram and no port is opened. Where Telegram is blocked, the bot's own API traffic can leave
+Telegram and no port is opened. Where Telegram is unreachable, the bot's own API traffic can leave
 through one of your tunnels, or go to a Bot API server you host.
 
 Set it up in **Settings → Telegram bot**:
