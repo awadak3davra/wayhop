@@ -125,6 +125,10 @@ func FuzzExportRoundTrip(f *testing.F) {
 	f.Add(uint8(2), uint8(0), uint8(0), false, false, "[::1]", "v6", "", "p", "", "", 65535)
 	f.Add(uint8(1), uint8(0), uint8(0), true, false, "host:with:colons", "weird", "", "p\nx", "s", "/a b", -1)
 	f.Add(uint8(4), uint8(0), uint8(0), false, false, "h", "frag#name?q", "", "", "", "", 99999999)
+	// Numeric IPv4 forms come back dotted ("1.0" is 1.0.0.0); CI's fuzz found the first one.
+	f.Add(uint8(1), uint8(1), uint8(0), true, false, "1.0", "0", "", "0", "0", "0", 411)
+	f.Add(uint8(4), uint8(0), uint8(0), false, false, "3405803777", "SS num", "", "p", "", "", 8388)
+	f.Add(uint8(2), uint8(70), uint8(0), true, true, "0X0", "0", "0", "0", "0", "0", 8443) // 0.0.0.0: refused
 
 	f.Fuzz(func(t *testing.T, which, transport, tlsKind uint8, tlsOn, insecure bool, server, name, uuid, password, sni, path string, port int) {
 		e := fuzzexporter_buildEndpoint(which, transport, tlsKind, tlsOn, insecure, server, name, uuid, password, sni, path, port)
@@ -191,8 +195,14 @@ func FuzzExportRoundTrip(f *testing.F) {
 		// endpoint servers and the importer/url layer may legitimately reshape
 		// them. The point of THIS assertion is the happy path.
 		if fuzzexporter_cleanServer(e.Server) && e.Port > 0 && e.Port <= 65535 {
-			if got.Server != e.Server {
-				t.Fatalf("server changed: got %q want %q\nlink=%q", got.Server, e.Server, link)
+			// A server in a numeric IPv4 form ("1.0", "3405803777") comes back dotted: the importer
+			// writes it the way sing-box reads it (importer.NumericIPv4).
+			want := e.Server
+			if ip, ok := importer.NumericIPv4(e.Server); ok {
+				want = ip.String()
+			}
+			if got.Server != want {
+				t.Fatalf("server changed: got %q want %q\nlink=%q", got.Server, want, link)
 			}
 			if got.Port != e.Port {
 				t.Fatalf("port changed: got %d want %d\nlink=%q", got.Port, e.Port, link)

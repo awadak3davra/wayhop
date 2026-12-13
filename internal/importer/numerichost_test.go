@@ -55,6 +55,11 @@ func TestImportWritesNumericServerDotted(t *testing.T) {
 		t.Errorf("server 120 imported or refused for another reason: %v", err)
 	}
 
+	if _, err := Parse("trojan://secret@0x7f.1:443?sni=example.com#Node"); err == nil ||
+		!strings.Contains(err.Error(), "not an address a connection can be made to") {
+		t.Errorf("server 0x7f.1 (127.0.0.1) imported or refused for another reason: %v", err)
+	}
+
 	ceps, cerrs := ParseClash("proxies:\n  - {name: n, type: trojan, server: \"203.0.28929\", port: 443, password: p, sni: example.com}\n")
 	if len(ceps) != 1 || len(cerrs) != 0 || ceps[0].Server != "203.0.113.1" {
 		t.Errorf("Clash: %+v %v, want server 203.0.113.1", ceps, cerrs)

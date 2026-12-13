@@ -35,6 +35,9 @@ func importProblem(e *model.Endpoint) string {
 		}
 	} else if strings.Trim(server, "0123456789.") == "" {
 		return fmt.Sprintf("server %q is neither an IP address nor a host name", server)
+	} else if ip, ok := NumericIPv4(server); ok && placeholderIP(ip) {
+		// "0x0", "0x7f.1": a numeric form canonicalServer left as written for naming no such address.
+		return fmt.Sprintf("server %s (%s) is not an address a connection can be made to", server, ip)
 	}
 	secret := ""
 	switch e.Protocol {
