@@ -70,3 +70,32 @@ func TestCoreOverrideCannotMoveTheRedirectMarks(t *testing.T) {
 		t.Fatalf("tun inbound: %v", tun)
 	}
 }
+
+// A mark is 32 bits. A value past that is not WayHop's mark even when its low 32 bits are: on a
+// 32-bit router int(n) used to cut 0x100002024 down to 0x2024 and let a wrong override through.
+func TestMarkValueRejectsValuesPast32Bits(t *testing.T) {
+	cases := []struct {
+		in   any
+		want int
+		ok   bool
+	}{
+		{"0x2024", 0x2024, true},
+		{" 8228 ", 8228, true},
+		{float64(0x2023), 0x2023, true},
+		{json.Number("0x2024"), 0x2024, true},
+		{0x2024, 0x2024, true},
+		{"0x100002024", 0, false},
+		{json.Number("4294975524"), 0, false},
+		{float64(1 << 33), 0, false},
+		{float64(8228.5), 0, false},
+		{"-1", 0, false},
+		{float64(-1), 0, false},
+		{-1, 0, false},
+	}
+	for _, c := range cases {
+		got, ok := markValue(c.in)
+		if ok != c.ok || (ok && got != c.want) {
+			t.Errorf("markValue(%#v) = %d, %v; want %d, %v", c.in, got, ok, c.want, c.ok)
+		}
+	}
+}

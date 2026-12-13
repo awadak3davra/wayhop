@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net"
 	"path"
 	"strconv"
@@ -2646,18 +2647,23 @@ func checkRedirectMarks(cfg map[string]any) error {
 }
 
 // markValue reads a mark as sing-box accepts it: a number, or a string in any base strconv knows.
+// A mark is 32 bits. Anything outside 0..MaxUint32 is not one: on a 32-bit router int(n) would
+// otherwise cut 0x100002000 down to 0x2000 and let a wrong override pass as WayHop's own mark.
 func markValue(v any) (int, bool) {
 	switch x := v.(type) {
 	case float64:
-		return int(x), x == float64(int(x))
+		if x < 0 || x > math.MaxUint32 || x != math.Trunc(x) {
+			return 0, false
+		}
+		return int(uint32(x)), true
 	case int:
-		return x, true
+		return x, x >= 0 && uint64(x) <= math.MaxUint32
 	case fmt.Stringer: // json.Number, when the config was decoded with UseNumber
-		n, err := strconv.ParseInt(x.String(), 0, 64)
-		return int(n), err == nil
+		n, err := strconv.ParseUint(strings.TrimSpace(x.String()), 0, 32)
+		return int(uint32(n)), err == nil
 	case string:
-		n, err := strconv.ParseInt(strings.TrimSpace(x), 0, 64)
-		return int(n), err == nil
+		n, err := strconv.ParseUint(strings.TrimSpace(x), 0, 32)
+		return int(uint32(n)), err == nil
 	}
 	return 0, false
 }

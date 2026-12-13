@@ -522,7 +522,7 @@ every start that uses it. Do not run a router with it.
 
 ## Build from source
 
-Requires Go 1.22 or newer (CI builds with Go 1.27.5). The UI is embedded in the binary, so a UI
+Requires Go 1.25 or newer (CI builds with Go 1.27.5). The UI is embedded in the binary, so a UI
 change needs a rebuild.
 
 ```powershell

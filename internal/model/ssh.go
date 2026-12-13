@@ -86,7 +86,8 @@ var sshECDHCurves = map[string]ecdh.Curve{
 // copied out of a terminal, or with bytes appended; it was saved and then failed every Apply with
 // "no key found". The layouts are RFC 4253 section 6.6 (ssh-rsa, ssh-dss), RFC 5656 section 3.1
 // (ECDSA) and RFC 8709 section 4 (Ed25519), with x/crypto's own checks on top: an RSA exponent of 3
-// to 24 bits and odd, a 1024-bit DSA prime, an ECDSA point on its curve. Stricter than x/crypto in
+// to 24 bits and odd, a 1024-bit DSA prime with a 160-bit sub-prime and G and Y inside the
+// group, an ECDSA point on its curve. Stricter than x/crypto in
 // one place: an ECDSA blob whose curve is not the one its type names is refused (x/crypto reads it
 // as a key of the other curve, which the pinned type would then misdescribe). Not done with
 // x/crypto/ssh itself, which the daemon does not otherwise link: it adds 128 KiB to the router
@@ -112,11 +113,10 @@ func sshKeyBlobOK(typ string, blob []byte) bool {
 		w.next() // the modulus: x/crypto takes any mpint
 		ok = e.BitLen() <= 24 && e.Cmp(big.NewInt(3)) >= 0 && e.Bit(0) == 1
 	case "ssh-dss":
-		p := sshMPInt(w.next())
-		w.next() // q
-		w.next() // g
-		w.next() // y
-		ok = p.BitLen() == 1024
+		// x/crypto 0.52 checkDSAParams and parseDSA: FIPS 186-2 sizes, G and Y inside the group.
+		p, q, g, y := sshMPInt(w.next()), sshMPInt(w.next()), sshMPInt(w.next()), sshMPInt(w.next())
+		ok = p.BitLen() == 1024 && q.BitLen() == 160 &&
+			g.Sign() > 0 && g.Cmp(p) < 0 && y.Sign() > 0 && y.Cmp(p) < 0
 	}
 	return ok && w.ok && len(w.b) == 0
 }

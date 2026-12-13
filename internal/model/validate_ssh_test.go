@@ -230,13 +230,17 @@ func TestSSHHostKeyBlobMatchesXCrypto(t *testing.T) {
 		b := pub(&k.PublicKey)
 		samples = append(samples, sample{c.Params().Name, mustParsePub(t, b).Type(), b})
 	}
-	// RSA and DSA keys are not generated (slow, and x/crypto checks no more than their layout and the
-	// exponent and prime size): the numbers only need the right sizes.
+	// RSA and DSA keys are not generated (slow, and x/crypto checks no more than their layout, the
+	// exponent, the prime and sub-prime sizes and that G and Y lie inside the group): the numbers
+	// only need the right sizes.
 	n := new(big.Int).Lsh(big.NewInt(1), 2047)
 	n.Add(n, big.NewInt(1))
 	p1024 := new(big.Int).Lsh(big.NewInt(1), 1023)
 	p1024.Add(p1024, big.NewInt(1))
 	p2048 := new(big.Int).Lsh(big.NewInt(1), 2047)
+	q160 := new(big.Int).Lsh(big.NewInt(1), 159)
+	q160.Add(q160, big.NewInt(1))
+	dss := func(p, q, g, y *big.Int) []byte { return ssh.Marshal(wireDSA{"ssh-dss", p, q, g, y}) }
 	samples = append(samples,
 		sample{"rsa", "ssh-rsa", pub(&rsa.PublicKey{N: n, E: 65537})},
 		sample{"rsa e=3", "ssh-rsa", ssh.Marshal(wireRSA{"ssh-rsa", big.NewInt(3), n})},
@@ -244,8 +248,13 @@ func TestSSHHostKeyBlobMatchesXCrypto(t *testing.T) {
 		sample{"rsa e=1", "ssh-rsa", ssh.Marshal(wireRSA{"ssh-rsa", big.NewInt(1), n})},
 		sample{"rsa e 25 bits", "ssh-rsa", ssh.Marshal(wireRSA{"ssh-rsa", big.NewInt(1<<24 + 1), n})},
 		sample{"rsa e negative", "ssh-rsa", ssh.Marshal(wireRSA{"ssh-rsa", big.NewInt(-65537), n})},
-		sample{"dsa", "ssh-dss", ssh.Marshal(wireDSA{"ssh-dss", p1024, big.NewInt(7), big.NewInt(2), big.NewInt(5)})},
-		sample{"dsa 2048", "ssh-dss", ssh.Marshal(wireDSA{"ssh-dss", p2048, big.NewInt(7), big.NewInt(2), big.NewInt(5)})},
+		sample{"dsa", "ssh-dss", dss(p1024, q160, big.NewInt(2), big.NewInt(5))},
+		sample{"dsa 2048", "ssh-dss", dss(p2048, q160, big.NewInt(2), big.NewInt(5))},
+		sample{"dsa q 3 bits", "ssh-dss", dss(p1024, big.NewInt(7), big.NewInt(2), big.NewInt(5))},
+		sample{"dsa g 0", "ssh-dss", dss(p1024, q160, big.NewInt(0), big.NewInt(5))},
+		sample{"dsa g = p", "ssh-dss", dss(p1024, q160, p1024, big.NewInt(5))},
+		sample{"dsa y 0", "ssh-dss", dss(p1024, q160, big.NewInt(2), big.NewInt(0))},
+		sample{"dsa y = p", "ssh-dss", dss(p1024, q160, big.NewInt(2), p1024)},
 		sample{"ed25519 31 bytes", "ssh-ed25519", ssh.Marshal(wireEd{"ssh-ed25519", make([]byte, 31)})},
 		sample{"ed25519 33 bytes", "ssh-ed25519", ssh.Marshal(wireEd{"ssh-ed25519", make([]byte, 33)})},
 	)
