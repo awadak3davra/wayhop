@@ -329,7 +329,10 @@ const DIST = 'web/dist';
 // connections (switched on on sing-box-extended, kept off and why, off by the operator). Five short
 // strings and their Russian, which the card shows without a page file; the long wording was cut to
 // fit and the toast reuses an existing string.
-const BUDGET = 266 * 1000 + 12105 + 4200 + 4000 + 400 + 100 + 300 + 200 + 200 + 800 + 500;
+// +200 B (288504 B locally, 288914 B on CI): the review of the Russian strings added since 0.5.12
+// corrected 100 of them (meaning errors, one term per concept, grammar); the initial ru.js grew by
+// 109 B gzip. Correct Russian was the point, so the strings were not cut back to the old size.
+const BUDGET = 266 * 1000 + 12105 + 4200 + 4000 + 400 + 100 + 300 + 200 + 200 + 800 + 500 + 200;
 
 const gz = (buf) => zlib.gzipSync(buf, { level: 9 }).length;
 
