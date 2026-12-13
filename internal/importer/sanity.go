@@ -52,11 +52,29 @@ func importProblem(e *model.Endpoint) string {
 	return ""
 }
 
+// canonicalServer writes a server given as an IPv4 address in a numeric form sing-box does not read
+// (NumericIPv4: "3232235777", "192.168.257", "0xC0A80101") as the dotted address other clients
+// connect to, and the TLS server name that only repeated it the same way. One that comes to no
+// address a connection can be made to ("120" is 0.0.0.120) is left as written, for importProblem to
+// refuse and the subscription to count among its info entries.
+func canonicalServer(e *model.Endpoint) {
+	raw := strings.TrimSpace(e.Server)
+	ip, ok := NumericIPv4(raw)
+	if !ok || placeholderIP(ip) {
+		return
+	}
+	e.Server = ip.String()
+	if e.TLS != nil && strings.TrimSpace(e.TLS.SNI) == raw {
+		e.TLS.SNI = e.Server
+	}
+}
+
 // checkedImport turns importProblem into the parser's own error.
 func checkedImport(e *model.Endpoint, err error) (*model.Endpoint, error) {
 	if err != nil {
 		return nil, err
 	}
+	canonicalServer(e)
 	if p := importProblem(e); p != "" {
 		return nil, errors.New(p)
 	}

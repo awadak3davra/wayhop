@@ -12,9 +12,11 @@ import (
 
 // PlaceholderServer reports a server no connection can be made to, which is what a provider puts in
 // a subscription entry that only carries a message ("Traffic left: 120 GB", "Expires 2026-12-31") in
-// its name: an empty, unspecified, loopback, multicast or broadcast host, a bare number ("120"), a
-// host that is not a host name at all ("n/a", "Traffic left", an emoji), or port 0, 1 or one past
-// 65535. -1 is "no port given" and leaves the host to decide.
+// its name: an empty, unspecified, loopback, multicast or broadcast host, a bare number that is no
+// such address ("120" is 0.0.0.120), a host that is not a host name at all ("n/a", "Traffic left",
+// an emoji), or port 0, 1 or one past 65535. -1 is "no port given" and leaves the host to decide.
+// An IPv4 address in one of the numeric forms other clients read (NumericIPv4) is judged as that
+// address.
 func PlaceholderServer(host string, port int) bool {
 	if port == 0 || port == 1 || port > 65535 || port < -1 {
 		return true
@@ -24,15 +26,71 @@ func PlaceholderServer(host string, port int) bool {
 		return true
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		if v4 := ip.To4(); v4 != nil && (v4[0] == 0 || v4.Equal(net.IPv4bcast)) {
-			return true // 0.0.0.0/8 is "this network", 255.255.255.255 the local broadcast
-		}
-		return ip.IsUnspecified() || ip.IsLoopback() || ip.IsMulticast()
+		return placeholderIP(ip)
+	}
+	if ip, ok := NumericIPv4(host); ok {
+		return placeholderIP(ip)
 	}
 	if strings.Trim(host, "0123456789.") == "" {
-		return true // "120", "1.2.3": neither an address nor a name
+		return true // "99999999999", "1.2.3.4.5": neither an address nor a name
 	}
 	return !hostNameShaped(host)
+}
+
+// placeholderIP reports an address no connection can be made to.
+func placeholderIP(ip net.IP) bool {
+	if v4 := ip.To4(); v4 != nil && (v4[0] == 0 || v4.Equal(net.IPv4bcast)) {
+		return true // 0.0.0.0/8 is "this network", 255.255.255.255 the local broadcast
+	}
+	return ip.IsUnspecified() || ip.IsLoopback() || ip.IsMulticast()
+}
+
+// NumericIPv4 reads an IPv4 address written the way inet_aton(3) takes it and net.ParseIP does not:
+// one number for the whole address ("3232235777"), three parts with the last one 16 bits wide
+// ("192.168.257"), two with the last one 24 bits wide ("192.11010305"), and parts in hex ("0xC0")
+// or octal ("0300"). Clients that resolve the server through the system (Xray and its apps, curl)
+// connect to such an address, so providers can list a server that way. sing-box does not read it:
+// 1.12 refuses it as an invalid address and 1.13 asks DNS for it as a name, so the importer writes
+// it in dotted form (canonicalServer). A dotted quad net.ParseIP takes is not one of these.
+func NumericIPv4(host string) (net.IP, bool) {
+	host = strings.TrimSpace(host)
+	if host == "" || net.ParseIP(host) != nil {
+		return nil, false
+	}
+	parts := strings.Split(host, ".")
+	if len(parts) > 4 {
+		return nil, false
+	}
+	var addr uint64
+	for i, p := range parts {
+		base := 10
+		switch {
+		case len(p) > 2 && (p[:2] == "0x" || p[:2] == "0X"):
+			base, p = 16, p[2:]
+		case len(p) > 1 && p[0] == '0':
+			base, p = 8, p[1:]
+		}
+		if p == "" || p[0] == '+' || p[0] == '-' {
+			return nil, false
+		}
+		v, err := strconv.ParseUint(p, base, 32)
+		if err != nil {
+			return nil, false
+		}
+		if i < len(parts)-1 {
+			if v > 255 {
+				return nil, false
+			}
+			addr |= v << (24 - 8*uint(i))
+			continue
+		}
+		// The last part fills every byte the parts before it left.
+		if v >= 1<<(8*uint(5-len(parts))) {
+			return nil, false
+		}
+		addr |= v
+	}
+	return net.IPv4(byte(addr>>24), byte(addr>>16), byte(addr>>8), byte(addr)).To4(), true
 }
 
 // PlaceholderCredential reports the all-zero UUID, which provider panels (Remnawave among them) put

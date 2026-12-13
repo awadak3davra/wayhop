@@ -49,7 +49,9 @@ func TestPlaceholderServer(t *testing.T) {
 		want bool
 	}{
 		{"0.0.0.0", 443, true}, {"::", 443, true}, {"[::1]", 443, true}, {"127.0.0.2", 443, true},
-		{"", 443, true}, {"120", 443, true}, {"1.2.3", 443, true}, {"localhost", 443, true},
+		{"", 443, true}, {"120", 443, true}, {"1.2.3.4.5", 443, true}, {"0.1.2", 443, true}, {"localhost", 443, true},
+		{"99999999999", 443, true}, {"0x7f000001", 443, true}, {"2130706433", 443, true},
+		{"3405803777", 443, false}, {"203.0.28929", 443, false}, {"0xCB007101", 443, false},
 		{"203.0.113.1", 1, true}, {"203.0.113.1", 0, true},
 		{"203.0.113.1", 443, false}, {"2001:db8::1", 443, false}, {"a.example.com", 8443, false},
 		{"120.example.com", 443, false}, {"a.example.com", -1, false},

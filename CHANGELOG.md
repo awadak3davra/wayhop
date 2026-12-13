@@ -3,6 +3,26 @@
 All notable changes to WayHop are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.6.4] — 2026-12-13
+
+A fix from the second round of issue #1, a dependency update and translations.
+
+### Fixed
+- **Servers written as one number were dropped from subscriptions.** An IPv4 address in a numeric
+  form other clients accept (a single number such as `3405803777`, a short form such as
+  `203.0.28929`, hex or octal parts) was taken for a provider's info entry. sing-box cannot read
+  that form either, so it is now imported as the dotted address (`203.0.113.1`). A number that
+  names no usable address, such as `120` (0.0.0.120), is still an info entry.
+- **32-bit routers:** a core-override routing mark past 32 bits was cut to its low bits and could
+  pass for WayHop's own mark. Marks are now read as 32-bit values.
+- **Settings:** the subscription filter's fields are named for screen readers.
+
+### Changed
+- **Russian translation reviewed:** 100 strings corrected, terms made consistent.
+- **README in Russian**, and short READMEs in Ukrainian, Belarusian, German, Spanish, French,
+  Portuguese, Turkish, Persian and Chinese.
+- **golang.org/x/crypto 0.52.0.** Building from source needs Go 1.25 or newer.
+
 ## [0.6.3] — 2026-12-12
 
 Fixes from the first public bug report (issue #1) and a review of both routers' install, uninstall

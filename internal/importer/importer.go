@@ -189,6 +189,7 @@ func finalize(e *model.Endpoint, err error) (*model.Endpoint, error) {
 	if e.Engine != model.EngineExternal && strings.ContainsRune(e.Server, ':') && net.ParseIP(e.Server) == nil {
 		return nil, fmt.Errorf("wrap an IPv6 address in brackets, e.g. [2001:db8::1]:443")
 	}
+	canonicalServer(e)
 	if p := importProblem(e); p != "" {
 		return nil, errors.New(p + " in the link")
 	}

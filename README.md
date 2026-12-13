@@ -7,7 +7,7 @@
 **English** · [Русский](README.ru.md) · [Українська](readme/README.uk.md) · [Беларуская](readme/README.be.md) · [Deutsch](readme/README.de.md) · [Español](readme/README.es.md) · [Français](readme/README.fr.md) · [Português](readme/README.pt.md) · [Türkçe](readme/README.tr.md) · [فارسی](readme/README.fa.md) · [简体中文](readme/README.zh-CN.md)
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-22a06b?style=flat-square)](LICENSE)
-[![Release](https://img.shields.io/badge/release-v0.6.3-0097dc?style=flat-square)](../../releases/latest)
+[![Release](https://img.shields.io/badge/release-v0.6.4-0097dc?style=flat-square)](../../releases/latest)
 [![Go](https://img.shields.io/badge/go-1.25+-00ADD8?style=flat-square&logo=go&logoColor=white)](go.mod)
 [![Platforms](https://img.shields.io/badge/router-OpenWrt%20%C2%B7%20Keenetic%20%C2%B7%20Entware-151c28?style=flat-square)](#supported-platforms-and-cpus)
 [![Arches](https://img.shields.io/badge/arch-mipsle%20%C2%B7%20mips%20%C2%B7%20arm%20%C2%B7%20arm64%20%C2%B7%20amd64-555?style=flat-square)](#supported-platforms-and-cpus)
@@ -57,17 +57,13 @@ installer takes a backup before it swaps the binary.
 
 </details>
 
-## What's new in 0.6.3
+## What's new in 0.6.4
 
-Fixes from the first public bug report, and cleaner install and removal on both platforms:
-
-- **Working exits first** on fastest groups and the Dashboard, in their saved order.
-- **Subscriptions:** the filter is reachable from the import dialog and can be saved again; provider
-  info entries (127.0.0.1, zero UUID, status lines) stay out of automatic groups.
-- **XHTTP:** imported from Clash/mihomo and sing-box JSON, `downloadSettings` included; a slow core
-  start no longer disables XHTTP or blocks Apply.
-- **Install and uninstall:** `-y` no longer pulls in sing-box, and uninstall removes WayHop's
-  routing and DNS plane, and only WayHop's.
+- **Subscriptions:** servers written as one number (`3405803777`) or in a short form
+  (`203.0.28929`) are imported as normal addresses instead of being dropped as info entries.
+- **32-bit routers:** a routing mark past 32 bits is no longer mistaken for WayHop's own.
+- **Translations:** reviewed Russian interface, a full Russian README and short READMEs in nine
+  more languages.
 
 Everything else is in the [changelog](CHANGELOG.md).
 
@@ -538,7 +534,7 @@ One arch by hand:
 
 ```sh
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath \
-  -ldflags "-s -w -X wayhop/internal/version.Version=0.6.3" \
+  -ldflags "-s -w -X wayhop/internal/version.Version=0.6.4" \
   -o wayhop-arm64 ./cmd/wayhop
 ```
 

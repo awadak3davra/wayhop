@@ -7,7 +7,7 @@
 [English](README.md) · **Русский** · [Українська](readme/README.uk.md) · [Беларуская](readme/README.be.md) · [Deutsch](readme/README.de.md) · [Español](readme/README.es.md) · [Français](readme/README.fr.md) · [Português](readme/README.pt.md) · [Türkçe](readme/README.tr.md) · [فارسی](readme/README.fa.md) · [简体中文](readme/README.zh-CN.md)
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-22a06b?style=flat-square)](LICENSE)
-[![Release](https://img.shields.io/badge/release-v0.6.3-0097dc?style=flat-square)](../../releases/latest)
+[![Release](https://img.shields.io/badge/release-v0.6.4-0097dc?style=flat-square)](../../releases/latest)
 [![Go](https://img.shields.io/badge/go-1.25+-00ADD8?style=flat-square&logo=go&logoColor=white)](go.mod)
 [![Platforms](https://img.shields.io/badge/router-OpenWrt%20%C2%B7%20Keenetic%20%C2%B7%20Entware-151c28?style=flat-square)](#поддерживаемые-платформы-и-процессоры)
 [![Arches](https://img.shields.io/badge/arch-mipsle%20%C2%B7%20mips%20%C2%B7%20arm%20%C2%B7%20arm64%20%C2%B7%20amd64-555?style=flat-square)](#поддерживаемые-платформы-и-процессоры)
@@ -59,18 +59,13 @@ Keenetic на стоковой прошивке) и кто сейчас вруч
 
 </details>
 
-## Что нового в 0.6.3
+## Что нового в 0.6.4
 
-Исправления по первому публичному сообщению об ошибке и более аккуратные установка и удаление на
-обеих платформах:
-
-- **Сначала работающие выходы** в группах «быстрейший» и на странице «Панель», в сохранённом порядке.
-- **Подписки:** фильтр доступен из окна импорта, и его снова можно сохранить. Служебные записи
-  провайдера (127.0.0.1, нулевой UUID, строки статуса) не попадают в автоматические группы.
-- **XHTTP:** импортируется из конфигов Clash/mihomo и JSON sing-box, включая `downloadSettings`.
-  Медленный запуск ядра больше не отключает XHTTP и не блокирует применение.
-- **Установка и удаление:** `-y` больше не ставит sing-box, а удаление убирает маршрутизацию и DNS
-  WayHop, и только их.
+- **Подписки:** серверы, записанные одним числом (`3405803777`) или в сокращённом виде
+  (`203.0.28929`), импортируются как обычные адреса, а не отбрасываются как служебные записи.
+- **32-битные роутеры:** метка маршрутизации длиннее 32 бит больше не принимается за метку WayHop.
+- **Переводы:** выверен русский интерфейс, добавлены полный README на русском и краткие README ещё
+  на девяти языках.
 
 Всё остальное в [списке изменений](CHANGELOG.md).
 
@@ -565,7 +560,7 @@ make package           # the same, on a Unix build host
 
 ```sh
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath \
-  -ldflags "-s -w -X wayhop/internal/version.Version=0.6.3" \
+  -ldflags "-s -w -X wayhop/internal/version.Version=0.6.4" \
   -o wayhop-arm64 ./cmd/wayhop
 ```
 
