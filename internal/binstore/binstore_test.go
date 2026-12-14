@@ -31,6 +31,14 @@ func store(t *testing.T, dir, name string, payload []byte, version string) {
 	if err := os.WriteFile(Stored(dir, name, true), gz(t, payload), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// A record matches its file by size and modification time. tmpfs stamps files with a coarse clock
+	// (a few ms), so a same-size gzip written right after this one got the very same time and the old
+	// record matched the new file: the crash tests failed under TMPDIR=/tmp. What is stored here was
+	// stored earlier, as on a router, so it is dated an hour back.
+	past := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(Stored(dir, name, true), past, past); err != nil {
+		t.Fatal(err)
+	}
 	if err := Write(dir, name, version, true); err != nil {
 		t.Fatal(err)
 	}
