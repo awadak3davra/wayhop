@@ -409,6 +409,21 @@ func decodeConfigBody(r *http.Request, old config.Config) (*config.Config, error
 	if err := in.Validate(); err != nil {
 		return nil, err
 	}
+	// An allow-list entry that can never match a Host header (a space, a scheme or a path in it) is
+	// refused when it is added; one already in config.json is left to load as it did.
+	had := make(map[string]bool, len(old.AllowedHosts))
+	for _, h := range old.AllowedHosts {
+		had[h] = true
+	}
+	var added []string
+	for _, h := range in.AllowedHosts {
+		if !had[h] {
+			added = append(added, h)
+		}
+	}
+	if bad := config.BadAllowedHost(added); bad != "" {
+		return nil, fmt.Errorf("allowed host %q is not a host name or an IP address. Type it as wayhop.home, 10.0.0.1 or wayhop.home:8088, without http:// or a path", strings.TrimSpace(bad))
+	}
 	return &in, nil
 }
 
@@ -541,6 +556,7 @@ func applyConfigFields(dst, in *config.Config) {
 	dst.Watchdog = in.Watchdog
 	dst.AllowedHosts = in.AllowedHosts
 	dst.AllowAnyHost = in.AllowAnyHost
+	dst.TrustProxyHeaders = in.TrustProxyHeaders
 	dst.Backup = in.Backup
 	// NOT copied: Telegram (its own /api/telegram/* endpoints and the bot's pairing write it; the
 	// Settings page sends a masked token, so copying it would store "***" as the token), nor
@@ -615,19 +631,7 @@ func (s *Server) handleConfigImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	old := s.config()
-	// Un-redact: a sentinel secret means "unchanged" — don't persist the mask.
-	if in.Clash.Secret == config.RedactedMark {
-		in.Clash.Secret = old.Clash.Secret
-	}
-	if in.Watchdog.NotifyURL == config.RedactedMark {
-		in.Watchdog.NotifyURL = old.Watchdog.NotifyURL
-	}
-	if in.CoreOverride == config.RedactedMark {
-		in.CoreOverride = old.CoreOverride
-	}
-	if config.MirrorsRedacted(in.Updater.Mirrors) {
-		in.Updater.Mirrors = cloneStrings(old.Updater.Mirrors)
-	}
+	secretsKept := unredactImport(&in, old)
 	// Subscription is never applied (see applyConfigFields), so its sentinel is moot - except the
 	// two HWIDs, which the provider knows this router by: a router restored after a reflash with a
 	// new one would take another device slot. Checked here, before anything is saved. Nor is the
@@ -658,11 +662,39 @@ func (s *Server) handleConfigImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := map[string]any{"saved": true, "restart_needed": restartNeeded(old, in)}
+	if len(secretsKept) > 0 {
+		// Said, not silent (U-F2): the restored state is not the file's for these fields.
+		out["secrets_kept"] = secretsKept
+	}
 	if len(kept) > 0 {
 		out["kept"] = kept
 		out["kept_note"] = "The file's " + strings.Join(kept, ", ") + " differ from this router's and were not imported: they say where this router's panel listens and where its files are."
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// unredactImport puts the current value back for every secret a redacted backup carries only as the
+// mask (a sentinel means "unchanged": the mask is never persisted) and returns the names of those
+// fields, so the restore can say which settings were kept as they are.
+func unredactImport(in *config.Config, old config.Config) []string {
+	var kept []string
+	if in.Clash.Secret == config.RedactedMark {
+		in.Clash.Secret = old.Clash.Secret
+		kept = append(kept, "clash.secret")
+	}
+	if in.Watchdog.NotifyURL == config.RedactedMark {
+		in.Watchdog.NotifyURL = old.Watchdog.NotifyURL
+		kept = append(kept, "watchdog.notify_url")
+	}
+	if in.CoreOverride == config.RedactedMark {
+		in.CoreOverride = old.CoreOverride
+		kept = append(kept, "core_override")
+	}
+	if config.MirrorsRedacted(in.Updater.Mirrors) {
+		in.Updater.Mirrors = cloneStrings(old.Updater.Mirrors)
+		kept = append(kept, "updater.mirrors")
+	}
+	return kept
 }
 
 // keepThisRouters puts into an imported config the settings that describe THIS router and not the
@@ -686,6 +718,8 @@ func keepThisRouters(in *config.Config, old config.Config) []string {
 	in.Listen, in.Ports.UI = old.Listen, old.Ports.UI
 	note("allowed_hosts", !slices.Equal(in.AllowedHosts, old.AllowedHosts) || in.AllowAnyHost != old.AllowAnyHost)
 	in.AllowedHosts, in.AllowAnyHost = cloneStrings(old.AllowedHosts), old.AllowAnyHost
+	note("trust_proxy_headers", in.TrustProxyHeaders != old.TrustProxyHeaders)
+	in.TrustProxyHeaders = old.TrustProxyHeaders
 	note("data_dir", in.DataDir != old.DataDir)
 	in.DataDir = old.DataDir
 	note("singbox", in.SingBox != old.SingBox)
@@ -709,6 +743,11 @@ func (s *Server) handleConfigReset(w http.ResponseWriter, r *http.Request) {
 	def.AllowedHosts = old.AllowedHosts
 	def.AllowAnyHost = old.AllowAnyHost
 	def.Subscription = old.Subscription // moot (Subscription not copied) but explicit
+	// A process started with -demo stays a demo: the reset turned demo off in memory, /api/config
+	// then offered a Restart the demo cannot do (503). config.json keeps its own value either way.
+	if old.DemoFromFlag() {
+		def.Demo = true
+	}
 	// Preserve the Clash-API secret: it authenticates the daemon's own Clash client to the
 	// live (still-running, old-secret) sing-box, so regenerating it on reset would break the
 	// Dashboard/health views until the next Apply+restart. It's an internal secret (not a

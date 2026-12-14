@@ -110,6 +110,10 @@ func (s *Server) handleSetDNS(w http.ResponseWriter, r *http.Request) {
 	// Validate against the current profile's namespace — Profile() is a value copy, so setting DNS on
 	// cand does not touch the shared read-only profile; ValidateDNS only reads the (shared) slices.
 	cand := s.store.Profile()
+	if msg := dnsRuleEntryProblem(cand.DNS, dns); msg != "" {
+		writeErr(w, http.StatusBadRequest, msg)
+		return
+	}
 	cand.DNS = dns
 	if err := cand.ValidateDNS(); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -133,6 +137,64 @@ func (s *Server) handleSetDNS(w http.ResponseWriter, r *http.Request) {
 	// newGen is the generation this write produced, read under the store's write lock — so the plane
 	// returned here and the rev returned with it are the same published pair (no separate Gen()).
 	writeJSON(w, http.StatusOK, map[string]any{"dns": dns, "configured": dns != nil, "rev": newGen})
+}
+
+// dnsRuleEntryProblem refuses, in a rule of next, a query type that is no record type and a domain or
+// suffix that is no name, for the entries the stored rule of the same id does not already hold: the
+// generator emits them verbatim and the core refuses the whole config at start. A plane saved before
+// this check keeps its entries and stays editable. A new query type name is stored upper case, as the
+// core reads it.
+func dnsRuleEntryProblem(stored, next *model.DNSSettings) string {
+	if next == nil {
+		return ""
+	}
+	had := map[string]*model.DNSRule{}
+	if stored != nil {
+		for i := range stored.Rules {
+			had[stored.Rules[i].ID] = &stored.Rules[i]
+		}
+	}
+	isNew := func(old []string, v string) bool {
+		for _, o := range old {
+			if o == v {
+				return false
+			}
+		}
+		return true
+	}
+	for i := range next.Rules {
+		r := &next.Rules[i]
+		var prev model.DNSRule
+		if p := had[r.ID]; p != nil {
+			prev = *p
+		}
+		for j, q := range r.QueryType {
+			if strings.TrimSpace(q) == "" || !isNew(prev.QueryType, q) {
+				continue
+			}
+			norm, ok := model.DNSQueryType(q)
+			if !ok {
+				return "Query type \"" + strings.TrimSpace(q) + "\" is not a DNS record type. Use a name such as A, AAAA or HTTPS, or a number from 0 to 65535."
+			}
+			r.QueryType[j] = norm
+		}
+		for _, f := range []struct {
+			entries, old []string
+			suffix       bool
+		}{{r.DomainSuffix, prev.DomainSuffix, true}, {r.Domain, prev.Domain, false}} {
+			for _, d := range f.entries {
+				t := strings.TrimSpace(d)
+				if t == "" || !isNew(f.old, d) || model.PlausibleName(t, f.suffix) {
+					continue
+				}
+				if f.suffix {
+					return "Domain suffix \"" + t + "\" is not a site name. Type it as example.com or .example.com, without spaces, * or other symbols."
+				}
+				return "Domain \"" + t + "\" is not a site name. Type it as www.example.com, without spaces, * or other symbols."
+			}
+		}
+	}
+	return ""
 }
 
 // handleDNSCatalog returns the curated DoH/DoT provider presets for the add-server modal. Static, so

@@ -1021,3 +1021,26 @@ func TestTelegramBackupIsNamedInTheRoutersTime(t *testing.T) {
 		}
 	}
 }
+
+// U-F9: quiet hours that start when they end are no quiet time; a save that sets them is refused with
+// a sentence, and a stored pair (an old config.json) still lets other settings save.
+func TestTelegramQuietHoursSameStartAndEndRefused(t *testing.T) {
+	s := tgServer(t)
+	w := tgDo(t, s, http.MethodPut, "/api/telegram", `{"quiet_from":"08:00","quiet_to":"08:00"}`)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "different times") {
+		t.Fatalf("same start and end = %d %s, want 400 with a sentence", w.Code, w.Body)
+	}
+	if q := s.Telegram().QuietFrom; q != "" {
+		t.Fatalf("the refused quiet hours were saved: %q", q)
+	}
+	if w := tgDo(t, s, http.MethodPut, "/api/telegram", `{"quiet_from":"23:00","quiet_to":"07:00"}`); w.Code != http.StatusOK {
+		t.Fatalf("a real window = %d %s", w.Code, w.Body)
+	}
+	// A pair already stored is not a new value: saving it back unchanged keeps working.
+	if err := s.UpdateTelegram(func(c *config.Telegram) error { c.QuietFrom, c.QuietTo = "03:00", "03:00"; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if w := tgDo(t, s, http.MethodPut, "/api/telegram", `{"quiet_from":"03:00","quiet_to":"03:00","alerts_off":["system"]}`); w.Code != http.StatusOK {
+		t.Fatalf("an unchanged stored pair blocked an unrelated save: %d %s", w.Code, w.Body)
+	}
+}

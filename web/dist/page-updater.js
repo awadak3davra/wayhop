@@ -2029,7 +2029,8 @@ function paintCompAuto(box, c, d, onReview, opts) {
     }
     box.appendChild(note);
   }
-  if (d.demo) box.appendChild(el("div", { class: "hint" }, t("Demo: these results are examples; the demo checks nothing.")));
+  // The self check is not faked in the demo (server/updater.go has no demo guard for it): said (U-C9).
+  if (d.demo) box.appendChild(el("div", { class: "hint" }, t("Demo: these component results are examples. The WayHop version check asks the real release list.")));
   const put = async (sw, key) => {
     const want = !sw.classList.contains("on");
     try {

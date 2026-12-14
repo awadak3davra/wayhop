@@ -154,6 +154,19 @@ func (s *Server) handleChangeSet(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("against") == "committed" {
 		against = "committed"
 		base = s.committedBaseline()
+		// &of=live compares what the running Test applied, not what is saved now: an edit saved
+		// while the window is open is not under test, and the banner counted it (U-D1). With no
+		// window open there is no live revision and the saved state is used, as before.
+		if r.URL.Query().Get("of") == "live" {
+			if live := s.liveRevision(); live != nil && live.Desired != nil {
+				tested, err := newDesiredSnapshot(live.Desired.Config, live.Desired.Profile, 0)
+				if err != nil {
+					writeErrNoStore(w, http.StatusInternalServerError, "the tested configuration could not be read")
+					return
+				}
+				desired = tested
+			}
+		}
 	}
 	changes := s.planChanges(desired, base)
 	resp := map[string]any{

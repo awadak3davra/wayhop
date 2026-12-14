@@ -3,6 +3,47 @@
 All notable changes to WayHop are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.6.5] — 2026-12-13
+
+Panel access through a proxy on the router, a log view, closing connections, and the fixes of a
+click-through review of every page.
+
+### Added
+- **Log view** in Diagnostics: the last lines of WayHop and of sing-box, kept in memory only, with a
+  level filter, search and download.
+- **Close connections** from the Dashboard's live connections: a destination's connections that go
+  through the proxy core are closed, and the apps reconnect under the current rules.
+- **"Behind a proxy on this router (KeenDNS)"** in Settings > Security: failed sign-ins through
+  Keenetic's KeenDNS or another reverse proxy on the router count per visitor
+  (`X-Forwarded-For`), not for all visitors at once.
+
+### Security
+- **A request forwarded by a proxy on the router is no longer treated as coming from the router
+  itself.** KeenDNS connects from 127.0.0.1, so before this an unconfigured panel reached through it
+  accepted first-run setup past its 30-minute window. The session cookie is now `Secure` when such a
+  proxy reports HTTPS.
+
+### Changed
+- **Undo** of a delete or switch-off also restores DNS resolvers, DNS rules and carried connections.
+- **Review** names connections, groups and resolvers instead of ids and says which fields changed;
+  the Safe Test banner counts what the test applied.
+- **Dialogs say what they do:** switching off a group member asks first, a sole member gets a
+  replacement choice, deleting a resolver in use offers to move its rules, Reset to defaults lists
+  what it keeps, and a restore names the secret values it kept.
+- Network errors, refused imports and refused undos are explained in words.
+
+### Fixed
+- Values that only Apply used to refuse are now refused when saved: routing-list sources that
+  cannot be fetched and entries that are neither names nor addresses, DNS rules with an unknown type
+  or a malformed name, duplicate group names, WireGuard/AmneziaWG key shape, address and MTU, allowed
+  hosts that can never match, a Telegram API base without a host.
+- Adding a server on a host and port that already exist asks for confirmation.
+- The `-demo` and `-listen` start flags are no longer written into `config.json` by a Settings save
+  or a reset.
+- Import refuses several links pasted into the single-link field, and an IPv6 host without brackets,
+  with its own message; Import shows the lines it skipped and why.
+- A routing list whose source failed its last check is marked, and Review asks before applying.
+
 ## [0.6.4] — 2026-12-13
 
 A fix from the second round of issue #1, a dependency update and translations.

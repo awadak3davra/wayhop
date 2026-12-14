@@ -3030,3 +3030,11 @@ input.is-invalid, select.is-invalid, textarea.is-invalid { border-color:var(--er
 .auto-name { font-weight:600; }
 .auto-acts { display:flex; align-items:center; gap:8px; flex:none; }
 @media (max-width:760px) { .auto-row { flex-wrap:wrap; } .auto-acts { width:100%; justify-content:flex-end; } }
+
+/* Diagnostics > Log (page-diagnostics.js): filters in one wrapping row, the lines in a scrolling block. */
+.log-actions { display:flex; gap:8px; }
+.log-filters { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:8px; }
+.log-filters select { width:auto; flex:0 0 auto; }
+.log-filters input[type=search] { flex:1 1 180px; width:auto; min-width:0; }
+.log-view { max-height:360px; overflow:auto; margin:0; padding:10px; background:var(--card-2); border:1px solid var(--divider);
+  border-radius:8px; font-family:ui-monospace,Consolas,monospace; font-size:12px; line-height:1.45; white-space:pre-wrap; word-break:break-word; }

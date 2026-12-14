@@ -43,6 +43,13 @@ function memberPicker(rows) {
       el("span", { class: "member-m" }, note),
       e.protocol && protos.size > 1 ? el("span", { class: "badge proto member-p" }, e.protocol) : el("span", { class: "member-p" }),
       el("span", { class: "member-ord" }, up, dn));
+    // A switched-off connection cannot be a member (the save is refused): shown, not pickable (U-B6).
+    // One already in the group stays clickable so it can be unticked.
+    if (!e.member && e.enabled === false && !checked) {
+      cb.disabled = true;
+      row.style.opacity = "0.6";
+      row.title = t("It is switched off: a group cannot hold it.");
+    }
     row._up = up; row._dn = dn;
     const move = (dir) => (ev) => {
       ev.preventDefault(); ev.stopPropagation();
@@ -109,7 +116,12 @@ function dialogNotes(defaultNote) {
 // for free: a higher value keeps the active exit stickier on a jittery/DPI link (stops exit
 // ping-pong), a lower interval detects a dead exit faster (the daemon floors it to 5s). Returns the
 // DOM node + read() yielding a complete model.Health (defaults filled, so no field is dropped).
-function testTuningFields(test) {
+// opts.keepAbsent (an edit): a field the stored test does not have stays absent while its input
+// still shows the default, and no stored test stays no test, so Edit then Save with no change is no
+// change (U-F3, the group twin of U-D2).
+function testTuningFields(test, opts) {
+  const stored = test;
+  const keepAbsent = !!(opts && opts.keepAbsent);
   test = test || {};
   const url = el("input", { type: "text", value: test.url || "", placeholder: "http://cp.cloudflare.com/generate_204" });
   const interval = el("input", { type: "number", min: "5", step: "5", value: String(test.interval || 60) });
@@ -138,6 +150,12 @@ function testTuningFields(test) {
     });
     // The default (3) is stored as absent so an untouched group stays byte-identical.
     if (Number.isFinite(fc) && fc >= 1 && fc <= 10 && fc !== 3) out.fail_cycles = fc; else delete out.fail_cycles;
+    if (keepAbsent) {
+      if (test.url == null && !url.value.trim()) delete out.url;
+      if (test.interval == null && out.interval === 60) delete out.interval;
+      if (test.tolerance == null && out.tolerance === 50) delete out.tolerance;
+      if (stored == null && !Object.keys(out).length) return undefined;
+    }
     return out;
   };
   // setType: the tolerance compares the delays of two working members, which only a fastest group does.
@@ -322,7 +340,7 @@ function groupDialog(g) {
   syncType();
   syncCore();
   const election = electionField(type, edit ? g.election_mode : "");
-  tuning = testTuningFields(edit ? g.test : undefined);
+  tuning = testTuningFields(edit ? g.test : undefined, { keepAbsent: edit });
   if (tuning.setType) tuning.setType(type.value);
   const defRule = ((state.profile && state.profile.rules) || []).find(r => r.default && !r.disabled);
   const wasDefault = !!(edit && defRule && defRule.outbound === g.id);
@@ -358,10 +376,12 @@ function groupDialog(g) {
     if (interrupt.read()) out.interrupt_on_switch = true; else delete out.interrupt_on_switch;
     // The failback hold is stored only for an in-order group and only when it is not the default (5),
     // so an untouched group stays byte-identical; another type keeps whatever it had.
-    if (type.value === "fallback" && out.test) {
+    if (type.value === "fallback") {
       const fb = failback.read();
-      if (fb && fb !== 5) out.test.failback_min = fb; else delete out.test.failback_min;
+      if (fb && fb !== 5) out.test = Object.assign(out.test || {}, { failback_min: fb });
+      else if (out.test) delete out.test.failback_min;
     }
+    if (!out.test) delete out.test; // no stored test and nothing set: stays absent (U-F3)
     try {
       if (edit) await api.post("/api/groups", out, ifMatch(g)); // refused if g changed since it was loaded (QA-152)
       else await api.post("/api/groups", out);

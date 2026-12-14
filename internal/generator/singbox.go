@@ -1209,6 +1209,10 @@ func singboxConsumableSource(rl *model.RoutingList) bool {
 	return kind == "binary" || kind == "source"
 }
 
+// SingboxConsumableSource is singboxConsumableSource for the apply plan: a list whose Source this
+// reports false never reaches the core as a remote rule_set.
+func SingboxConsumableSource(rl *model.RoutingList) bool { return singboxConsumableSource(rl) }
+
 func refreshInterval(hours int) string {
 	if hours <= 0 {
 		return "1d"
@@ -1913,6 +1917,10 @@ func validWGKey(s string) bool {
 	}
 	return false
 }
+
+// ValidWGKey is validWGKey for the write handlers, so a key the generator would refuse is refused
+// where it is typed.
+func ValidWGKey(s string) bool { return validWGKey(s) }
 
 // normalizeWGKey re-encodes a WireGuard key (any base64 variant validWGKey accepts)
 // as standard base64 WITH padding — the only form sing-box's WireGuard key decoder

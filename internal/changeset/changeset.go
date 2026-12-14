@@ -287,6 +287,75 @@ func diffRules(base, desired []model.Rule) []Change {
 	return out
 }
 
+// resolverFieldWords names a resolver's JSON fields in the panel's words.
+var resolverFieldWords = map[string]string{
+	"tag": "name", "type": "type", "server": "address", "server_port": "port", "path": "path", "sni": "SNI",
+	"detour": "route via", "domain_resolver": "bootstrap resolver", "inet4_range": "IPv4 range",
+	"inet6_range": "IPv6 range", "endpoint": "connection", "accept_default_resolvers": "accept default resolvers",
+	"accept_search_domain": "accept search domain", "enabled": "on/off",
+}
+
+// resolverEdits describes an edit of a same-sized resolver list by the resolvers' tags and the names
+// of the fields that changed, never their values: before is the tags edited, after what changed in
+// each. A list whose tags differ is said as tags added and removed; one only reordered as an order change.
+func resolverEdits(base, desired []model.DNSServer) (before, after string) {
+	fields := func(s model.DNSServer) map[string]json.RawMessage {
+		var m map[string]json.RawMessage
+		b, _ := json.Marshal(s)
+		_ = json.Unmarshal(b, &m)
+		return m
+	}
+	byTag := map[string]model.DNSServer{}
+	for _, b := range base {
+		byTag[b.Tag] = b
+	}
+	var tags, parts []string
+	seen := map[string]bool{}
+	for _, d := range desired {
+		seen[d.Tag] = true
+		b, ok := byTag[d.Tag]
+		if !ok {
+			tags = append(tags, d.Tag)
+			parts = append(parts, d.Tag+": added")
+			continue
+		}
+		if sameJSON(b, d) {
+			continue
+		}
+		bf, df := fields(b), fields(d)
+		keys := map[string]bool{}
+		for k := range bf {
+			keys[k] = true
+		}
+		for k := range df {
+			keys[k] = true
+		}
+		var changed []string
+		for k := range keys {
+			if string(bf[k]) != string(df[k]) {
+				changed = append(changed, nameOr(resolverFieldWords[k], strings.ReplaceAll(k, "_", " ")))
+			}
+		}
+		sort.Strings(changed)
+		tags = append(tags, d.Tag)
+		parts = append(parts, d.Tag+": "+strings.Join(changed, ", ")+" changed")
+	}
+	for _, b := range base {
+		if !seen[b.Tag] {
+			tags = append(tags, b.Tag)
+			parts = append(parts, b.Tag+": removed")
+		}
+	}
+	if len(parts) == 0 {
+		return "resolver order", "changed"
+	}
+	if len(parts) == 1 {
+		// One resolver: "dns_secure_bk -> address changed".
+		return tags[0], strings.TrimPrefix(parts[0], tags[0]+": ")
+	}
+	return strings.Join(tags, ", "), strings.Join(parts, "; ")
+}
+
 // summariseRule renders a rule's routing intent without dumping its raw JSON (and without values that
 // could carry anything sensitive).
 func summariseRule(r model.Rule) string {
@@ -392,8 +461,11 @@ func diffDNSPlane(base, desired *model.DNSSettings) []Change {
 	if len(base.Servers) != len(desired.Servers) {
 		out = append(out, mk("Resolvers", countWord(len(base.Servers), "resolver", "resolvers"), countWord(len(desired.Servers), "resolver", "resolvers")))
 	} else if !sameJSON(base.Servers, desired.Servers) {
-		// Same count but different content: report the fact, never the addresses (tokens ride URLs).
-		out = append(out, mk("Resolvers", SecretSet, SecretChanged))
+		// Same count but different content: name the resolvers and the settings that changed, never
+		// their values (addresses and paths can carry tokens). "Set -> Changed" named nothing, so the
+		// operator could not tell which undo row was which edit (U-F6).
+		before, after := resolverEdits(base.Servers, desired.Servers)
+		out = append(out, mk("Resolvers", before, after))
 	}
 	if (len(base.Rules) > 0 || len(desired.Rules) > 0) && (len(base.Rules) != len(desired.Rules) || !sameJSON(base.Rules, desired.Rules)) {
 		out = append(out, mk("DNS rules", countWord(len(base.Rules), "rule", "rules"), countWord(len(desired.Rules), "rule", "rules")))

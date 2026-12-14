@@ -713,6 +713,8 @@ function renderRoutingSwitch() {
   if (!box || !host) return;
   if (!r) { box.hidden = true; host.hidden = true; return; }
   const on = !!r.enabled;
+  // The "Routing is switched off" card says something that stopped being true (U-F5).
+  if (on) { const ae = $("#apply-error"); if (ae && ae.dataset.kind === "routing-off") hideApplyError(); }
   // The core guard (server/coreguard.go): sing-box cannot run, so the committed configuration runs
   // without what needed it, or could not. Its sentence is the daemon's own.
   const g = on && state.applyState.core_guard;
@@ -890,12 +892,21 @@ function toast(msg, kind = "info", action) {
 // (a certificate, a full disk) come before the generic ones (a timeout, a cut connection). The
 // sentences are dictionary keys; the raw error is never altered, only shown behind "Details".
 const ERR_KINDS = [
+  // A Review undo the validator refused because what is left would use a switched-off connection
+  // (U-F7): names, not ids, and the order that works. The second element may be a function of the match.
+  [/undo failed: (group|rule|routing list) "([^"]+)": (?:member|outbound|download_via) "([^"]+)"(?: is disabled| targets a disabled endpoint)/,
+    m => t("This undo would switch «{1}» off while {0} «{2}» still uses it. Undo the change to «{2}» first (or take «{1}» out of it), then undo this one.",
+      t(m[1]), nameOf(m[3]) || m[3], (m[1] === "routing list" ? rlNameOf(m[2]) : nameOf(m[2])) || m[2])],
   // WayHop's own refusal (listfeed SSRF guard), not the source failing (C5-05).
   [/refusing to fetch from internal address/i, L("WayHop does not download lists from an address inside the local network or on the router itself. Use the list's public address.")],
   [/Failed to fetch|NetworkError when attempting|Load failed/i, L("The panel could not reach WayHop. Check that the router is on and reachable, then reload the page.")],
   [/no space left on device/i, L("The router's storage is full. Free some space (remove unused components on the Components page), then try again.")],
   [/x509:|certificate (?:signed by unknown|has expired|is valid for|is not valid)|tls: failed to verify/i, L("The server's TLS certificate was not accepted: expired, self-signed or issued for another name. Check the address and the router's clock.")],
   [/no such host|server misbehaving|lookup [^ ]+ on [^ ]+: /i, L("The router could not resolve the server's name. Check the address, and that the router itself has working DNS.")],
+  // Go's own words for a wrong scheme, a TLS handshake refused and a proxy that would not connect (U-F8).
+  [/server gave HTTP response to HTTPS client/i, L("The server speaks plain HTTP on that port: use an http:// address, or the server's HTTPS port.")],
+  [/tls: handshake failure|remote error: tls:|tls: first record does not look like a TLS handshake/i, L("The TLS handshake with the server failed: the address or port may not be an HTTPS service, or something on the way blocks it.")],
+  [/proxyconnect/i, L("The proxy on the way to the server refused or dropped the connection. Check the path the request takes (its «via» setting).")],
   [/connection refused/i, L("The server refused the connection: nothing answers on that address and port. Check the address, the port and that the service runs.")],
   [/network is unreachable|no route to host/i, L("The router has no route to that address. Check the router's internet connection and its tunnels.")],
   [/i\/o timeout|deadline exceeded|Client\.Timeout|handshake timeout|timed out/i, L("The server did not answer in time. Check that it is up and reachable from the router, then try again.")],
@@ -905,10 +916,18 @@ const ERR_KINDS = [
   [/\b(?:HTTP|status|status code)\s*:?\s*5\d\d\b/i, L("The server failed to answer the request (HTTP 5xx). Try again later.")],
   [/permission denied|operation not permitted/i, L("The router refused the operation for lack of permission. WayHop has to run as root on the router.")],
   [/invalid character .* looking for|cannot unmarshal|unexpected end of JSON/i, L("The answer could not be read: it is not in the expected format. Check that the address points at the right thing.")],
+  // Validator words reaching a form raw (U-D4, U-A10): the field in plain words, the raw text in details.
+  [/\bport\b[^:\n]{0,30}\bout of range\b/i, L("A port is out of range: enter a number from 1 to 65535.")],
+  [/needs a bootstrap domain_resolver/i, L("A resolver given by a host name needs a bootstrap resolver to look that name up: pick one, or enter an IP address.")],
   [/\bndmc\b|\bNDM\b/, L("The router's own configuration service (NDM) refused the command. The details say what it answered.")],
   [/sing-box|decode config|FATAL\[/i, L("sing-box refused the configuration. The details name the part it did not accept; Diagnostics, Log analysis explains known errors.")],
   [/context canceled/i, L("The operation was cancelled before it finished.")],
 ];
+// rlNameOf is a routing list's name for its id, or "" when there is none.
+function rlNameOf(id) {
+  const l = ((state.profile && state.profile.routing_lists) || []).find(x => x.id === id);
+  return l ? (l.name || l.id) : "";
+}
 function errHuman(msg) {
   const raw = String(msg == null ? "" : msg);
   const hit = ERR_KINDS.find(([re]) => re.test(raw));
@@ -916,7 +935,8 @@ function errHuman(msg) {
   // A caller that already put its own translated words in front ("Импорт не удался: fetch failed: …")
   // keeps them: the sentence replaces only the raw tail.
   const m = /^([^A-Za-z]*[А-Яа-яЁёІіЎўЇїЄєҐґ][^:]*):\s/.exec(raw);
-  return { text: (m ? m[1] + ": " : "") + t(hit[1]), raw };
+  const text = typeof hit[1] === "function" ? hit[1](raw.match(hit[0])) : t(hit[1]);
+  return { text: (m ? m[1] + ": " : "") + text, raw };
 }
 // errNode renders an error message for a toast or an inline error line: a dictionary sentence as is,
 // a known raw error as its plain sentence with the raw text under "Details", anything else unchanged.
@@ -2854,6 +2874,7 @@ function groupConnsByIP(rows) {
     if (!g) { g = { ip, up: 0, down: 0, conns: 0, exits: new Set(), ports: new Map() }; byIP.set(ip, g); }
     g.up += r.up || 0; g.down += r.down || 0; g.conns++;
     if (r.exit) g.exits.add(r.exit);
+    if (r.coreID) (g.coreIDs || (g.coreIDs = [])).push(r.coreID);
     if (r.port) {
       const key = r.port + (r.proto ? "/" + r.proto : "");
       const p = g.ports.get(key) || { n: 0, up: 0, down: 0 };
@@ -2881,8 +2902,28 @@ function connGroupItem(g) {
       el("div", { class: "conn-main" },
         el("div", { class: "conn-host", title: g.ip }, g.ip),
         el("div", { class: "conn-sub" }, sub)),
-      el("div", { class: "conn-age" }, tn("{0} port|{0} ports", g.ports.size))),
+      el("div", { class: "conn-age" }, tn("{0} port|{0} ports", g.ports.size), connCloseButton(g))),
     g.ports.size ? el("div", { class: "conn-ports" }, chips) : null);
+}
+// connCloseButton closes a destination's connections that the proxy core carries: the apps reconnect
+// and the new connections follow the current rules. A flow the kernel carries alone has no core id
+// and nothing to close it with, so a group of only those gets no button.
+function connCloseButton(g) {
+  const ids = g.coreIDs || [];
+  if (!ids.length) return null;
+  const label = t("Close connections through the proxy core");
+  const btn = el("button", { class: "btn-icon", type: "button", title: label, "aria-label": label }, "×");
+  btn.addEventListener("click", async (ev) => {
+    ev.stopPropagation();
+    btn.disabled = true;
+    let closed = 0;
+    for (const id of ids) {
+      try { await api.del("/api/connections/" + encodeURIComponent(id)); closed++; } catch (_) {}
+    }
+    toast(t("Closed {0} of {1} connections", closed, ids.length), closed === ids.length ? "ok" : "err");
+    paintConnections();
+  });
+  return btn;
 }
 function connectionsCard() {
   // Collapsed by default — the connection table is long and secondary on the dashboard, so it
@@ -2957,7 +2998,7 @@ function renderConnList(list, data) {
     sum.textContent = s;
   }
   if (!rows) return;
-  const groups = groupConnsByIP(conns.map(c => ({ ip: c.dst, port: c.dport, proto: c.proto, up: c.up_bytes, down: c.down_bytes, exit: c.exit })));
+  const groups = groupConnsByIP(conns.map(c => ({ ip: c.dst, port: c.dport, proto: c.proto, up: c.up_bytes, down: c.down_bytes, exit: c.exit, coreID: c.core_id })));
   groups.slice(0, 40).forEach(g => list.appendChild(connGroupItem(g)));
 }
 // renderConnListClash — demo / off-router fallback (sing-box connections array).
@@ -2970,7 +3011,7 @@ function renderConnListClash(list, conns) {
   if (!rows) return;
   const groups = groupConnsByIP(conns.map(c => {
     const m = c.metadata || {};
-    return { ip: m.destinationIP || m.host, port: m.destinationPort, proto: "", up: c.upload, down: c.download, exit: (c.chains && c.chains.length) ? c.chains[c.chains.length - 1] : "" };
+    return { ip: m.destinationIP || m.host, port: m.destinationPort, proto: "", up: c.upload, down: c.download, exit: (c.chains && c.chains.length) ? c.chains[c.chains.length - 1] : "", coreID: c.id };
   }));
   groups.slice(0, 40).forEach(g => list.appendChild(connGroupItem(g)));
 }
@@ -3201,10 +3242,39 @@ function repaintPage() {
 //
 // The dialog lives in the connections chunk, which the dashboard has not loaded — fetch it rather
 // than degrade to the bare refusal on the one page where a switch is just as reachable.
+// localDisableBlockers is the server's 409 answer to a switch-off (store.EndpointDisableBlockers and
+// EndpointDisableReplacements), read from the profile in hand. The server refuses a switch-off only
+// when it turns a valid profile invalid; on one already invalid for another reason the switch went
+// through silently and Apply refused later (U-A6). Asking first, from here, covers both.
+function localDisableBlockers(id) {
+  const p = state.profile || {}, out = [];
+  (p.rules || []).forEach(r => { if (r.outbound === id) out.push({ kind: "rule", id: r.id, name: r.id }); });
+  (p.routing_lists || []).forEach(rl => {
+    if (rl.outbound === id && !(rl.candidates || []).some(c => c !== id)) out.push({ kind: "routing_list", id: rl.id, name: rl.name });
+    if (rl.download_via === id) out.push({ kind: "download_via", id: rl.id, name: rl.name });
+  });
+  ((p.dns && p.dns.servers) || []).forEach(ds => {
+    if (ds.detour === id) out.push({ kind: "dns_detour", id: ds.tag, name: ds.tag });
+    if (ds.enabled !== false && String(ds.endpoint || "").trim() === id) out.push({ kind: "dns_server", id: ds.tag, name: ds.tag });
+  });
+  const groups = p.groups || [];
+  groups.forEach(g => { if ((g.members || []).includes(id)) out.push({ kind: "group_member", id: g.id, name: g.name }); });
+  const reaches = (from, seen = new Set()) => {
+    if (seen.has(from)) return false; seen.add(from);
+    const g = groups.find(x => x.id === from);
+    return !!g && (g.members || []).some(m => m === id || reaches(m, seen));
+  };
+  const inGroup = out.some(d => d.kind === "group_member");
+  const replacements = (inGroup ? [] : ["direct", "block"])
+    .concat((p.endpoints || []).filter(o => o.id !== id).map(o => o.id))
+    .concat(groups.filter(g => !((g.members || []).length === 1 && g.members[0] === id) && !(inGroup && reaches(g.id))).map(g => g.id));
+  return { dependents: out, replacements };
+}
+
 async function tryDisableWithDependents(e, data) {
   try { await loadChunk("page-connections"); } catch (err) { toast(err.message, "err"); return false; }
   if (typeof askDisableDependents !== "function") return false;
-  const choice = await askDisableDependents(e.name || e.id, data.dependents || [], data.replacements || []);
+  const choice = await askDisableDependents(e.name || e.id, data.dependents || [], data.replacements || [], e.id);
   if (!choice) return false;
   // What the switch-off is about to change, taken BEFORE it: the exact objects, so Undo can put them
   // back as they were, and the group memberships, so switching it back on can offer them again.
@@ -3230,23 +3300,51 @@ async function tryDisableWithDependents(e, data) {
 function exitRefsSnapshot(id) {
   const p = state.profile || {};
   const copy = o => JSON.parse(JSON.stringify(o));
+  // The DNS plane is rewritten too (store.repointDependents / parkDependents): a resolver's detour,
+  // a VPN resolver's endpoint (or the resolver parked, with the DNS rules that use it switched off).
+  // Undo that skipped these said "back as it was" with the default resolver on another exit (U-A7).
+  const dns = p.dns || {};
+  const servers = (dns.servers || []).filter(sv => sv.detour === id || String(sv.endpoint || "").trim() === id).map(copy);
+  const tags = new Set(servers.map(sv => sv.tag));
   return {
     groups: (p.groups || []).filter(g => (g.members || []).includes(id)).map(g => Object.assign(copy(g), { _pos: g.members.indexOf(id) })),
     lists: (p.routing_lists || []).filter(rl => rl.outbound === id || rl.download_via === id || (rl.candidates || []).includes(id)).map(copy),
     rules: (p.rules || []).filter(r => r.outbound === id).map(copy),
+    // Other connections that reach the internet through this one (a delete prunes it from their path).
+    carriers: (p.endpoints || []).filter(o => o.id !== id && o.carrier && (o.carrier.paths || []).includes(id)).map(copy),
+    dnsServers: servers,
+    dnsRules: (dns.rules || []).filter(r => tags.has(r.server)).map(copy),
   };
 }
-const snapshotPlain = o => { const c = Object.assign({}, o); delete c._pos; return c; };
+const snapshotPlain = o => { const c = Object.assign({}, o); delete c._pos; delete c._rev; return c; };
 
-// undoDisable puts a switch-off back: the exit on again, then every group, list and rule it changed
-// as it was. In that order — a group may not hold a switched-off member.
+// restoreExitRefs writes back every object exitRefsSnapshot copied: groups, lists, rules, the
+// connections that were carried over it, and the DNS resolvers and DNS rules it changed. It throws on
+// the first write that fails, so a caller says "back as it was" only when all of it is back.
+async function restoreExitRefs(before) {
+  for (const g of before.groups) await api.post("/api/groups", snapshotPlain(g));
+  for (const rl of before.lists) await api.post("/api/routing", rl);
+  for (const r of before.rules) await api.post("/api/rules", r);
+  for (const o of before.carriers || []) await api.post("/api/endpoints", snapshotPlain(o));
+  const servers = before.dnsServers || [], rules = before.dnsRules || [];
+  if (!servers.length && !rules.length) return;
+  const cur = await api.get("/api/dns");
+  if (!cur || !cur.dns) throw new Error(t("the DNS settings could not be read"));
+  const dns = JSON.parse(JSON.stringify(cur.dns));
+  const put = (arr, o, key) => { const i = arr.findIndex(x => x[key] === o[key]); if (i >= 0) arr[i] = o; else arr.push(o); };
+  dns.servers = dns.servers || []; dns.rules = dns.rules || [];
+  servers.forEach(sv => put(dns.servers, sv, "tag"));
+  rules.forEach(r => put(dns.rules, r, "id"));
+  await api.put("/api/dns", dns, cur.rev == null ? undefined : { "If-Match": String(cur.rev) });
+}
+
+// undoDisable puts a switch-off back: the exit on again, then every group, list, rule and DNS
+// resolver it changed as it was. In that order — a group may not hold a switched-off member.
 async function undoDisable(id, before) {
   const name = nameOf(id) || id;
   try {
     await api.post("/api/endpoints/" + encodeURIComponent(id), { enabled: true }, 0, "PATCH");
-    for (const g of before.groups) await api.post("/api/groups", snapshotPlain(g));
-    for (const rl of before.lists) await api.post("/api/routing", rl);
-    for (const r of before.rules) await api.post("/api/rules", r);
+    await restoreExitRefs(before);
     forgetMemberships(id);
   } catch (err) {
     toast(t("Could not undo everything for {0}: {1}", name, err.message), "err");
@@ -3317,6 +3415,12 @@ async function toggleEndpoint(e, sw) {
   updateDirty();    // light the Apply/Save buttons (the removed loadProfile() used to do this)
   refreshEnabledTile(); // keep the dashboard "N enabled" tile in sync (no full re-render)
   try {
+    // Something points at it: ask before switching off, the same question the server's 409 asks
+    // (localDisableBlockers, U-A6), by entering that path below.
+    if (!want) {
+      const local = typeof localDisableBlockers === "function" ? localDisableBlockers(e.id) : { dependents: [] };
+      if (local.dependents.length) throw Object.assign(new Error(""), { data: Object.assign({ code: "ENDPOINT_IN_USE" }, local) });
+    }
     // The switch alone, never the copy this page loaded: that put back what another tab had saved since (QA-152).
     keepRev(e, await api.post("/api/endpoints/" + encodeURIComponent(e.id), { enabled: want }, 0, "PATCH"));
     repaintExits(); // the switch and the row it belongs to are two nodes; without this the row keeps saying "off"
@@ -4542,7 +4646,8 @@ async function paintRoutingStatus() {
   document.querySelectorAll("[data-rlstatus]").forEach(d => {
     const s = byId[d.getAttribute("data-rlstatus")];
     if (!s) return;
-    const label = s.ok ? (s.status ? t("source reachable (HTTP {0})", s.status) : t("OK")) : (s.error || t("error"));
+    const human = !s.ok && s.error ? errHuman(s.error) : null;
+    const label = s.ok ? (s.status ? t("source reachable (HTTP {0})", s.status) : t("OK")) : (human ? human.text : (s.error || t("error")));
     d.title = label;
     d.setAttribute("role", "img");
     d.setAttribute("aria-label", label); // expose the pass/fail state to assistive tech, not color alone
@@ -4557,10 +4662,25 @@ async function paintRoutingStatus() {
       sw.setAttribute("aria-label", (sw.getAttribute("aria-label") || "").split(" — ")[0] + " — " + label);
     }
   });
+  // A "From URL" rule-set (.srs/.json) is not downloaded by WayHop: the core fetches it when it
+  // starts (generator routingFrom), so a failing source is said together with what Apply does (U-F1).
+  const lists = {};
+  ((state.profile && state.profile.routing_lists) || []).forEach(l => { lists[l.id] = l; });
+  const coreFetched = l => !!(l && l.source && l.enabled !== false &&
+    (l.format === "binary" || l.format === "source" || /\.(srs|json)$/i.test(String(l.source).split(/[?#]/)[0])));
   document.querySelectorAll("[data-rlerr]").forEach(e => {
-    const s = byId[e.getAttribute("data-rlerr")];
+    const id = e.getAttribute("data-rlerr");
+    const s = byId[id];
     const say = s && ((!s.ok && s.error) || s.note);
-    e.textContent = say ? "⚠ " + say : "";
+    const err = s && !s.ok && s.error;
+    e.replaceChildren();
+    if (say) {
+      // Raw Go network text ("Get …: dial tcp …: i/o timeout") is said as a sentence; raw under details (U-F8).
+      e.append("⚠ ", err ? errNode(err) : say);
+      if (err && coreFetched(lists[id])) {
+        e.appendChild(el("div", { class: "muted" }, t("On Apply the proxy core downloads this list itself; if the source still fails then, the core does not start and the Apply rolls back. Fix the URL or switch the list off first.")));
+      }
+    }
     e.style.display = say ? "" : "none";
   });
   if (typeof rlFilterSync === "function") rlFilterSync(); // the "With an error" chip counts these
@@ -4647,8 +4767,11 @@ function openDeviceGroups() {
       listWrap,
       el("div", { style: "margin-top:12px" }, addButton(t("+ Add device group"), () => edit(null))));
   };
-  const edit = (g) => openDeviceGroup(g, null, { host, close: showList });
-  modal({ title: t("Device groups"), body: host });
+  // The inline editor closes on Save (already stored) or Cancel (dropped on purpose): either way the
+  // dialog holds no unsaved edit after it, so closing it must not ask "Close without saving?" (U-B3).
+  let back = null;
+  const edit = (g) => openDeviceGroup(g, null, { host, close: () => { showList(); if (back) back.markClean(); } });
+  back = modal({ title: t("Device groups"), body: host });
   if (deviceGroups().length) showList(); else edit(null);
 }
 
@@ -5183,7 +5306,20 @@ function applyProgress(btn) {
 
 function hideApplyError() {
   const b = $("#apply-error");
-  if (b) { b.style.display = "none"; b.innerHTML = ""; }
+  if (b) { b.style.display = "none"; b.innerHTML = ""; delete b.dataset.kind; }
+}
+// switchOnFromCard is the failure card's "Apply and switch routing on" (U-F5). The card can outlive
+// its moment: with routing back on, or no reviewed plan, the click would apply every pending change
+// as a Test without the Review dialog. Then it opens Review instead and says why.
+function switchOnFromCard(save) {
+  hideApplyError();
+  const r = state.applyState && state.applyState.routing;
+  if ((r && r.enabled) || !reviewedPlan) {
+    if (r && r.enabled) toast(t("Routing is already on. Review the pending changes before you apply them."), "info");
+    openReviewChanges();
+    return;
+  }
+  applyConfig(!!save, { switchOn: true });
 }
 // showApplyError renders the persistent failure card under the topbar. `spec`:
 //   title, message      — what happened (the server's own words where it has them)
@@ -5200,8 +5336,9 @@ function showApplyError(spec) {
   const msg = spec.message || "";
   if (!b) { toast(t("Apply failed: {0}", msg), "err"); return; }
   b.style.display = "block"; b.innerHTML = "";
+  b.dataset.kind = spec.kind || "";
   const acts = el("div", { class: "acts ae-acts" });
-  if (spec.switchOn) acts.appendChild(el("button", { class: "btn btn-primary btn-sm", type: "button", onclick: () => { hideApplyError(); applyConfig(!!spec.save, { switchOn: true }); } }, t("Apply and switch routing on")));
+  if (spec.switchOn) acts.appendChild(el("button", { class: "btn btn-primary btn-sm", type: "button", onclick: () => switchOnFromCard(spec.save) }, t("Apply and switch routing on")));
   if (spec.retry) acts.appendChild(el("button", { class: "btn btn-primary btn-sm", type: "button", onclick: () => { hideApplyError(); applyConfig(!!spec.save); } }, t("Retry")));
   if (spec.review !== false) acts.appendChild(el("button", { class: "btn btn-sm", type: "button", onclick: () => { hideApplyError(); openReviewChanges(); } }, t("Review changes")));
   if (spec.diag) acts.appendChild(el("button", { class: "btn btn-ghost btn-sm", type: "button", onclick: () => { location.hash = "#diagnostics"; } }, t("Open Diagnostics")));
@@ -5356,7 +5493,7 @@ async function applyConfig(save, opts) {
       // may be the very one that cannot run any more; applying the saved one is the other way on.
       setApplyPhase("");
       toast(msg, "info");
-      showApplyError({ title: t("Routing is switched off"),
+      showApplyError({ kind: "routing-off", title: t("Routing is switched off"),
         note: t("Apply and switch routing on applies the saved configuration and switches routing on only if it works; otherwise routing stays off."),
         switchOn: true, save, review: true });
     } else if (code === "BUSY") {
@@ -5794,7 +5931,7 @@ async function loadTestedCount(key) {
   if (w && w.key === key && (w.count != null || w.loading)) return;
   state.testWindow = { key, count: null, loading: true };
   try {
-    const cs = await api.get("/api/changeset?against=committed");
+    const cs = await api.get("/api/changeset?against=committed&of=live");
     if (!state.testWindow || state.testWindow.key !== key) return;
     state.testWindow.count = cs && cs.baseline_available ? (Number(cs.count) || (cs.changes || []).length) : 0;
   } catch (_) { if (state.testWindow) state.testWindow.count = 0; }
@@ -5808,11 +5945,12 @@ async function showTestedChanges() {
       el("button", { class: "btn btn-danger", type: "button", onclick: () => { back.close(); failsafeRollback(); } }, t("Roll back now")),
       el("button", { class: "btn btn-primary", type: "button", onclick: () => { back.close(); failsafeKeep(); } }, t("Keep & Save"))) });
   let cs;
-  try { cs = await api.get("/api/changeset?against=committed"); }
+  try { cs = await api.get("/api/changeset?against=committed&of=live"); }
   catch (e) { body.textContent = ""; body.appendChild(el("div", { class: "hint" }, t("Could not load the review: {0}", (e && e.message) || ""))); return; }
   if (!document.contains(back)) return;
   body.textContent = "";
   const rows = (cs && Array.isArray(cs.changes)) ? cs.changes : [];
+  csRememberNames(rows);
   if (!cs || !cs.baseline_available) { body.appendChild(el("div", { class: "hint" }, t("Nothing has been kept yet, so the whole configuration is under test."))); return; }
   body.appendChild(el("div", { class: "cs-summary" }, el("strong", {},
     rows.length ? tn("{0} change is being tested|{0} changes are being tested", rows.length) : t("The test changes nothing against the kept configuration."))));
@@ -7316,7 +7454,14 @@ async function runDiagStream(tool, target, egress, wrap) {
         if (m && state.diag === myDiag) diagAppend(m[1]);
       }
     }
-    if (state.diag === myDiag) { myDiag.status = "done"; diagRefresh(); }
+    if (state.diag === myDiag) {
+      // A tool that could not start answers one "<tool> unavailable: ..." line (netdiag): that run is an
+      // error, not DONE, and a missing binary is said in words above the raw line (U-C5).
+      const unavail = tool !== "all" && (myDiag.lines || []).find(l => /^\w+ unavailable: /.test(l || ""));
+      myDiag.status = unavail ? "error" : "done";
+      if (unavail && /executable file not found/.test(unavail)) myDiag.lines.unshift(t("{0} is not installed on this router.", tool));
+      diagRefresh();
+    }
   } catch (e) {
     if (state.diag !== myDiag) return;
     myDiag.status = e.name === "AbortError" ? "stopped" : "error";
@@ -7684,6 +7829,7 @@ const SETTING_META = {
   "Listen host": { cfg: "listen", project: hostOfListen, lockout: true, restart: true },
   "Web UI": { cfg: "ports.ui", lockout: true, restart: true },
   "Addresses the panel opens by": { cfg: "allowed_hosts", project: v => (v || []).join("\n"), lockout: true },
+  "Behind a proxy on this router (KeenDNS)": { cfg: "trust_proxy_headers" },
   "Clash API": { cfg: "ports.clash", restart: true },
   "DNS": { cfg: "ports.dns", restart: true },
   "Mixed (socks+http)": { cfg: "ports.mixed", restart: true },
@@ -7904,7 +8050,7 @@ function settingsIndex(view, defaults, opts) {
     let shown = 0;
     rows.forEach(r => {
       let ok = !q || r.hay.includes(q);
-      if (ok && active.has("changed")) ok = settingValueOf(r.node) !== r.initial;
+      if (ok && active.has("changed")) ok = !r.ownSave && settingValueOf(r.node) !== r.initial; // as changedRows (U-C2)
       if (ok && active.has("nondefault")) ok = !!r.nondefault;
       if (ok && active.has("restart")) ok = r.restart;
       if (ok && active.has("lockout")) ok = r.lockout;
@@ -8036,6 +8182,18 @@ function telegramCard(bridge) {
     slot.innerHTML = "";
     slot.appendChild(el("span", { class: "hint" }, errNode(e.message)));
   });
+  // The status line follows the bot while the page is open (U-D7: it said "Online" long after the bot
+  // lost its server, until a reload): re-read every 15 s and when the tab comes back into focus. Not
+  // while a dialog is open or focus is on the card's button, which a refill would replace.
+  const refill = () => {
+    // The slot, not the card: the Settings page moves the card's contents into its own layout.
+    if (!document.contains(slot)) { clearInterval(iv); window.removeEventListener("focus", refill); return; }
+    if (document.hidden || document.querySelector(".modal-backdrop") || slot.contains(document.activeElement)) return;
+    if (bridge ? typeof tgBridgeCardFill !== "function" : typeof telegramCardFill !== "function") return; // chunk not loaded yet
+    (bridge ? tgBridgeCardFill : telegramCardFill)(slot);
+  };
+  const iv = setInterval(refill, 15000);
+  window.addEventListener("focus", refill);
   return card;
 }
 
@@ -8337,7 +8495,9 @@ async function renderSettings(view) {
     ...I18N_LANGS.map(l => el("option", { value: l.code }, l.code === "auto" ? t("Auto (browser)") : l.name)));
   langSel.value = localStorage.getItem(LANG_KEY) || "auto";
   langSel.addEventListener("change", () => { if (setLang(langSel.value) === false) langSel.value = localStorage.getItem(LANG_KEY) || "auto"; });
-  view.appendChild(el("div", { class: "card", "data-section": L("Appearance") },
+  // Theme and language apply at once in this browser and are not part of Save: own-save, so neither
+  // counts in "Changed: N" (U-C2).
+  view.appendChild(el("div", { class: "card", "data-section": L("Appearance"), "data-own-save": "" },
     el("div", { class: "card-title", style: "margin-bottom:12px" }, t("Appearance (applies at once)")),
     el("div", { style: "display:flex;gap:16px;flex-wrap:wrap" },
       el("div", { class: "field", style: "margin-bottom:0" }, el("label", {}, t("Theme")), themeSel),
@@ -8586,6 +8746,7 @@ async function renderSettings(view) {
   // Security — Host allow-list (DNS-rebinding guard; one host per line, empty = allow any)
   const allowedHosts = el("textarea", { placeholder: t("e.g. router.lan") });
   allowedHosts.value = (cfg.allowed_hosts || []).join("\n");
+  const trustProxy = el("input", { type: "checkbox" }); trustProxy.checked = !!cfg.trust_proxy_headers;
   // Routing mode (applies on the next Apply, not a restart)
   const autoRouteCapability = cfg.gateway ? "routing.mode.tun" : "routing.mode.mixed";
   const ROUTE_MODES = [
@@ -8763,6 +8924,7 @@ async function renderSettings(view) {
       failsafe: { ...(cfg.failsafe || {}), target: fsTarget.value.trim(), auto_reboot: fsReboot.checked },
       throughput: { ...(cfg.throughput || {}), scheduled: tpSched.checked, monthly_budget_mb: +tpBudget.value || 0, custom_url: tpURL.value.trim() },
       allowed_hosts: allowedHosts.value.split("\n").map(s => s.trim()).filter(Boolean),
+      trust_proxy_headers: trustProxy.checked,
     };
   }
 
@@ -9029,7 +9191,9 @@ async function renderSettings(view) {
     // JK-11: the old text said an empty list allows any host, that the list replaces the router's own
     // addresses and that a restart is needed. hostAllowGuard does the opposite on all three counts.
     el("div", { class: "card-title", style: "margin-bottom:8px" }, t("Security")),
-    field(t("Addresses the panel opens by"), el("div", {}, allowedHosts, hostsHere, el("div", { class: "hint", style: "margin-top:6px" }, t("Host allow-list, one hostname or IP per line: a defense against DNS rebinding. The panel always answers on this router's own addresses (its interface IPs, loopback and hostname) and refuses any other name. Add here the other names you open it by, such as a local DNS name. Entries are added to the router's own addresses and never replace them, so the LAN IP keeps working. Takes effect on Save, no restart needed."))))));
+    field(t("Addresses the panel opens by"), el("div", {}, allowedHosts, hostsHere, el("div", { class: "hint", style: "margin-top:6px" }, t("Host allow-list, one hostname or IP per line: a defense against DNS rebinding. The panel always answers on this router's own addresses (its interface IPs, loopback and hostname) and refuses any other name. Add here the other names you open it by, such as a local DNS name. Entries are added to the router's own addresses and never replace them, so the LAN IP keeps working. Takes effect on Save, no restart needed.")))),
+    el("label", { class: "check", style: "display:inline-flex;margin-top:10px" }, trustProxy, el("span", {}, t("Behind a proxy on this router (KeenDNS)"))),
+    el("div", { class: "hint", style: "margin-top:6px" }, t("For KeenDNS or another reverse proxy on this router: each visitor's failed sign-ins then count against the address the proxy adds to X-Forwarded-For, not against all visitors at once. Leave off without such a proxy."))));
 
   // Backup & restore — download/upload the whole config + reset to defaults.
   const includeSecrets = el("input", { type: "checkbox" });
@@ -9047,18 +9211,30 @@ async function renderSettings(view) {
     let parsed;
     try { parsed = JSON.parse(await f.text()); }
     catch { fileInput.value = ""; return toast(t("That file is not valid JSON."), "err"); }
+    // Said before the confirm, not as a port error after it (U-C4): a full backup has its own button,
+    // and a settings export always carries "ports".
+    if (parsed && parsed.wayhop_backup === 1) { fileInput.value = ""; return toast(t("This is a full backup: use «Restore full backup…»."), "err"); }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || typeof parsed.ports !== "object" || !parsed.ports) {
+      fileInput.value = ""; return toast(t("That is not a WayHop settings file."), "err");
+    }
     if (!await modalConfirm(t("Restore settings from this backup? It replaces your current settings (they are validated first)."),
       { danger: true, title: t("Restore settings from a backup?"), okLabel: t("Replace my settings") })) { fileInput.value = ""; return; }
     try {
       const r = await api.post("/api/config/import", parsed);
-      toast((r.restart_needed ? t("Restored — restart WayHop to apply.") : t("Restored.")) + (r.kept && r.kept.length ? " " + t("Left as on this router: {0}.", r.kept.join(", ")) : ""), "ok");
+      // A no-secrets backup carries masked values; the daemon keeps the current ones and says which (U-F2).
+      const secretNames = { "clash.secret": t("Clash API secret"), "watchdog.notify_url": t("watchdog webhook URL"),
+        "core_override": t("core override"), "updater.mirrors": t("component download mirrors") };
+      const sk = Array.isArray(r.secrets_kept) ? r.secrets_kept : [];
+      const secretsLine = sk.length ? " " + t("{0} secret values are not in this file and were kept as they are: {1}.", sk.length,
+        sk.map(k => secretNames[k] || k).join(", ")) : "";
+      toast((r.restart_needed ? t("Restored — restart WayHop to apply.") : t("Restored.")) + (r.kept && r.kept.length ? " " + t("Left as on this router: {0}.", r.kept.join(", ")) : "") + secretsLine, "ok");
       route();
     } catch (e) { toast(e.message, "err"); }
     finally { fileInput.value = ""; }
   });
   const resetBtn = el("button", { class: "btn btn-danger", type: "button" }, t("Reset to defaults"));
   resetBtn.addEventListener("click", async () => {
-    if (!await modalConfirm(t("Every setting on this page goes back to its default. Connections, groups and routing lists are not touched."),
+    if (!await modalConfirm(t("Settings on this page go back to their defaults. Kept as they are: the panel's address and allowed hosts, the panel sign-in, the Telegram bot (token, chats, alerts, quiet hours) and its LAN bridge, and the subscription settings. Connections, groups and routing lists are not touched."),
       { danger: true, title: t("Reset to defaults") + "?", okLabel: t("Reset settings to defaults") })) return;
     try {
       const r = await api.post("/api/config/reset", {});
@@ -9443,8 +9619,35 @@ function reviewLink(label, target, cls) {
 // csRow renders one change: what/where + before→after + why it matters + its own undo. `common`
 // names the risk flags every row shares; those are said once above the list, not on each row
 // (review cycle 2, B-A3/H-03), so a tag on a row means that row differs.
+// An exit group's "Members" row carries ids ("seed-vless-de, seed-hy2-nl"): shown by name (U-D5), the
+// profile's, else the name another row of the same review gives (a connection deleted in this change
+// set is no longer in the profile), else the id.
+const csNames = {};
+function csRememberNames(rows) {
+  (rows || []).forEach(r => { if (r && r.id && r.object_name && (r.object_type === "endpoint" || r.object_type === "group")) csNames[r.id] = r.object_name; });
+}
+function csMemberNames(v) {
+  return v ? String(v).split(", ").map(id => (findEndpoint(id) || findGroup(id) ? nameOf(id) : csNames[id] || nameOf(id) || id)).join(", ") : v;
+}
 function csRow(ch, onUndo, common) {
   common = common || {};
+  if (ch.object_type === "group" && ch.field === "Members") ch = Object.assign({}, ch, { before: csMemberNames(ch.before), after: csMemberNames(ch.after) });
+  // A list's exit and download path, and a rule's target, carry ids too (U-F6).
+  if (ch.object_type === "routing_list" && (ch.field === "Outbound" || ch.field === "Download via")) ch = Object.assign({}, ch, { before: csMemberNames(ch.before), after: csMemberNames(ch.after) });
+  if (ch.object_type === "rule" && ch.field === "Rule definition") {
+    const ruleTo = v => v ? String(v).replace(/^→ (\S+)/, (_, id) => "→ " + csMemberNames(id)) : v;
+    ch = Object.assign({}, ch, { before: ruleTo(ch.before), after: ruleTo(ch.after) });
+  }
+  // A new rule says where it sends traffic; the default route says it is the default (U-F6).
+  let ruleTarget = null;
+  if (ch.object_type === "rule" && ch.action === "added") {
+    const r = ((state.profile && state.profile.rules) || []).find(x => x.id === ch.id);
+    if (r && r.outbound) {
+      ruleTarget = el("div", { class: "hint" }, r.default
+        ? t("Default route: traffic that no list or rule matches goes to «{0}».", csMemberNames(r.outbound))
+        : t("Sends this rule's traffic to «{0}».", csMemberNames(r.outbound)));
+    }
+  }
   // The WayHop update row says what it is in place of the action.
   const meta = isEngineRow(ch) ? { icon: "↑", label: L("WayHop update") } : CS_ACTION_META[ch.action] || { icon: "•", label: ch.action || "" };
   // The DNS plane and the settings are named by the daemon; objects are named by the user.
@@ -9486,7 +9689,7 @@ function csRow(ch, onUndo, common) {
       onclick: () => onUndo({ scope: ch.field ? "field" : "object", id: ch.id, field: ch.field, object_type: ch.object_type }),
     }, t("Undo"));
   return el("div", { class: "cs-row" },
-    el("div", { class: "cs-main" }, head, diff,
+    el("div", { class: "cs-main" }, head, diff, ruleTarget,
       ch.impact && ch.impact !== common.impact ? el("div", { class: "hint cs-impact" }, t(ch.impact)) : null,
       ...warns,
       flags.childNodes.length ? flags : null),
@@ -9965,6 +10168,7 @@ async function openReviewChanges(opts) {
       body.appendChild(el("div", { class: "hint cs-nobase" },
         t("No baseline to compare against yet.") + " " + t("Nothing has been applied by WayHop yet, so there is no diff to show — Apply activates the whole saved configuration.")));
     } else if (count) {
+      csRememberNames(allRows);
       const feedRows = allRows.filter(isFeedRow);
       if (feedN) body.appendChild(csSourceUpdates(feedViews, feedRows, {
         windowOpen, ownN, onUndo, footerApplies: feedOnly,

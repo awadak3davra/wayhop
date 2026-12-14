@@ -51,7 +51,7 @@ function telegramPill(bot) {
   const st = (bot && bot.state) || "off";
   const [cls, label] = TELEGRAM_STATES[st] || ["muted", st];
   const p = el("span", { class: "pill " + cls }, el("span", { class: "dot" }), t(label));
-  if (bot && bot.error) p.title = bot.error;
+  if (bot && bot.error) { const h = errHuman(bot.error); p.title = h ? h.text : bot.error; } // U-F8
   return p;
 }
 
@@ -60,7 +60,8 @@ function telegramSummary(m) {
   const bot = (m && m.bot) || {};
   if (bot.state === "online") return t("@{0} · {1} chat(s) paired", bot.username, ((m && m.chats) || []).length);
   if (bot.state === "off") return m && m.has_token ? t("Switched off.") : t("Not set up yet.");
-  return bot.error || "";
+  // A raw Go network error ("telegram getMe: Post …: dial tcp …: i/o timeout") is said as a sentence (U-F8).
+  return bot.error ? errNode(bot.error) : "";
 }
 
 // telegramCardFill fills the Settings card (app.js telegramCard) with the state and the button that
@@ -212,7 +213,7 @@ async function telegramManage(onChange) {
         checkOut.textContent = t("Works: @{0} ({1})", r.username, r.name);
       } else {
         checkOut.className = "hint tg-check err";
-        checkOut.textContent = r.error;
+        checkOut.replaceChildren(errNode(r.error || ""));
       }
     } catch (e) {
       checkOut.className = "hint tg-check err";
@@ -232,6 +233,17 @@ async function telegramManage(onChange) {
   });
 
   const save = async (btn, okMsg) => {
+    // Quiet hours from 08:00 to 08:00 are no quiet time at all (the bot reads them so), and a blank
+    // side is refused by the router in its own words: both said here, at the field (U-F9).
+    if (quietOn.checked) {
+      const q = !quietFrom.value || !quietTo.value ? t("Quiet hours need both a start and an end time.")
+        : quietFrom.value === quietTo.value && (quietFrom.value !== model.quiet_from || quietTo.value !== model.quiet_to)
+          ? t("Quiet hours must start and end at different times: the same time for both means no quiet time at all. Pick another end time, or untick Quiet hours.") : "";
+      if (q) {
+        if (typeof checkFields === "function") checkFields([[!quietFrom.value ? quietFrom : quietTo, q]]); else toast(q, "err");
+        return;
+      }
+    }
     btn.disabled = true;
     // The first token saved switches the bot on (C3B-S1): a pasted token with the bot left off was a
     // bot that silently did nothing, its on/off hidden under "Advanced".

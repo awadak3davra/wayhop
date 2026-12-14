@@ -349,7 +349,18 @@ function openAddServer() {
     // Written under the field (and focus moved there), not a toast that sat beside "Server saved".
     if (!checkFields(c.checks(false))) return;
     try {
-      const sv = await api.post("/api/servers", { name: name.value.trim(), host: cr.host, port: cr.port, user: cr.user });
+      const rec = { name: name.value.trim(), host: cr.host, port: cr.port, user: cr.user };
+      let sv;
+      try { sv = await api.post("/api/servers", rec); }
+      catch (e) {
+        // A server for this host:port is already saved: the add replaces it only when the operator says so.
+        if (e.status !== 409 || !e.data || e.data.code !== "SERVER_EXISTS") throw e;
+        const ex = e.data.existing || {};
+        const hp = String(cr.host).includes(":") ? "[" + cr.host + "]:" + cr.port : cr.host + ":" + cr.port;
+        if (!await modalConfirm(t("A server for {0} already exists ({1}). Replace it?", hp, ex.name || ex.host || ""),
+          { title: t("Replace server {0}?", ex.name || hp), okLabel: t("Replace") })) return;
+        sv = await api.post("/api/servers?replace=1", rec);
+      }
       // The password or key typed here is kept for this tab (never sent to the router's storage), so
       // the next step — checking the sign-in, then securing — runs without asking for it again.
       if (c.hasSecret()) sshSession.set(sshSessionKey(sv), { mode: cr.key ? "key" : "password", password: cr.password, key: cr.key, verified: false });

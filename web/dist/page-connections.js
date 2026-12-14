@@ -569,10 +569,12 @@ async function connBulkDisable(ids, run) {
       okLabel: tn("Switch {0} connection off|Switch {0} connections off", on.length),
       dependents: deps, dependentsTitle: t("These point at them:") })) return;
   // One snapshot of everything the set touches, taken before any of it changes.
-  const before = { groups: [], lists: [], rules: [] }, seen = new Set(), left = {};
+  const kinds = { groups: "id", lists: "id", rules: "id", carriers: "id", dnsServers: "tag", dnsRules: "id" };
+  const before = {}, seen = new Set(), left = {};
+  Object.keys(kinds).forEach(k => { before[k] = []; });
   on.forEach(id => {
     const s = exitRefsSnapshot(id);
-    ["groups", "lists", "rules"].forEach(k => s[k].forEach(o => { const key = k + ":" + o.id; if (!seen.has(key)) { seen.add(key); before[k].push(o); } }));
+    Object.keys(kinds).forEach(k => s[k].forEach(o => { const key = k + ":" + o[kinds[k]]; if (!seen.has(key)) { seen.add(key); before[k].push(o); } }));
     left[id] = s.groups;
   });
   const res = await run(t("Switching off"), on, async id => {
@@ -590,9 +592,7 @@ async function connBulkDisable(ids, run) {
   toast(tn("{0} connection switched off|{0} connections switched off", res.done), "ok", { label: t("Undo"), onclick: async () => {
     try {
       for (const id of doneIds) await api.post("/api/endpoints/" + encodeURIComponent(id), { enabled: true }, 0, "PATCH");
-      for (const g of before.groups) await api.post("/api/groups", snapshotPlain(g));
-      for (const rl of before.lists) await api.post("/api/routing", rl);
-      for (const r of before.rules) await api.post("/api/rules", r);
+      await restoreExitRefs(before);
       doneIds.forEach(forgetMemberships);
       toast(t("Put back as it was"), "ok");
     } catch (err) { toast(t("Could not undo everything: {0}", err.message), "err"); }
@@ -608,17 +608,34 @@ async function connBulkDelete(ids, run) {
   if (!eps.length) return;
   // One connection is the row's own delete (C5-27): singular text, the same confirm and its Undo.
   if (eps.length === 1) { await delEndpoint(eps[0]); return; }
-  const names = eps.map(e => e.name || e.id);
+  // A group whose every member is selected would be left empty, which the server refuses for its last
+  // member (raw `group "x" has no other members` stopped the batch, U-F11). One member of each such
+  // group is left out of the batch and named, with the way to delete it (its own delete asks for a
+  // replacement, U-A9).
+  const sel = new Set(eps.map(e => e.id));
+  const keep = new Map(); // endpoint id -> names of the groups it is kept for
+  ((state.profile && state.profile.groups) || []).forEach(g => {
+    const m = g.members || [];
+    if (!m.length || !m.every(id => sel.has(id))) return;
+    const k = m.find(id => keep.has(id)) || m[m.length - 1];
+    if (!keep.has(k)) keep.set(k, []);
+    keep.get(k).push(g.name || g.id);
+  });
+  const keptLines = [...keep].map(([id, gs]) => t("«{0}» is kept so that {1} is not left without a connection. Delete it on its own to pick a replacement, or delete that group first.",
+    nameOf(id) || id, gs.map(n => "«" + n + "»").join(", ")));
+  const doEps = eps.filter(e => !keep.has(e.id));
+  if (!doEps.length) { keptLines.forEach(m => toast(m, "info")); return; }
+  const names = doEps.map(e => e.name || e.id);
   const deps = [];
-  eps.forEach(e => dependentsOf(e.id).forEach(d => deps.push((e.name || e.id) + " → " + d.label + " (" + d.note + ")")));
+  doEps.forEach(e => dependentsOf(e.id).forEach(d => deps.push((e.name || e.id) + " → " + d.label + " (" + d.note + ")")));
   const shownNames = names.slice(0, 8).join(", ") + (names.length > 8 ? " " + t("and {0} more", names.length - 8) : "");
   if (!await modalConfirm(shownNames + "\n\n" + (deps.length
     ? t("They are also removed from their groups; lists, rules and resolvers that use them are left without an exit until you give them one.")
-    : t("Nothing else uses them.")) + " " + t("This cannot be undone."),
-  { danger: true, title: tn("Delete {0} connection?|Delete {0} connections?", eps.length),
-    okLabel: tn("Delete {0} connection|Delete {0} connections", eps.length),
+    : t("Nothing else uses them.")) + " " + t("This cannot be undone.") + (keptLines.length ? "\n\n" + keptLines.join("\n") : ""),
+  { danger: true, title: tn("Delete {0} connection?|Delete {0} connections?", doEps.length),
+    okLabel: tn("Delete {0} connection|Delete {0} connections", doEps.length),
     dependents: deps, dependentsTitle: t("Also uses them:") })) return;
-  const list = eps.map(e => e.id);
+  const list = doEps.map(e => e.id);
   const res = await run(t("Deleting"), list, async id => {
     const base = "/api/endpoints/" + encodeURIComponent(id);
     try { await api.del(base); }
@@ -630,6 +647,7 @@ async function connBulkDelete(ids, run) {
   await connAfterBatch();
   if (res.failed) { connStopped(res, list.length); return; }
   toast(tn("{0} connection deleted|{0} connections deleted", res.done), "ok");
+  keptLines.forEach(m => toast(m, "info"));
 }
 
 // connGroupGuess is the group a new connection most likely belongs in: the one whose members share
@@ -801,9 +819,21 @@ function askDependentsChoice(name, dependents, replacements, words) {
     // Only what points at this exit DIRECTLY needs an answer (C3-04). A group it is a member of just
     // loses it and keeps its other members: said as information, with no choice to make. A group it
     // is the ONLY member of (sole_member_of) is left with nothing, so that one does need the choice.
-    const needs = dependents.filter(d => d.kind !== "group_member");
+    // The server names a group this exit is the ONLY member of as "group_member" too (U-A9): it is
+    // told apart here from the profile, said as it is, and needs the choice like any direct reference.
+    // Such a group cannot be left empty: only a connection (deleting) or a connection or group
+    // (switching off) can take its place, so the WAN, block and "leave them" choices go away.
+    const soleOf = d => {
+      if (d.kind === "sole_member_of") return true;
+      if (d.kind !== "group_member" || !words.self) return false;
+      const g = findGroup(d.id);
+      return !!g && (g.members || []).every(m => m === words.self);
+    };
+    const sole = dependents.filter(soleOf);
+    const needs = dependents.filter(d => d.kind !== "group_member" || soleOf(d));
     dependents.forEach(d => list.appendChild(el("li", {}, dependentLabel(d),
-      d.kind === "group_member" ? el("span", { class: "hint" }, " · " + t("keeps its other members")) : null)));
+      soleOf(d) ? el("span", { class: "hint" }, " · " + t("it is the only member: the group gets the connection picked below"))
+        : d.kind === "group_member" ? el("span", { class: "hint" }, " · " + t("keeps its other members")) : null)));
     // The choices: straight to the WAN, block, or another connection, each once (G3-04: "direct" and
     // "block" also came as "Move them to direct"/"Move them to block"); working connections first,
     // one that does not work marked so; then leaving them without an exit.
@@ -815,12 +845,17 @@ function askDependentsChoice(name, dependents, replacements, words) {
     askDependentsChoice.seq = (askDependentsChoice.seq || 0) + 1;
     const rname = "dep-choice-" + askDependentsChoice.seq;
     const reps = replacements || [];
-    const hasDirect = !!(words.direct || reps.includes("direct")), hasBlock = reps.includes("block");
+    const hasDirect = !sole.length && !!(words.direct || reps.includes("direct")), hasBlock = !sole.length && reps.includes("block");
+    // A switched-off connection is shown but cannot be picked (U-A8, U-B6): moving things to it
+    // leaves them on an exit that is not emitted, and Apply refuses the profile.
     const conns = reps.filter(r => r !== "direct" && r !== "block")
-      .map(r => ({ r, down: ["down", "off"].includes(exitState(r).kind) }))
-      .sort((a, b) => a.down - b.down);
+      .filter(r => !sole.length || !words.soleNeedsConn || findEndpoint(r))
+      .map(r => { const ep = findEndpoint(r); return { r, off: !!(ep && !ep.enabled), down: ["down", "off"].includes(exitState(r).kind) }; })
+      .sort((a, b) => (a.off - b.off) || (a.down - b.down));
     const connSel = el("select", { class: "inp", "aria-label": t("Connection to move them to"), style: "margin-top:4px" },
-      ...conns.map(c => el("option", { value: c.r }, (nameOf(c.r) || c.r) + (c.down ? " · " + t("not working") : ""))));
+      ...conns.map(c => el("option", { value: c.r, disabled: c.off || null },
+        (nameOf(c.r) || c.r) + (c.off ? " · " + t("switched off") : c.down ? " · " + t("not working") : ""))));
+    const pickable = conns.filter(c => !c.off);
     const radios = [];
     const opt = (value, label, consequence, extra) => {
       const r = el("input", { type: "radio", name: rname, value });
@@ -833,33 +868,39 @@ function askDependentsChoice(name, dependents, replacements, words) {
       t("Their traffic leaves through the router's own internet, unprotected.")));
     if (hasBlock) opts.push(opt("to:block", t("Block them"),
       t("Their traffic is dropped: those sites stop opening until you give them another exit.")));
-    if (conns.length) opts.push(opt("to:conn", t("Move them to a connection"),
+    if (pickable.length) opts.push(opt("to:conn", t("Move them to a connection"),
       t("Their traffic goes through the connection picked here."), connSel));
-    if (!(words.direct && hasBlock)) opts.push(opt("detach", words.anyway, words.hint));
+    if (!sole.length && !(words.direct && hasBlock)) opts.push(opt("detach", words.anyway, words.hint));
     const choice = el("fieldset", { class: "field dep-choice", style: "border:0;padding:0;margin:0" },
       el("legend", { style: "font-weight:600;margin-bottom:6px" }, t("What happens to them")), ...opts);
     // Prefer a working connection when there is one; else the first choice offered.
-    const firstOk = conns.find(c => !c.down);
+    const firstOk = pickable.find(c => !c.down) || (sole.length ? pickable[0] : null);
     if (firstOk) connSel.value = firstOk.r;
-    (radios.find(r => r.value === (firstOk ? "to:conn" : "")) || radios[0]).checked = true;
+    else if (pickable.length) connSel.value = pickable[0].r;
+    const first = radios.find(r => r.value === (firstOk ? "to:conn" : "")) || radios[0];
+    if (first) first.checked = true;
     connSel.addEventListener("change", () => { const r = radios.find(x => x.value === "to:conn"); if (r) r.checked = true; });
     const picked = () => {
       const r = radios.find(x => x.checked);
       if (!r || r.value === "detach") return { detach: true };
       return { replace: r.value === "to:conn" ? connSel.value : r.value.slice(3) };
     };
+    // Nothing can take the place of a sole member: say what to do instead of offering a refusal.
+    const stuck = sole.length && !pickable.length;
     const body = el("div", {},
       el("p", { style: "margin:0 0 6px" }, words.lead || t("{0} still routes traffic for:", name)),
       list,
       words.note ? el("p", { class: "hint", style: "margin:0 0 12px" }, words.note) : null,
-      needs.length ? choice : null);
+      stuck ? el("p", { class: "hint", role: "status" }, t("No other switched-on connection can take its place in {0}. Delete that group first, or add another connection to it.",
+        sole.map(d => d.name || d.id).join(", "))) : needs.length ? choice : null);
     const cancel = el("button", { class: "btn", type: "button", onclick: () => done(null) }, t("Cancel"));
+    const okBtn = el("button", { class: "btn btn-danger", type: "button", "data-confirm-ok": "1",
+      onclick: () => done(!needs.length ? { detach: true } : picked()) }, words.confirm);
+    if (stuck) okBtn.disabled = true;
     const back = modal({
       title: words.title,
       body,
-      footer: el("div", { style: "display:flex;gap:10px;justify-content:flex-end" }, cancel,
-        el("button", { class: "btn btn-danger", type: "button", "data-confirm-ok": "1",
-          onclick: () => done(!needs.length ? { detach: true } : picked()) }, words.confirm)),
+      footer: el("div", { style: "display:flex;gap:10px;justify-content:flex-end" }, cancel, okBtn),
     });
     back.addEventListener("click", ev => { if (ev.target === back) done(null); });
   });
@@ -911,8 +952,9 @@ function connectionNextStep(ep) {
   return card;
 }
 
-function askDeleteDependents(name, dependents, replacements) {
+function askDeleteDependents(name, dependents, replacements, self) {
   return askDependentsChoice(name, dependents, replacements, {
+    self, soleNeedsConn: true, // a deleted sole member's group takes a connection, not a group
     title: t("Delete {0}", name),
     confirm: t("Delete «{0}»", name),
     hint: t("These keep their addresses but are switched off until you give them an exit."),
@@ -922,12 +964,13 @@ function askDeleteDependents(name, dependents, replacements) {
 
 // The switch-off wording. Nothing is destroyed on this path — the exit stays, off — but whatever it
 // carried does stop routing, which is what the operator asked for when they clicked the switch.
-function askDisableDependents(name, dependents, replacements) {
+function askDisableDependents(name, dependents, replacements, self) {
   // A group may not hold a switched-off member, so switching it off takes it OUT of every group it is
   // in, whatever is chosen below. That used to happen silently ("Participants: 3" became 2 and stayed
   // 2 after switching it back on); it is said here, with the way back.
   const groups = [...new Set(dependents.filter(d => d.kind === "group_member" || d.kind === "sole_member_of").map(d => d.name || d.id))];
   return askDependentsChoice(name, dependents, replacements, {
+    self,
     // "still routes traffic" was said of an exit that carried nothing (0% uptime): these are the
     // things that point at it, whatever it carries now.
     lead: t("These point at {0}:", name),
@@ -994,13 +1037,17 @@ async function delEndpoint(e) {
   //
   // When there ARE groups they are named, to the same standard as the switch-off dialog one click
   // away, which lists each dependent by name rather than counting them.
-  const inGroups = (state.profile.groups || [])
-    .filter(g => (g.members || []).includes(e.id))
-    .map(g => g.name || g.id);
+  const holding = (state.profile.groups || []).filter(g => (g.members || []).includes(e.id));
+  // A group it is the ONLY member of is not "removed from": it would be left empty, so the next step
+  // asks which connection takes its place (U-A9).
+  const soleIn = holding.filter(g => g.members.every(m => m === e.id)).map(g => g.name || g.id);
+  const inGroups = holding.filter(g => !g.members.every(m => m === e.id)).map(g => g.name || g.id);
   // The title asks the question; the body says only what follows from it (C3-10: it repeated the title).
   const msg = (inGroups.length
     ? tn("It will also be removed from this failover group: {1}.|It will also be removed from these failover groups: {1}.",
       inGroups.length, inGroups.join(", ")) + " "
+    : "") + (soleIn.length
+    ? t("It is the only member of {0}: next you pick the connection that takes its place there.", soleIn.join(", ")) + " "
     : "") + t("Undo is offered right after.");
   // What else uses it is split by how (C3-04): what points at it DIRECTLY gets the choice in the next
   // step (the server asks for it); what reaches it through a group is information only, and says
@@ -1023,7 +1070,7 @@ async function delEndpoint(e) {
   catch (err) {
     const data = err && err.data;
     if (!data || data.code !== "ENDPOINT_IN_USE") { toast(err.message, "err"); return; }
-    const choice = await askDeleteDependents(name, data.dependents || [], data.replacements || []);
+    const choice = await askDeleteDependents(name, data.dependents || [], data.replacements || [], e.id);
     if (!choice) return;
     const q = choice.detach ? "?detach=1" : "?replace_with=" + encodeURIComponent(choice.replace);
     try { await api.del(base + q); await finish(); }
@@ -1031,16 +1078,14 @@ async function delEndpoint(e) {
   }
 }
 
-// undoDelete puts a deleted connection back: the connection as it was, then every group, list and rule
-// it changed (C3-10). Same order as undoDisable: a group may only hold a connection that exists.
+// undoDelete puts a deleted connection back: the connection as it was, then every group, list, rule,
+// carried connection and DNS resolver it changed (C3-10, U-A7). Same order as undoDisable: a group may only hold a connection that exists.
 async function undoDelete(snap, before) {
   const name = snap.name || snap.id;
   try {
     const ep = Object.assign({}, snap); delete ep._rev;
     await api.post("/api/endpoints", ep);
-    for (const g of before.groups) await api.post("/api/groups", snapshotPlain(g));
-    for (const rl of before.lists) await api.post("/api/routing", rl);
-    for (const r of before.rules) await api.post("/api/rules", r);
+    await restoreExitRefs(before);
   } catch (err) {
     toast(t("Could not undo everything for {0}: {1}", name, err.message), "err");
     await loadProfile(); route();
@@ -1319,7 +1364,14 @@ function friendlyImportError(raw, onRetry) {
   raw = String(raw == null ? "" : raw);
   const low = raw.toLowerCase();
   let msg;
-  if (low.includes("unsupported scheme") || low.includes("unknown scheme") || (low.includes("unsupported") && low.includes("type"))) msg = t("This connection format is not supported.");
+  // Said first, before the generic decode/format sentences hide them (U-A2): a whole config pasted as a
+  // link, and a link cut off on copy.
+  if (/paste it under subscription|clash|mihomo/.test(low) || low.includes("first path segment in url cannot contain colon")) msg = t("This is a whole configuration, not one link: paste it on the Subscription tab.");
+  else if (/^[a-z0-9]+: (unexpected end of json input|unexpected eof)/.test(low)) msg = t("The link is cut off: copy it again in full.");
+  // Two refusals the importer words itself; the generic "invalid" headline hid both under details.
+  else if (low.includes("several links found")) msg = t("Several links found: paste one link, or add them all at once on the Subscription tab.");
+  else if (low.includes("ipv6 address in brackets")) msg = t("Put the IPv6 address in square brackets, for example [2001:db8::1]:443.");
+  else if (low.includes("unsupported scheme") || low.includes("unknown scheme") || (low.includes("unsupported") && low.includes("type"))) msg = t("This connection format is not supported.");
   else if (low.includes("decode") || low.includes("base64")) msg = t("The link could not be decoded.");
   else if (low.includes("missing") || low.includes("required")) msg = t("Required connection information is missing.");
   else if (low.includes("incomplete") || low.includes("no host") || low.includes("no port") || low.includes("invalid port")) msg = t("The link appears incomplete.");
@@ -1666,7 +1718,7 @@ function openAddConnection() {
         if (r.notes && r.notes.length) list.appendChild(skippedLines(r.notes, tn("{0} note|{0} notes", r.notes.length))); // e.g. a Clash smux setting sing-box has no field for
         goBar.hidden = false;
         syncSel();
-      } catch (e) { list.appendChild(el("div", { class: "hint", style: "color:var(--err)" }, redactSecrets(e.message))); }
+      } catch (e) { list.appendChild(el("div", { class: "hint", style: "color:var(--err)" }, errNode(redactSecrets(e.message)))); } // a raw fetch error in words, raw under details (U-A10)
       finally { b.disabled = false; }
     } }, "Fetch / Parse");
     const root = el("div", {}, el("div", { class: "field" }, el("label", {}, "Subscription URL"), url),
@@ -2216,6 +2268,10 @@ function manualForm(ep) {
     }
     if (["wireguard", "amneziawg"].includes(proto)) {
       p.private_key = g("f-pk"); p.peer_public_key = g("f-ppk"); if (g("f-psk")) p.pre_shared_key = g("f-psk"); if (g("f-addr")) p.local_address = g("f-addr").split(",").map(s => s.trim()).filter(Boolean);
+      // A stored single string stays a string when it is unchanged: Save with no edit made a pending
+      // "Local address" change out of the shape alone (U-D2).
+      const wasAddr = ep.params && ep.params.local_address;
+      if (typeof wasAddr === "string" && Array.isArray(p.local_address) && p.local_address.join(",") === wasAddr.split(",").map(s => s.trim()).filter(Boolean).join(",")) p.local_address = wasAddr;
       // Per-tunnel link tuning → top-level Endpoint fields (mtu / persistent_keepalive).
       // Blank/0 omits the field entirely (zero-value = "unset" = current behavior). When
       // the user sets an explicit value, drop any legacy params.{mtu,persistent_keepalive}

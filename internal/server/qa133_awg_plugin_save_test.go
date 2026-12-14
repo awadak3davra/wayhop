@@ -1,7 +1,9 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -52,10 +54,14 @@ func qa133Server(t *testing.T, p platform.Platform, set platform.CapabilitySet, 
 	return s
 }
 
+// qa133Key is built, not written down: a key-shaped literal reads as a real key to the secret scan.
+var qa133Key = base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x33}, 32))
+
 func qa133Endpoint(id string) model.Endpoint {
 	return model.Endpoint{ID: id, Name: id, Engine: model.EngineAmneziaWG, Protocol: model.ProtoAmneziaWG,
 		Server: "203.0.113.40", Port: 51820, Enabled: true, Params: map[string]any{
-			"private_key": "fixture-private", "peer_public_key": "fixture-public",
+			// Key-shaped (base64 of 32 bytes): the save refuses one that is not (U-A4).
+			"private_key": qa133Key, "peer_public_key": qa133Key,
 			"local_address": []string{"10.66.0.2/32"}, "allowed_ips": []string{"0.0.0.0/0"},
 			"jc": 4, "jmin": 10, "jmax": 50, "s1": 20, "s2": 30, "h1": "1", "h2": "2", "h3": "3", "h4": "4",
 		}}

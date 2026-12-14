@@ -569,10 +569,20 @@ function rlRowMenu(rl, idx, total) {
     if (at || !(total > 1)) b.disabled = true;
     return b;
   };
-  return menuButton(el("button", { class: "btn btn-sm btn-ghost rl-more", type: "button",
-      "aria-label": t("More actions for {0}", name), title: t("Edit, move or delete") }, "…"), [
+  const moves = [move(-1, t("Move up")), move(1, t("Move down"))];
+  const more = el("button", { class: "btn btn-sm btn-ghost rl-more", type: "button",
+    "aria-label": t("More actions for {0}", name), title: t("Edit, move or delete") }, "…");
+  // While a filter chip hides rows the order cannot change (moveRoutingList refuses): the moves are
+  // hidden then, checked as the menu opens since the chip changes without a re-render (U-B2).
+  const syncMoves = () => {
+    const filtered = renderedRoutingOrder().length !== ((state.profile && state.profile.routing_lists) || []).length;
+    moves.forEach(b => { b.hidden = filtered; });
+  };
+  more.addEventListener("click", syncMoves);
+  more.addEventListener("keydown", syncMoves);
+  return menuButton(more, [
     el("button", { class: "btn btn-sm", type: "button", "aria-label": t("Edit") + " " + name, onclick: () => openRoutingList(rl) }, t("Edit")),
-    move(-1, t("Move up")), move(1, t("Move down")),
+    ...moves,
     el("button", { class: "btn btn-danger btn-sm", type: "button", "aria-label": t("Delete") + " " + name, onclick: () => delRoutingList(rl) }, t("Delete")),
   ], "down");
 }
@@ -958,6 +968,8 @@ async function openRoutingCatalog() {
   };
   const markAdded = (p, acts) => {
     have.add(p.id); addedNow.add(p.id); picked.delete(p.id);
+    // Each add is saved as it happens: nothing in the dialog is unsaved after it (U-B3).
+    back.markClean(); // markAdded runs from a click, after `back` below exists
     if (acts) { acts.textContent = ""; acts.appendChild(el("span", { class: "pill ok", style: "margin:0" }, el("span", { class: "dot" }), t("Added"))); }
     const box = list.querySelector('[data-rlcat="' + CSS.escape(p.id) + '"]');
     if (box) { box.checked = false; box.disabled = true; }
@@ -1096,6 +1108,29 @@ async function addPreset(p, back, via, btn, opts) {
   } catch (e) { if (btn) btn.disabled = false; toast(e.message, "err"); return false; }
 }
 
+// rlImportSkipLines lists the first few entries an import did not carry, each with its reason in
+// plain words; the count says how many more there are (U-F4).
+const RL_IMPORT_SKIP_REASONS = {
+  invalid: L("not a valid name, address or network"),
+  geosite: L("geosite: tags are not supported"),
+  geoip: L("geoip: tags are not supported"),
+  leading_dot: L("a name that starts with a dot matches nothing"),
+  disabled: L("in a switched-off block"),
+  no_block: L("outside any /target block: a blank line ends a block"),
+  too_broad: L("too broad: it would send most of the internet into the list"),
+  not_routable: L("not a routable address"),
+  private: L("a private or local network"),
+};
+function rlImportSkipLines(list, total) {
+  const items = (Array.isArray(list) ? list : []).slice(0, 5);
+  if (!items.length) return null;
+  const ul = el("ul", { class: "rl-import-skips", style: "margin:4px 0 0 16px;padding:0" },
+    ...items.map(x => el("li", {}, (x.line ? t("line {0}", x.line) + ": " : ""), el("code", {}, String(x.entry || "")),
+      " (" + (RL_IMPORT_SKIP_REASONS[x.reason] ? t(RL_IMPORT_SKIP_REASONS[x.reason]) : String(x.reason || "")) + ")")));
+  if (total > items.length) ul.appendChild(el("li", {}, t("and {0} more", total - items.length)));
+  return ul;
+}
+
 // Routing lists from what the operator already runs (competitor gap 14): the Keenetic's own FQDN
 // object-groups, or a HydraRoute Neo domain.conf / ip.list pasted in. The server only parses, and
 // changes nothing; each chosen group becomes an ordinary list through POST /api/routing, as a preset
@@ -1122,8 +1157,14 @@ async function openRoutingImport() {
       if (g.refused) bits.push(g.refused);
       rows.appendChild(el("label", { class: "conn" }, box,
         el("div", { class: "body" }, el("div", { class: "name" }, ok ? s.name : (g.description || g.name)),
-          el("div", { class: "sub" }, bits.join(" · ")))));
+          el("div", { class: "sub" }, bits.join(" · ")), rlImportSkipLines(g.skipped, skipped))));
     });
+    // Lines that belong to no group (U-F4): the server reports them, the dialog said nothing.
+    const orphan = res.skipped_total || (res.skipped || []).length;
+    if (orphan) {
+      rows.appendChild(el("div", { class: "hint", role: "status" },
+        tn("{0} line was not imported because it belongs to no list:|{0} lines were not imported because they belong to no list:", orphan), rlImportSkipLines(res.skipped, orphan)));
+    }
     if (!picked.size) rows.appendChild(el("div", { class: "hint" }, t("Nothing to import")));
   };
   const keen = el("div", { hidden: true }, el("div", { class: "card-title" }, t("This Keenetic's own lists")));

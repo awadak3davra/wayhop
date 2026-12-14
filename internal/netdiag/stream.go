@@ -24,7 +24,11 @@ func streamCmd(ctx context.Context, emit func(string), name string, args ...stri
 	cmd.Stdout = pw
 	cmd.Stderr = pw
 	if err := cmd.Start(); err != nil {
-		emit(name + " unavailable: " + err.Error())
+		if errors.Is(err, exec.ErrNotFound) {
+			emit("error: " + notInstalled(name))
+		} else {
+			emit(name + " unavailable: " + err.Error())
+		}
 		_ = pw.Close()
 		return
 	}
@@ -146,4 +150,27 @@ func StreamTraceroute(ctx context.Context, emit func(string), host, iface string
 		args = append(args, "-i", iface)
 	}
 	streamCmd(ctx, emit, "traceroute", append(args, host)...)
+}
+
+// notInstalled is the sentence for a diagnostic tool the router does not have.
+func notInstalled(name string) string { return name + " is not installed on this router" }
+
+// MissingTool says, for a streamed tool ("ping", "traceroute"), that its program is not installed
+// here, or "" when it is (or the tool runs no program). Asked before a stream starts, so the run is
+// answered as failed rather than streamed as done with the exec error as its only line.
+func MissingTool(tool string) string {
+	name := tool
+	switch tool {
+	case "ping":
+	case "traceroute":
+		if runtime.GOOS == "windows" {
+			name = "tracert"
+		}
+	default:
+		return ""
+	}
+	if _, err := exec.LookPath(name); err != nil {
+		return notInstalled(name)
+	}
+	return ""
 }

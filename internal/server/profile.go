@@ -209,6 +209,11 @@ func (s *Server) handleUpsertEndpoint(w http.ResponseWriter, r *http.Request) {
 	}
 	// Pins as typed in the form (any case, colons, base64) are stored in one form (model/pin.go).
 	e.TLS.CanonicalizePins()
+	cur := s.store.Profile()
+	if msg := wgFieldProblem(cur.EndpointByID(e.ID), e); msg != "" {
+		writeErr(w, http.StatusBadRequest, msg)
+		return
+	}
 	status, body := s.saveEndpoint(r.Context(), e, r.URL.Query(), rev)
 	writeJSON(w, status, body)
 }
@@ -591,6 +596,10 @@ func (s *Server) handleUpsertGroup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, fmt.Sprintf("the probe interval must be at least %d seconds", minGroupProbeInterval))
 		return
 	}
+	if other := duplicateGroupName(s.store.Profile(), g); other != "" {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("A group named %q already exists. Choose another name, so the two can be told apart in every list.", other))
+		return
+	}
 	saved, err := s.store.UpsertGroupAt(g, rev)
 	if err != nil {
 		if isStale(err) {
@@ -601,6 +610,27 @@ func (s *Server) handleUpsertGroup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, savedRev[model.Group]{Object: g, Saved: saved})
+}
+
+// duplicateGroupName is the name of another group that g's name repeats (trimmed, case aside), or "".
+// Only a name this write sets or changes is compared: two groups stored with one name before this
+// check stay saveable as they are.
+func duplicateGroupName(p model.Profile, g model.Group) string {
+	key := strings.ToLower(strings.TrimSpace(g.Name))
+	if key == "" {
+		return ""
+	}
+	for i := range p.Groups {
+		if p.Groups[i].ID == g.ID && strings.ToLower(strings.TrimSpace(p.Groups[i].Name)) == key {
+			return ""
+		}
+	}
+	for i := range p.Groups {
+		if p.Groups[i].ID != g.ID && strings.ToLower(strings.TrimSpace(p.Groups[i].Name)) == key {
+			return p.Groups[i].Name
+		}
+	}
+	return ""
 }
 
 func (s *Server) handleDeleteGroup(w http.ResponseWriter, r *http.Request) {
@@ -678,9 +708,39 @@ func (s *Server) handleUpsertRoutingList(w http.ResponseWriter, r *http.Request)
 	// So is an entry with a "/" that is not an IP prefix, which no plane can match and none reports.
 	// Only entries this save adds: a list that already holds one keeps working as it did, and a change
 	// of its outbound from the row's select is not refused over an entry it does not touch.
-	if bad := model.MalformedManualPrefix(newManualEntries(&cur, rl)); bad != "" {
+	added := newManualEntries(&cur, rl)
+	if bad := model.MalformedManualPrefix(added); bad != "" {
 		writeErr(w, http.StatusBadRequest, fmt.Sprintf("routing list %q: entry %q is not an IP prefix such as 192.0.2.0/24, and a name cannot hold \"/\" (type a site as example.com, without its address path)", rl.ID, bad))
 		return
+	}
+	// And an entry that is neither an address nor a name (spaces, "*", "300.1.1.1"): the core would
+	// take it as a domain suffix no query has. Same rule as above: only what this save adds.
+	if bad := model.BadManualEntry(added); bad != "" {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("Entry %q is not a site name or an IP address. Type a site as example.com (no spaces or *; .example.com also matches its subdomains) or an address as 192.0.2.1 or 192.0.2.0/24.", strings.TrimSpace(bad)))
+		return
+	}
+	rl.Manual = model.DedupManualEntries(rl.Manual)
+	// A feed source this save sets or changes must be one the refresh can fetch: Validate refuses a
+	// wrong scheme only at generate, after the list had been saved (and its cache emptied), which
+	// left every Apply blocked. A source stored before keeps working as it did.
+	var stored *model.RoutingList
+	for i := range cur.RoutingLists {
+		if cur.RoutingLists[i].ID == rl.ID {
+			stored = &cur.RoutingLists[i]
+			break
+		}
+	}
+	if stored == nil || stored.CIDRSource != rl.CIDRSource {
+		if p := model.CIDRSourceProblem(rl.CIDRSource); p != "" {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("The CIDR source %q %s.", rl.CIDRSource, p))
+			return
+		}
+	}
+	if stored == nil || stored.DomainSource != rl.DomainSource {
+		if p := model.DomainSourceProblem(rl.DomainSource); p != "" {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("The domain source %q %s.", rl.DomainSource, p))
+			return
+		}
 	}
 	saved, err := s.store.UpsertRoutingListAt(rl, rev)
 	if err != nil {
@@ -933,6 +993,38 @@ func (s *Server) rememberRoutingProbe(key string, p routingProbe) {
 	s.routingProbes[key] = p
 }
 
+// sourceFailure is a routing list source whose last probe failed: the source and path it was asked
+// on (an edited list no longer matches it) and the error the probe got.
+type sourceFailure struct {
+	src, via, err string
+}
+
+// noteSourceProbe records or clears a list's failing-source note from a probe answer.
+func (s *Server) noteSourceProbe(id, src, via string, ok bool, errText string) {
+	s.routingProbeMu.Lock()
+	defer s.routingProbeMu.Unlock()
+	if ok {
+		delete(s.sourceFailures, id)
+		return
+	}
+	if s.sourceFailures == nil {
+		s.sourceFailures = map[string]sourceFailure{}
+	}
+	s.sourceFailures[id] = sourceFailure{src: src, via: via, err: errText}
+}
+
+// sourceFailureFor returns the last probe error of a list's current source and path, if it failed.
+func (s *Server) sourceFailureFor(rl *model.RoutingList) (string, bool) {
+	via := s.feedVia(*rl)
+	s.routingProbeMu.Lock()
+	defer s.routingProbeMu.Unlock()
+	f, ok := s.sourceFailures[rl.ID]
+	if !ok || f.src != rl.Source || f.via != via {
+		return "", false
+	}
+	return f.err, true
+}
+
 func (s *Server) forgetRoutingProbes() {
 	s.routingProbeMu.Lock()
 	s.routingProbes = nil
@@ -993,6 +1085,7 @@ func (s *Server) handleRoutingStatus(w http.ResponseWriter, r *http.Request) {
 				// navigated away says nothing about the source.
 				if r.Context().Err() == nil {
 					s.rememberRoutingProbe(probeKey, routingProbe{at: time.Now(), status: cur.Status, ok: cur.OK, err: cur.Error})
+					s.noteSourceProbe(id, src, via, cur.OK, cur.Error)
 				}
 			}()
 			ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)

@@ -2114,7 +2114,7 @@ let dnsLastTun = true;
 // every lookup no rule claims, when it is the resolver that answers those. It says which resolver
 // will answer them instead, or that none is left.
 async function dnsDeleteResolver(s) {
-  const usedBy = (dnsState.rules || []).filter(r => r && r.server === s.tag).map(r => (r.rule_sets || []).map(x => nameOf(x) || x).concat(r.domain_suffix || [], r.domain || [], r.geosite || []).slice(0, 3).join(", ") || t("rule"));
+  const usedBy = (dnsState.rules || []).filter(r => r && r.server === s.tag).map(dnsRuleMatch);
   const lines = [];
   if (dnsAnswersAll(dnsState, dnsLastTun) === s.tag) {
     const after = { ...dnsState, servers: (dnsState.servers || []).filter(x => x && x.tag !== s.tag), final: dnsState.final === s.tag ? "" : dnsState.final };
@@ -2123,9 +2123,29 @@ async function dnsDeleteResolver(s) {
       ? t("{0} is the default resolver: it answers every lookup no rule claims. After deleting it, {1} answers them.", s.tag, next)
       : t("{0} is the default resolver: it answers every lookup no rule claims. After deleting it, no resolver is left for them.", s.tag));
   }
-  if (usedBy.length) lines.push(t("Rules that use it stop matching anything until you pick another resolver for them."));
-  if (!await modalConfirm(lines.join(" "), { danger: true, title: t("Delete DNS resolver {0}?", s.tag), okLabel: t("Delete resolver «{0}»", s.tag), dependents: usedBy, dependentsTitle: t("DNS rules that use it:") })) return;
-  saveDNSAfter(() => { let idx = dnsState.servers.indexOf(s); if (idx < 0) idx = dnsState.servers.findIndex(x => x && x.tag === s.tag); if (idx < 0) return false; dnsState.servers.splice(idx, 1); if (dnsState.final === s.tag) dnsState.final = ""; }, s.tag + " ✕", true);
+  // A rule may not name a resolver that is gone (the server refuses the save, U-B8): the rules that
+  // use it are moved, in the same save, to the resolver picked here, or to a block. With no other
+  // resolver there is nothing to move them to, and the dialog says so instead of promising a delete.
+  const others = (dnsState.servers || []).filter(x => x && x.tag && x.tag !== s.tag);
+  let target = null;
+  if (usedBy.length && !others.length) {
+    await modalConfirm(t("DNS rules use it and there is no other resolver to send them to. Change or delete those rules first, or add another resolver."),
+      { title: t("Delete DNS resolver {0}?", s.tag), acknowledgeOnly: true, okLabel: t("OK"), dependents: usedBy, dependentsTitle: t("DNS rules that use it:") });
+    return;
+  }
+  if (usedBy.length) {
+    target = el("select", { id: "dns-del-target" }, ...others.map(x => el("option", { value: x.tag }, x.tag)),
+      el("option", { value: "reject" }, t("Block these names (reject)")));
+    lines.push(t("The DNS rules that use it are moved to the resolver picked below."));
+  }
+  const extra = target ? el("div", { class: "field" }, el("label", { for: "dns-del-target" }, t("Move their rules to")), target) : null;
+  if (!await modalConfirm(lines.join(" "), { danger: true, title: t("Delete DNS resolver {0}?", s.tag), okLabel: t("Delete resolver «{0}»", s.tag), extra, dependents: usedBy, dependentsTitle: t("DNS rules that use it:") })) return;
+  const to = target ? target.value : null;
+  saveDNSAfter(() => {
+    let idx = dnsState.servers.indexOf(s); if (idx < 0) idx = dnsState.servers.findIndex(x => x && x.tag === s.tag); if (idx < 0) return false;
+    dnsState.servers.splice(idx, 1); if (dnsState.final === s.tag) dnsState.final = "";
+    if (to) (dnsState.rules || []).forEach(r => { if (r && r.server === s.tag) r.server = to; });
+  }, s.tag + " ✕", true);
 }
 
 function dnsAnswersAll(d, tun) {
@@ -2227,6 +2247,7 @@ const DNS_CHANGE_FIELD = { enabled: "DNS management", leak_proof: "Leak protecti
   fakeip: "FakeIP", intercept: "Intercept DNS", intercept_reject_encrypted: "Reject encrypted DNS" };
 // A checkbox, not a switch: the click saves at once but the router changes only with the next Apply
 // (UI review cycle 2, B-D2), and the row says "awaiting apply" until then.
+let dnsCacheAddedByFakeIP = false; // true while the separate cache is on only because FakeIP turned it on here
 function dnsToggleRow(label, key, hint, gate) {
   const blocked = gate && !dnsState[gate.key] ? gate.reason : "";
   const pendKey = "dns:dns:" + (DNS_CHANGE_FIELD[key] || key);
@@ -2239,7 +2260,11 @@ function dnsToggleRow(label, key, hint, gate) {
     const want = !dnsState[key];
     flipSwitch(s, want);
     dnsState[key] = want;
-    if (key === "fakeip" && want) dnsState.independent_cache = true;
+    // FakeIP brings the separate cache with it; switching FakeIP off puts the cache back to what it
+    // was before, remembered here, so it works also before the first Apply when the change set has no
+    // baseline to undo against (U-C8). dnsDropImpliedCache stays the fallback after a reload.
+    if (key === "fakeip" && want) { if (!dnsState.independent_cache) dnsCacheAddedByFakeIP = true; dnsState.independent_cache = true; }
+    if (key === "fakeip" && !want && dnsCacheAddedByFakeIP) { dnsState.independent_cache = false; dnsCacheAddedByFakeIP = false; }
     // Switching a gated row OFF closes the only door it had: it can no longer be turned back on while
     // its gate is shut, so it must READ unavailable from this click, not from the next render that
     // happens to come along.
@@ -2776,6 +2801,7 @@ async function openDNSServer(idx) {
     if (DNS_NET_TYPES.includes(ty)) {
       o.server = serverIn.value.trim();
       const port = parseInt(portIn.value, 10); if (port) o.server_port = port;
+      if (portIn.value.trim() && !(Number.isInteger(Number(portIn.value)) && port >= 1 && port <= 65535)) { toast(t("Enter a port between 1 and 65535."), "err"); portIn.focus(); return; } // U-D4
       const det = detourSel.value; if (det && det !== "direct") o.detour = det;
       const boot = bootSel.value; if (boot) o.domain_resolver = boot;
       if (ty === "https" || ty === "h3") { const pth = pathIn.value.trim(); if (pth) o.path = pth; }
@@ -2901,16 +2927,40 @@ async function previewDNS() {
   } catch (e) { toast(e.message, "err"); }
 }
 
+// applyDNSSecureDefaults replaces the plane with the server's template. The confirm names ALL of what
+// that changes (U-C7): the resolvers, the DNS rules it deletes (counted and by their match), and each
+// switch that goes back to its default. Rules that point at a resolver the template also has (or that
+// block) are kept: they still mean the same thing after the reset.
 async function applyDNSSecureDefaults() {
-  if (dnsState && dnsState.servers && dnsState.servers.length &&
-    !await modalConfirm(t("Replace the current DNS setup with the secure defaults (encrypted DoH via the tunnel + local, leak-proof)?"),
-      { danger: true, title: t("Replace the DNS setup?"), okLabel: t("Replace with secure defaults"),
-        dependents: dnsState.servers.map(x => x.tag).filter(Boolean), dependentsTitle: t("Resolvers that will be replaced:") })) return;
+  let tpl;
+  try { tpl = (await api.get("/api/dns?template=1")).dns; } catch (e) { toast(e.message, "err"); return; }
+  const cur = dnsState || {};
+  const tags = new Set((tpl.servers || []).map(s => s.tag));
+  const rules = cur.rules || [];
+  const kept = rules.filter(r => r.server === "reject" || tags.has(r.server));
+  const dropped = rules.filter(r => !kept.includes(r));
+  const words = { enabled: t("Enable DNS management"), leak_proof: t("Leak protection (encrypted-only)"),
+    serve_clients: t("Answer clients through these encrypted resolvers"), fakeip: t("FakeIP domain routing"),
+    intercept: t("Intercept clients' DNS"), intercept_reject_encrypted: t("Break hardcoded encrypted resolvers"),
+    strategy: t("IP strategy"), final: t("Default resolver (unmatched queries)"), disable_cache: t("DNS cache off"),
+    independent_cache: t("Separate DNS cache"), client_subnet: t("Client subnet (ECS)"), reverse_mapping: t("Reverse mapping") };
+  const shown = v => v === true ? t("on") : (v === false || v == null || v === "") ? t("off") : String(v);
+  const switches = Object.keys(words).filter(k => JSON.stringify(cur[k] || false) !== JSON.stringify(tpl[k] || false))
+    .map(k => t("Back to default: {0} ({1} → {2})", words[k], shown(cur[k]), shown(tpl[k])));
+  const lines = (cur.servers || []).map(x => tags.has(x.tag) ? t("Resolver replaced: {0}", x.tag) : t("Resolver removed: {0}", x.tag))
+    .concat(dropped.map(r => t("DNS rule deleted: {0} → {1}", dnsRuleMatch(r), r.server)), switches);
+  const msg = t("Replace the current DNS setup with the secure defaults (encrypted DoH via the tunnel + local, leak-proof)?") + " "
+    + tn("{0} DNS rule is deleted.|{0} DNS rules are deleted.", dropped.length) + " "
+    + (kept.length ? tn("{0} DNS rule that uses a resolver the defaults also have is kept.|{0} DNS rules that use a resolver the defaults also have are kept.", kept.length) + " " : "")
+    + t("Before the first Apply this cannot be undone.");
+  if (lines.length && !await modalConfirm(msg,
+    { danger: true, title: t("Replace the DNS setup?"), okLabel: t("Replace with secure defaults"),
+      dependents: lines, dependentsTitle: t("What changes:") })) return;
   try {
-    const resp = await api.get("/api/dns?template=1");
     // Assign dnsState INSIDE the save chain (like openDNSServer/openDNSRule) so a background saveDNS()
     // still in flight can't clobber this template — nor this reassignment clobber that chained save.
-    dnsSaveChain = dnsSaveChain.then(() => { dnsState = resp.dns; return saveDNSNow(t("Applied secure DNS defaults"), true); });
+    const next = Object.assign({}, tpl, kept.length ? { rules: kept.map(r => Object.assign({}, r)) } : {});
+    dnsSaveChain = dnsSaveChain.then(() => { dnsState = next; return saveDNSNow(t("Applied secure DNS defaults"), true); });
     await dnsSaveChain;
   } catch (e) { toast(e.message, "err"); }
 }

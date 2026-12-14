@@ -72,6 +72,11 @@ func Parse(raw string) (*model.Endpoint, error) {
 		// like VMESS:// or SS:// — which other clients (v2rayN, sing-box) treat case-insensitively.
 		// Only the scheme is touched; the body after "://" (incl. base64) is left byte-for-byte intact.
 		raw = scheme + raw[i:]
+		// Several links pasted at once: the first was parsed and the rest landed in its #fragment,
+		// one connection named "M1trojan://…" with the others lost. One link is one connection here.
+		if n := linkLines(raw); n > 1 {
+			return nil, fmt.Errorf("several links found (%d): paste one link, or use the Subscription tab to add several at once", n)
+		}
 	}
 	if scheme == "" {
 		// No URI scheme → a pasted config blob, not a share link: sniff its format.
@@ -118,6 +123,12 @@ func Parse(raw string) (*model.Endpoint, error) {
 	hy2Ports := ""
 	if scheme == "hysteria2" || scheme == "hy2" {
 		raw, hy2Ports = splitAuthorityPortList(raw)
+	}
+	// A bare IPv6 with a port ("2001:db8::1:443") is itself a valid IPv6, so the guard in finalize
+	// cannot see it: url.Parse splits at the last colon and the port is a guess. Asked of the raw
+	// authority instead.
+	if unbracketedIPv6Authority(raw) {
+		return nil, errBareIPv6
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -187,7 +198,7 @@ func finalize(e *model.Endpoint, err error) (*model.Endpoint, error) {
 	// such a remnant — a bracketed literal has already had its brackets stripped and parses as an IP,
 	// and a DNS hostname cannot contain a colon. Say what to do instead of inventing a port.
 	if e.Engine != model.EngineExternal && strings.ContainsRune(e.Server, ':') && net.ParseIP(e.Server) == nil {
-		return nil, fmt.Errorf("wrap an IPv6 address in brackets, e.g. [2001:db8::1]:443")
+		return nil, errBareIPv6
 	}
 	canonicalServer(e)
 	if p := importProblem(e); p != "" {
@@ -1265,4 +1276,51 @@ func genID(e *model.Endpoint) string {
 		}
 	}
 	return strings.Trim(b.String(), "-")
+}
+
+// linkLines counts the lines of s that start with a URI scheme ("trojan://", "vless://"): a scheme
+// token of letters, digits, '+', '-' and '.', starting with a letter, right before "://".
+func linkLines(s string) int {
+	n := 0
+	for _, line := range strings.Split(s, "\n") {
+		line = strings.TrimSpace(line)
+		i := strings.Index(line, "://")
+		if i <= 0 {
+			continue
+		}
+		ok := true
+		for j, r := range line[:i] {
+			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || j > 0 && (r >= '0' && r <= '9' || r == '+' || r == '-' || r == '.')) {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			n++
+		}
+	}
+	return n
+}
+
+// errBareIPv6 is the answer to a link whose host is an IPv6 address without brackets.
+var errBareIPv6 = errors.New("wrap an IPv6 address in brackets, e.g. [2001:db8::1]:443")
+
+// unbracketedIPv6Authority reports whether the host part of a link's authority holds more than one
+// colon outside brackets: an IPv6 address written bare, whose port cannot be told from its last group.
+func unbracketedIPv6Authority(raw string) bool {
+	i := strings.Index(raw, "://")
+	if i < 0 {
+		return false
+	}
+	auth := raw[i+3:]
+	if j := strings.IndexAny(auth, "/?#"); j >= 0 {
+		auth = auth[:j]
+	}
+	if j := strings.LastIndex(auth, "@"); j >= 0 {
+		auth = auth[j+1:]
+	}
+	if strings.HasPrefix(auth, "[") || strings.HasPrefix(strings.ToLower(auth), "%5b") {
+		return false
+	}
+	return strings.Count(auth, ":") > 1
 }

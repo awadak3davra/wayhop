@@ -6,6 +6,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"net"
@@ -23,6 +24,7 @@ import (
 	"wayhop/internal/config"
 	"wayhop/internal/core"
 	"wayhop/internal/health"
+	"wayhop/internal/logring"
 	"wayhop/internal/platform"
 	"wayhop/internal/ramdir"
 	"wayhop/internal/server"
@@ -76,6 +78,8 @@ func main() {
 	// First, before anything can spawn a child: see loaderenv.go for why a static daemon must not
 	// hand Entware's library path to the firmware binaries it runs.
 	dropInheritedLoaderPath()
+	// The panel's log view reads WayHop's own lines from memory (internal/logring).
+	log.SetOutput(io.MultiWriter(os.Stderr, logring.Daemon))
 	// Before anything resolves a name: the core guard may need WayHop's own lookups to leave dnsmasq.
 	server.InstallRouterResolver()
 	var (
@@ -151,8 +155,10 @@ func main() {
 	if err != nil {
 		log.Fatalf("config: %v", err)
 	}
+	// Flags hold for this process only: a Settings save writes config.json's own values back
+	// (config.OverrideListen / OverrideDemo), so a later start without them runs as the file says.
 	if *listen != "" {
-		cfg.Listen = *listen
+		cfg.OverrideListen(*listen)
 	}
 	// config.Load is intentionally lenient (it LOGS a Validate failure but proceeds, so a partially
 	// bad config can't brick boot) — but an EMPTY listen is special: net/http's ListenAndServe
@@ -163,7 +169,7 @@ func main() {
 		cfg.Listen = def
 	}
 	if *demo {
-		cfg.Demo = true
+		cfg.OverrideDemo()
 		// Keep the throwaway demo fully self-contained: an Apply generates a
 		// singbox.json, and without this it would MkdirAll the default
 		// /opt/etc/wayhop (→ C:\opt on Windows) — the same non-root/Windows trap

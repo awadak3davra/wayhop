@@ -1,0 +1,89 @@
+package server
+
+import (
+	"net"
+	"net/http"
+	"strings"
+)
+
+// A reverse proxy on the router itself (Keenetic's KeenDNS, an nginx in Entware) connects to the
+// panel from loopback. Keenetic's KeenDNS proxy is one: the forum reports upstreams seeing
+// 127.0.0.1, with the client in X-Forwarded-For (firmware 2.09 on) and the scheme in
+// X-Forwarded-Proto (3.06 on). Every visitor from the internet then had the privileges of a
+// process on the router: first-run setup stayed open past its window, and all of them shared one
+// sign-in lockout.
+
+// proxyHeaders are the request headers a reverse proxy adds. A loopback request that carries any
+// of them was forwarded, whoever sent it first.
+var proxyHeaders = []string{"Forwarded", "X-Forwarded-For", "X-Real-Ip", "X-Forwarded-Proto", "X-Forwarded-Host"}
+
+// peerIP is the address the connection came from, or nil.
+func peerIP(r *http.Request) net.IP {
+	if r == nil {
+		return nil
+	}
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		return net.ParseIP(host)
+	}
+	return net.ParseIP(r.RemoteAddr)
+}
+
+// viaRouterProxy reports a request a proxy on this router forwarded: a loopback peer with a proxy header.
+// A header from any other peer proves nothing and is not read.
+func viaRouterProxy(r *http.Request) bool {
+	peer := peerIP(r)
+	if peer == nil || !peer.IsLoopback() {
+		return false
+	}
+	for _, h := range proxyHeaders {
+		if r.Header.Get(h) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// fromRouterItself reports a request made on the router: a loopback peer no proxy forwarded. It is
+// what an SSH tunnel to the panel looks like, and it is trusted as much as the shell behind it.
+func fromRouterItself(r *http.Request) bool {
+	peer := peerIP(r)
+	return peer != nil && peer.IsLoopback() && !viaRouterProxy(r)
+}
+
+// requestHTTPS reports a request whose browser used HTTPS: TLS on this connection, or a proxy on
+// this router saying so in X-Forwarded-Proto (its first value, the hop nearest the browser).
+func requestHTTPS(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if r.TLS != nil {
+		return true
+	}
+	if !viaRouterProxy(r) {
+		return false
+	}
+	proto, _, _ := strings.Cut(r.Header.Get("X-Forwarded-Proto"), ",")
+	return strings.EqualFold(strings.TrimSpace(proto), "https")
+}
+
+// forwardedClient is the client a proxy on this router named: the last address in X-Forwarded-For,
+// which is the one the proxy appended (what a client wrote there itself comes before it). "" when
+// the request was not proxied or names no address.
+func forwardedClient(r *http.Request) string {
+	if !viaRouterProxy(r) {
+		return ""
+	}
+	values := r.Header.Values("X-Forwarded-For")
+	if len(values) == 0 {
+		return ""
+	}
+	parts := strings.Split(values[len(values)-1], ",")
+	last := strings.TrimSpace(parts[len(parts)-1])
+	if h, _, err := net.SplitHostPort(last); err == nil {
+		last = h
+	}
+	if ip := net.ParseIP(strings.Trim(last, "[]")); ip != nil {
+		return ip.String()
+	}
+	return ""
+}

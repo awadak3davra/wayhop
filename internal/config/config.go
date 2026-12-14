@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"wayhop/internal/atomicfile"
 	"wayhop/internal/generator"
@@ -315,8 +316,10 @@ func (t Telegram) Validate() error {
 	if t.Token != "" && t.Token != RedactedMark && !validBotToken(t.Token) {
 		return errors.New("telegram: the token should look like 123456789:AA... (copy it from @BotFather)")
 	}
-	if t.APIBase != "" && !isHTTPURL(t.APIBase) {
-		return fmt.Errorf("telegram: api_base %q must start with http:// or https://", t.APIBase)
+	// A prefix alone let "https://" through: the bot then switched on and failed every request with
+	// "no Host in request URL".
+	if t.APIBase != "" && !isHTTPURLWithHost(t.APIBase) {
+		return fmt.Errorf("telegram: the Bot API server %q must be a full address such as https://api.example.com", t.APIBase)
 	}
 	if (t.QuietFrom == "") != (t.QuietTo == "") {
 		return errors.New("telegram: quiet hours need both a start and an end")
@@ -508,12 +511,23 @@ type Config struct {
 	// an explicit, recoverable escape hatch for a deployment the allow-list cannot express yet.
 	// Never a default.
 	AllowAnyHost bool `json:"allow_any_host,omitempty"`
+	// TrustProxyHeaders says the panel is reached through a reverse proxy running on this router
+	// (Keenetic's KeenDNS, an nginx in Entware). Such a proxy connects from loopback, so every
+	// visitor looked like the router itself: one failed sign-in locked all of them out together.
+	// With this on, a loopback request's client is the address its proxy appended last to
+	// X-Forwarded-For. Off by default: without a proxy that writes that header, a visitor could name
+	// any address there. A request from a proxy is never the router itself, set or not
+	// (server/proxyhdr.go).
+	TrustProxyHeaders bool `json:"trust_proxy_headers,omitempty"`
 	// Features holds per-plugin (optional-module) state: whether each module is installed (enabled)
 	// + an opaque per-module settings blob it owns. Toggled via PUT /api/features/{id} — a HOT field
 	// (no restart) — so, like Subscription, it is NOT copied by applyConfigFields.
 	Features map[string]FeatureConfig `json:"features,omitempty"`
 
 	path string // source file, used by Save()
+	// flags remembers what the -demo and -listen flags replaced at start, so Save writes the file's
+	// own values back instead of the flags' (see OverrideDemo, OverrideListen).
+	flags runtimeFlags
 }
 
 // FastDNSEnforceOn reports the effective fast_dns_enforce: on unless set to false.
@@ -587,12 +601,75 @@ func Load(path string) (*Config, error) {
 	return c, nil
 }
 
-// Save writes the config atomically + durably (temp file, fsync, rename), mode 0600.
+// runtimeFlags are the values a start flag replaced, kept to write back to disk.
+type runtimeFlags struct {
+	demo       bool   // -demo was given
+	diskDemo   bool   // demo as config.json had it
+	listen     bool   // -listen was given
+	flagListen string // the -listen value
+	diskListen string // listen as config.json had it
+}
+
+// OverrideDemo turns demo on for this process only, as the -demo flag does: the running config says
+// demo, config.json keeps what it had, and no save turns demo off while the process runs.
+func (c *Config) OverrideDemo() {
+	if !c.flags.demo {
+		c.flags.demo, c.flags.diskDemo = true, c.Demo
+	}
+	c.Demo = true
+}
+
+// DemoFromFlag reports whether demo is on because the process was started with -demo.
+func (c *Config) DemoFromFlag() bool { return c.flags.demo }
+
+// OverrideListen sets the listen address for this process only, as the -listen flag does.
+func (c *Config) OverrideListen(listen string) {
+	if !c.flags.listen {
+		c.flags.listen, c.flags.diskListen = true, c.Listen
+	}
+	c.flags.flagListen = listen
+	c.Listen = listen
+}
+
+// onDisk is c as config.json should hold it: a value a start flag set is written as the file had it.
+// A demo still on is the flag's; turned off (a reset, the Demo switch) it is the operator's and is
+// written. A listen whose host is still the flag's is the flag's: the file keeps its own host, with
+// the port the save chose (the UI port, see the Settings save); a listen on another host is written.
+func (c *Config) onDisk() *Config {
+	if !c.flags.demo && !c.flags.listen {
+		return c
+	}
+	d := *c
+	if c.flags.demo && d.Demo {
+		d.Demo = c.flags.diskDemo
+	}
+	if c.flags.listen {
+		fh, _, ferr := net.SplitHostPort(c.flags.flagListen)
+		h, port, err := net.SplitHostPort(d.Listen)
+		if d.Listen == c.flags.flagListen {
+			d.Listen = c.flags.diskListen
+		} else if ferr == nil && err == nil && h == fh {
+			dh, _, derr := net.SplitHostPort(c.flags.diskListen)
+			if derr != nil {
+				dh = ""
+			}
+			d.Listen = net.JoinHostPort(dh, port)
+		}
+	}
+	return &d
+}
+
+// Save writes the config atomically + durably (temp file, fsync, rename), mode 0600. Values a start
+// flag set are written as config.json had them (onDisk), and demo stays on in memory while -demo
+// runs, whatever the save carried.
 func (c *Config) Save() error {
 	if c.path == "" {
 		return errors.New("config has no path")
 	}
-	data, err := json.MarshalIndent(c, "", "  ")
+	if c.flags.demo {
+		defer func() { c.Demo = true }()
+	}
+	data, err := json.MarshalIndent(c.onDisk(), "", "  ")
 	if err != nil {
 		return err
 	}
@@ -792,7 +869,10 @@ func (c Config) Redacted() Config {
 
 // redactMirrors returns a copy of the mirror prefixes that keeps the scheme and host and masks the
 // rest, because a prefix is operator-supplied and may carry a token in its userinfo, path or query.
-// The "" entry (direct download) is kept. The slice is never aliased.
+// A bare origin (scheme, host, optional port, no path beyond "/", no userinfo, query or fragment)
+// carries nothing secret and is kept as is (U-F2): masking "https://ghproxy.net/" made a no-secrets
+// backup unable to restore the mirror list at all. The "" entry (direct download) is kept. The slice
+// is never aliased.
 func redactMirrors(in []string) []string {
 	if in == nil {
 		return nil
@@ -803,6 +883,9 @@ func redactMirrors(in []string) []string {
 		if m == "" {
 			continue
 		}
+		if publicMirrorOrigin(m) {
+			continue
+		}
 		if u, err := url.Parse(strings.TrimSpace(m)); err == nil && u.Host != "" {
 			out[i] = u.Scheme + "://" + u.Hostname() + "/" + RedactedMark
 		} else {
@@ -810,6 +893,17 @@ func redactMirrors(in []string) []string {
 		}
 	}
 	return out
+}
+
+// publicMirrorOrigin reports a mirror prefix that is only an http(s) origin: nothing in it can be a
+// credential, so a redacted export keeps it.
+func publicMirrorOrigin(m string) bool {
+	u, err := url.Parse(m)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	return u.User == nil && u.RawQuery == "" && !u.ForceQuery && u.Fragment == "" && u.RawFragment == "" &&
+		(u.Path == "" || u.Path == "/") && u.Opaque == ""
 }
 
 // MirrorsRedacted reports whether a mirror list carries the redaction mark, that is, came from a
@@ -857,6 +951,55 @@ func validHostPort(s string) bool {
 
 func isHTTPURL(s string) bool {
 	return strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://")
+}
+
+// BadAllowedHost is the first of entries that cannot match a Host header: one that is not a host
+// name, an IP address, or either with a :port (a space, a scheme, a path, a "*"), or "" when there is
+// none. Asked by the Settings write for the entries it adds, not by Validate, so a config.json that
+// already holds such an entry still loads and saves.
+func BadAllowedHost(entries []string) string {
+	for _, h := range entries {
+		ht := strings.TrimSpace(h)
+		if ht == "" {
+			continue
+		}
+		if host, port, err := net.SplitHostPort(ht); err == nil {
+			if p, perr := strconv.Atoi(port); perr != nil || p < 1 || p > 65535 {
+				return h
+			}
+			ht = host
+		} else if strings.HasPrefix(ht, "[") {
+			ht = strings.TrimSuffix(strings.TrimPrefix(ht, "["), "]")
+		}
+		if net.ParseIP(ht) != nil {
+			continue
+		}
+		name := strings.TrimSuffix(ht, ".")
+		if name == "" || len(name) > 253 {
+			return h
+		}
+		for _, l := range strings.Split(name, ".") {
+			if l == "" || len(l) > 63 || l[0] == '-' || l[len(l)-1] == '-' {
+				return h
+			}
+			for _, r := range l {
+				if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '-' && r != '_' {
+					return h
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// isHTTPURLWithHost is isHTTPURL for an address that is dialed as given: it must parse and name a
+// host, and hold no whitespace.
+func isHTTPURLWithHost(s string) bool {
+	if !isHTTPURL(s) || strings.IndexFunc(s, unicode.IsSpace) >= 0 {
+		return false
+	}
+	u, err := url.Parse(s)
+	return err == nil && u.Hostname() != ""
 }
 
 // twoDigits reports whether s is one or two ASCII digits.

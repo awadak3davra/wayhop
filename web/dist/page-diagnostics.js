@@ -614,7 +614,8 @@ async function renderDiagnostics(view) {
   const traceOut = el("div", { style: "margin-top:12px" });
   async function runTrace() {
     const d = (traceIn.value || "").trim();
-    if (!d) return traceIn.focus();
+    // Empty: say so where the answer goes, and drop the previous answer, which would read as this one (U-C6).
+    if (!d) { traceOut.innerHTML = ""; traceOut.appendChild(el("div", { class: "hint", role: "alert", style: "color:var(--err)" }, t("Enter a domain."))); return traceIn.focus(); }
     traceOut.innerHTML = ""; traceOut.appendChild(el("div", { class: "hint" }, t("tracing…")));
     try {
       const r = await api.get("/api/diagnostics/trace?domain=" + encodeURIComponent(d));
@@ -655,6 +656,59 @@ async function renderDiagnostics(view) {
     destOut));
   // Until the first scan the card says so, with the one action that fills it.
   destOut.appendChild(emptyBlock(t("Not scanned yet."), { label: t("Scan"), onclick: scanDests }));
+
+  // Log: the lines WayHop and the core printed since they started, from memory (GET /api/logs), with
+  // a level filter, a search and a download. Nothing is fetched until it is asked for.
+  const logSrc = el("select", { "aria-label": t("Source") },
+    el("option", { value: "wayhop" }, "WayHop"), el("option", { value: "sing-box" }, "sing-box"));
+  const logLevel = el("select", { "aria-label": t("Filter") },
+    el("option", { value: "" }, t("All lines")), el("option", { value: "warn" }, t("Warnings and errors")),
+    el("option", { value: "error" }, t("Errors")));
+  const logFind = el("input", { type: "search", placeholder: t("Find in the log"), "aria-label": t("Find in the log") });
+  const logPre = el("pre", { class: "log-view", tabindex: "0" });
+  const logCount = el("div", { class: "hint", style: "margin-top:6px" });
+  const logBody = el("div", {});
+  const LOG_ERR = /\b(error|fatal|panic|failed)\b/i, LOG_WARN = /\b(warn|warning)\b/i;
+  let logLines = null;
+  function paintLog() {
+    if (!logLines) return;
+    const q = logFind.value.trim().toLowerCase(), lvl = logLevel.value;
+    const shown = logLines.filter(l => (!q || l.toLowerCase().includes(q)) &&
+      (!lvl || LOG_ERR.test(l) || (lvl === "warn" && LOG_WARN.test(l))));
+    logPre.textContent = shown.length ? shown.join("\n") : t("No lines match.");
+    logCount.textContent = t("{0} of {1} lines", shown.length, logLines.length);
+    logPre.scrollTop = logPre.scrollHeight;
+  }
+  async function loadLog() {
+    try {
+      const r = await api.get("/api/logs?source=" + encodeURIComponent(logSrc.value));
+      logLines = r.lines || [];
+      logBody.innerHTML = "";
+      logBody.append(logPre, logCount);
+      paintLog();
+    } catch (e) { logBody.innerHTML = ""; logBody.appendChild(el("div", { class: "hint", style: "color:var(--err)" }, errNode(e.message))); }
+  }
+  function downloadLog() {
+    if (!logLines) return;
+    const a = el("a", { href: URL.createObjectURL(new Blob([logLines.join("\n") + "\n"], { type: "text/plain" })),
+      download: "wayhop-" + logSrc.value + "-log.txt" });
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }
+  logSrc.addEventListener("change", () => { if (logLines) loadLog(); });
+  logLevel.addEventListener("change", paintLog);
+  logFind.addEventListener("input", paintLog);
+  logBody.appendChild(emptyBlock(t("Not loaded yet."), { label: t("Load"), onclick: loadLog }));
+  view.appendChild(el("div", { class: "card", "data-group": "reports" },
+    el("div", { class: "row-between", style: "margin-bottom:8px" },
+      el("div", { class: "card-title" }, t("Log")),
+      el("div", { class: "log-actions" },
+        el("button", { class: "btn btn-sm", type: "button", onclick: loadLog }, t("Refresh now")),
+        el("button", { class: "btn btn-sm", type: "button", onclick: downloadLog }, t("Download")))),
+    el("div", { class: "hint", style: "margin-bottom:8px" },
+      t("What WayHop and sing-box printed since they started, kept in memory only. Lines can name devices, addresses and servers: read them before you share them.")),
+    el("div", { class: "log-filters" }, logSrc, logLevel, logFind),
+    logBody));
 
   // Log analysis — paste a log (or load sing-box's) -> known-error cards.
   const ta = el("textarea", { placeholder: "Paste engine log lines (sing-box / Xray / WireGuard…) to find known errors.", style: "min-height:110px;font-family:ui-monospace,Consolas,monospace;font-size:12px" });

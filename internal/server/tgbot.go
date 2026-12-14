@@ -506,6 +506,21 @@ func (in telegramSettingsIn) apply(t *config.Telegram) {
 	t.Digest = strings.TrimSpace(in.Digest)
 }
 
+// errQuietHoursEmpty refuses quiet hours that start when they end: the outbox reads that as no quiet
+// time at all (tgbot inQuietHours), while the form showed them on (U-F9).
+var errQuietHoursEmpty = errors.New("quiet hours must start and end at different times: the same time for both means no quiet time at all; pick an end time, or untick Quiet hours")
+
+// quietHoursChange refuses a write that sets quiet hours with the same start and end. Checked here,
+// for the value this write adds or changes, not in config.Validate: a config.json that already holds
+// such a pair still loads and saves.
+func (in telegramSettingsIn) quietHoursChange(saved config.Telegram) error {
+	from, to := strings.TrimSpace(in.QuietFrom), strings.TrimSpace(in.QuietTo)
+	if from == "" || from != to || (from == saved.QuietFrom && to == saved.QuietTo) {
+		return nil
+	}
+	return errQuietHoursEmpty
+}
+
 // errTokenFollowsServer refuses to send the saved token to a Bot API server it was not saved for.
 // The token is write-only: the panel never shows it again. Without this, anyone at the panel could
 // point api_base at a host of their own, press Check (or Save), and receive the token in the request
@@ -544,6 +559,9 @@ func (s *Server) handleTelegramPut(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.UpdateTelegram(func(t *config.Telegram) error {
 		if err := in.tokenFollowsServer(*t); err != nil {
+			return err
+		}
+		if err := in.quietHoursChange(*t); err != nil {
 			return err
 		}
 		in.apply(t)

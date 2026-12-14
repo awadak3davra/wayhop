@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"net"
 	"net/http"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -70,7 +72,51 @@ func (s *Server) handleServers(w http.ResponseWriter, r *http.Request) {
 		sv.User = "root"
 	}
 	if sv.ID == "" {
-		sv.ID = "srv-" + slug(sv.Host)
+		// An add (no id). One for a host:port already saved used to overwrite that record's name and
+		// user without a word: it is refused with the record it would replace, unless the request
+		// says ?replace=1, which then replaces that record under its own id.
+		var existing *serverstore.Server
+		for _, o := range s.servers.List() {
+			if strings.EqualFold(o.Host, sv.Host) && o.Port == sv.Port {
+				existing = &o
+				break
+			}
+		}
+		switch {
+		case existing != nil && r.URL.Query().Get("replace") != "1":
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error":    fmt.Sprintf("A server for %s already exists (%s).", net.JoinHostPort(sv.Host, strconv.Itoa(sv.Port)), existing.Name),
+				"code":     "SERVER_EXISTS",
+				"existing": existing,
+			})
+			return
+		case existing != nil:
+			// What the form does not send is a fact about that server, not about the record: kept.
+			sv.ID = existing.ID
+			if sv.Installed == nil {
+				sv.Installed = existing.Installed
+			}
+			sv.Hardened = sv.Hardened || existing.Hardened
+			if sv.Note == "" {
+				sv.Note = existing.Note
+			}
+			if sv.CreatedAt == "" {
+				sv.CreatedAt = existing.CreatedAt
+			}
+			if sv.LastJob == "" {
+				sv.LastJob = existing.LastJob
+			}
+		default:
+			// The id comes from the host alone, so the same host on another port took the other
+			// record's id and replaced it. That one gets an id of its own.
+			sv.ID = "srv-" + slug(sv.Host)
+			for _, o := range s.servers.List() {
+				if o.ID == sv.ID {
+					sv.ID = "srv-" + slug(sv.Host) + "-" + strconv.Itoa(sv.Port)
+					break
+				}
+			}
+		}
 	}
 	if sv.Name == "" {
 		sv.Name = sv.Host

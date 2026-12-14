@@ -114,7 +114,10 @@ const endpoints = [
 const groups = [
   // A group's kind IS "type"; only endpoints call it "protocol".
   { id: 'seed-grp-eu', name: 'Europe failover', type: 'urltest',
-    members: ['seed-vless-de', 'seed-hy2-nl', 'seed-trojan-fi'] },
+    // The switched-off exit (seed-trojan-fi) is not a member: the daemon refuses a group that holds a
+    // disabled member, and with the group missing the Streaming list below pointed at nothing and
+    // blocked every Apply on a fresh demo.
+    members: ['seed-vless-de', 'seed-hy2-nl'] },
   { id: 'seed-grp-any', name: 'Any working exit', type: 'urltest',
     members: ['seed-vless-de', 'seed-hy2-nl', 'seed-wg-home', 'seed-broken-uk'] },
   // A group the KERNEL routes, holding one member it can elect and one it cannot. This is the shape
@@ -192,11 +195,12 @@ async function seedDNSRules() {
 
 let made = 0;
 const put = async (label, path, items) => {
+  let saved = 0;
   for (const it of items) {
-    try { await post(path, it); made++; }
-    catch (e) { console.error(`  ${label} ${it.id}: ${e.message.split('\n')[0]}`); }
+    try { await post(path, it); made++; saved++; }
+    catch (e) { console.error(`  ${label} ${it.id}: ${e.message.split('\n')[0]}`); process.exitCode = 1; }
   }
-  console.log(`  ${label}: ${items.length} submitted`);
+  console.log(`  ${label}: ${saved}/${items.length} saved`);
 };
 
 await put('endpoints', '/api/endpoints', endpoints);

@@ -7,7 +7,7 @@
 [English](README.md) · **Русский** · [Українська](readme/README.uk.md) · [Беларуская](readme/README.be.md) · [Deutsch](readme/README.de.md) · [Español](readme/README.es.md) · [Français](readme/README.fr.md) · [Português](readme/README.pt.md) · [Türkçe](readme/README.tr.md) · [فارسی](readme/README.fa.md) · [简体中文](readme/README.zh-CN.md)
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-22a06b?style=flat-square)](LICENSE)
-[![Release](https://img.shields.io/badge/release-v0.6.4-0097dc?style=flat-square)](../../releases/latest)
+[![Release](https://img.shields.io/badge/release-v0.6.5-0097dc?style=flat-square)](../../releases/latest)
 [![Go](https://img.shields.io/badge/go-1.25+-00ADD8?style=flat-square&logo=go&logoColor=white)](go.mod)
 [![Platforms](https://img.shields.io/badge/router-OpenWrt%20%C2%B7%20Keenetic%20%C2%B7%20Entware-151c28?style=flat-square)](#поддерживаемые-платформы-и-процессоры)
 [![Arches](https://img.shields.io/badge/arch-mipsle%20%C2%B7%20mips%20%C2%B7%20arm%20%C2%B7%20arm64%20%C2%B7%20amd64-555?style=flat-square)](#поддерживаемые-платформы-и-процессоры)
@@ -59,13 +59,14 @@ Keenetic на стоковой прошивке) и кто сейчас вруч
 
 </details>
 
-## Что нового в 0.6.4
+## Что нового в 0.6.5
 
-- **Подписки:** серверы, записанные одним числом (`3405803777`) или в сокращённом виде
-  (`203.0.28929`), импортируются как обычные адреса, а не отбрасываются как служебные записи.
-- **32-битные роутеры:** метка маршрутизации длиннее 32 бит больше не принимается за метку WayHop.
-- **Переводы:** выверен русский интерфейс, добавлены полный README на русском и краткие README ещё
-  на девяти языках.
+- **Журнал** WayHop и sing-box в Диагностике, с фильтрами и скачиванием.
+- **Закрытие соединений**, которые идут через прокси-ядро, прямо с Панели.
+- **Панель через KeenDNS:** прокси на роутере больше не считается самим роутером, а отдельная
+  настройка считает неудачные входы для каждого посетителя.
+- **Понятнее панель:** проверка перед применением называет, что меняется, отмена возвращает и DNS,
+  а больше ошибок отклоняется при сохранении, а не при применении.
 
 Всё остальное в [списке изменений](CHANGELOG.md).
 
@@ -512,6 +513,14 @@ Telegram недоступен, API-трафик самого бота может
   машина действительно отвечает: один из адресов её интерфейсов, loopback или её имя хоста.
   `allowed_hosts` добавляет записи к этой основе, а не заменяет её, поэтому ошибочный список не
   закроет вам доступ. Это защита от DNS rebinding, которую проверка same-origin дать не может.
+- **Обратный прокси на самом роутере** (HTTPS-доступ KeenDNS на Keenetic, nginx в Entware)
+  подключается к панели с loopback. Запрос, который он передал, никогда не считается запросом с самого
+  роутера, поэтому первая настройка по-прежнему закрывается через 30 минут после запуска, а cookie
+  сессии получает флаг `Secure`, если прокси сообщает `X-Forwarded-Proto: https`. Включите
+  Настройки > Безопасность > «За прокси на этом роутере (KeenDNS)», чтобы неудачные входы считались
+  для каждого посетителя отдельно (по последнему адресу в `X-Forwarded-For`), а не блокировали всех
+  сразу, и добавьте домен прокси в адреса, по которым открывается панель. KeenDNS даёт HTTPS, но
+  своей проверки входа у него нет: единственная защита в этом случае пароль панели.
 - **Защита от SSRF.** Загрузка подписок и TLS-проба отказываются подключаться к адресам loopback,
   частным, CGNAT и link-local (включая `169.254.169.254`) и раскодируют IPv4, встроенный в адреса
   NAT64 / 6to4, чтобы имя хоста не провело внутренний адрес мимо проверки.
@@ -560,7 +569,7 @@ make package           # the same, on a Unix build host
 
 ```sh
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath \
-  -ldflags "-s -w -X wayhop/internal/version.Version=0.6.4" \
+  -ldflags "-s -w -X wayhop/internal/version.Version=0.6.5" \
   -o wayhop-arm64 ./cmd/wayhop
 ```
 

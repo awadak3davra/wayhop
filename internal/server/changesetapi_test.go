@@ -227,3 +227,60 @@ func TestEffectiveRoutingModeIsTheRevisionsRule(t *testing.T) {
 		}
 	}
 }
+
+// While a Test window is open, ?against=committed&of=live lists what the Test applied, not an edit
+// saved after the window opened (U-D1): that one waits for the next Apply and is not under test.
+func TestHandleChangeSet_CommittedOfLiveListsOnlyTheTest(t *testing.T) {
+	s := applyhealth_server(t)
+	base := model.Profile{Endpoints: []model.Endpoint{{
+		ID: "a", Name: "Alpha", Engine: model.EngineSingBox, Protocol: model.ProtoTrojan,
+		Server: "203.0.113.9", Port: 443, Enabled: true, Params: map[string]any{"password": "p"},
+	}}}
+	changesetapi_recordBaseline(t, s, base)
+
+	// The Test applies a port change, live but not kept.
+	tested := base
+	tested.Endpoints = []model.Endpoint{base.Endpoints[0]}
+	tested.Endpoints[0].Port = 8443
+	live, err := newDesiredSnapshot(s.config(), tested, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.recordApplied(false, &appliedRevision{
+		Rev: live.DesiredRev, At: 2,
+		Desired:         &appliedDesired{Profile: tested, Config: live.Config},
+		Materialization: applyhealth_demoMaterialization(),
+	})
+	// A rename saved while the window is open.
+	saved := tested
+	saved.Endpoints = []model.Endpoint{tested.Endpoints[0]}
+	saved.Endpoints[0].Name = "Alpha renamed"
+	if err := s.store.Replace(saved); err != nil {
+		t.Fatalf("Replace: %v", err)
+	}
+
+	fields := func(url string) map[string]bool {
+		w := httptest.NewRecorder()
+		s.handleChangeSet(w, httptest.NewRequest(http.MethodGet, url, nil))
+		m := decodeChangeSetResp(t, w)
+		if m["baseline_available"] != true {
+			t.Fatalf("%s: baseline_available = %v (%s)", url, m["baseline_available"], w.Body.String())
+		}
+		out := map[string]bool{}
+		changes, _ := m["changes"].([]any)
+		for _, raw := range changes {
+			ch, _ := raw.(map[string]any)
+			f, _ := ch["field"].(string)
+			out[f] = true
+		}
+		return out
+	}
+	got := fields("/api/changeset?against=committed&of=live")
+	if !got["Port"] || got["Name"] {
+		t.Errorf("of=live should list the tested Port change only, got %v", got)
+	}
+	// Without of=live the saved state is compared, as before: both edits.
+	if all := fields("/api/changeset?against=committed"); !all["Port"] || !all["Name"] {
+		t.Errorf("against=committed should still list both saved edits, got %v", all)
+	}
+}

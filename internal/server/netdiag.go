@@ -86,6 +86,12 @@ func (s *Server) handleNetDiagStream(w http.ResponseWriter, r *http.Request) {
 	// probe to that interface, so ping/traceroute can run through a specific
 	// tunnel/link instead of only the WAN. WAN / proxy egresses resolve to "".
 	iface := s.egressIface(strings.TrimSpace(r.URL.Query().Get("egress")))
+	// A tool the router does not have is a failed run, said in a sentence, before the stream opens:
+	// streamed, the run ended "done" with the exec error as its only line.
+	if msg := netdiag.MissingTool(tool); msg != "" {
+		writeErr(w, http.StatusFailedDependency, msg)
+		return
+	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")

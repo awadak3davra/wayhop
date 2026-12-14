@@ -138,8 +138,9 @@ func TestParseHydraRoute_IPList(t *testing.T) {
 	if want := []string{"198.51.100.0/24"}; nwg.Target != "nwg1" || !reflect.DeepEqual(nwg.CIDRs, want) || len(nwg.Domains) != 0 {
 		t.Errorf("nwg1 = %+v, want cidrs %v", nwg, want)
 	}
-	// After the blank line the block is closed: a prefix there belongs to nothing.
-	if want := []HydraSkip{{Line: 13, Entry: "192.0.2.128/25", Reason: HydraSkipInvalid}}; !reflect.DeepEqual(got.Skipped, want) {
+	// After the blank line the block is closed: a prefix there belongs to nothing. It is reported as
+	// outside a block, not as invalid (U-F4).
+	if want := []HydraSkip{{Line: 13, Entry: "192.0.2.128/25", Reason: HydraSkipNoBlock}}; !reflect.DeepEqual(got.Skipped, want) {
 		t.Errorf("orphan lines = %+v, want %+v", got.Skipped, want)
 	}
 }
@@ -163,5 +164,21 @@ func TestParseHydraRoute_FormatDetection(t *testing.T) {
 		if got := ParseHydraRoute(text).Format; got != want {
 			t.Errorf("format of %q = %q, want %q", text, got, want)
 		}
+	}
+}
+
+// U-F4: a blank line ends the block (README), but parsing goes on: a later "/target" opens a new block,
+// a valid prefix outside any block is "no_block", and only real garbage is "invalid".
+func TestParseHydraRoute_IPListAfterBlankLine(t *testing.T) {
+	got := ParseHydraRoute("/nwg0\n198.51.100.0/24\n\n203.0.113.0/24\nzzz-not-valid\n/nwg1\n192.0.2.0/24\n")
+	if len(got.Targets) != 2 || got.Targets[1].Target != "nwg1" || !reflect.DeepEqual(got.Targets[1].CIDRs, []string{"192.0.2.0/24"}) {
+		t.Fatalf("targets = %+v: the block after the blank line was not read", got.Targets)
+	}
+	want := []HydraSkip{
+		{Line: 4, Entry: "203.0.113.0/24", Reason: HydraSkipNoBlock},
+		{Line: 5, Entry: "zzz-not-valid", Reason: HydraSkipInvalid},
+	}
+	if !reflect.DeepEqual(got.Skipped, want) {
+		t.Errorf("skipped = %+v, want %+v", got.Skipped, want)
 	}
 }

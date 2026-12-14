@@ -254,8 +254,7 @@ func (s *Server) localDemoAuthBypass(r *http.Request) bool {
 		return false
 	}
 	bindIP := net.ParseIP(strings.Trim(bindHost, "[]"))
-	peerIP := net.ParseIP(authClientIP(r))
-	return bindIP != nil && bindIP.IsLoopback() && peerIP != nil && peerIP.IsLoopback()
+	return bindIP != nil && bindIP.IsLoopback() && fromRouterItself(r)
 }
 
 // setupWindowOpen reports whether this request may answer first-run setup: choose the password, or
@@ -275,8 +274,8 @@ func (s *Server) setupWindowOpen(r *http.Request) bool {
 	if s.authBypass(r) {
 		return true
 	}
-	if peer := net.ParseIP(authClientIP(r)); peer != nil && peer.IsLoopback() {
-		return true
+	if fromRouterItself(r) {
+		return true // a proxy on the router (KeenDNS) connects from loopback too: proxyhdr.go
 	}
 	return s.auth.now().Sub(s.auth.started) < authSetupWindow
 }
@@ -333,7 +332,7 @@ func (manager *authManager) newSession(w http.ResponseWriter, r *http.Request, p
 	manager.mu.Unlock()
 	http.SetCookie(w, &http.Cookie{
 		Name: authSessionCookie, Value: token, Path: "/", HttpOnly: true,
-		Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode,
+		Secure: requestHTTPS(r), SameSite: http.SameSiteStrictMode,
 		MaxAge: int(authSessionAbsolute.Seconds()),
 	})
 	return session, nil
@@ -373,7 +372,7 @@ func (manager *authManager) revokeRequestSession(r *http.Request) {
 func clearSessionCookie(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, &http.Cookie{
 		Name: authSessionCookie, Value: "", Path: "/", HttpOnly: true,
-		Secure: r != nil && r.TLS != nil, SameSite: http.SameSiteStrictMode,
+		Secure: requestHTTPS(r), SameSite: http.SameSiteStrictMode,
 		MaxAge: -1,
 	})
 }
@@ -436,6 +435,18 @@ func constantTextEqual(left, right string) bool {
 	leftHash := sha256.Sum256([]byte(left))
 	rightHash := sha256.Sum256([]byte(right))
 	return subtle.ConstantTimeCompare(leftHash[:], rightHash[:]) == 1
+}
+
+// authClientIP is the client a sign-in attempt counts against: the peer, or with TrustProxyHeaders
+// the client a proxy on this router named (forwardedClient). The global failure budget still bounds
+// whatever a proxy that does not write X-Forwarded-For lets a visitor put there.
+func (s *Server) authClientIP(r *http.Request) string {
+	if s != nil && s.config().TrustProxyHeaders {
+		if client := forwardedClient(r); client != "" {
+			return client
+		}
+	}
+	return authClientIP(r)
 }
 
 func authClientIP(r *http.Request) string {
@@ -732,7 +743,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	bufferAuthBody(r)
 	s.auth.loginMu.Lock()
 	defer s.auth.loginMu.Unlock()
-	ip := authClientIP(r)
+	ip := s.authClientIP(r)
 	if !s.auth.throttle(r.Context(), ip) {
 		writeAuthError(w, http.StatusTooManyRequests, AuthCodeRateLimited, "too many login attempts; try again later")
 		return
@@ -798,7 +809,7 @@ func (s *Server) handleAuthPassword(w http.ResponseWriter, r *http.Request) {
 		writeAuthError(w, http.StatusForbidden, AuthCodeSetupRequired, "no operator credentials are configured yet")
 		return
 	}
-	ip := authClientIP(r)
+	ip := s.authClientIP(r)
 	if !s.auth.throttle(r.Context(), ip) {
 		writeAuthError(w, http.StatusTooManyRequests, AuthCodeRateLimited, "too many attempts; try again later")
 		return

@@ -515,6 +515,7 @@ func (s *Server) rawFindings(ctx context.Context, desired DesiredSnapshot, capse
 	}
 	raw = append(raw, s.endpointFindings(prof, capset)...)
 	raw = append(raw, unfetchedFeedFindings(&prof)...)
+	raw = append(raw, sourceFailureFindings(&prof, s.sourceFailureFor)...)
 	raw = append(raw, s.dnsPortFindings(cfg, prof)...)
 	raw = append(raw, s.dnsPlaneFindings(cfg, prof)...)
 	raw = append(raw, tlsFragmentFindings(&prof, desiredRoutingMode(cfg))...)
@@ -667,6 +668,34 @@ func unfetchedFeedFindings(p *model.Profile) []PlanFinding {
 				Remedy: "Click «↻ Refresh sources» on the Routing page, then review again.",
 			})
 		}
+	}
+	return out
+}
+
+// sourceFailureFindings names an enabled list whose rule-set source (the "From URL" .srs/.json) failed
+// its last reachability probe. By design the daemon does not download such a source: the generator
+// emits it as a remote rule_set (generator.routingFrom) and sing-box fetches it itself when it starts,
+// so there is no cache here to block on the way unfetchedFeedFindings does for CIDR and domain feeds.
+// What the review can do is say, before Apply, that the source is failing and what that means: a
+// rule-set the core cannot fetch at start stops the core, and the Apply then rolls back.
+// failure is Server.sourceFailureFor, passed in so the shape stays testable without a Server.
+func sourceFailureFindings(p *model.Profile, failure func(*model.RoutingList) (string, bool)) []PlanFinding {
+	var out []PlanFinding
+	for i := range p.RoutingLists {
+		rl := &p.RoutingLists[i]
+		if !rl.Enabled || rl.Source == "" || !generator.SingboxConsumableSource(rl) {
+			continue
+		}
+		// The probe's own error is on the list's row; the review groups lists under one sentence.
+		if _, failing := failure(rl); !failing {
+			continue
+		}
+		// BlocksFeature: Apply stays possible (the source may answer again by then), but only after the
+		// operator has read this and confirmed it. The texts are findingTemplate's, so they live once.
+		f := PlanFinding{ID: "list.source_failing", Setting: "routing list", Item: listName(rl),
+			Severity: platform.SeverityDegraded, Reason: platform.ReasonSavedValueIncompat, Blocks: platform.BlocksFeature}
+		_, _, f.Detail, f.Remedy = findingTemplate(f)
+		out = append(out, f)
 	}
 	return out
 }
@@ -1981,6 +2010,12 @@ func findingTemplate(f PlanFinding) (code, title, detail, remedy string) {
 		return "KERNEL_RULE_DROPPED", "Rule is not carried in fast mode",
 			"The kernel plane cannot carry this rule and fast mode has no TUN fallback.",
 			"Use kernel-compatible matchers or choose a mode with a TUN fallback."
+	case f.ID == "list.source_failing":
+		return "LIST_SOURCE_FAILING", "A list's source is not answering",
+			"The list's source did not answer its last check (the error is on the list's row on the Routing page). " +
+				"The proxy core downloads this list itself when it starts; if the download still fails then, " +
+				"the core does not start and the Apply rolls back to the previous configuration.",
+			"Check the list's URL and its «Download via» path, or switch the list off, then click «↻ Refresh sources» and review again."
 	case f.ID == "list.ndm_policy_missing":
 		return "NDM_POLICY_MISSING", "Routing list is sent to an access policy the router does not have",
 			"An enabled routing list names a KeeneticOS access policy that NDM no longer reports.",

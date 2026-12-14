@@ -36,3 +36,18 @@ func TestTelegramChatAlertsOffAndClone(t *testing.T) {
 		t.Fatal("Redacted shares a chat's switches with the original")
 	}
 }
+
+// U-D6: a Bot API server of "https://" passed the prefix check, and the bot then failed every
+// request with "no Host in request URL".
+func TestTelegramAPIBaseNeedsAHost(t *testing.T) {
+	for _, bad := range []string{"http://", "https://", "https:///bot", "https://bad host/", "ftp://x.y", "api.example.com"} {
+		if err := (Telegram{APIBase: bad}).Validate(); err == nil {
+			t.Errorf("api_base %q validated", bad)
+		}
+	}
+	for _, good := range []string{"https://api.example.com", "http://192.0.2.5:8081", "http://[2001:db8::1]:8081/"} {
+		if err := (Telegram{APIBase: good}).Validate(); err != nil {
+			t.Errorf("api_base %q: %v", good, err)
+		}
+	}
+}

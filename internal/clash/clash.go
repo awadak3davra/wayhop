@@ -262,6 +262,28 @@ func (c *Client) Connections(ctx context.Context) (Connections, error) {
 	return out, err
 }
 
+// CloseConnection closes one of the core's connections (DELETE /connections/{id}). A connection that
+// already ended is not an error: the core answers 204 either way.
+func (c *Client) CloseConnection(ctx context.Context, id string) error {
+	u := *c.base
+	u.Path = "/connections/" + id
+	u.RawPath = "/connections/" + url.PathEscape(id)
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, u.String(), nil)
+	if err != nil {
+		return err
+	}
+	c.auth(req)
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("clash close connection: status %d", resp.StatusCode)
+	}
+	return nil
+}
+
 // Select sets the chosen member of a selector group (PUT /proxies/{group}).
 func (c *Client) Select(ctx context.Context, group, name string) error {
 	u := *c.base

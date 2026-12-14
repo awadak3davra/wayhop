@@ -29,6 +29,9 @@ type Conn struct {
 	DownBytes int64  `json:"down_bytes"`      // reply-direction bytes (remote → client)
 	Mark      uint32 `json:"mark"`            // connmark = egress fwmark once pbr saves it (0 = general/WAN)
 	Exit      string `json:"exit,omitempty"`  // resolved egress tag (server-side, via the pbr plan)
+	// CoreID is the core's id for a flow it terminates (its Clash connection), so the panel can
+	// close it; "" for a flow the kernel carries alone, which nothing here can close.
+	CoreID string `json:"core_id,omitempty"`
 	// Offloaded: the flow runs on a flowtable fast path ([OFFLOAD] or [HW_OFFLOAD]). Its byte counts
 	// keep moving only when the flowtable counts, which WayHop's own does not.
 	Offloaded bool `json:"-"`
@@ -162,6 +165,7 @@ func (s *Server) handleConntrack(w http.ResponseWriter, r *http.Request) {
 	}
 	// A flow the core terminates carries no mark that says where it went: the core's own route, as
 	// the trace reads it (connLabels), asked only when such a flow is in the table.
+	var coreIDs map[string]string // client "ip:port" -> the core's connection id, once fetched
 	labels := s.connLabels(func() map[string]string {
 		if s.clash == nil {
 			return map[string]string{}
@@ -172,9 +176,15 @@ func (s *Server) handleConntrack(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return map[string]string{}
 		}
+		coreIDs = coreConnIDs(cs.Connections)
 		return coreRoutes(cs.Connections)
 	})
 	conns, total, exits, cl := conntrackSummary(string(data), labels, readLeases(), 80)
+	for i := range conns {
+		if conns[i].Sport > 0 {
+			conns[i].CoreID = coreIDs[flowKey(conns[i].Src, strconv.Itoa(conns[i].Sport))]
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"available": true,
 		"total":     total, // pre-cap connection count

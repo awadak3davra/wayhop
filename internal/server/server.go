@@ -98,6 +98,10 @@ type Server struct {
 	// routingProbes holds each routing list source's last reachability answer (handleRoutingStatus).
 	routingProbeMu sync.Mutex
 	routingProbes  map[string]routingProbe
+	// sourceFailures holds, per routing list ID, the last failed probe of its rule-set source; a
+	// successful probe deletes it. Unlike routingProbes it does not expire, so Review still names a
+	// failing source minutes after the Routing page showed it (see sourceFailureFindings).
+	sourceFailures map[string]sourceFailure
 
 	cfgMu sync.Mutex // serializes all s.cfg field writes + Save() + reads
 	// sbConfigPath mirrors s.cfg.SingBox.Config for readers that cannot take cfgMu (stateDir runs on
@@ -583,6 +587,7 @@ func (s *Server) Handler() http.Handler {
 	s.route(mux, authRouteProtected, "GET /api/system/recent", s.handleSystemRecent)         // RAM-only per-iface history (seeds the graph on load)
 	s.route(mux, authRouteProtected, "GET /api/traffic/outbounds", s.handleTrafficOutbounds) // per-outbound rates so proxy exits (VLESS/SOCKS) show a speed
 	s.route(mux, authRouteProtected, "GET /api/connections", s.handleConnections)
+	s.route(mux, authRouteProtected, "DELETE /api/connections/{id}", s.handleCloseConnection)
 	s.route(mux, authRouteProtected, "GET /api/conntrack", s.handleConntrack)
 	s.route(mux, authRouteProtected, "GET /api/exit-ip", s.handleExitIP)
 	s.route(mux, authRouteProtected, "GET /api/exit-ips", s.handleExitIPs)
@@ -603,6 +608,7 @@ func (s *Server) Handler() http.Handler {
 
 	// Diagnostics + error knowledgebase.
 	s.route(mux, authRouteProtected, "GET /api/diagnostics", s.handleDiagnostics)
+	s.route(mux, authRouteProtected, "GET /api/logs", s.handleLogs)
 	s.route(mux, authRouteProtected, "POST /api/diagnostics", s.handleDiagnosticsAnalyze)
 	s.route(mux, authRouteProtected, "GET /api/diagnostics/trace", s.handleTrace)
 	s.route(mux, authRouteProtected, "GET /api/diagnostics/flash", s.handleFlashWrites) // flash writes per file class since start

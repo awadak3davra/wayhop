@@ -332,7 +332,22 @@ const DIST = 'web/dist';
 // +200 B (288504 B locally, 288914 B on CI): the review of the Russian strings added since 0.5.12
 // corrected 100 of them (meaning errors, one term per concept, grammar); the initial ru.js grew by
 // 109 B gzip. Correct Russian was the point, so the strings were not cut back to the old size.
-const BUDGET = 266 * 1000 + 12105 + 4200 + 4000 + 400 + 100 + 300 + 200 + 200 + 800 + 500 + 200;
+// +2300 B (290690 B measured locally, +1685 B over; CI has measured about 400 B above local): the
+// fixes from the click-through pass of 2026-12-13. Undo of a delete or switch-off now also puts back
+// DNS resolvers, DNS rules and carried connections; the switch asks before it turns off a group
+// member; the Safe Test banner counts only what the test applied; raw errors are said in words; the
+// Telegram card refreshes. That code is shared by several pages (the Dashboard switch, Review, the
+// Settings cards), so it stays in app.js, and its strings in the initial dictionary.
+// +2700 B (293560 B measured locally, about +2250 B over; CI runs about 400 B above local): the second
+// round of the same pass. Review names connections, groups and resolvers instead of ids and says
+// which fields changed; a refused undo, a failing list source and the common network errors are said
+// in words (ERR_KINDS grew by nine kinds); a restore reports the secret values it kept. Review and
+// the error mapper serve every page, so the code and its Russian stay in the initial payload.
+// +800 B for 0.6.5 (294262 B measured locally, 257 B over; CI runs about 400 B above local): Settings'
+// "Behind a proxy on this router (KeenDNS)" switch with its hint, and the Dashboard's close button on a
+// live-connection group, each with its ten translations. Settings and the Dashboard are initial-payload
+// pages, so their strings stay in the initial dictionary.
+const BUDGET = 266 * 1000 + 12105 + 4200 + 4000 + 400 + 100 + 300 + 200 + 200 + 800 + 500 + 200 + 2300 + 2700 + 800;
 
 const gz = (buf) => zlib.gzipSync(buf, { level: 9 }).length;
 

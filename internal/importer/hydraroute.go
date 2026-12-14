@@ -42,6 +42,10 @@ const (
 	HydraSkipLeadingDot = "leading_dot"
 	// HydraSkipDisabled is an entry of an ip.list block switched off with "#/".
 	HydraSkipDisabled = "disabled"
+	// HydraSkipNoBlock is a well-formed ip.list entry outside any "/target" block: before the first
+	// one, or after the blank line that ends a block. HydraRoute routes it nowhere, so it is not
+	// carried, but it is no "invalid" line (U-F4): the fix is a "/target" line above it.
+	HydraSkipNoBlock = "no_block"
 )
 
 // HydraSkip is one entry that was not carried.
@@ -241,7 +245,11 @@ func (b *hydraBuilder) parseIPList(lines []string) {
 			}
 		case strings.HasPrefix(t, "#"):
 		case cur < 0:
-			b.skip(-1, line, t, HydraSkipInvalid)
+			reason := HydraSkipInvalid
+			if _, ok := cidrfeed.NormalizeCIDR(t); ok || strings.HasPrefix(strings.ToLower(t), "geoip:") {
+				reason = HydraSkipNoBlock
+			}
+			b.skip(-1, line, t, reason)
 		case disabled:
 			b.skip(cur, line, t, HydraSkipDisabled)
 		case strings.HasPrefix(strings.ToLower(t), "geoip:"):
