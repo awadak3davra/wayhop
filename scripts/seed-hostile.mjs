@@ -97,7 +97,10 @@ for (let i = 0; i < PAYLOADS.length; i++) {
 {
   const r = await post('/api/routing', {
     id: 'hx-rl-0', name: PAYLOADS[1], outbound: 'hx-ep-0', enabled: true,
-    manual: [PAYLOADS[0], 'plain.example'],
+    // The payload is the list's NAME: since 0.6.5 an entry that is not a site name or an address is
+    // refused when the list is saved, and with it the whole list, the DNS rule that points at it and
+    // what the Dashboard shows of it.
+    manual: ['plain.example', 'other.example'],
   });
   if (r.ok) accepted++; else { refused++; refusals.push(`routing list: ${r.status} ${r.text}`); }
 }
@@ -114,7 +117,11 @@ for (let i = 0; i < PAYLOADS.length; i++) {
     refusals.push('dns rule: no DNS server exists to point a rule at');
   } else {
     const rules = (dns.rules || []).filter((r) => !String(r.id || '').startsWith('hx-'));
-    rules.unshift({ id: 'hx-dns-0', domain_suffix: [PAYLOADS[0], 'plain.example'], server: server.tag });
+    // The payload rides in the routing list's name (hx-rl-0, PAYLOADS[1]) that the rule points at: since
+    // 0.6.5 a domain that is not a site name is refused when the rule is saved, so a payload in
+    // domain_suffix is never stored and the DNS page had nothing hostile to render. A list name is
+    // free text the DNS page shows for the rule.
+    rules.unshift({ id: 'hx-dns-0', rule_sets: ['hx-rl-0'], domain_suffix: ['plain.example'], server: server.tag });
     // Whole-document PUT with If-Match, like the seeders: without the revision the daemon refuses,
     // and a body of the wrong SHAPE is a full replacement with an empty document — it answers 200 and
     // wipes every rule and server, which is how this file's author lost the demo's DNS once.

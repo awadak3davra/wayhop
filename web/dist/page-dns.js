@@ -1876,7 +1876,7 @@ function dnsQueryPath(nat, tun) {
   // More than a few rules: a selection box per rule and a batch bar above them (wave 6; RULES T2-T4).
   const bulk = rules.length > DNS_BULK_MIN ? dnsRuleBulkBar(rules) : null;
   rules.forEach((r, i) => {
-    const parts = (r.rule_sets || []).map(x => nameOf(x) || x)
+    const parts = (r.rule_sets || []).map(dnsListName)
       .concat(r.domain_suffix || [], r.domain || [], r.geosite || []);
     const match = parts.length ? parts.join(", ") : t("(no match)");
     const row = branchRow(String(i + 1), match, r.server, false);
@@ -1984,8 +1984,14 @@ function dnsRuleKey(r, i) { return r && r.id ? "id:" + r.id : "at:" + i; }
 function dnsRulesByKeys(keys) {
   return (dnsState.rules || []).filter((r, i) => keys.has(dnsRuleKey(r, i)));
 }
+// dnsListName is a rule's routing list by the name the operator gave it. rule_sets holds list ids, and
+// nameOf only knows connections and groups, so a rule used to read "rl-3f2a" for the list "Telegram".
+function dnsListName(id) {
+  const rl = ((state.profile && state.profile.routing_lists) || []).find(l => l.id === id);
+  return (rl && (rl.name || rl.id)) || id;
+}
 function dnsRuleMatch(r) {
-  const parts = (r.rule_sets || []).map(x => nameOf(x) || x).concat(r.domain_suffix || [], r.domain || [], r.geosite || []);
+  const parts = (r.rule_sets || []).map(dnsListName).concat(r.domain_suffix || [], r.domain || [], r.geosite || []);
   return parts.length ? parts.join(", ") : t("(no match)");
 }
 

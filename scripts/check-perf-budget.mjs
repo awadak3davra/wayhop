@@ -347,7 +347,9 @@ const DIST = 'web/dist';
 // "Behind a proxy on this router (KeenDNS)" switch with its hint, and the Dashboard's close button on a
 // live-connection group, each with its ten translations. Settings and the Dashboard are initial-payload
 // pages, so their strings stay in the initial dictionary.
-const BUDGET = 266 * 1000 + 12105 + 4200 + 4000 + 400 + 100 + 300 + 200 + 200 + 800 + 500 + 200 + 2300 + 2700 + 800;
+// +300 B (294355 B locally; CI measured 294724 B for 294262 B local, +462 B): the DNS page names a
+// rule's routing lists itself, and four strings it shared with the initial page moved back there.
+const BUDGET = 266 * 1000 + 12105 + 4200 + 4000 + 400 + 100 + 300 + 200 + 200 + 800 + 500 + 200 + 2300 + 2700 + 800 + 300;
 
 const gz = (buf) => zlib.gzipSync(buf, { level: 9 }).length;
 
