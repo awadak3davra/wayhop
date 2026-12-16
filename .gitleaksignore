@@ -11,8 +11,10 @@ d0374c3cf3c555bd1311d295e4cc21c4f419a8cc:scripts/check-interaction-fixes.mjs:pri
 5c967013d06f7e91b94d2be90a92f2ac4ae209b2:scripts/check-interaction-fixes.mjs:private-key:2974
 5a3f72698cdc9c8e8ea59755142402d8dc3861d6:scripts/check-interaction-fixes.mjs:private-key:2974
 
-# The 0.6.6 public commit: generic-api-key read `key = svcKeyIPv6Hint` / `key = svcKeyIPv4Hint`
-# in stripAddressHint as a key literal. Those are SVCB SvcParamKey constants (RFC 9460), not
-# secrets. Pinned to these two findings, not to the rule, file or commit.
+# The 0.6.6 public commit: generic-api-key read the two assignments of SVCB SvcParamKey
+# constants (RFC 9460) in stripAddressHint as key literals; they are not secrets. Pinned to
+# these two findings, not to the rule, file or commit. d6926ed quoted those assignments in
+# this comment and was flagged for it too; that one finding is pinned as well.
 7900f0ad6ed1e3a6517f501520dcfd6bab8b34f8:internal/dnsfwd/strategy.go:generic-api-key:195
 7900f0ad6ed1e3a6517f501520dcfd6bab8b34f8:internal/dnsfwd/strategy.go:generic-api-key:197
+d6926ed0f16cd4f6e725d8de6986a1a1a2058d86:.gitleaksignore:generic-api-key:14
