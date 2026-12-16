@@ -92,6 +92,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      # Docker Hub rate-limits anonymous pulls from the shared runner addresses: on 2026-12-16 this
+      # job failed three times in a row on "429 Too Many Requests" from auth.docker.io before running
+      # a single check. mirror.gcr.io is Google's read-through cache of Docker Hub. Every image here
+      # is pinned by digest, so the bytes are still the ones the digest names; an image the mirror
+      # does not hold falls through to Docker Hub as before. The runner's own daemon.json is merged,
+      # not replaced.
+      - name: Docker Hub pulls through mirror.gcr.io
+        run: |
+          f=/etc/docker/daemon.json
+          [ -s "$f" ] || echo '{}' | sudo tee "$f" >/dev/null
+          sudo jq '. + {"registry-mirrors": ["https://mirror.gcr.io"]}' "$f" | sudo tee "$f.new" >/dev/null
+          sudo mv "$f.new" "$f"
+          sudo systemctl restart docker
+          docker info --format 'registry mirrors: {{.RegistryConfig.Mirrors}}'
       - name: shellcheck packaging scripts
         run: |
           docker run --rm --network none --read-only -v "$PWD:/repo:ro" -w /repo "$SHELLCHECK_IMAGE" \
