@@ -93,6 +93,30 @@ func NumericIPv4(host string) (net.IP, bool) {
 	return net.IPv4(byte(addr>>24), byte(addr>>16), byte(addr>>8), byte(addr)).To4(), true
 }
 
+// misreadNumericServer reports a server written as a number that reads as an address in 0.0.0.0/8
+// other than 0.0.0.0 itself ("120" is 0.0.0.120 to inet_aton; Go's resolver asks DNS for it as a name)
+// on a port a server can have. No client connects to it, so it is still refused, but nothing in it says
+// "message": a provider's info entry uses 0.0.0.0, port 0 or 1, a name or the placeholder account. An
+// entry named like a server with such a host is a server whose address came out wrong, and its line is
+// reported as not imported, with the reason, rather than shown as the provider's message (issue #1).
+func misreadNumericServer(host string, port int) bool {
+	if port < 2 || port > 65535 {
+		return false
+	}
+	ip, ok := NumericIPv4(strings.Trim(strings.TrimSpace(host), "[]"))
+	return ok && ip.To4() != nil && ip.To4()[0] == 0 && !ip.IsUnspecified()
+}
+
+// infoEntry decides a share-link line from its server, port, account and name: a placeholder address,
+// the placeholder account or a status-message name, except a misread numeric server under a name that
+// reads as a server's (misreadNumericServer).
+func infoEntry(host string, port int, zeroID bool, name string) bool {
+	if zeroID || InfoName(name) {
+		return true
+	}
+	return PlaceholderServer(host, port) && !misreadNumericServer(host, port)
+}
+
 // PlaceholderCredential reports the all-zero UUID, which provider panels (Remnawave among them) put
 // in the entries that only carry a message: no server accepts it as an account.
 func PlaceholderCredential(id string) bool {
@@ -221,7 +245,7 @@ func infoLineName(line string) (string, bool) {
 			return "", false
 		}
 		port, _ := strconv.Atoi(strings.Trim(string(v.Port), `"`))
-		if strings.TrimSpace(v.PS) == "" || !(PlaceholderServer(v.Add, port) || PlaceholderCredential(v.ID) || InfoName(v.PS)) {
+		if strings.TrimSpace(v.PS) == "" || !infoEntry(v.Add, port, PlaceholderCredential(v.ID), v.PS) {
 			return "", false
 		}
 		return v.PS, true
@@ -255,7 +279,7 @@ func infoLineName(line string) (string, bool) {
 		port = -1 // no port given: the host alone decides
 	}
 	zeroID := u.User != nil && PlaceholderCredential(u.User.Username())
-	if strings.TrimSpace(name) == "" || !(PlaceholderServer(host, port) || zeroID || InfoName(name)) {
+	if strings.TrimSpace(name) == "" || !infoEntry(host, port, zeroID, name) {
 		return "", false
 	}
 	return name, true

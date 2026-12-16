@@ -70,6 +70,28 @@ func TestWriter_SkipsUnchanged(t *testing.T) {
 	}
 }
 
+// Drop forgets a pending change; with the file gone, the same bytes as before are written again.
+func TestWriter_Drop(t *testing.T) {
+	rec := &recorder{}
+	w := New(filepath.Join(t.TempDir(), "f"), 0o600, Options{Debounce: time.Hour, Write: rec.write})
+	defer w.Close()
+	w.Seed([]byte("same"), time.Now().Add(-48*time.Hour))
+	w.Mark(func() ([]byte, error) { return []byte("pending"), nil })
+	w.Drop(false)
+	if w.Pending() || w.Flush() != nil || rec.count() != 0 {
+		t.Fatalf("a dropped change was kept: pending %v, writes %d", w.Pending(), rec.count())
+	}
+	w.Mark(func() ([]byte, error) { return []byte("same"), nil })
+	if w.Flush(); rec.count() != 0 {
+		t.Fatal("Drop(false) forgot what the file holds")
+	}
+	w.Drop(true)
+	w.Mark(func() ([]byte, error) { return []byte("same"), nil })
+	if w.Flush(); rec.count() != 1 {
+		t.Fatalf("after Drop(true) the file's old bytes were taken as written: writes %d", rec.count())
+	}
+}
+
 // Write-through (zero options) writes synchronously; the rate limit defers a second write.
 func TestWriter_RateLimit(t *testing.T) {
 	rec := &recorder{}

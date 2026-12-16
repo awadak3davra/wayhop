@@ -95,7 +95,10 @@ func checkHWIDRequest(mode, custom string) error {
 // "generate" presents the same device again. Mode "" (the panel could not read the stored choice)
 // keeps the stored HWID for the stored URL and sends none to another URL: an ID one provider knows
 // this router by is not for another provider to see.
-func (s *Server) subscriptionHWID(mode, custom, rawURL string) (string, error) {
+//
+// subID names the subscription whose stored HWID mode "" may keep ("" the first). The generated ID
+// is the router's, one for every subscription: it is kept on the first.
+func (s *Server) subscriptionHWID(mode, custom, rawURL, subID string) (string, error) {
 	s.cfgMu.Lock()
 	defer s.cfgMu.Unlock()
 	sub := &s.cfg.Subscription
@@ -120,9 +123,11 @@ func (s *Server) subscriptionHWID(mode, custom, rawURL string) (string, error) {
 		}
 		return id, nil
 	}
-	if rawURL != sub.URL {
+	stored := s.cfg.SubByID(subID)
+	if stored == nil || rawURL != stored.URL {
 		return "", nil
 	}
+	sub = stored
 	if sub.HWID != "" && !validHWID(sub.HWID) {
 		return "", errStoredHWID
 	}

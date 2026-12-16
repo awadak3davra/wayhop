@@ -3,6 +3,125 @@
 All notable changes to WayHop are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.6.6] — 2026-12-16
+
+Several subscriptions, a traffic history for each connection, Cloudflare WARP, provider channels,
+API tokens, route hints, an AmneziaWG helper, and access through a proxy on the router switched off
+until you allow it.
+
+### Upgrade note
+- **If you open the panel through KeenDNS** (or another proxy on the router, such as an nginx in
+  Entware), it now answers "403" until you switch on Settings › Security › "Allow access through a
+  proxy on this router (KeenDNS)". Switch it on from your home network. If you had already switched
+  that setting on in 0.6.5, nothing changes.
+
+### Added
+- **Several subscriptions** (up to 16). Each one has its own name, refresh interval, filter, removal
+  setting, target group and status. Settings › Subscription has a picker, Rename and Delete; the
+  import dialog asks whether a fetched link is a new subscription or a new link for one you already
+  have; a link one subscription already has is not stored as a second one. Deleting a subscription
+  keeps its connections. The first subscription stays where 0.6.5
+  reads it, so going back to 0.6.5 keeps it working.
+- **Traffic history per connection:** the connection's detail shows the total, average and busiest
+  minute over 5 minutes, an hour and a day, with a bar per minute for the last hour. It is kept in
+  memory only and is never written to flash.
+- **Cloudflare WARP as a ready-made exit:** a WARP tab in "Add connection" registers a free WARP
+  device from the router and makes a WireGuard or AmneziaWG connection to the WARP address that
+  answers the handshake fastest. The registration is kept, so making the connection again does not
+  make another account; it can be deleted at Cloudflare from the same tab. Registering accepts
+  Cloudflare's terms.
+- **Provider channels (Multi-WAN, OpenWrt):** a WireGuard or AmneziaWG tunnel's path to its server
+  can be a list of provider channels (wan, wwan, lte) in order of preference. When the channel in use
+  fails, the tunnel moves to the next one, and back when the first works again. Only the route to the
+  tunnel's server changes, in memory; with mwan3 running, WayHop leaves the channels to it.
+- **API tokens for scripts** in Settings › Panel access: read-only or read and write, shown once and
+  stored as a hash. A read-only token never reaches keys, links or passwords. The same card lists
+  every API route with the access it needs.
+- **Hints for sites that do not open directly** on the Routing page: direct web connections that
+  hang are counted per site, and a site that fails directly but opens through your exit is offered
+  for a routing list. Checks are rate-limited and only your choices are written to flash. Hints need
+  WayHop's own DNS resolver; with the proxy core they stay empty.
+- **AmneziaWG helper** in the connection form: "Check settings" lists every problem the settings
+  have at once, and "Make a signature" fills the first empty I1-I5 with a packet shaped like a QUIC
+  Initial or a DNS query. A pasted AmneziaWG config shows its errors above Add.
+
+### Changed
+- **Switching routing off keeps the kill-switched lists blocked.** Off from the panel, the Telegram
+  bot or a fail-safe rollback, everything else still goes straight out through the provider, but
+  the lists with a kill switch stay blocked, on KeeneticOS and on OpenWrt; the question, the banner
+  and the bot say so. While routing is off, WayHop asks the router's resolver for those lists' names
+  every 15 seconds and blocks the new answers too; the addresses it already knew stay blocked, after
+  a reboot as well. In `tun` mode the kill switch is still sing-box's own and does not hold while
+  routing is off.
+- **A list that updates itself takes a big update too.** How much of the list an update changes no
+  longer holds it for review: a feed that downloaded and is not empty goes in, then is checked as
+  before. A failed download keeps the list in service; an empty one still waits.
+- **A request forwarded by a proxy on the router is refused** unless the setting above is on. A
+  request from your network or made on the router itself is not affected. A save that would switch
+  the setting off from a page opened through that proxy is refused, and Reset to defaults keeps it.
+- **A subscription refresh leaves another subscription's servers alone:** a server listed by two
+  subscriptions stays with the one that has it, and a server one subscription drops while another
+  still lists it moves to that one with its switch and groups instead of being removed.
+- The Diagnostics subscription check names the subscription in the worst state; the Telegram bot's
+  refresh refreshes all of them.
+- **A subscription's group takes the servers it has now:** choosing the group in Settings ›
+  Automation adds the subscription's current servers too, not only the ones a later refresh brings,
+  and the exit group dialog names the subscriptions that feed it.
+- **A subscription given a new link starts its refresh status over** instead of showing the old
+  link's error and counts.
+- **The full backup keeps each subscription's own HWID,** not only the first one's. Restored onto a
+  fresh router, a subscription's HWID waits for its link, which the import dialog offers to attach.
+
+### Fixed
+- **Refresh sources, from the panel or the Telegram bot, puts a self-updating list's update in at
+  once.** It used to wait up to an hour for the refresh loop, while the panel asked you to press
+  Apply; the panel now asks that only when a list that changed waits for review.
+- **KeeneticOS:** a route you already had (for example your own route to the VPN server through the
+  provider) is no longer taken for WayHop's and removed by a failed Apply, a later Apply or routing
+  off; a host route the router prints without its mask is recognised as the one WayHop wrote; a
+  failed write of the netfilter.d hook leaves the running policy and the kill switch in place for
+  the rollback instead of removing them.
+- **DNS:** with "IPv4 only" or "IPv6 only", HTTPS and SVCB answers no longer carry address hints of
+  the family left out; the daily switch to the fastest resolver no longer takes a switched-off
+  server for the default and replaces your own resolver.
+- **DNS after routing on:** an upstream bound to a tunnel that is still coming up stays in the DNS
+  page's chain while another tunnel row works, instead of being dropped for good.
+- **Components:** a warning line with a version number of its own before `sing-box version` is no
+  longer read as the core's version.
+- **Subscription import:** a server whose address came out as 0.0.0.x (a host written as a bare
+  number, such as `120`) is listed as a line not imported, with the reason, instead of being taken
+  for one of the provider's info messages.
+- **Components:** the installed core's version is read within the same 15 s the daemon allows, so a
+  slow first start on a router with little free RAM no longer shows an installed sing-box with no
+  version.
+- **KeeneticOS Apply:** when the router's own `ndmc` cannot start ("system failed [0x...]"), the
+  error says so, with the code, instead of "ndmc failed or timed out"; a timeout and an error exit
+  are named apart too.
+- **Settings, Telegram cards:** the 15-second refresh no longer rebuilds the card, so keyboard focus
+  and the Components link stay where they were.
+- **Values that used to be saved and fail later are refused when typed:** a connection's server
+  with a space, a path or a scheme; an exit group's probe URL without a host (every probe then
+  failed and the group looked down) and a probe interval under 5 s; a list's fastest-tunnel dwell or
+  thresholds out of range (Apply was blocked afterwards); a resolver's DoH path that is not a URL
+  path; a rule-set or CIDR source the core cannot fetch; a crash-alert webhook without a host; a
+  fail-safe target that cannot be pinged; a quoted ByeDPI strategy word; a Shadowsocks link without
+  credentials.
+- **DNS resolvers:** renaming a resolver moves the default, the rules and other resolvers'
+  bootstrap to the new name; deleting one that others look their server up through moves them to
+  another; switching off the default or a bootstrap resolver is refused at the switch; the bootstrap
+  and default lists offer only resolvers that can serve. "IP strategy" shows an unset strategy as
+  "Default (the core decides)" and can go back to it.
+- **Refusals are said under the field they are about, in the panel's language,** across Settings,
+  DNS, Routing, exit groups, server setup, subscriptions and the Telegram card, including a field
+  folded under "Advanced", which now opens. A save refused because something else saved first is
+  translated too.
+- **Restore and list saves** name the entries they kept that match nothing; "Where does a domain
+  go?" takes a pasted link by its host; Diagnostics names lists by their names and translates more of
+  the full check.
+- **Keyboard:** menus skip disabled items with the arrow keys, Escape closes the mobile menu, and a
+  redraw that removes the focused control puts focus on the page title.
+- **Smaller download:** 68 unused dictionary texts are gone from the first page load.
+
 ## [0.6.5] — 2026-12-13
 
 Panel access through a proxy on the router, a log view, closing connections, and the fixes of a

@@ -41,12 +41,65 @@ type subRefreshStatus struct {
 	// res is the rest of that attempt's outcome: what it removed, kept, filtered out, and the
 	// provider's info lines. Zero until a refresh got as far as reading the entries.
 	res subRefreshResult
+	// present are the ContentKeys the last successful refresh listed, and origin the origin it
+	// stamped. Another subscription dropping a server hands it to this one instead of removing it
+	// while this one lists it (mergeSubscriptionWith); RAM only, so after a restart a subscription
+	// takes part once it has refreshed.
+	present map[string]bool
+	origin  string
+}
+
+// notePresent stores what a successful refresh listed.
+func (st *subRefreshStatus) notePresent(origin string, present map[string]bool) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.origin, st.present = origin, present
+}
+
+// forget clears what the last attempt reported. A subscription given another link has not been
+// refreshed under it yet: the old link's error, counts and list belong to the old link, and the
+// list would still hand that link's servers to this subscription.
+func (st *subRefreshStatus) forget() {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.last, st.added, st.err = time.Time{}, 0, ""
+	st.skipped, st.skippedWhy, st.res = 0, "", subRefreshResult{}
+	st.present, st.origin = nil, ""
+}
+
+// listedBy returns the origin of the last successful refresh and whether it listed ck.
+func (st *subRefreshStatus) listedBy(ck string) (string, bool) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.origin, st.origin != "" && st.present[ck]
+}
+
+// subStatusFor is the refresh status of subscription id: the primary's is s.subStatus, each other
+// one's is kept by ID.
+func (s *Server) subStatusFor(c config.Config, id string) *subRefreshStatus {
+	if id == "" || id == config.SubIDOf(c.Subscription) {
+		return &s.subStatus
+	}
+	s.subStatusMu.Lock()
+	defer s.subStatusMu.Unlock()
+	if s.subStatuses == nil {
+		s.subStatuses = map[string]*subRefreshStatus{}
+	}
+	st := s.subStatuses[id]
+	if st == nil {
+		st = &subRefreshStatus{}
+		s.subStatuses[id] = st
+	}
+	return st
 }
 
 // subRefreshResult is what one refresh did beyond adding, for the panel.
 type subRefreshResult struct {
 	Unchanged int `json:"unchanged"` // entries already present, Updated of them with new settings
 	Removed   int `json:"removed"`   // endpoints of this subscription it dropped, removed
+	// HandedOver are endpoints this subscription dropped that another one still lists: they became
+	// that one's, kept as they were.
+	HandedOver int `json:"handed_over,omitempty"`
 	// Updated are entries the provider changed (a rotated password, another SNI) that were taken into
 	// the stored endpoint: its id, name and switch stay, so what refers to it follows the new settings.
 	Updated int `json:"updated,omitempty"`
@@ -162,10 +215,25 @@ var errSubConfig = errors.New("subscription config error")
 // uses them or the answer looks partial. A re-fetch of unchanged content writes nothing. Returns the
 // number of new endpoints saved. A "" URL is a no-op (0, nil). One refresh runs at a time.
 func (s *Server) refreshSubscriptionOnce(ctx context.Context) (added int, err error) {
+	return s.refreshSub(ctx, "")
+}
+
+// errNoSuchSub is a refresh of a subscription ID that is not configured.
+var errNoSuchSub = errors.New("no such subscription")
+
+// refreshSub is refreshSubscriptionOnce for subscription id ("" is the first). Every refresh, of any
+// subscription, runs alone (s.subStatus.run).
+func (s *Server) refreshSub(ctx context.Context, id string) (added int, err error) {
 	s.subStatus.run.Lock()
 	defer s.subStatus.run.Unlock()
 	c := s.config()
-	raw := c.Subscription.URL
+	subp := c.SubByID(id)
+	if subp == nil {
+		return 0, fmt.Errorf("%w: %w %q", errSubConfig, errNoSuchSub, id)
+	}
+	sub := *subp
+	st := s.subStatusFor(c, config.SubIDOf(sub))
+	raw := sub.URL
 	if raw == "" {
 		return 0, nil // nothing stored to refresh — not a real attempt, don't record status
 	}
@@ -179,9 +247,9 @@ func (s *Server) refreshSubscriptionOnce(ctx context.Context) (added int, err er
 	}
 	var res subRefreshResult
 	defer func() {
-		s.subStatus.record(added, err)
-		s.subStatus.noteSkipped(skipped, skippedWhy)
-		s.subStatus.noteResult(res)
+		st.record(added, err)
+		st.noteSkipped(skipped, skippedWhy)
+		st.noteResult(res)
 		if skipped > 0 {
 			log.Printf("subscription refresh: %d entr(ies) not imported or stored disabled, first: %s",
 				skipped, redactSubscriptionError(skippedWhy))
@@ -198,12 +266,12 @@ func (s *Server) refreshSubscriptionOnce(ctx context.Context) (added int, err er
 		return 0, fmt.Errorf("%w: subscription url must be an http(s) URL, got %q", errSubConfig, u.Scheme)
 	}
 	// Same for the HWID (see errStoredHWID).
-	if h := c.Subscription.HWID; h != "" && !validHWID(h) {
+	if h := sub.HWID; h != "" && !validHWID(h) {
 		return 0, fmt.Errorf("%w: %v", errSubConfig, errStoredHWID)
 	}
 	// And the filter, before anything is fetched: one that no longer compiles (config.json edited by
 	// hand) would otherwise let everything through, and with removal on that is not a harmless default.
-	filter, ferr := compileSubFilter(c.Subscription)
+	filter, ferr := compileSubFilter(sub)
 	if ferr != nil {
 		return 0, fmt.Errorf("%w: %v", errSubConfig, ferr)
 	}
@@ -214,7 +282,7 @@ func (s *Server) refreshSubscriptionOnce(ctx context.Context) (added int, err er
 	if err != nil {
 		return 0, fmt.Errorf("%w: build subscription request: %v", errSubConfig, err)
 	}
-	setSubscriptionHeaders(req.Header, c.Subscription.UserAgent, c.Subscription.HWID, s.detectedPlatform())
+	setSubscriptionHeaders(req.Header, sub.UserAgent, sub.HWID, s.detectedPlatform())
 
 	resp, err := s.subscriptionFetchClient().Do(req) // SSRF-guarded (blockInternalDial)
 	if err != nil {
@@ -222,7 +290,7 @@ func (s *Server) refreshSubscriptionOnce(ctx context.Context) (added int, err er
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return 0, errors.New(subscriptionStatusError(resp.Status, resp.StatusCode, c.Subscription.HWID))
+		return 0, errors.New(subscriptionStatusError(resp.Status, resp.StatusCode, sub.HWID))
 	}
 
 	b, rerr := io.ReadAll(io.LimitReader(resp.Body, subscriptionMaxBytes+1)) // the panel's preview reads the same
@@ -301,7 +369,30 @@ func (s *Server) refreshSubscriptionOnce(ctx context.Context) (added int, err er
 	// block page, and one the filter emptied is a filter that no longer matches the provider's names.
 	// Either way "nothing is listed any more" is not what happened, and deleting on it would empty the
 	// profile on the provider's bad day.
-	prune := c.Subscription.PruneOn() && len(present) > 0
+	prune := sub.PruneOn() && len(present) > 0
+	// The other subscriptions: what one of them owns stays its own, and what this one drops goes to
+	// one that listed it last time rather than away.
+	others := map[string]bool{}
+	var otherSt []*subRefreshStatus
+	for _, o := range c.SubList() {
+		if config.SubIDOf(o) == config.SubIDOf(sub) || o.URL == "" {
+			continue
+		}
+		if oo := subscriptionOrigin(o.URL); oo != "" && oo != origin {
+			others[oo] = true
+		}
+		otherSt = append(otherSt, s.subStatusFor(c, config.SubIDOf(o)))
+	}
+	handOff := func(ck string) string {
+		for _, o := range otherSt {
+			// Only to an origin a configured subscription has now: one that listed it under a URL it
+			// has since replaced would leave the server owned by nobody, never pruned again.
+			if oo, ok := o.listedBy(ck); ok && oo != origin && others[oo] {
+				return oo
+			}
+		}
+		return ""
+	}
 	// XHTTP endpoints of this subscription held off for want of XHTTP go back on once the core has it,
 	// through the same gate as a save; those still held, and those off without the mark, are said on
 	// every refresh, not only the one that stored them.
@@ -368,7 +459,8 @@ func (s *Server) refreshSubscriptionOnce(ctx context.Context) (added int, err er
 	// writes nothing (store.Reconcile).
 	if uerr := s.store.Reconcile(func(p *model.Profile) bool {
 		return s.mergeSubscriptionWith(p, c, toAdd, origin, present, filter.keep, prune, &res,
-			subMergeExtra{rejected: split.rejected, infoKeys: split.infoKeys, release: release, namesAreServers: split.namesAreServers})
+			subMergeExtra{rejected: split.rejected, infoKeys: split.infoKeys, release: release, namesAreServers: split.namesAreServers,
+				sub: &sub, others: others, handOff: handOff})
 	}); uerr != nil {
 		res.Removed, res.KeptInUse, res.KeptNames, res.Pruned = 0, 0, nil, false
 		res.Updated, res.HeldBack, res.added, res.updatedOff = 0, 0, 0, nil
@@ -376,6 +468,7 @@ func (s *Server) refreshSubscriptionOnce(ctx context.Context) (added int, err er
 		return 0, fmt.Errorf("persist subscription endpoints: %w", uerr)
 	}
 	res.Unchanged += res.Updated
+	st.notePresent(origin, present)
 	if res.HeldBack > 0 {
 		skip(fmt.Sprintf("%d server(s) the subscription no longer lists were kept: it lists %d now and holds %d from before, "+
 			"which looks like a partial answer. If the provider really dropped them, delete them in Connections",
@@ -461,6 +554,22 @@ type subMergeExtra struct {
 	release map[string]string
 	// namesAreServers is subSplit.namesAreServers: a stored endpoint's name then decides nothing.
 	namesAreServers bool
+	// sub is the subscription refreshed; nil is c.Subscription.
+	sub *config.Subscription
+	// others are the origins of the other configured subscriptions: an endpoint one of them owns is
+	// not taken over because this answer lists it too.
+	others map[string]bool
+	// handOff names the origin of another subscription that listed a ContentKey on its last
+	// refresh, or "": a dropped endpoint it lists goes to it instead of being removed.
+	handOff func(ck string) string
+}
+
+// targetGroup is the group the refreshed subscription adds new servers to.
+func (x subMergeExtra) targetGroup(c config.Config) string {
+	if x.sub != nil {
+		return x.sub.TargetGroup
+	}
+	return c.Subscription.TargetGroup
 }
 
 // mergeSubscriptionWith is mergeSubscription, and also:
@@ -479,7 +588,7 @@ func (s *Server) mergeSubscriptionWith(p *model.Profile, c config.Config, toAdd 
 		ck := importer.ContentKey(p.Endpoints[i])
 		live[ck] = true
 		byID[p.Endpoints[i].ID] = i
-		if origin != "" && (present[ck] || x.infoKeys[ck]) && p.Endpoints[i].Origin != origin {
+		if origin != "" && (present[ck] || x.infoKeys[ck]) && p.Endpoints[i].Origin != origin && !x.others[p.Endpoints[i].Origin] {
 			p.Endpoints[i].Origin = origin
 			changed = true
 		}
@@ -495,7 +604,7 @@ func (s *Server) mergeSubscriptionWith(p *model.Profile, c config.Config, toAdd 
 		}
 	}
 	if len(released) > 0 {
-		addToTargetGroup(p, c.Subscription.TargetGroup, released, res)
+		addToTargetGroup(p, x.targetGroup(c), released, res)
 	}
 	if ungroupRejected(p, origin, x.rejected, present, !x.namesAreServers, res) {
 		changed = true
@@ -548,7 +657,7 @@ func (s *Server) mergeSubscriptionWith(p *model.Profile, c config.Config, toAdd 
 			fresh[i].Import = "" // never stored (model.Endpoint.Import)
 			p.Endpoints = append(p.Endpoints, fresh[i])
 		}
-		addToTargetGroup(p, c.Subscription.TargetGroup, fresh, res)
+		addToTargetGroup(p, x.targetGroup(c), fresh, res)
 		res.added = len(fresh)
 		changed = changed || len(fresh) > 0
 	}
@@ -562,9 +671,20 @@ func (s *Server) mergeSubscriptionWith(p *model.Profile, c config.Config, toAdd 
 	}
 	var dropped []int
 	for i := range p.Endpoints {
-		if p.Endpoints[i].Origin == origin && !present[importer.ContentKey(p.Endpoints[i])] {
-			dropped = append(dropped, i)
+		ck := importer.ContentKey(p.Endpoints[i])
+		if p.Endpoints[i].Origin != origin || present[ck] {
+			continue
 		}
+		// Another subscription lists it: it is that one's now, kept with its id, switch and groups.
+		if x.handOff != nil {
+			if to := x.handOff(ck); to != "" {
+				p.Endpoints[i].Origin = to
+				res.HandedOver++
+				changed = true
+				continue
+			}
+		}
+		dropped = append(dropped, i)
 	}
 	if subCollapse(res.listed, res.wanted) {
 		res.HeldBack = len(dropped)
@@ -576,7 +696,7 @@ func (s *Server) mergeSubscriptionWith(p *model.Profile, c config.Config, toAdd 
 	// the group was ever removed and it grew by every server the provider had ever listed.
 	var target *model.Group
 	for i := range p.Groups {
-		if g := &p.Groups[i]; g.ID == c.Subscription.TargetGroup && g.ID != "" && g.Type != model.GroupSelector {
+		if g := &p.Groups[i]; g.ID == x.targetGroup(c) && g.ID != "" && g.Type != model.GroupSelector {
 			target = g
 		}
 	}
@@ -733,7 +853,7 @@ func addToTargetGroup(p *model.Profile, target string, toAdd []model.Endpoint, r
 func (s *Server) SubscriptionRefreshLoop(ctx context.Context) {
 	t := time.NewTicker(1 * time.Hour)
 	defer t.Stop()
-	var lastRefresh time.Time // zero until the first refresh runs
+	lastRefresh := map[string]time.Time{} // per subscription ID; absent until its first refresh runs
 	for {
 		select {
 		case <-ctx.Done():
@@ -744,23 +864,33 @@ func (s *Server) SubscriptionRefreshLoop(ctx context.Context) {
 		if c.Demo { // must not touch host state / make network calls in demo mode
 			continue
 		}
-		sub := c.Subscription
-		if sub.RefreshHours <= 0 || sub.URL == "" {
-			continue // refresh disabled or nothing to refresh
+		for _, sub := range c.SubList() {
+			if sub.RefreshHours <= 0 || sub.URL == "" {
+				continue // refresh disabled or nothing to refresh
+			}
+			id := config.SubIDOf(sub)
+			now := time.Now()
+			interval := time.Duration(sub.RefreshHours) * time.Hour
+			if last, ok := lastRefresh[id]; ok && now.Sub(last) < interval {
+				continue // not due yet
+			}
+			n, err := s.refreshSub(ctx, id)
+			lastRefresh[id] = now
+			if err != nil {
+				log.Printf("subscription refresh (%s): %s", subLogName(sub), redactSubscriptionError(err.Error()))
+				continue
+			}
+			log.Printf("subscription refresh (%s): +%d endpoints", subLogName(sub), n)
 		}
-		now := time.Now()
-		interval := time.Duration(sub.RefreshHours) * time.Hour
-		if !lastRefresh.IsZero() && now.Sub(lastRefresh) < interval {
-			continue // not due yet
-		}
-		n, err := s.refreshSubscriptionOnce(ctx)
-		lastRefresh = now
-		if err != nil {
-			log.Printf("subscription refresh: %s", redactSubscriptionError(err.Error()))
-			continue
-		}
-		log.Printf("subscription refresh: +%d endpoints", n)
 	}
+}
+
+// subLogName is how the log names a subscription: its name, else its ID (never its URL).
+func subLogName(sub config.Subscription) string {
+	if sub.Name != "" {
+		return sub.Name
+	}
+	return config.SubIDOf(sub)
 }
 
 // handleSubAutoRefresh sets the subscription auto-refresh interval (hours; 0 = off,
@@ -768,7 +898,8 @@ func (s *Server) SubscriptionRefreshLoop(ctx context.Context) {
 // start refreshing until a positive interval is set and a URL has been imported.
 func (s *Server) handleSubAutoRefresh(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Hours int `json:"hours"`
+		Sub   string `json:"sub"` // "" = the first
+		Hours int    `json:"hours"`
 	}
 	if err := decodeJSONBody(r.Body, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON body")
@@ -778,17 +909,12 @@ func (s *Server) handleSubAutoRefresh(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "hours must be between 0 (off) and 168 (one week)")
 		return
 	}
-	s.cfgMu.Lock()
-	prev := s.cfg.Subscription.RefreshHours
-	s.cfg.Subscription.RefreshHours = body.Hours
-	url := s.cfg.Subscription.URL
-	err := s.cfg.Save()
-	if err != nil {
-		s.cfg.Subscription.RefreshHours = prev // roll back in-memory on a failed Save: keep memory == disk
-	}
-	s.cfgMu.Unlock()
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "save failed: "+err.Error())
+	url := ""
+	if err := s.editSub(body.Sub, func(sub *config.Subscription) {
+		sub.RefreshHours = body.Hours
+		url = sub.URL
+	}); err != nil {
+		writeSubEditErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -801,7 +927,18 @@ func (s *Server) handleSubAutoRefresh(w http.ResponseWriter, r *http.Request) {
 // handleSubRefreshNow re-fetches the stored subscription URL immediately ("refresh
 // now") and reports how many new endpoints were added. Same-origin-guarded.
 func (s *Server) handleSubRefreshNow(w http.ResponseWriter, r *http.Request) {
-	added, err := s.refreshSubscriptionOnce(r.Context())
+	var body struct {
+		Sub string `json:"sub"` // "" = the first
+	}
+	if err := decodeJSONBody(r.Body, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	added, err := s.refreshSub(r.Context(), body.Sub)
+	if errors.Is(err, errNoSuchSub) {
+		writeErr(w, http.StatusNotFound, "no such subscription")
+		return
+	}
 	if err != nil {
 		publicErr := redactSubscriptionError(err.Error())
 		// A config/validation error (empty/invalid URL, bad scheme) is the client's
@@ -813,7 +950,12 @@ func (s *Server) handleSubRefreshNow(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadGateway, "refresh failed: "+publicErr)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"added": added, "result": s.subStatus.resultSnapshot()})
+	c := s.config()
+	st := &s.subStatus
+	if sub := c.SubByID(body.Sub); sub != nil {
+		st = s.subStatusFor(c, config.SubIDOf(*sub))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"added": added, "result": st.resultSnapshot()})
 }
 
 // handleSubOptions saves the subscription's include/exclude filter and whether a refresh removes the
@@ -823,6 +965,7 @@ func (s *Server) handleSubRefreshNow(w http.ResponseWriter, r *http.Request) {
 // on (config.Subscription.Prune).
 func (s *Server) handleSubOptions(w http.ResponseWriter, r *http.Request) {
 	var body struct {
+		Sub         string `json:"sub"` // "" = the first
 		Include     string `json:"include"`
 		Exclude     string `json:"exclude"`
 		MatchServer bool   `json:"match_server"`
@@ -838,22 +981,16 @@ func (s *Server) handleSubOptions(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.cfgMu.Lock()
-	sub := &s.cfg.Subscription
-	prev := *sub
-	sub.Include, sub.Exclude, sub.MatchServer = next.Include, next.Exclude, next.MatchServer
-	if body.Prune != nil {
-		prune := *body.Prune
-		sub.Prune = &prune
-	}
-	prune := sub.PruneOn()
-	err := s.cfg.Save()
-	if err != nil {
-		*sub = prev // keep memory == disk
-	}
-	s.cfgMu.Unlock()
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "save failed: "+err.Error())
+	prune := false
+	if err := s.editSub(body.Sub, func(sub *config.Subscription) {
+		sub.Include, sub.Exclude, sub.MatchServer = next.Include, next.Exclude, next.MatchServer
+		if body.Prune != nil {
+			v := *body.Prune
+			sub.Prune = &v
+		}
+		prune = sub.PruneOn()
+	}); err != nil {
+		writeSubEditErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"include": next.Include, "exclude": next.Exclude,
@@ -865,6 +1002,7 @@ func (s *Server) handleSubOptions(w http.ResponseWriter, r *http.Request) {
 // and Settings > Automation switches it off. A manual group is refused: it never takes servers by itself.
 func (s *Server) handleSubTarget(w http.ResponseWriter, r *http.Request) {
 	var body struct {
+		Sub   string `json:"sub"` // "" = the first
 		Group string `json:"group"`
 	}
 	if err := decodeJSONBody(r.Body, &body); err != nil {
@@ -884,17 +1022,57 @@ func (s *Server) handleSubTarget(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	s.cfgMu.Lock()
-	prev := s.cfg.Subscription.TargetGroup
-	s.cfg.Subscription.TargetGroup = id
-	err := s.cfg.Save()
-	if err != nil {
-		s.cfg.Subscription.TargetGroup = prev // keep memory == disk
-	}
-	s.cfgMu.Unlock()
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "save failed: "+err.Error())
+	if err := s.editSub(body.Sub, func(sub *config.Subscription) { sub.TargetGroup = id }); err != nil {
+		writeSubEditErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"target_group": id})
+	added, err := s.addSubServersToGroup(body.Sub, id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "the group was set, but its current servers could not be added: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"target_group": id, "added": added})
+}
+
+// addSubServersToGroup puts the servers subscription sub has now into group id, as a refresh puts the
+// new ones there: a group fed by subscriptions A and B holds what A and B have, not only what they add
+// after it was chosen. Only enabled servers join, and only a group that chooses by itself takes them
+// (addToTargetGroup). Nothing is written when nothing joins.
+func (s *Server) addSubServersToGroup(sub, id string) (int, error) {
+	if id == "" {
+		return 0, nil
+	}
+	c := s.config()
+	st := c.SubByID(sub)
+	if st == nil {
+		return 0, nil
+	}
+	origin := subscriptionOrigin(st.URL)
+	if origin == "" {
+		return 0, nil
+	}
+	// Only what a refresh would keep: a server the subscription's own filter leaves out (stored
+	// because removal is off) or an info entry must not join a group that picks by itself; it would
+	// carry traffic the operator filtered out, and the next refresh would take it out again.
+	filter, ferr := compileSubFilter(*st)
+	var res subRefreshResult
+	err := s.store.Reconcile(func(p *model.Profile) bool {
+		var own []model.Endpoint
+		for _, e := range p.Endpoints {
+			if e.Origin != origin || subPlaceholder(e) || (subInfoCapable(e) && importer.InfoName(e.Name)) {
+				continue
+			}
+			if ferr == nil && !filter.keep(e) {
+				continue
+			}
+			own = append(own, e)
+		}
+		res = subRefreshResult{}
+		addToTargetGroup(p, id, own, &res)
+		return res.AddedToGroup > 0
+	})
+	if err != nil {
+		return 0, err
+	}
+	return res.AddedToGroup, nil
 }

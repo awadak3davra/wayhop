@@ -3,6 +3,7 @@ package model
 import (
 	"fmt"
 	"net/netip"
+	"regexp"
 	"strings"
 )
 
@@ -24,6 +25,22 @@ type Carrier struct {
 	// Quarantine is how long, in seconds, a path that failed is not taken again. 0 = 900.
 	Quarantine int `json:"quarantine,omitempty"`
 }
+
+// WANPathPrefix marks a carrier path that is a provider channel (an OpenWrt uplink such as "wan:wan"
+// or "wan:wwan") rather than another tunnel: Multi-WAN. A carrier lists one kind or the other.
+const WANPathPrefix = "wan:"
+
+// IsWANPath reports whether a carrier path is a provider channel.
+func IsWANPath(id string) bool { return strings.HasPrefix(id, WANPathPrefix) }
+
+// IsWANCarrier reports whether the carrier moves its tunnel between provider channels.
+func (c *Carrier) IsWANCarrier() bool {
+	return c != nil && len(c.Paths) > 0 && IsWANPath(c.Paths[0])
+}
+
+var wanNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$`)
+
+func validWANName(s string) bool { return wanNamePattern.MatchString(s) }
 
 // Carrier defaults and bounds, in seconds.
 const (
@@ -106,11 +123,20 @@ func validateCarriers(p *Profile) error {
 	for i := range p.Endpoints {
 		byID[p.Endpoints[i].ID] = &p.Endpoints[i]
 	}
+	// A provider channel is chosen by one host route per server address, so two tunnels to one server
+	// pinned to channels would share that route and each would move the other on every check.
+	wanServer := map[string]string{}
 	for i := range p.Endpoints {
 		e := &p.Endpoints[i]
 		c := e.Carrier
 		if c == nil {
 			continue
+		}
+		if s := e.CarrierServer(); s != "" && c.IsWANCarrier() {
+			if other, ok := wanServer[s]; ok {
+				return fmt.Errorf("endpoint %q: %q also reaches server %s through provider channels; one route per server serves both, so only one of them can choose a channel", e.ID, other, s)
+			}
+			wanServer[s] = e.ID
 		}
 		if !e.IsWGFamily() {
 			return fmt.Errorf("endpoint %q: a carrier applies only to a WireGuard or AmneziaWG tunnel", e.ID)
@@ -126,7 +152,19 @@ func validateCarriers(p *Profile) error {
 			}
 		}
 		seen := map[string]bool{}
+		wans := 0
 		for _, id := range c.Paths {
+			if IsWANPath(id) {
+				wans++
+				if !validWANName(strings.TrimPrefix(id, WANPathPrefix)) {
+					return fmt.Errorf("endpoint %q: carrier path %q is not a provider channel name", e.ID, id)
+				}
+				if seen[id] {
+					return fmt.Errorf("endpoint %q: carrier path %q is listed twice", e.ID, id)
+				}
+				seen[id] = true
+				continue
+			}
 			if id == "" || id == OutboundDirect {
 				return fmt.Errorf("endpoint %q: carrier path %q is not a tunnel (the direct path is the \"direct\" switch)", e.ID, id)
 			}
@@ -164,6 +202,9 @@ func validateCarriers(p *Profile) error {
 			if _, err := netip.ParseAddr(strings.Trim(ps, "[]")); ps != "" && err != nil {
 				return fmt.Errorf("endpoint %q: carrier path %q dials a host name (%q); an IP address is needed to tell it does not ride inside another tunnel", e.ID, id, ps)
 			}
+		}
+		if wans > 0 && wans != len(c.Paths) {
+			return fmt.Errorf("endpoint %q: a carrier lists either other tunnels or provider channels, not both", e.ID)
 		}
 		if c.Probe != "" {
 			if _, err := netip.ParseAddr(c.Probe); err != nil {

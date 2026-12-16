@@ -161,8 +161,10 @@ func (b tgBackend) Status(ctx context.Context) tgbot.Status {
 		st.LocalFault = s.monitor.LocalFault()
 	}
 	st.Groups = b.groups(ctx)
-	if v := s.routingSwitchView(); !v.Enabled {
-		st.Routing = tgbot.Routing{Off: true, By: v.By, Err: v.Error}
+	if v := s.routingSwitchView(); v.Enabled {
+		st.Routing.KillSwitch = v.KillSwitchWouldHold
+	} else {
+		st.Routing = tgbot.Routing{Off: true, By: v.By, Err: v.Error, KillSwitch: v.KillSwitchHeld}
 		if v.Since > 0 {
 			st.Routing.Since = time.Unix(v.Since, 0)
 		}
@@ -894,6 +896,9 @@ func (b tgBackend) Pulse(ctx context.Context) tgbot.Pulse {
 	s := b.s
 	var p tgbot.Pulse
 	p.RoutingOff = s.routingIsOff()
+	if p.RoutingOff {
+		p.KillSwitchHeld = s.routingSwitchView().KillSwitchHeld
+	}
 	if s.monitor != nil && !p.RoutingOff {
 		p.LocalFault = s.monitor.LocalFault()
 	}
@@ -1556,12 +1561,36 @@ func listCaches(lists []model.RoutingList) map[string]string {
 func (b tgBackend) RefreshSubscription(ctx context.Context) (int, error) {
 	// With nothing stored the refresh is a silent no-op; the chat asked for a refresh, so it hears
 	// that there is nothing to refresh rather than "0 new connections".
-	if b.s.config().Subscription.URL == "" {
+	// Every subscription: the chat has one button for it. The first failure is said; the others still run.
+	c := b.s.config()
+	added, ran, left := 0, false, 0
+	var first error
+	for _, sub := range c.SubList() {
+		if sub.URL == "" {
+			continue
+		}
+		// The chat's one budget is spent: the rest are not started. Started, each would fail at once
+		// and keep "context deadline exceeded" as its own last error, so a provider that works would
+		// show as failing in Settings and Diagnostics until its next real refresh.
+		if ctx.Err() != nil {
+			left++
+			continue
+		}
+		ran = true
+		n, err := b.s.refreshSub(ctx, config.SubIDOf(sub))
+		added += n
+		if err != nil && first == nil {
+			first = err
+		}
+	}
+	if !ran && left == 0 {
 		return 0, errors.New("no subscription is imported")
 	}
-	added, err := b.s.refreshSubscriptionOnce(ctx)
-	if err != nil {
-		return 0, errors.New(redactSubscriptionError(err.Error()))
+	if first != nil {
+		return added, errors.New(redactSubscriptionError(first.Error()))
+	}
+	if left > 0 {
+		return added, fmt.Errorf("%d subscription(s) not refreshed: the time for this refresh ran out; they refresh on their own schedule", left)
 	}
 	return added, nil
 }

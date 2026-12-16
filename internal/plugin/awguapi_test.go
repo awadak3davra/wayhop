@@ -83,35 +83,39 @@ func TestAWGUAPI_KeysFromEveryBase64Spelling(t *testing.T) {
 	}
 }
 
+// awgRefusalCases are shared with AWGCheck's test (awgcheck_test.go), which must call each of them an
+// error too; notSettings marks the ones about keys and the peer, which AWGCheck leaves to the form.
+var awgRefusalCases = []struct {
+	why         string
+	mod         func(p map[string]any)
+	notSettings bool
+}{
+	{"Jc above the documented 128", func(p map[string]any) { p["jc"] = 129 }, false},
+	{"Jmin above Jmax: a near-4 GiB junk packet per handshake", func(p map[string]any) { p["jmin"] = 80 }, false},
+	{"Jmin alone is above the default Jmax of 0", func(p map[string]any) { delete(p, "jmax") }, false},
+	{"a junk size one datagram cannot carry", func(p map[string]any) { p["jmax"] = 70000 }, false},
+	{"S above 16 bits", func(p map[string]any) { p["s2"] = 70000 }, false},
+	{"S below the protection nonce", func(p map[string]any) { p["s4"] = 11 }, false},
+	{"S unset with a protection key", func(p map[string]any) { delete(p, "s3") }, false},
+	{"overlapping H ranges", func(p map[string]any) { p["h2"] = "150000-350000" }, false},
+	{"an H range over a default message type", func(p map[string]any) { delete(p, "h2"); p["h1"] = "1-100" }, false},
+	{"a backwards H range", func(p map[string]any) { p["h4"] = "800000-700000" }, false},
+	{"an unknown I-packet tag", func(p map[string]any) { p["i2"] = "<x 1>" }, false},
+	{"a negative I-packet length: amneziawg-go panics", func(p map[string]any) { p["i3"] = "<r -1>" }, false},
+	{"a private key that is not 32 bytes", func(p map[string]any) { p["private_key"] = "AAAA" }, true},
+	{"no private key", func(p map[string]any) { delete(p, "private_key") }, true},
+	{"no peer key", func(p map[string]any) { delete(p, "peer_public_key") }, true},
+	{"a broken header protection key", func(p map[string]any) { p["header_protection_key"] = "not-a-key" }, false},
+	{"an unreadable RandomTrailers", func(p map[string]any) { p["random_trailers"] = "maybe" }, false},
+	{"a backwards timer range", func(p map[string]any) { p["rekey_after_time"] = "9-1" }, false},
+	{"a timer above 16 bits", func(p map[string]any) { p["keepalive_timeout"] = "70000" }, false},
+	{"an unreadable keepalive", func(p map[string]any) { p["persistent_keepalive"] = "soon" }, true},
+}
+
 // Each refusal is a value amneziawg-go would either reject after applying part of the set, or not
 // reject at all and misbehave on.
 func TestAWGUAPI_Refusals(t *testing.T) {
-	cases := []struct {
-		why string
-		mod func(p map[string]any)
-	}{
-		{"Jc above the documented 128", func(p map[string]any) { p["jc"] = 129 }},
-		{"Jmin above Jmax: a near-4 GiB junk packet per handshake", func(p map[string]any) { p["jmin"] = 80 }},
-		{"Jmin alone is above the default Jmax of 0", func(p map[string]any) { delete(p, "jmax") }},
-		{"a junk size one datagram cannot carry", func(p map[string]any) { p["jmax"] = 70000 }},
-		{"S above 16 bits", func(p map[string]any) { p["s2"] = 70000 }},
-		{"S below the protection nonce", func(p map[string]any) { p["s4"] = 11 }},
-		{"S unset with a protection key", func(p map[string]any) { delete(p, "s3") }},
-		{"overlapping H ranges", func(p map[string]any) { p["h2"] = "150000-350000" }},
-		{"an H range over a default message type", func(p map[string]any) { delete(p, "h2"); p["h1"] = "1-100" }},
-		{"a backwards H range", func(p map[string]any) { p["h4"] = "800000-700000" }},
-		{"an unknown I-packet tag", func(p map[string]any) { p["i2"] = "<x 1>" }},
-		{"a negative I-packet length: amneziawg-go panics", func(p map[string]any) { p["i3"] = "<r -1>" }},
-		{"a private key that is not 32 bytes", func(p map[string]any) { p["private_key"] = "AAAA" }},
-		{"no private key", func(p map[string]any) { delete(p, "private_key") }},
-		{"no peer key", func(p map[string]any) { delete(p, "peer_public_key") }},
-		{"a broken header protection key", func(p map[string]any) { p["header_protection_key"] = "not-a-key" }},
-		{"an unreadable RandomTrailers", func(p map[string]any) { p["random_trailers"] = "maybe" }},
-		{"a backwards timer range", func(p map[string]any) { p["rekey_after_time"] = "9-1" }},
-		{"a timer above 16 bits", func(p map[string]any) { p["keepalive_timeout"] = "70000" }},
-		{"an unreadable keepalive", func(p map[string]any) { p["persistent_keepalive"] = "soon" }},
-	}
-	for _, c := range cases {
+	for _, c := range awgRefusalCases {
 		e := awg31Endpoint()
 		c.mod(e.Params)
 		if lines, _, err := awgUAPI(e, testPeer); err == nil {

@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -63,13 +64,15 @@ func TestFeedAutoHold_Rules(t *testing.T) {
 		{"empty name feed", func(c *feedCase) { c.HasNames, c.OldNames, c.NewNames = true, []string{"a.example"}, nil }, "empty"},
 		{"auto-applied 1 h ago", func(c *feedCase) { c.LastApplied = now.Add(-time.Hour) }, "6 hours"},
 		{"auto-applied 7 h ago", func(c *feedCase) { c.LastApplied = now.Add(-7 * time.Hour) }, ""},
-		{"over 25 %", func(c *feedCase) { c.NewCIDRs = append(append([]string{}, old...), feedCIDRs(5000, 260)...) }, "over 25%"},
-		{"exactly 25 % goes in", func(c *feedCase) { c.NewCIDRs = append(append([]string{}, old...), feedCIDRs(5000, 250)...) }, ""},
-		{"over 5000 lines", func(c *feedCase) {
+		// The size of a change holds nothing: only a failed download or an empty list does.
+		{"a quarter and more goes in", func(c *feedCase) { c.NewCIDRs = append(append([]string{}, old...), feedCIDRs(5000, 900)...) }, ""},
+		{"over 5000 lines goes in", func(c *feedCase) {
 			big := feedCIDRs(0, 30000)
 			c.OldCIDRs, c.NewCIDRs = big, append(append([]string{}, big...), feedCIDRs(40000, 5001)...)
-		}, "over 5000"},
-		{"shrinks below half", func(c *feedCase) { c.NewCIDRs = old[:499] }, "more than half"},
+		}, ""},
+		{"a list replaced whole goes in", func(c *feedCase) { c.NewCIDRs = feedCIDRs(9000, 1200) }, ""},
+		{"a list shrunk to one entry goes in", func(c *feedCase) { c.NewCIDRs = old[:1] }, ""},
+		{"a first content goes in", func(c *feedCase) { c.OldCIDRs = nil }, ""},
 		{"too broad /7", func(c *feedCase) { c.NewCIDRs = append(c.NewCIDRs, "10.0.0.0/7") }, "too broad"},
 		{"/8 is not too broad", func(c *feedCase) { c.NewCIDRs = append(c.NewCIDRs, "10.0.0.0/8") }, ""},
 		{"covers the LAN", func(c *feedCase) { c.NewCIDRs = append(c.NewCIDRs, "192.168.0.0/16") }, "covers your network"},
@@ -404,6 +407,43 @@ func TestFeedAutoPass_AppliesOnlyTheFeed(t *testing.T) {
 	}
 	if h.s.applyStateRecordInFlight() {
 		t.Error("the in-flight mark stayed")
+	}
+}
+
+// A manual refresh ("Refresh sources", the bot's command) of a list that applies its updates by
+// itself puts the update in right away, not at the refresh loop's next tick an hour later, and the
+// answer tells the panel nobody needs to press Apply. A list that waits for review says so.
+func TestManualRefreshAppliesAnAutoListAtOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		auto  *bool
+		swaps int
+		waits bool
+	}{{"applies by itself", on(), 1, false}, {"waits for review", nil, 0, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			feed := feedServer(t, strings.Join(plus10, "\n")+"\n")
+			h := newFeedHarness(t, tc.auto, feed.URL)
+			h.s.allowInternalFetch = true
+			rec := httptest.NewRecorder()
+			h.s.handleRoutingRefresh(rec, httptest.NewRequest("POST", "/api/routing/refresh", strings.NewReader(`{"id":"af"}`)))
+			h.s.stopBackground() // joins the pass the refresh started
+			var resp struct {
+				Changed bool `json:"changed"`
+				Waits   bool `json:"waits"`
+			}
+			if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &resp) != nil || !resp.Changed {
+				t.Fatalf("status %d body %s", rec.Code, rec.Body.String())
+			}
+			if resp.Waits != tc.waits {
+				t.Errorf("waits = %v, want %v", resp.Waits, tc.waits)
+			}
+			if got := h.swapLog(); len(got) != tc.swaps {
+				t.Fatalf("swaps %v, want %d", got, tc.swaps)
+			}
+			if tc.swaps == 1 && h.committedCIDRs() != 1010 {
+				t.Errorf("committed %d prefixes, want 1010", h.committedCIDRs())
+			}
+		})
 	}
 }
 

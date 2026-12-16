@@ -165,7 +165,15 @@ func (s *Server) syncBootGuard(plan *pbr.Plan) {
 	if s == nil || s.config().Demo || s.detectedPlatform() != platform.OpenWrt {
 		return
 	}
-	program := s.nftGuardProgram(plan)
+	s.syncBootGuardProgram(plan, s.nftGuardProgram(plan))
+}
+
+// syncBootGuardProgram is syncBootGuard with the guard program given: the off form routing off keeps
+// (routingoffhold.go) has no broad names hold, which the plan's own program may have.
+func (s *Server) syncBootGuardProgram(plan *pbr.Plan, program string) {
+	if s == nil || s.config().Demo || s.detectedPlatform() != platform.OpenWrt {
+		return
+	}
 	if program == "" {
 		s.ksLearn.Store(nil) // no guard, no sets to learn into
 		for _, p := range []string{ksBootGuardEnable, ksBootGuardInit, ksBootGuardFile, ksBootLearnedFile} {

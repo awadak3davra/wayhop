@@ -13,6 +13,16 @@
 // Reports a failed DNS write. A staleness refusal is not a retryable error: the plane on screen is
 // out of date, so retrying the same submission just gets refused again. Re-rendering re-reads the
 // plane and its version, which is the only thing that makes a retry meaningful.
+// dnsRuleRefusal reads the daemon's refusal of a rule's query type or domain (server/dns.go) into the
+// field it names and a translated sentence; null for any other refusal.
+function dnsRuleRefusal(msg) {
+  let m = /^Query type (".*?") is not a DNS record type\./.exec(msg);
+  if (m) return ["qt", t("Query type {0} is not a DNS record type: use a name such as A, AAAA or HTTPS, or a number from 0 to 65535.", m[1])];
+  m = /^Domain(?: suffix)? (".*?") is not a site name\./.exec(msg);
+  if (m) return ["suf", t("Not a site name: {0}. Type it as example.com or .example.com, without spaces, * or other symbols.", m[1])];
+  return null;
+}
+
 function dnsWriteFailed(e) {
   const stale = /STALE_CONFIG/.test(e.message || "");
   toast((e.message || "").replace(/^STALE_CONFIG:\s*/, ""), "err");
@@ -2133,6 +2143,16 @@ async function dnsDeleteResolver(s) {
   // use it are moved, in the same save, to the resolver picked here, or to a block. With no other
   // resolver there is nothing to move them to, and the dialog says so instead of promising a delete.
   const others = (dnsState.servers || []).filter(x => x && x.tag && x.tag !== s.tag);
+  // Resolvers that look their own server name up through this one: left naming it, the save was refused
+  // in English. They move to another resolver that can do that, or the delete says why it cannot go.
+  const boots = others.filter(x => x.domain_resolver === s.tag);
+  const bootTo = boots.length ? (others.find(x => dnsBootable(x) && !boots.includes(x)) || {}).tag : "";
+  if (boots.length && !bootTo) {
+    await modalConfirm(t("Other resolvers look their server name up through it, and no other resolver can do that. Give them another bootstrap resolver first, or add a resolver given by an IP address."),
+      { title: t("Delete DNS resolver {0}?", s.tag), acknowledgeOnly: true, okLabel: t("OK"), dependents: boots.map(x => x.tag) });
+    return;
+  }
+  if (boots.length) lines.push(t("{1} becomes the bootstrap resolver of {0}.",boots.map(x => x.tag).join(", "), bootTo));
   let target = null;
   if (usedBy.length && !others.length) {
     await modalConfirm(t("DNS rules use it and there is no other resolver to send them to. Change or delete those rules first, or add another resolver."),
@@ -2151,8 +2171,13 @@ async function dnsDeleteResolver(s) {
     let idx = dnsState.servers.indexOf(s); if (idx < 0) idx = dnsState.servers.findIndex(x => x && x.tag === s.tag); if (idx < 0) return false;
     dnsState.servers.splice(idx, 1); if (dnsState.final === s.tag) dnsState.final = "";
     if (to) (dnsState.rules || []).forEach(r => { if (r && r.server === s.tag) r.server = to; });
+    if (bootTo) dnsState.servers.forEach(x => { if (x && x.domain_resolver === s.tag) x.domain_resolver = bootTo; });
   }, s.tag + " ✕", true);
 }
+
+// dnsBootable says whether the daemon takes x as another resolver's bootstrap: enabled, and a network
+// resolver (not local, fakeip or a VPN's pushed resolvers).
+function dnsBootable(x) { return !!x && x.enabled && DNS_NET_TYPES.includes(x.type); }
 
 function dnsAnswersAll(d, tun) {
   const runs = s => s.enabled && (tun || s.type !== "fakeip");
@@ -2723,8 +2748,10 @@ async function openDNSServer(idx) {
   const pathIn = el("input", { id: "dnsm-path", type: "text", value: cur.path || "", placeholder: "/dns-query" });
   const detourSel = routingOutboundSelect(cur.detour || "direct", false); detourSel.id = "dnsm-detour";
   const bootSel = el("select", { id: "dnsm-boot" }, el("option", { value: "" }, t("(none — server is an IP)")),
-    // A VPN's pushed resolvers answer only its own names, only while it is up: never a bootstrap.
-    ...dnsState.servers.filter((x, j) => j !== idx && !DNS_VPN_TYPES[x.type]).map(x => el("option", { value: x.tag }, x.tag)));
+    // Only what the daemon takes as a bootstrap (model.DNSSettings.Validate): an enabled network resolver.
+    // A VPN's pushed resolvers answer only its own names, a local or fakeip one cannot look a name up,
+    // and offering them only led to a refusal in English. A value already stored stays listed.
+    ...dnsState.servers.filter((x, j) => j !== idx && (dnsBootable(x) || x.tag === cur.domain_resolver)).map(x => el("option", { value: x.tag }, x.tag)));
   bootSel.value = cur.domain_resolver || "";
   const i4In = el("input", { id: "dnsm-i4", type: "text", value: cur.inet4_range || "198.18.0.0/15", placeholder: "198.18.0.0/15" });
   const i6In = el("input", { id: "dnsm-i6", type: "text", value: cur.inet6_range || "", placeholder: "fc00::/18" });
@@ -2791,7 +2818,8 @@ async function openDNSServer(idx) {
     el("div", { class: "field" }, el("label", {}, t("Tag")), tagIn),
     el("div", { class: "field" }, el("label", {}, t("Type")), typeSel),
     rowServer, rowPort, rowPath, rowDetour, rowBoot, rowI4, rowI6, rowVPN,
-    el("label", { class: "check" }, enChk, el("span", {}, t("Enabled"))));
+    // In a .field of its own so a refusal (offErr) is written under the switch, not inside its label.
+    el("div", { class: "field" }, el("label", { class: "check" }, enChk, el("span", {}, t("Enabled")))));
 
   const saveBtn = el("button", { class: "btn btn-primary" }, editing ? t("Save") : t("Add"));
   const back = modal({
@@ -2803,14 +2831,26 @@ async function openDNSServer(idx) {
   saveBtn.onclick = async () => {
     const ty = typeSel.value;
     const o = { tag: tagIn.value.trim(), type: ty, enabled: enChk.checked };
-    if (!o.tag) { toast(t("Tag is required"), "err"); return; }
-    if (DNS_NET_TYPES.includes(ty)) {
+    const net = DNS_NET_TYPES.includes(ty), doh = ty === "https" || ty === "h3";
+    // Each refusal under its own field (they were toasts, an empty server one in the daemon's English).
+    const taken = dnsState.servers.some((s, j) => s.tag === o.tag && !(editing && j === idx));
+    // Switching off a resolver the default or another's bootstrap names was refused in the daemon's
+    // English (model.DNSSettings.Validate): said here, at the switch.
+    const off = editing && cur.enabled !== false && !o.enabled;
+    const leaning = off ? dnsState.servers.filter(x => x !== cur && dnsBootable(x) && x.domain_resolver === cur.tag).map(x => x.tag) : [];
+    const offErr = !off ? "" : dnsState.final === cur.tag ? t("It is the default resolver. Choose another default resolver first, or keep it on.")
+      : leaning.length ? t("It is the bootstrap resolver of {0}. Give them another one first, or keep it on.", leaning.join(", ")) : "";
+    if (!checkFields([[tagIn, !o.tag ? t("Tag is required") : taken ? t("Another resolver already has the tag {0}.", o.tag) : ""],
+      [serverIn, net && !serverIn.value.trim() ? t("Enter the resolver's IP address or host name.") : ""],
+      [portIn, net && portIn.value.trim() && !(Number.isInteger(Number(portIn.value)) && +portIn.value >= 1 && +portIn.value <= 65535) ? t("Enter a port between 1 and 65535.") : ""], // U-D4
+      [pathIn, doh && pathIn.value.trim() && !/^\/\S*$/.test(pathIn.value.trim()) ? t("The DoH path starts with / and has no spaces, for example /dns-query.") : ""],
+      [enChk, offErr]])) return;
+    if (net) {
       o.server = serverIn.value.trim();
       const port = parseInt(portIn.value, 10); if (port) o.server_port = port;
-      if (portIn.value.trim() && !(Number.isInteger(Number(portIn.value)) && port >= 1 && port <= 65535)) { toast(t("Enter a port between 1 and 65535."), "err"); portIn.focus(); return; } // U-D4
       const det = detourSel.value; if (det && det !== "direct") o.detour = det;
       const boot = bootSel.value; if (boot) o.domain_resolver = boot;
-      if (ty === "https" || ty === "h3") { const pth = pathIn.value.trim(); if (pth) o.path = pth; }
+      if (doh) { const pth = pathIn.value.trim(); if (pth) o.path = pth; }
     }
     if (ty === "fakeip") {
       o.inet4_range = i4In.value.trim() || "198.18.0.0/15";
@@ -2828,8 +2868,16 @@ async function openDNSServer(idx) {
     // can race a concurrent background saveDNS() (toggle/strategy/default) and clobber dnsState.
     // Mutating inside the chained step also means it operates on the latest dnsState, not a stale one.
     dnsSaveChain = dnsSaveChain.then(async () => {
-      const prev = dnsState.servers.slice();
+      const prev = dnsState.servers.slice(), prevRules = dnsState.rules, prevFinal = dnsState.final;
       if (editing) dnsState.servers[idx] = o; else dnsState.servers.push(o);
+      // A renamed resolver takes its references along (the default, rules, other resolvers' bootstrap):
+      // left behind they named a tag that no longer exists and the save was refused in English.
+      const was = editing && cur.tag;
+      if (was && was !== o.tag) {
+        if (dnsState.final === was) dnsState.final = o.tag;
+        dnsState.rules = (dnsState.rules || []).map(r => r.server === was ? { ...r, server: o.tag } : r);
+        dnsState.servers = dnsState.servers.map(s => s.domain_resolver === was ? { ...s, domain_resolver: o.tag } : s);
+      }
       if (dnsState.fakeip && ty === "fakeip") dnsState.independent_cache = true;
       try {
         const r = await dnsPut();
@@ -2838,7 +2886,9 @@ async function openDNSServer(idx) {
         toast(editing ? t("Resolver updated") : t("Resolver added"), "ok");
         back.close(); route();
       } catch (e) {
-        dnsState.servers = prev; saveBtn.disabled = false;
+        dnsState.servers = prev; dnsState.rules = prevRules; dnsState.final = prevFinal; saveBtn.disabled = false;
+        if (fieldFromServer(e.message, [[/: server ".*" is not an IP address or a host name|: empty server address/, serverIn], [/: hostname .* needs a bootstrap/, bootSel],
+          [/: server_port /, portIn], [/: the DoH path /, pathIn]])) return;
         if (dnsWriteFailed(e)) back.close();
       }
     });
@@ -2916,6 +2966,9 @@ function openDNSRule(idx) {
         toast(t("Rule saved"), "ok"); back.close(); route();
       } catch (e) {
         dnsState.rules = prev; saveBtn.disabled = false;
+        // A refused entry is said under its own field, in the operator's language (was an English toast).
+        const why = dnsRuleRefusal(e.message || "");
+        if (why) { const input = why[0] === "qt" ? qtIn : sufIn; fieldError(input, why[1]); input.focus(); return; }
         if (dnsWriteFailed(e)) back.close();
       }
     });

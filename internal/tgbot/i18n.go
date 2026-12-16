@@ -428,6 +428,7 @@ var msgs = map[string][2]string{
 	"rt.off.done":    {"⏸ <b>Routing is off</b> (%s). Every device goes straight out through the provider.", "⏸ <b>Маршрутизация выключена</b> (%s). Все устройства идут напрямую через провайдера."},
 	"rt.on.done":     {"▶️ <b>Routing is back on</b> (%s).", "▶️ <b>Маршрутизация снова включена</b> (%s)."},
 	"rt.fail":        {"❌ The switch did not complete: %s", "❌ Переключение не завершилось: %s"},
+	"rt.ks.held":     {"🔒 Except the kill-switched lists: they stay blocked, their traffic is never sent to the provider.", "🔒 Кроме списков с kill switch: они остаются заблокированными, их трафик никогда не уходит к провайдеру."},
 	"al.routing.off": {"⏸ WayHop's routing was switched off: every device goes straight out through the provider.", "⏸ Маршрутизацию WayHop выключили: все устройства идут напрямую через провайдера."},
 	"al.routing.on":  {"▶️ WayHop's routing was switched back on.", "▶️ Маршрутизацию WayHop снова включили."},
 	"help.owner": {"\n/speed: the provider's line against the route through WayHop\n/maint: maintenance (apply, refresh lists and subscription, updates, backup, restart)\n/routing: switch WayHop's routing off, or back on",

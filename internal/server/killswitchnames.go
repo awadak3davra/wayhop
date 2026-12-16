@@ -358,6 +358,36 @@ func (s *Server) learnNames(ctx context.Context, plan *pbr.Plan, conns []clash.C
 	if len(byTag) == 0 {
 		return // a plan stored before the sets carried their outbounds
 	}
+	bypass := planBypass(plan)
+	var pairs []ksNamePair
+	for _, c := range conns {
+		a, err := netip.ParseAddr(c.Metadata.DestinationIP)
+		if err != nil {
+			continue
+		}
+		a = a.Unmap()
+		if !learnableAddr(a, bypass) {
+			continue
+		}
+		for _, tag := range routeTargets(c.Chains) {
+			for _, ns := range byTag[tag] {
+				if connIsOf(c, ns) {
+					pairs = append(pairs, ksNamePair{ns.Set, a})
+				}
+			}
+		}
+	}
+	s.holdNamePairs(ctx, plan, pairs, run)
+}
+
+// ksNamePair is an address to hold in a name set (pbr.GuardNameSet.Set).
+type ksNamePair struct {
+	set  string
+	addr netip.Addr
+}
+
+// planBypass is the plan's bypass prefixes: what is never learned (a tunnel's own server).
+func planBypass(plan *pbr.Plan) []netip.Prefix {
 	var bypass []netip.Prefix
 	for _, c := range append(append([]string(nil), plan.BypassV4...), plan.BypassV6...) {
 		if p, err := netip.ParsePrefix(c); err == nil {
@@ -366,6 +396,14 @@ func (s *Server) learnNames(ctx context.Context, plan *pbr.Plan, conns []clash.C
 			bypass = append(bypass, netip.PrefixFrom(a, a.BitLen()))
 		}
 	}
+	return bypass
+}
+
+// holdNamePairs puts each pair's address into its set, in RAM and in the kernel through run: a new
+// address, and one held with less than ksNameRefresh left, gets a fresh ksNameTTL. The learn loop
+// gives it what the core's connections showed; while routing is off, routingoffkeep.go gives it what
+// the router's resolver answers for the kill-switched names, and every address already held.
+func (s *Server) holdNamePairs(ctx context.Context, plan *pbr.Plan, pairs []ksNamePair, run func(context.Context, string) error) {
 	sets := planNameSets(plan)
 	// One step against a load of the guard. A load renders the learned addresses and
 	// then replaces the table; an address this pass put into RAM and into the old table between
@@ -394,63 +432,50 @@ func (s *Server) learnNames(ctx context.Context, plan *pbr.Plan, conns []clash.C
 	add := map[string]map[string]int{}
 	var evict strings.Builder
 	var undo []func()
-	for _, c := range conns {
-		a, err := netip.ParseAddr(c.Metadata.DestinationIP)
-		if err != nil {
+	for _, pr := range pairs {
+		set, a := pr.set, pr.addr
+		if !sets[set] {
 			continue
 		}
-		a = a.Unmap()
-		if !learnableAddr(a, bypass) {
+		addrs := n.sets[set]
+		if addrs == nil {
+			addrs = map[netip.Addr]int64{}
+			n.sets[set] = addrs
+		}
+		exp, known := addrs[a]
+		if known && exp-now >= ksNameRefresh {
 			continue
 		}
-		for _, tag := range routeTargets(c.Chains) {
-			for _, ns := range byTag[tag] {
-				if !connIsOf(c, ns) {
-					continue
+		if !known {
+			for len(addrs) >= ksNameMaxPerSet || total >= ksNameMaxTotal {
+				victimSet, victim, ok := n.oldestLocked(set, len(addrs) >= ksNameMaxPerSet)
+				if !ok {
+					break
 				}
-				set := ns.Set
-				addrs := n.sets[set]
-				if addrs == nil {
-					addrs = map[netip.Addr]int64{}
-					n.sets[set] = addrs
+				delete(n.sets[victimSet], victim)
+				delete(add[victimSet], victim.String())
+				total--
+				fam := "_4"
+				if victim.Is6() {
+					fam = "_6"
 				}
-				exp, known := addrs[a]
-				if known && exp-now >= ksNameRefresh {
-					continue
-				}
-				if !known {
-					for len(addrs) >= ksNameMaxPerSet || total >= ksNameMaxTotal {
-						victimSet, victim, ok := n.oldestLocked(set, len(addrs) >= ksNameMaxPerSet)
-						if !ok {
-							break
-						}
-						delete(n.sets[victimSet], victim)
-						delete(add[victimSet], victim.String())
-						total--
-						fam := "_4"
-						if victim.Is6() {
-							fam = "_6"
-						}
-						fmt.Fprintf(&evict, "delete element inet %s %s%s { %s }\n", pbr.GuardTable, victimSet, fam, victim)
-					}
-					total++
-					changed = true
-				}
-				addrs[a] = now + ksNameTTL
-				if add[set] == nil {
-					add[set] = map[string]int{}
-				}
-				add[set][a.String()] = ksNameTTL
-				set, a, exp, known := set, a, exp, known
-				undo = append(undo, func() {
-					if known {
-						n.sets[set][a] = exp
-					} else {
-						delete(n.sets[set], a)
-					}
-				})
+				fmt.Fprintf(&evict, "delete element inet %s %s%s { %s }\n", pbr.GuardTable, victimSet, fam, victim)
 			}
+			total++
+			changed = true
 		}
+		addrs[a] = now + ksNameTTL
+		if add[set] == nil {
+			add[set] = map[string]int{}
+		}
+		add[set][a.String()] = ksNameTTL
+		undo = append(undo, func() {
+			if known {
+				n.sets[set][a] = exp
+			} else {
+				delete(n.sets[set], a)
+			}
+		})
 	}
 	w := n.w
 	n.mu.Unlock()

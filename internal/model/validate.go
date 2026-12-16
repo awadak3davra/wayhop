@@ -661,7 +661,7 @@ func endpointLoadProblem(e *Endpoint) string {
 		if _, err := ByeDPIStrategy(e.Params); err != nil {
 			return err.Error()
 		}
-		return ""
+		return ByeDPIStrategyQuote(e.Params)
 	}
 	if missing := missingProtoParam(e); missing != "" {
 		return "missing required " + missing

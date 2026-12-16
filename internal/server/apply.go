@@ -298,10 +298,12 @@ func (s *Server) runApply(ctx context.Context, req applyRequest) (*applyResult, 
 			previous = ownershipBaseline(previous, &committed.Materialization, nativeCapture)
 		}
 	}
+	var offCommitted *appliedRevision // the committed revision the off state's hold was taken from
 	if fromOff != nil {
 		// Nothing of the committed revision but its tunnels and plugins is on the router: the Apply
 		// goes from the off state, not from the committed configuration.
-		previous = routingOffBaseline(fromOff, s.committedRevision(), nativeCapture)
+		offCommitted = s.committedRevision()
+		previous = routingOffBaseline(fromOff, offCommitted, nativeCapture)
 	}
 	m, warnings, err := materialize(materializeInput{
 		desired: desired, host: host, native: nativeCapture, previous: previous, kernelOptions: kernelOptions,
@@ -525,6 +527,7 @@ func (s *Server) runApply(ctx context.Context, req applyRequest) (*applyResult, 
 		s.armFailSafe(rev)
 	}
 	if fromOff != nil {
+		s.releaseKillSwitchOffHold(ctx, fromOff, offCommitted)
 		log.Printf("routing: switched on by an Apply of the saved configuration %s (saved: %v)", desired.DesiredRev, saved)
 		s.alert("WayHop: routing was switched back on by applying the saved configuration.")
 	}

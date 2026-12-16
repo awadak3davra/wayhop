@@ -1308,7 +1308,13 @@ function awgStatusBlock(a) {
   const box = el("div", { class: "upd-awg" }, el("div", { class: "hint" }, awgKernelLine(a)), awgBuiltinLine(a));
   const conns = a.connections || [];
   if (!conns.length) {
-    box.appendChild(el("div", { class: "hint" }, t("No AmneziaWG connection is configured.")));
+    // The list holds only the connections WayHop runs itself: the router's own AmneziaWG tunnels are not
+    // in it, and "No AmneziaWG connection is configured" contradicted the one on the Connections page.
+    const own = ((state.profile && state.profile.endpoints) || [])
+      .filter(e => e.enabled && e.protocol === "amneziawg" && e.engine === "external").map(e => e.name || e.id);
+    box.appendChild(el("div", { class: "hint" }, own.length
+      ? tn("No connection here needs this component: {1} is the router's own tunnel.|No connection here needs this component: {1} are the router's own tunnels.", own.length, own.join(", "))
+      : t("No AmneziaWG connection is configured.")));
   } else {
     const list = el("ul", { class: "hint upd-awg-conns" });
     conns.forEach(c => list.appendChild(el("li", {},

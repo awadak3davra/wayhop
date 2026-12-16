@@ -15,6 +15,7 @@ import (
 	"wayhop/internal/atomicfile"
 	"wayhop/internal/config"
 	"wayhop/internal/core"
+	"wayhop/internal/updater"
 )
 
 // The generator renders the sing-box 1.12 schema unless it is told the core is 1.14 or newer
@@ -29,8 +30,9 @@ import (
 // coreVersionProbeTimeout bounds one `sing-box version` run. A cold start of a 45-65 MB core from a
 // compressed UBIFS overlay on a router with little free RAM was measured at 2.3 s on aarch64, and
 // a slower one passes 4 s: the old budget then read as "unknown core", which held every XHTTP
-// endpoint off and rendered the 1.12 schema.
-const coreVersionProbeTimeout = 15 * time.Second
+// endpoint off and rendered the 1.12 schema. The updater's own version probe (the Components page)
+// uses the same budget: one binary, one answer about whether it reports a version.
+const coreVersionProbeTimeout = updater.VersionProbeTimeout
 
 // coreVersionFile keeps the last good answer, with the binary identity it came from, across
 // restarts (in Config.DataDir): the first probe after a boot is the cold one.

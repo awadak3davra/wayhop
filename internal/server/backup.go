@@ -38,6 +38,81 @@ type backupBundle struct {
 	// SubscriptionGeneratedHWID is config.Subscription.GeneratedHWID, carried for the same reason:
 	// "Generate" on the restored router must present the device the provider already counts.
 	SubscriptionGeneratedHWID string `json:"subscription_generated_hwid,omitempty"`
+	// MoreSubscriptionHWIDs are the subscriptions after the first that send an HWID of their own: an
+	// ID the operator typed, which a provider counts as a device and nothing on a reflashed router can
+	// bring back. The generated ID is the router's, one for all, and travels above. Their links do not
+	// travel (by design, like the first's): a restore that finds no subscription with the ID makes a
+	// placeholder with the name and the HWID, which the import dialog offers as the target of a link.
+	MoreSubscriptionHWIDs []backupSubHWID `json:"more_subscription_hwids,omitempty"`
+}
+
+// backupSubHWID is one subscription's HWID in a backup.
+type backupSubHWID struct {
+	ID   string `json:"id"`
+	Name string `json:"name,omitempty"`
+	HWID string `json:"hwid"`
+}
+
+// moreSubHWIDs lists the subscriptions after the first that have an HWID.
+func moreSubHWIDs(c config.Config) []backupSubHWID {
+	var out []backupSubHWID
+	for _, sub := range c.MoreSubscriptions {
+		if sub.HWID != "" && sub.ID != "" {
+			out = append(out, backupSubHWID{ID: sub.ID, Name: sub.Name, HWID: sub.HWID})
+		}
+	}
+	return out
+}
+
+// checkBackupSubHWIDs refuses, before anything is restored, an entry a restore could not keep.
+func checkBackupSubHWIDs(in []backupSubHWID) error {
+	if len(in) > config.MaxSubscriptions {
+		return fmt.Errorf("more_subscription_hwids has %d entries; a router keeps at most %d subscriptions", len(in), config.MaxSubscriptions)
+	}
+	for _, e := range in {
+		if !validSubID(e.ID) {
+			return fmt.Errorf("more_subscription_hwids: %q is not a subscription id", e.ID)
+		}
+		if _, err := restoredHWID(e.HWID, ""); err != nil {
+			return fmt.Errorf("more_subscription_hwids %s: %w", e.ID, err)
+		}
+	}
+	return nil
+}
+
+// validSubID is an ID newSubID could have made: "sub-" and six hex digits.
+func validSubID(id string) bool {
+	if len(id) != 10 || id[:4] != "sub-" {
+		return false
+	}
+	for _, c := range id[4:] {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// restoreMoreSubHWIDs puts each backed-up HWID back on the subscription with its ID, or on a
+// placeholder for it while the router has room. Called under cfgMu on the live config.
+func restoreMoreSubHWIDs(c *config.Config, in []backupSubHWID) {
+	for _, e := range in {
+		if sub := c.SubByID(e.ID); sub != nil {
+			// The first subscription can carry a later one's ID: deleting the first moves the next one
+			// into its place, ID and all. Its HWID is the bundle's first one, restored above; a second
+			// subscription with the same ID could never be told apart from it.
+			if sub != &c.Subscription {
+				if h, err := restoredHWID(e.HWID, sub.HWID); err == nil {
+					sub.HWID = h
+				}
+			}
+			continue
+		}
+		if e.HWID == "" || e.HWID == config.RedactedMark || 1+len(c.MoreSubscriptions) >= config.MaxSubscriptions {
+			continue
+		}
+		c.MoreSubscriptions = append(c.MoreSubscriptions, config.Subscription{ID: e.ID, Name: cleanSubName(e.Name), HWID: e.HWID})
+	}
 }
 
 // handleBackupExport (GET /api/backup) streams the whole-setup backup as a
@@ -58,6 +133,7 @@ func (s *Server) buildBackupBundle() backupBundle {
 
 		SubscriptionHWID:          cfg.Subscription.HWID,
 		SubscriptionGeneratedHWID: cfg.Subscription.GeneratedHWID,
+		MoreSubscriptionHWIDs:     moreSubHWIDs(cfg),
 	}
 }
 
@@ -112,6 +188,10 @@ func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, _, err := restoredHWIDs(bundle.SubscriptionHWID, bundle.SubscriptionGeneratedHWID, config.Subscription{}); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid config in backup: "+err.Error())
+		return
+	}
+	if err := checkBackupSubHWIDs(bundle.MoreSubscriptionHWIDs); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid config in backup: "+err.Error())
 		return
 	}
@@ -184,7 +264,7 @@ func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 		modeNote = fmt.Sprintf("The backup's routing mode (%s) was not restored; this router stays in %s mode: %s",
 			s.routingMode(cand), s.routingMode(cur), why)
 	}
-	if err := s.restoreConfig(mode, gateway, bundle.SubscriptionHWID, bundle.SubscriptionGeneratedHWID); err != nil {
+	if err := s.restoreConfig(mode, gateway, bundle.SubscriptionHWID, bundle.SubscriptionGeneratedHWID, bundle.MoreSubscriptionHWIDs); err != nil {
 		undo("restore config", err)
 		return
 	}
@@ -202,6 +282,9 @@ func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 		"servers":      servers,
 		"routing_mode": s.routingMode(s.config()),
 		"note":         "review and Apply to activate",
+	}
+	if bad := unmatchableEntries(bundle.Profile); len(bad) > 0 {
+		out["unmatchable_entries"] = bad
 	}
 	if modeNote != "" {
 		out["routing_mode_declined"] = declined
@@ -231,7 +314,7 @@ func (s *Server) validateRestoreConfig(routingMode string, gateway bool) error {
 // AFTER the in-memory mutation, so — like persistConfig — we snapshot the
 // knobs and roll them back on a failed Save, keeping the live config consistent
 // with the (atomically-untouched) disk file rather than diverging until reboot.
-func (s *Server) restoreConfig(routingMode string, gateway bool, hwid, generatedHWID string) error {
+func (s *Server) restoreConfig(routingMode string, gateway bool, hwid, generatedHWID string, more []backupSubHWID) error {
 	s.cfgMu.Lock()
 	defer s.cfgMu.Unlock()
 	candidate := *s.cfg
@@ -245,11 +328,16 @@ func (s *Server) restoreConfig(routingMode string, gateway bool, hwid, generated
 		return err
 	}
 	oldMode, oldGateway, oldSub := s.cfg.RoutingMode, s.cfg.Gateway, s.cfg.Subscription
+	oldMore := append([]config.Subscription(nil), s.cfg.MoreSubscriptions...)
 	s.cfg.RoutingMode = routingMode
 	s.cfg.Gateway = gateway
 	s.cfg.Subscription.HWID, s.cfg.Subscription.GeneratedHWID = keep, keepGen
+	// A new slice: config() copies share the old one.
+	s.cfg.MoreSubscriptions = append([]config.Subscription(nil), s.cfg.MoreSubscriptions...)
+	restoreMoreSubHWIDs(s.cfg, more)
 	if err := s.cfg.Save(); err != nil {
 		s.cfg.RoutingMode, s.cfg.Gateway, s.cfg.Subscription = oldMode, oldGateway, oldSub // roll back: keep memory == disk
+		s.cfg.MoreSubscriptions = oldMore
 		return err
 	}
 	return nil

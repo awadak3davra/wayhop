@@ -133,6 +133,9 @@ func (s *Server) StartApply(ctx context.Context, startupConfigPath string) {
 	// The addresses of kill-switched names on the nft plane, on a faster timer than the reconcile
 	// pass (killswitchlearn.go). Idle wherever there is no such plan.
 	go s.learnNamesLoop(ctx)
+	// The kill switch's hold while routing is switched off, kept current (routingoffkeep.go). Idle
+	// while routing is on.
+	go s.offKeepLoop(ctx)
 	// Throughput measurements: the panel's queue, and the opt-in schedule (off by default).
 	go s.throughputLoop(ctx)
 }

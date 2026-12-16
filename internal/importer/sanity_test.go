@@ -14,7 +14,8 @@ const sanityUUID = "11111111-1111-4111-8111-111111111111"
 // links that name no credential, are not connections: each is refused with a reason.
 func TestParseRefusesLinksThatAreNotConnections(t *testing.T) {
 	for link, want := range map[string]string{
-		"vless://" + sanityUUID + "@120:443?type=tcp&security=tls&sni=x.example.com#Expires%2031.12": "neither an IP address nor a host name",
+		"vless://" + sanityUUID + "@120:443?type=tcp&security=tls&sni=x.example.com#Expires%2031.12": "server 120 (0.0.0.120) is not an address a connection can be made to",
+		"trojan://secret@1.2.3.4.5:443?sni=example.com#five-parts":                                   "neither an IP address nor a host name",
 		"vless://" + sanityUUID + "@0.0.0.0:1?type=tcp&security=none#Traffic%2010GB":                 "not an address a connection can be made to",
 		"trojan://secret@[::]:443?sni=example.com#unspecified":                                       "not an address a connection can be made to",
 		"vless://@198.51.100.7:443?security=tls&sni=example.com#no-uuid":                             "no uuid",

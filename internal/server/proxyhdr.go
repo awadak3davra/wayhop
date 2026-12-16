@@ -87,3 +87,23 @@ func forwardedClient(r *http.Request) string {
 	}
 	return ""
 }
+
+// routerProxyRefusal is what a visitor through a proxy on this router reads while that way in is off.
+const routerProxyRefusal = "Access to WayHop through a proxy on this router (KeenDNS, an nginx) is switched off.\n" +
+	"Open the panel from your local network and switch it on in Settings > Security:\n" +
+	"\"Allow access through a proxy on this router (KeenDNS)\".\n"
+
+// routerProxyGuard refuses every request a proxy on this router forwarded (viaRouterProxy) unless
+// allowed() says that way in is on (config.TrustProxyHeaders). KeenDNS publishes the panel on the
+// internet, so it is off until the operator turns it on from the local network. A request made on
+// the router itself (an SSH tunnel) carries no proxy header and is not affected.
+func routerProxyGuard(allowed func() bool, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if viaRouterProxy(r) && !allowed() {
+			w.Header().Set("Cache-Control", "no-store")
+			http.Error(w, routerProxyRefusal, http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}

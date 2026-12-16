@@ -706,6 +706,12 @@ input[type=checkbox], input[type=radio] { accent-color:var(--accent); }
 .toast.ok { border-left:3px solid var(--ok); }
 .toast.err { border-left:3px solid var(--err); }
 .toast.info { border-left:3px solid var(--accent); }
+/* A toast sits over the corner where a dialog keeps its primary button. Its text lets clicks through,
+   so a refusal shown there never covers the Add or Save that fixes it; and a toast held while hovered
+   (one with Technical details) is not held by a pointer aimed at that button. Its own controls, and
+   the details once opened for reading or copying, still take the pointer. */
+.toasts, .toast { pointer-events:none; }
+.toast button, .toast a, .toast summary, .toast details[open] { pointer-events:auto; }
 /* errNode: a raw daemon error said in plain words, the raw text folded under "Details" (wave 7). */
 .err-raw { margin-top:6px; font-size:12px; color:var(--ink-2); }
 .err-raw > summary { cursor:pointer; }

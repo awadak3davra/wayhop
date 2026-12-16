@@ -43,7 +43,10 @@ jobs:
       # failure. The status is the test run's, and the log is summarised unless it fails.
       - run: |
           go test -race ./... -v > "$RUNNER_TEMP/gotest.log" 2>&1 \
-            || { tail -n 120 "$RUNNER_TEMP/gotest.log"; exit 1; }
+            || { echo "::group::failing tests, races and panics"
+                 grep -n -B3 -A30 -E '^[[:space:]]*--- FAIL|^FAIL|^panic:|WARNING: DATA RACE|test timed out' \
+                   "$RUNNER_TEMP/gotest.log" | head -n 600 || true
+                 echo "::endgroup::"; tail -n 120 "$RUNNER_TEMP/gotest.log"; exit 1; }
           grep -E '^(ok|FAIL|---)' "$RUNNER_TEMP/gotest.log" || true
       # Which tests proved nothing here, and whether that was expected. The manifest states the
       # CONDITION for each skip (an unset env var, a missing tool, a platform), and this checks the

@@ -69,3 +69,46 @@ func TestSubTargetHandler(t *testing.T) {
 		t.Errorf("clear: %d %q", c, s.config().Subscription.TargetGroup)
 	}
 }
+
+// Choosing a subscription's group also puts the servers it has now into it, enabled ones only;
+// servers of another subscription or the operator's own stay out.
+func TestSubTargetAddsTheCurrentServers(t *testing.T) {
+	s, a, b, bID := multisub_setup(t)
+	a.set(multisub_a1, multisub_a2)
+	b.set(multisub_b1)
+	multisub_refresh(t, s, "")
+	multisub_refresh(t, s, bID)
+	ids := map[string]string{}
+	for _, e := range s.store.Profile().Endpoints {
+		ids[e.Name] = e.ID
+	}
+	prof := s.store.Profile()
+	off := prof.EndpointByID(ids["A two"])
+	if off == nil {
+		t.Fatal("no A two")
+	}
+	o := *off
+	o.Enabled = false
+	if err := s.store.UpsertEndpoint(o); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.store.UpsertGroup(model.Group{ID: "auto", Name: "Auto", Type: model.GroupURLTest, Members: []string{ids["B one"]}}); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	s.handleSubTarget(w, httptest.NewRequest(http.MethodPost, "/api/subscription/target", strings.NewReader(`{"group":"auto"}`)))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"added":1`) {
+		t.Fatalf("target = %d %s", w.Code, w.Body.String())
+	}
+	after := s.store.Profile()
+	g := after.GroupByID("auto")
+	if got := strings.Join(g.Members, ","); got != ids["B one"]+","+ids["A one"] {
+		t.Fatalf("members = %s; want B one then A one (A two is off)", got)
+	}
+	// Again: nothing more to add, nothing written twice.
+	w = httptest.NewRecorder()
+	s.handleSubTarget(w, httptest.NewRequest(http.MethodPost, "/api/subscription/target", strings.NewReader(`{"group":"auto"}`)))
+	if !strings.Contains(w.Body.String(), `"added":0`) {
+		t.Fatalf("second time: %s", w.Body.String())
+	}
+}

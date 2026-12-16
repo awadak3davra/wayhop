@@ -103,21 +103,12 @@ func (s *Server) dnsAutoNow() time.Time {
 	return time.Now()
 }
 
-// dnsAutoDefault is the server unmatched lookups go to, as the card reads it (dnsFastDefaultServer):
-// the final tag, else the first server.
+// dnsAutoDefault is the server unmatched lookups go to, by the plane's own rule (DefaultServer): the
+// final tag when that server is on, else the first server that is on. Reading a switched-off server
+// as the default made the daily switch measure a resolver nobody uses and replace the user's own one
+// (which is theirs to keep) with a quick-list one, taking the switched-off row's way out with it.
 func dnsAutoDefault(dns *model.DNSSettings) *model.DNSServer {
-	if dns == nil || len(dns.Servers) == 0 {
-		return nil
-	}
-	if dns.Final != "" {
-		for i := range dns.Servers {
-			if dns.Servers[i].Tag == dns.Final {
-				return &dns.Servers[i]
-			}
-		}
-		return nil
-	}
-	return &dns.Servers[0]
+	return dns.DefaultServer(false)
 }
 
 // dnsAutoEntry is the quick-list resolver an encrypted server is (dnsFastInUse: same address).

@@ -7,7 +7,7 @@
 **English** · [Русский](README.ru.md) · [Українська](readme/README.uk.md) · [Беларуская](readme/README.be.md) · [Deutsch](readme/README.de.md) · [Español](readme/README.es.md) · [Français](readme/README.fr.md) · [Português](readme/README.pt.md) · [Türkçe](readme/README.tr.md) · [فارسی](readme/README.fa.md) · [简体中文](readme/README.zh-CN.md)
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-22a06b?style=flat-square)](LICENSE)
-[![Release](https://img.shields.io/badge/release-v0.6.5-0097dc?style=flat-square)](../../releases/latest)
+[![Release](https://img.shields.io/badge/release-v0.6.6-0097dc?style=flat-square)](../../releases/latest)
 [![Go](https://img.shields.io/badge/go-1.25+-00ADD8?style=flat-square&logo=go&logoColor=white)](go.mod)
 [![Platforms](https://img.shields.io/badge/router-OpenWrt%20%C2%B7%20Keenetic%20%C2%B7%20Entware-151c28?style=flat-square)](#supported-platforms-and-cpus)
 [![Arches](https://img.shields.io/badge/arch-mipsle%20%C2%B7%20mips%20%C2%B7%20arm%20%C2%B7%20arm64%20%C2%B7%20amd64-555?style=flat-square)](#supported-platforms-and-cpus)
@@ -57,14 +57,20 @@ installer takes a backup before it swaps the binary.
 
 </details>
 
-## What's new in 0.6.5
+## What's new in 0.6.6
 
-- **Log view** in Diagnostics for WayHop and sing-box, with filters and download.
-- **Close connections** that go through the proxy core, from the Dashboard.
-- **Panel through KeenDNS:** a proxy on the router no longer counts as the router itself, and an
-  opt-in setting counts failed sign-ins per visitor.
-- **Clearer panel:** Review names what changes, undo restores DNS too, and more mistakes are refused
-  when you save instead of at Apply.
+- **Several subscriptions,** each with its own refresh interval, filter and group, picked, renamed
+  and deleted in Settings.
+- **Traffic history** per connection over 5 minutes, an hour and a day, kept in memory only.
+- **Cloudflare WARP** as a ready-made exit: the router registers a free WARP device once and picks
+  the WARP address that answers fastest.
+- **Provider channels (Multi-WAN)** on OpenWrt: a WireGuard or AmneziaWG tunnel moves to the next
+  provider channel when the one in use fails.
+- **API tokens** for scripts, read-only or read and write, with a list of every API route.
+- **Hints for sites that do not open directly,** and an **AmneziaWG helper** that checks the
+  settings and makes I1-I5 signature packets.
+- **Access through KeenDNS is off by default.** If you use it, switch it on in Settings › Security
+  from your home network.
 
 Everything else is in the [changelog](CHANGELOG.md).
 
@@ -490,12 +496,14 @@ Within that boundary:
   than replacing that base, so a mistaken list cannot lock you out. This is the DNS-rebinding defence
   a same-origin check cannot provide.
 - **A reverse proxy on the router itself** (Keenetic's KeenDNS HTTPS access, an nginx in Entware)
-  connects to the panel from loopback. A request it forwards is never taken for one made on the
-  router, so first-run setup still closes 30 minutes after start, and the session cookie is `Secure`
-  when the proxy reports `X-Forwarded-Proto: https`. Turn on Settings > Security > "Behind a proxy
-  on this router (KeenDNS)" so failed logins count per visitor (the last `X-Forwarded-For` address)
-  instead of locking every visitor out together, and add the proxy's domain to the addresses the
-  panel opens by. KeenDNS adds HTTPS but no sign-in of its own: the panel password is the only gate.
+  connects to the panel from loopback and puts it on the internet, so access through it is **off by
+  default**: every request such a proxy forwards is refused. Turn on Settings > Security > "Allow
+  access through a proxy on this router (KeenDNS)" from the local network, and add the proxy's domain
+  to the addresses the panel opens by. Then failed logins count per visitor (the last
+  `X-Forwarded-For` address), a forwarded request is never taken for one made on the router (first-run
+  setup still closes 30 minutes after start), and the session cookie is `Secure` when the proxy
+  reports `X-Forwarded-Proto: https`. KeenDNS adds HTTPS but no sign-in of its own: the panel password
+  is the only gate.
 - **SSRF guard.** Subscription fetches and the TLS probe refuse to dial loopback, private, CGNAT and
   link-local addresses (including `169.254.169.254`), and decode NAT64 / 6to4 embedded IPv4 so a
   hostname cannot smuggle an internal target past the check.
@@ -542,7 +550,7 @@ One arch by hand:
 
 ```sh
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath \
-  -ldflags "-s -w -X wayhop/internal/version.Version=0.6.5" \
+  -ldflags "-s -w -X wayhop/internal/version.Version=0.6.6" \
   -o wayhop-arm64 ./cmd/wayhop
 ```
 

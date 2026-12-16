@@ -113,7 +113,7 @@ func TestBackupExport(t *testing.T) {
 	if err := srv.servers.Upsert(serverstore.Server{ID: "s1", Name: "vps", Host: "1.2.3.4", Port: 22, User: "root"}); err != nil {
 		t.Fatalf("seed server: %v", err)
 	}
-	if err := srv.restoreConfig("hybrid", true, "", ""); err != nil {
+	if err := srv.restoreConfig("hybrid", true, "", "", nil); err != nil {
 		t.Fatalf("seed config: %v", err)
 	}
 
@@ -167,7 +167,7 @@ func TestBackupRestoreRoundTrip(t *testing.T) {
 	if err := srvA.servers.Upsert(serverstore.Server{ID: "s1", Name: "vps", Host: "1.2.3.4", Port: 22, User: "root"}); err != nil {
 		t.Fatalf("seed A server: %v", err)
 	}
-	if err := srvA.restoreConfig("fast", false, "", ""); err != nil {
+	if err := srvA.restoreConfig("fast", false, "", "", nil); err != nil {
 		t.Fatalf("seed A config: %v", err)
 	}
 	_, bundle, _ := backup_get(t, tsA, "/api/backup")
@@ -372,7 +372,7 @@ func TestRestoreConfig_RollbackOnSaveFailure(t *testing.T) {
 	}
 	newGW := !beforeGW
 
-	if err := s.restoreConfig(newMode, newGW, "", ""); err == nil {
+	if err := s.restoreConfig(newMode, newGW, "", "", nil); err == nil {
 		t.Fatal("restoreConfig should have returned the Save error")
 	}
 	if s.cfg.RoutingMode != beforeMode || s.cfg.Gateway != beforeGW {

@@ -211,9 +211,9 @@ async function chkTunnels() {
   const tun = (eps || []).filter(e => e.kind !== "group");
   if (!tun.length) return { status: "na", summary: t("no tunnels configured — nothing to check") };
   const up = tun.filter(e => e.state === "alive"), down = tun.filter(e => e.state === "down");
-  const d = tun.map(e => (e.state === "alive" ? "✓ " : e.state === "down" ? "✗ " : "… ") + (e.name || e.id) + (e.latency_ms ? " · " + e.latency_ms + " ms" : "") + (e.success_rate ? " · " + e.success_rate + "%" : "") + (e.cause ? " · " + e.cause : "")).join("\n");
+  const d = tun.map(e => (e.state === "alive" ? "✓ " : e.state === "down" ? "✗ " : "… ") + (e.name || e.id) + (e.latency_ms ? " · " + e.latency_ms + " ms" : "") + (e.success_rate ? " · " + e.success_rate + "%" : "") + (e.cause ? " · " + t(e.cause) : "")).join("\n");
   if (up.length === tun.length) return { status: "pass", summary: t("all {0} tunnels up", tun.length), detail: d };
-  const fix = down.map(e => (e.name || e.id) + ": " + (e.cause_fix || e.cause || t("down"))).join("\n");
+  const fix = down.map(e => (e.name || e.id) + ": " + t(e.cause_fix || e.cause || "down")).join("\n");
   if (up.length === 0) return { status: "fail", summary: t("all tunnels down"), detail: d, fix: fix || t("All tunnels are down — open Connections to toggle/restart them or check the servers."), deep: "connections" };
   return { status: "warn", summary: t("{0} of {1} tunnels up", up.length, tun.length), detail: d, fix, deep: "connections" };
 }
@@ -613,14 +613,23 @@ async function renderDiagnostics(view) {
   const traceIn = el("input", { type: "text", placeholder: t("domain — e.g. youtube.com, chatgpt.com") });
   const traceOut = el("div", { style: "margin-top:12px" });
   async function runTrace() {
-    const d = (traceIn.value || "").trim();
+    // A pasted address (a full link, or a host with a path) is traced by its host: it was refused, in
+    // English from the daemon, though the domain is right there.
+    let d = (traceIn.value || "").trim();
+    try { if (d.includes("://")) d = new URL(d).hostname; } catch (e) { d = d.trim(); }
+    for (const c of ["/", "?", "#"]) d = d.split(c)[0];
+    if (d !== traceIn.value.trim()) traceIn.value = d;
     // Empty: say so where the answer goes, and drop the previous answer, which would read as this one (U-C6).
     if (!d) { traceOut.innerHTML = ""; traceOut.appendChild(el("div", { class: "hint", role: "alert", style: "color:var(--err)" }, t("Enter a domain."))); return traceIn.focus(); }
     traceOut.innerHTML = ""; traceOut.appendChild(el("div", { class: "hint" }, t("tracing…")));
     try {
       const r = await api.get("/api/diagnostics/trace?domain=" + encodeURIComponent(d));
       traceOut.innerHTML = ""; renderTraceResult(traceOut, r);
-    } catch (e) { traceOut.innerHTML = ""; traceOut.appendChild(el("div", { class: "hint", style: "color:var(--err)" }, errNode(e.message))); }
+    } catch (e) {
+      traceOut.innerHTML = "";
+      traceOut.appendChild(el("div", { class: "hint", role: "alert", style: "color:var(--err)" },
+        e.message.includes("a valid domain is required") ? t("Enter a domain such as youtube.com, without spaces.") : errNode(e.message)));
+    }
   }
   traceIn.addEventListener("keydown", e => { if (e.key === "Enter") runTrace(); });
   tools.appendChild(el("div", { class: "card" },
@@ -1781,7 +1790,8 @@ function diagNowCard() {
     }).filter(x => x.n > 0).sort((a, b) => b.b - a.b || b.n - a.n).slice(0, 3);
     if (Object.keys(lists).length) {
       rows.appendChild(row(t("Lists matching traffic"),
-        hit.length ? hit.map(x => (nameOf(x.id) || x.id) + " (" + (x.k ? x.n + " " + t("pkts") : t("{0} conns", x.n)) + ")").join(", ") : t("none yet"),
+        // A list by its name: nameOf names exits, so these read "cidr-telegram", "ads".
+        hit.length ? hit.map(x => (((state.profile.routing_lists || []).find(l => l.id === x.id) || {}).name || x.id) + " (" +(x.k ? x.n + " " + t("pkts") : t("{0} conns", x.n)) + ")").join(", ") : t("none yet"),
         hit.some(x => x.k) ? t("packets since the rules were installed") : ""));
     }
 
@@ -1938,3 +1948,21 @@ const KB_TITLES = [
   L("WayHop's local proxy / Clash-API port is already in use"),
   L("Out of file descriptors (open-files limit)"),
 ];
+
+// Texts the daemon sends in English in the full check's rows and hcText passes through t(): the
+// underlay notes (internal/server/underlay_diag.go), the shallow-group detail (healthgroupdepth.go),
+// the lists-in-force detail and fix (healthlistsinforce.go) and the resolver note (healthcheck.go).
+const DIAG_SERVER_TEXTS = [
+  L("Nothing answered through the tunnel: the carrier does not pass it, or the server's tunnel address does not answer ping."),
+  L("Small packets pass but full-size ones do not: the carrier's MTU is too small for this tunnel."),
+  L("Pings were lost through the tunnel."), L("The tunnel answered."),
+  L("The tunnel answered; the interfaces dropped packets during the test."),
+  L("{0} — only members with a kernel link can be elected; once none of those is up, that traffic leaves through the provider."),
+  L("{0} — only members with a kernel link can be elected; once none of those is up, that traffic is dropped."),
+  L("{0} — only the proxy core can match this list, and in this routing mode no LAN traffic reaches the core"),
+  L("{0} — neither the kernel plane nor the proxy core carries it"),
+  L("Switch routing mode to hybrid or tun so the core sees LAN traffic, or express these lists as IP/CIDR so the kernel can carry them in {0} mode."),
+  L("{0} · the router's own resolvers could not be read, so this says nothing about whether its lookups are encrypted"),
+  L("the running proxy configuration could not be read, so this was not checked"),
+];
+void DIAG_SERVER_TEXTS;

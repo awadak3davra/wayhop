@@ -257,11 +257,13 @@ type Pulse struct {
 	// RoutingOff: WayHop's routing is switched off. Every exit the stopped core carried fails at once
 	// then, by design, so the watcher holds back exit and uplink news while it is set.
 	RoutingOff bool
-	LocalFault bool
-	Core       CorePulse
-	FailSafe   FailSafePulse
-	Mem        MemPulse
-	Disk       DiskPulse
+	// KillSwitchHeld: routing is off and the kill-switched lists stay blocked.
+	KillSwitchHeld bool
+	LocalFault     bool
+	Core           CorePulse
+	FailSafe       FailSafePulse
+	Mem            MemPulse
+	Disk           DiskPulse
 }
 
 // CorePulse is the crash-restart supervisor's view of sing-box.
@@ -359,6 +361,9 @@ type Routing struct {
 	Since time.Time // when it was switched off (zero when unknown)
 	By    string    // "panel" | "telegram"
 	Err   string    // why removing or restoring routing last failed; "" = clean
+	// KillSwitch: with routing off, the kill-switched lists stay blocked; with it on, they would stay
+	// blocked if it were switched off. Their traffic is never sent to the provider either way.
+	KillSwitch bool
 }
 
 // Core is the routing core's state.

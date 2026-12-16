@@ -120,6 +120,35 @@ func (pl *Plan) GuardedRemoteLists() map[string]string {
 	return out
 }
 
+// KillSwitchOffPlan is the plan reduced to what its kill switch holds, for the guard that stays while
+// routing is switched off: the kill-switched zones, the block zones that stand in for one
+// (Zone.KillSwitchBlock), the IPv6 the plane cannot carry and the learned addresses of kill-switched
+// names. An ordinary block list is left out: routing off releases it like every list that is not
+// kill-switched. nil when nothing is kill-switched. The plan itself is not modified.
+func (pl *Plan) KillSwitchOffPlan() *Plan {
+	if pl == nil {
+		return nil
+	}
+	blackhole := map[string]bool{}
+	for _, e := range pl.Egresses {
+		if e.Kind == EgressBlackhole {
+			blackhole[e.Tag] = true
+		}
+	}
+	off := *pl
+	off.Zones = nil
+	for _, z := range pl.Zones {
+		if blackhole[z.EgressTag] && !z.KillSwitchBlock {
+			continue
+		}
+		off.Zones = append(off.Zones, z)
+	}
+	if !off.HasNftGuard() {
+		return nil
+	}
+	return &off
+}
+
 // HasNftGuard reports whether the plan has anything for the guard to hold.
 func (pl *Plan) HasNftGuard() bool {
 	return pl != nil && (len(pl.guardedZones()) > 0 || len(pl.GuardV6) > 0 || len(pl.GuardNameSets) > 0)

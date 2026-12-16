@@ -102,6 +102,10 @@ type routingOffRecord struct {
 	DNSForward *nativedns.OpenWrtForward `json:"dns_forward,omitempty"`
 	// Error is why the last attempt to remove or restore routing did not fully succeed; "" = clean.
 	Error string `json:"error,omitempty"`
+	// KillSwitchHeld says the kill-switched lists of the configuration that ran stay blocked while
+	// routing is off (routingoffhold.go): their traffic is never sent to the provider. Absent in a
+	// record written by an earlier build, which kept nothing.
+	KillSwitchHeld bool `json:"kill_switch_held,omitempty"`
 }
 
 // routingSwitchView is the switch as the panel and the bot see it.
@@ -110,6 +114,12 @@ type routingSwitchView struct {
 	Since   int64  `json:"since,omitempty"`
 	By      string `json:"by,omitempty"`
 	Error   string `json:"error,omitempty"`
+	// KillSwitchHeld and Note: routing is off and the kill-switched lists stay blocked.
+	KillSwitchHeld bool   `json:"kill_switch_held,omitempty"`
+	Note           string `json:"note,omitempty"`
+	// KillSwitchWouldHold: routing is on, and switching it off would keep the kill-switched lists
+	// blocked, so the question before it can say so.
+	KillSwitchWouldHold bool `json:"kill_switch_would_hold,omitempty"`
 	// Restorable says a committed configuration exists for switching on to restore.
 	Restorable bool `json:"restorable"`
 	// ProxyOnly: on this router the routing mode only offers a proxy, so a device that is not set to use
@@ -128,6 +138,14 @@ func (s *Server) routingOffRecord() *routingOffRecord {
 func (s *Server) routingIsOff() bool { return s.routingOffRecord() != nil }
 
 func (s *Server) routingSwitchView() routingSwitchView {
+	v := s.routingSwitchViewLocked()
+	if v.Enabled {
+		v.KillSwitchWouldHold = s.routingOffWouldHold() // reads the revisions under the same lock: after it
+	}
+	return v
+}
+
+func (s *Server) routingSwitchViewLocked() routingSwitchView {
 	cfg := s.config()
 	proxyOnly := !cfg.Demo && desiredRoutingMode(cfg) == "mixed" && s.detectedPlatform() == platform.OpenWrt
 	s.applyState.mu.Lock()
@@ -137,6 +155,9 @@ func (s *Server) routingSwitchView() routingSwitchView {
 		Restorable: rec.Committed != nil && rec.Committed.Materialization.known(), ProxyOnly: proxyOnly}
 	if off := rec.RoutingOff; off != nil {
 		v.Since, v.By, v.Error = off.At, off.By, off.Error
+		if off.KillSwitchHeld {
+			v.KillSwitchHeld, v.Note = true, killSwitchOffNote
+		}
 	}
 	return v
 }
@@ -230,6 +251,10 @@ func (s *Server) routingOffLocked(ctx context.Context, by string) *applyError {
 	keepErr = errors.Join(keepErr, fwdErr)
 	// The intent goes to disk before anything is removed (see the file comment).
 	saveErr := s.publishRoutingOff(off, true)
+	if by == routingByUninstall {
+		// WayHop is leaving: nothing of it may stay behind, the kill switch's hold included.
+		ctx = withoutKillSwitchOffHold(ctx)
+	}
 	if !s.config().Demo {
 		// The core guard's core-free form is what runs in the committed revision's place: its plane goes
 		// too. The guard is dropped once that removal worked (switching on judges the core afresh); a
@@ -238,7 +263,9 @@ func (s *Server) routingOffLocked(ctx context.Context, by string) *applyError {
 		if g := s.coreGuardRecordNow(); g != nil {
 			form = g.Form
 		}
-		err := errors.Join(s.removeRoutingAndDNS(ctx, s.productionExecOps(), off.Leftover, form, committed), keepErr)
+		held, rmErr := s.removeRoutingAndDNS(ctx, s.productionExecOps(), off.Leftover, form, committed)
+		err := errors.Join(rmErr, keepErr)
+		off = withKillSwitchHeld(off, held)
 		if err == nil {
 			s.publishCoreGuard(nil)
 		}
@@ -247,13 +274,13 @@ func (s *Server) routingOffLocked(ctx context.Context, by string) *applyError {
 			msg := err.Error()
 			s.publishRoutingOff(withRoutingError(off, msg), false)
 			log.Printf("routing: switched off by %s, but part of WayHop's routing could not be removed: %v", by, err)
-			s.alert("⚠️ WayHop: routing was switched off (" + by + "), but part of it could not be removed: " + outputTail(msg, 300))
+			s.alert("⚠️ WayHop: routing was switched off (" + by + "), but part of it could not be removed: " + outputTail(msg, 300) + killSwitchOffAlertNote(held))
 			return &applyError{Status: http.StatusInternalServerError, Code: routingCodeIncomplete,
 				Message: "routing is switched off, but part of WayHop's routing could not be removed",
 				Detail:  outputTail(msg, 2048),
 				Remedy:  "Read the detail, then switch routing off again to retry; until it succeeds some traffic may still follow WayHop's routes."}
 		}
-		if prev != nil && prev.Error != "" {
+		if (prev != nil && prev.Error != "") || off.KillSwitchHeld != (prev != nil && prev.KillSwitchHeld) {
 			saveErr = s.publishRoutingOff(off, false)
 		}
 		// With the plane gone a tunnel-marked flow would leave by the WAN under its tunnel's NAT
@@ -269,9 +296,17 @@ func (s *Server) routingOffLocked(ctx context.Context, by string) *applyError {
 			s.flushStaleFlows(was.Materialization.kernelPlan(), nil)
 		}
 	}
-	log.Printf("routing: switched off by %s — the router routes on its own", by)
+	if off.KillSwitchHeld {
+		log.Printf("routing: switched off by %s — the router routes on its own; the kill-switched lists stay blocked", by)
+	} else {
+		log.Printf("routing: switched off by %s — the router routes on its own", by)
+	}
 	if prev == nil {
-		s.alert("WayHop: routing was switched off (" + by + ") — all traffic goes straight out through the WAN.")
+		if off.KillSwitchHeld {
+			s.alert("WayHop: routing was switched off (" + by + ") — traffic goes straight out through the WAN, except the kill-switched lists, which stay blocked: their traffic is never sent to the provider.")
+		} else {
+			s.alert("WayHop: routing was switched off (" + by + ") — all traffic goes straight out through the WAN.")
+		}
 	}
 	if saveErr != "" {
 		return &applyError{Status: http.StatusInternalServerError, Code: routingCodeIncomplete,
@@ -339,7 +374,8 @@ func (s *Server) routingOnLocked(ctx context.Context, by string) *applyError {
 			if g := s.coreGuardRecordNow(); g != nil {
 				form = g.Form // switching on ran the core guard's form: it goes again too
 			}
-			rmErr := s.removeRoutingAndDNS(ctx, ops, off.Leftover, form, committed)
+			held, rmErr := s.removeRoutingAndDNS(ctx, ops, off.Leftover, form, committed)
+			off = withKillSwitchHeld(off, held)
 			if rmErr == nil {
 				s.publishCoreGuard(nil)
 			}
@@ -369,6 +405,9 @@ func (s *Server) routingOnLocked(ctx context.Context, by string) *applyError {
 			}
 		}
 	}
+	// The configuration runs again with its own kill switch: what the off state's hold left that it
+	// does not own goes.
+	s.releaseKillSwitchOffHold(ctx, off, committed)
 	saveErr := s.publishRoutingOn()
 	note := ""
 	if leftoverErr != nil {
@@ -393,8 +432,21 @@ func (s *Server) routingOnLocked(ctx context.Context, by string) *applyError {
 // first, then the committed one), its kernel plane and its native routing. Plugins and native
 // interfaces are left running. Every part is removed whatever happened to the one before — a
 // crashed core or an unreadable plane does not keep the rest in place — and the failures are joined.
-func removeRouting(ctx context.Context, ops applyExecOps, revs ...*appliedRevision) error {
+//
+// With a kill switch on in the plane that ran (the first known revision), what holds its destinations
+// without the plane is kept and then (re)installed (routingoffhold.go); held reports that it was.
+func removeRouting(ctx context.Context, ops applyExecOps, revs ...*appliedRevision) (held bool, err error) {
 	var errs []error
+	var hold *killSwitchOffHold
+	if ops.killSwitchOffHold != nil && killSwitchOffHoldWanted(ctx) {
+		if source := killSwitchOffHoldSource(revs...); source != nil {
+			hold = ops.killSwitchOffHold(*source)
+		}
+	}
+	kernelTeardown := ops.kernelTeardown
+	if hold != nil && hold.teardown != nil {
+		kernelTeardown = hold.teardown
+	}
 	if ops.core == nil {
 		errs = append(errs, errors.New("stop sing-box: the core adapter is unavailable"))
 	} else if err := ops.core(ctx, executionCoreArtifactV1{Action: ExecutionEnsureAbsent}); err != nil {
@@ -413,10 +465,10 @@ func removeRouting(ctx context.Context, ops applyExecOps, revs ...*appliedRevisi
 			continue
 		}
 		if m.Kernel.Action == ExecutionEnsurePresent {
-			if ops.kernelTeardown == nil {
+			if kernelTeardown == nil {
 				errs = append(errs, errors.New("kernel routing plane: the kernel adapter is unavailable"))
 			} else {
-				if err := ops.kernelTeardown(ctx, m.Kernel); err != nil {
+				if err := kernelTeardown(ctx, m.Kernel); err != nil {
 					errs = append(errs, fmt.Errorf("kernel routing plane: %w", err))
 				}
 				// The Keenetic teardown removes the plane's dnsmasq file before its program runs, so
@@ -445,10 +497,18 @@ func removeRouting(ctx context.Context, ops applyExecOps, revs ...*appliedRevisi
 			}
 		}
 	}
+	// Last, once every plane is down: a teardown of another revision's plane must not take it away.
+	if hold != nil && hold.install != nil {
+		if err := hold.install(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("keep the kill-switched lists blocked: %w", err))
+		} else {
+			held = true
+		}
+	}
 	if ops.coreRunning != nil && ops.coreRunning() {
 		errs = append(errs, errors.New("sing-box is still running"))
 	}
-	return errors.Join(errs...)
+	return held, errors.Join(errs...)
 }
 
 // enforceRoutingOffOnBoot re-asserts the off state when the daemon starts with routing switched off:
@@ -498,12 +558,15 @@ func (s *Server) reassertRoutingOff(ctx context.Context) error {
 		off = withDNSForward(withDNSChain(off, chain), forward)
 		s.publishRoutingOff(off, false)
 	}
-	err := errors.Join(s.removeRoutingAndDNS(tctx, s.productionExecOps(), off.Leftover, s.committedRevision()), keepErr)
+	held, rmErr := s.removeRoutingAndDNS(tctx, s.productionExecOps(), off.Leftover, s.committedRevision())
+	err := errors.Join(rmErr, keepErr)
 	s.markKernelPlane(kernelPlaneUnknown)
+	changed := held != off.KillSwitchHeld
+	off = withKillSwitchHeld(off, held)
 	switch {
 	case err != nil:
 		s.publishRoutingOff(withRoutingError(off, err.Error()), false)
-	case off.Error != "":
+	case off.Error != "" || changed:
 		s.publishRoutingOff(withRoutingError(off, ""), false)
 	}
 	return err

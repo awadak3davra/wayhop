@@ -179,10 +179,41 @@ type Auth struct {
 	// private key would then open itself because somebody closed the tab. This way the open state is
 	// something a human chose, survives restarts, and can be read back and shown.
 	Disabled bool `json:"disabled,omitempty"`
+	// Tokens are the API tokens scripts sign in with (server/apitoken.go). Each keeps the SHA-256 of
+	// the token, never the token: it is shown once, when it is made.
+	Tokens []APIToken `json:"tokens,omitempty"`
+}
+
+// MaxAPITokens bounds Auth.Tokens; a request checks its token against every one.
+const MaxAPITokens = 20
+
+// WarpAccount is a Cloudflare WARP device registration: its id, the token that reads or deletes it,
+// and the WireGuard private key it was registered with. Token and key are secrets.
+type WarpAccount struct {
+	ID         string `json:"id"`
+	Token      string `json:"token"`
+	PrivateKey string `json:"private_key"`
+	Created    int64  `json:"created"`
+}
+
+// APIToken is one API token. Scope is "read" (state, health, traffic, never a key or a link) or
+// "write" (what a signed-in session can do, except managing the account and its tokens).
+type APIToken struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Scope   string `json:"scope"`
+	Hash    string `json:"hash"`
+	Created int64  `json:"created"`
 }
 
 // Subscription configures import and optional refresh of an upstream subscription.
 type Subscription struct {
+	// ID names the subscription to the panel and the API: PrimarySubID for Config.Subscription, a
+	// generated "sub-…" for each of Config.MoreSubscriptions. Empty on the primary in a file an older
+	// build wrote; SubByID and SubList read it as PrimarySubID.
+	ID string `json:"id,omitempty"`
+	// Name is what the panel calls it: the provider's Profile-Title at import, or the operator's.
+	Name string `json:"name,omitempty"`
 	// URL is the last imported subscription URL, kept so an opt-in periodic
 	// refresh can re-fetch it and ADD any newly-rotated endpoints. Empty when
 	// the user only ever pasted text (nothing to refresh).
@@ -224,8 +255,108 @@ type Subscription struct {
 	TargetGroup string `json:"target_group,omitempty"`
 }
 
+// RouteHints configures the hints for sites that do not open directly.
+type RouteHints struct {
+	// Off stops counting and checking altogether.
+	Off bool `json:"off,omitempty"`
+	// Ignore are the names (or addresses, for an unnamed hint) the operator set aside.
+	Ignore []string `json:"ignore,omitempty"`
+}
+
+// MaxRouteHintIgnore bounds the set-aside list.
+const MaxRouteHintIgnore = 200
+
 // PruneOn reports whether a refresh removes endpoints the subscription dropped.
 func (s Subscription) PruneOn() bool { return s.Prune != nil && *s.Prune }
+
+// PrimarySubID is the ID of Config.Subscription.
+const PrimarySubID = "main"
+
+// MaxSubscriptions bounds how many subscriptions one router keeps.
+const MaxSubscriptions = 16
+
+// isPrimary reports whether id names Config.Subscription: "" (the first, whichever it is) or its own
+// ID. PrimarySubID names it only while it has no other ID: once the primary is deleted and the next
+// one moves into its place, that one keeps its "sub-…" ID, and a stale page still sending "main"
+// must not reach it.
+func (c *Config) isPrimary(id string) bool {
+	return id == "" || id == SubIDOf(c.Subscription)
+}
+
+// SubByID returns the subscription with this ID, or nil. "" is Config.Subscription, and so is
+// PrimarySubID while the primary has no ID of its own.
+func (c *Config) SubByID(id string) *Subscription {
+	if c.isPrimary(id) {
+		return &c.Subscription
+	}
+	for i := range c.MoreSubscriptions {
+		if c.MoreSubscriptions[i].ID == id {
+			return &c.MoreSubscriptions[i]
+		}
+	}
+	return nil
+}
+
+// SubList returns every subscription, the primary first, each with its ID set.
+func (c *Config) SubList() []Subscription {
+	out := make([]Subscription, 0, 1+len(c.MoreSubscriptions))
+	p := c.Subscription
+	if p.ID == "" {
+		p.ID = PrimarySubID
+	}
+	out = append(out, p)
+	return append(out, c.MoreSubscriptions...)
+}
+
+// SubIDOf is the ID SubList gives sub: its own, or PrimarySubID for an unnamed primary.
+func SubIDOf(sub Subscription) string {
+	if sub.ID == "" {
+		return PrimarySubID
+	}
+	return sub.ID
+}
+
+// RemoveSub removes the subscription with this ID. Removing the primary moves the next one into
+// its place, so Config.Subscription is always the first. It reports whether one was removed.
+func (c *Config) RemoveSub(id string) bool {
+	if c.isPrimary(id) {
+		gen := c.Subscription.GeneratedHWID // the router's own device ID outlives any one subscription
+		if len(c.MoreSubscriptions) == 0 {
+			c.Subscription = Subscription{GeneratedHWID: gen}
+			return true
+		}
+		c.Subscription = c.MoreSubscriptions[0]
+		c.MoreSubscriptions = append([]Subscription(nil), c.MoreSubscriptions[1:]...)
+		if c.Subscription.GeneratedHWID == "" {
+			c.Subscription.GeneratedHWID = gen
+		}
+		return true
+	}
+	for i := range c.MoreSubscriptions {
+		if c.MoreSubscriptions[i].ID == id {
+			c.MoreSubscriptions = append(c.MoreSubscriptions[:i:i], c.MoreSubscriptions[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+// CloneSubs gives c its own copy of MoreSubscriptions (and of each Prune), so a snapshot does not
+// share them with the live config.
+func (c *Config) CloneSubs() {
+	if c.MoreSubscriptions == nil {
+		return
+	}
+	subs := make([]Subscription, len(c.MoreSubscriptions))
+	copy(subs, c.MoreSubscriptions)
+	for i := range subs {
+		if subs[i].Prune != nil {
+			v := *subs[i].Prune
+			subs[i].Prune = &v
+		}
+	}
+	c.MoreSubscriptions = subs
+}
 
 // DNSAutoFastest is the opt-in daily switch of the DNS plane's default resolver to the fastest one of
 // the encrypted quick list. Last* describe the last switch it staged: written once per switch (flash),
@@ -487,7 +618,11 @@ type Config struct {
 	Watchdog            Watchdog     `json:"watchdog"`
 	Auth                Auth         `json:"auth,omitempty"`
 	Subscription        Subscription `json:"subscription"`
-	Backup              Backup       `json:"backup,omitempty"`
+	// MoreSubscriptions are the subscriptions after the first. The first stays in Subscription, where
+	// a build before 0.6.6 reads it, so going back to one keeps that one working and drops only these.
+	// HOT, written only by the subscription endpoints, like Subscription.
+	MoreSubscriptions []Subscription `json:"more_subscriptions,omitempty"`
+	Backup            Backup         `json:"backup,omitempty"`
 	// Flash is the flash-wear protection tuning (read at start; a change takes a restart).
 	Flash Flash `json:"flash,omitempty"`
 	// Telegram is the built-in bot. HOT and written only by /api/telegram/* and by pairing, so —
@@ -501,6 +636,15 @@ type Config struct {
 	// it stages, so it is NOT copied by applyConfigFields. nil (absent) = off; the config stays
 	// byte-identical until it is first used.
 	DNSAutoFastest *DNSAutoFastest `json:"dns_auto_fastest,omitempty"`
+	// RouteHints is the Routing page's "does not open directly" hints (server/routehints.go). HOT and
+	// written only by /api/routehints/*, so it is NOT copied by applyConfigFields. nil = on, with no
+	// site set aside: the config stays byte-identical until the operator first touches it. Replaced
+	// whole on every change, never edited in place, because config() copies share it.
+	RouteHints *RouteHints `json:"route_hints,omitempty"`
+	// Warp is this router's Cloudflare WARP registration (server/warp.go), kept so that making the
+	// connection again reads it back instead of registering one more account. HOT and written only by
+	// /api/warp, so it is NOT copied by applyConfigFields. nil = never registered. Replaced whole.
+	Warp *WarpAccount `json:"warp,omitempty"`
 	// AllowedHosts lists EXTRA Host header values the panel will serve, on top of the ones this
 	// router answers to by itself (its interface IPs, loopback, its OS hostname) — a DNS-rebinding
 	// defense; see docs/SECURITY.md (development repository). Additive, so a wrong entry cannot lock the UI out: the LAN IP
@@ -511,13 +655,12 @@ type Config struct {
 	// an explicit, recoverable escape hatch for a deployment the allow-list cannot express yet.
 	// Never a default.
 	AllowAnyHost bool `json:"allow_any_host,omitempty"`
-	// TrustProxyHeaders says the panel is reached through a reverse proxy running on this router
-	// (Keenetic's KeenDNS, an nginx in Entware). Such a proxy connects from loopback, so every
-	// visitor looked like the router itself: one failed sign-in locked all of them out together.
-	// With this on, a loopback request's client is the address its proxy appended last to
-	// X-Forwarded-For. Off by default: without a proxy that writes that header, a visitor could name
-	// any address there. A request from a proxy is never the router itself, set or not
-	// (server/proxyhdr.go).
+	// TrustProxyHeaders allows the panel to be reached through a reverse proxy running on this router
+	// (Keenetic's KeenDNS, an nginx in Entware). Off by default, and then every request such a proxy
+	// forwards is refused: KeenDNS publishes the panel on the internet, which the operator turns on
+	// from the local network. On, a loopback request's client is the address its proxy appended last
+	// to X-Forwarded-For, so failed sign-ins count per visitor rather than for all of them at once.
+	// A request from a proxy is never the router itself, set or not (server/proxyhdr.go).
 	TrustProxyHeaders bool `json:"trust_proxy_headers,omitempty"`
 	// Features holds per-plugin (optional-module) state: whether each module is installed (enabled)
 	// + an opaque per-module settings blob it owns. Toggled via PUT /api/features/{id} — a HOT field
@@ -849,12 +992,36 @@ func (c Config) Redacted() Config {
 	if c.Subscription.GeneratedHWID != "" {
 		c.Subscription.GeneratedHWID = RedactedMark
 	}
+	if len(c.MoreSubscriptions) > 0 {
+		more := make([]Subscription, len(c.MoreSubscriptions))
+		copy(more, c.MoreSubscriptions)
+		for i := range more {
+			for _, f := range []*string{&more[i].URL, &more[i].HWID, &more[i].GeneratedHWID} {
+				if *f != "" {
+					*f = RedactedMark
+				}
+			}
+		}
+		c.MoreSubscriptions = more
+	}
 	if c.Watchdog.NotifyURL != "" {
 		c.Watchdog.NotifyURL = RedactedMark
 	}
 	c.Updater.Mirrors = redactMirrors(c.Updater.Mirrors)
 	if c.Auth.PasswordHash != "" {
 		c.Auth.PasswordHash = RedactedMark
+	}
+	if c.Warp != nil {
+		w := *c.Warp
+		w.Token, w.PrivateKey = RedactedMark, RedactedMark
+		c.Warp = &w
+	}
+	if len(c.Auth.Tokens) > 0 {
+		tokens := append([]APIToken(nil), c.Auth.Tokens...)
+		for i := range tokens {
+			tokens[i].Hash = RedactedMark
+		}
+		c.Auth.Tokens = tokens
 	}
 	// Whole, not field by field: an override's prepended outbound carries a server's password or
 	// UUID under whatever key its protocol uses. The import path keeps the current override for the
@@ -991,6 +1158,9 @@ func BadAllowedHost(entries []string) string {
 	}
 	return ""
 }
+
+// HTTPURLWithHost is isHTTPURLWithHost for the Settings write, which asks it of a changed webhook.
+func HTTPURLWithHost(s string) bool { return isHTTPURLWithHost(s) }
 
 // isHTTPURLWithHost is isHTTPURL for an address that is dialed as given: it must parse and name a
 // host, and hold no whitespace.

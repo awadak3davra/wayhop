@@ -51,6 +51,27 @@ func TestByeDPIStrategy(t *testing.T) {
 	}
 }
 
+// A quote in any word, a flag's value included, is named where a strategy is saved; Validate still
+// takes a stored one, so it blocks no Apply or restore.
+func TestByeDPIStrategyQuote(t *testing.T) {
+	for _, bad := range []string{`--disorder "1`, `--fake-data ':GET'`} {
+		if q := ByeDPIStrategyQuote(map[string]any{"strategy": bad}); !strings.Contains(q, "has a quote") {
+			t.Errorf("%q: %q", bad, q)
+		}
+		e := Endpoint{ID: "bye", Name: "B", Engine: EngineByeDPI, Enabled: true, Params: map[string]any{"strategy": bad}}
+		if p := endpointLoadProblem(&e); !strings.Contains(p, "has a quote") && !strings.Contains(p, "inline data") {
+			t.Errorf("%q: the save path did not refuse it: %q", bad, p)
+		}
+	}
+	if q := ByeDPIStrategyQuote(map[string]any{"strategy": DefaultByeDPIStrategy}); q != "" {
+		t.Errorf("default strategy: %q", q)
+	}
+	p := Profile{Endpoints: []Endpoint{{ID: "bye", Name: "B", Engine: EngineByeDPI, Enabled: true, Params: map[string]any{"strategy": `--disorder "1`}}}}
+	if err := p.Validate(); err != nil {
+		t.Errorf("a stored strategy with a quote must not fail Validate: %v", err)
+	}
+}
+
 // A ByeDPI connection needs no server, port or protocol; its strategy is what validation checks.
 func TestValidateByeDPIEndpoint(t *testing.T) {
 	p := Profile{Endpoints: []Endpoint{{ID: "bye", Name: "ByeDPI", Engine: EngineByeDPI, Enabled: true}}}

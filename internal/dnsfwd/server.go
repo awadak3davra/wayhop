@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -59,6 +60,10 @@ type Config struct {
 	// Strategy is the DNS plane's address-family strategy (strategy.go): "" or prefer_* pass answers
 	// through, ipv4_only / ipv6_only leave the other family out of every reply.
 	Strategy string
+	// OnAnswer, when set, is told the name asked (dotted, lower case, no trailing dot) and the A and
+	// AAAA addresses of every answer an upstream gave, as the client receives it. It runs on the query's
+	// goroutine and must not block. Answers served from the cache were told when they were fetched.
+	OnAnswer func(name string, addrs []netip.Addr)
 }
 
 // Stats is a point-in-time snapshot of server counters.
@@ -546,6 +551,11 @@ func (s *Server) Resolve(ctx context.Context, query []byte) (reply []byte, err e
 		// Before the cache: what it keeps, and what the waiters on this flight get, is the filtered reply.
 		msg = applyStrategy(s.cfg.Strategy, query, info, msg)
 		s.cacheStore(info, msg)
+		if s.cfg.OnAnswer != nil && (info.qtype == 1 || info.qtype == 28) {
+			if addrs := answerAddrs(msg); len(addrs) > 0 {
+				s.cfg.OnAnswer(dottedName(info.qname), addrs)
+			}
+		}
 	}
 	current.msg, current.err = msg, err // read by waiters only after done is closed
 	if err != nil {

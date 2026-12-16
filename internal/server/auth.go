@@ -60,6 +60,8 @@ const (
 	AuthCodeUnavailable       = "AUTH_UNAVAILABLE"
 	// AuthCodeSetupWindowClosed: first-run setup was asked for after its window (setupWindowOpen).
 	AuthCodeSetupWindowClosed = "AUTH_SETUP_WINDOW_CLOSED"
+	// AuthCodeTokenScope: an API token reached a route its scope does not cover.
+	AuthCodeTokenScope = "AUTH_TOKEN_SCOPE"
 )
 
 var authUsernamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
@@ -67,8 +69,14 @@ var authUsernamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`
 type authRouteClass string
 
 const (
-	authRoutePublic    authRouteClass = "public"
+	authRoutePublic authRouteClass = "public"
+	// authRouteProtected: a session, or an API token with the write scope.
 	authRouteProtected authRouteClass = "protected"
+	// authRouteRead: also a read-scope token. Only routes whose answers carry no key, password,
+	// link or hash belong here (TestReadTokenSeesNoSecret walks them all).
+	authRouteRead authRouteClass = "read"
+	// authRouteSession: a signed-in session only: the account and its tokens.
+	authRouteSession authRouteClass = "session"
 )
 
 type authSession struct {
@@ -97,6 +105,8 @@ type authManager struct {
 	// global counts failed password checks from every source in one window (see throttle).
 	global    authFailure
 	lastSweep time.Time
+	// tokenUsed is when each API token (by id) last let a request in, since this start; under mu.
+	tokenUsed map[string]time.Time
 	pause     func(context.Context, time.Duration) error
 	// started is when this daemon began serving; first-run setup is answered for authSetupWindow
 	// after it. In production it comes from time.Now and so carries Go's monotonic reading: a router
@@ -180,11 +190,17 @@ func (s *Server) route(
 	switch class {
 	case authRoutePublic:
 		mux.HandleFunc(pattern, handler)
-	case authRouteProtected:
-		mux.HandleFunc(pattern, s.requireSession(handler))
+	case authRouteProtected, authRouteRead, authRouteSession:
+		mux.HandleFunc(pattern, s.requireAuth(class, handler))
 	default:
 		panic("unclassified route: " + pattern)
 	}
+	s.routes = append(s.routes, routeInfo{Pattern: pattern, Class: class})
+}
+
+// requireSession is requireAuth for the account's own actions: a session, never a token.
+func (s *Server) requireSession(next http.HandlerFunc) http.HandlerFunc {
+	return s.requireAuth(authRouteSession, next)
 }
 
 // SetDevNoAuth disables the panel's authentication for development.
@@ -206,7 +222,7 @@ func (s *Server) authBypass(r *http.Request) bool {
 	return s != nil && (s.devNoAuth || s.localDemoAuthBypass(r))
 }
 
-func (s *Server) requireSession(next http.HandlerFunc) http.HandlerFunc {
+func (s *Server) requireAuth(class authRouteClass, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if s.authBypass(r) {
 			ctx := context.WithValue(r.Context(), authPrincipalContextKey{}, authLocalDemoPrincipal)
@@ -222,6 +238,23 @@ func (s *Server) requireSession(next http.HandlerFunc) http.HandlerFunc {
 		}
 		if s == nil || s.auth == nil || !s.auth.configured() {
 			writeAuthError(w, http.StatusForbidden, AuthCodeSetupRequired, "operator setup is required")
+			return
+		}
+		// A bearer token is the whole credential of its request: the cookie is not read, so a script
+		// cannot borrow a browser's session, and no CSRF token is asked, because a browser does not
+		// send another site's Authorization header without a CORS answer this panel never gives.
+		if raw, present := bearerToken(r); present {
+			token, ok := s.auth.tokenFor(raw)
+			if !ok {
+				writeAuthError(w, http.StatusUnauthorized, AuthCodeRequired, "the API token is not valid")
+				return
+			}
+			if class == authRouteSession || (class == authRouteProtected && token.Scope != apiScopeWrite) {
+				writeAuthError(w, http.StatusForbidden, AuthCodeTokenScope, "this API token may not use this route")
+				return
+			}
+			ctx := context.WithValue(r.Context(), authPrincipalContextKey{}, "token:"+token.Name)
+			next(w, r.WithContext(ctx))
 			return
 		}
 		session, ok := s.auth.sessionForRequest(r, true)
@@ -694,7 +727,7 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 	// which keeps blocking. Reachable only while no password exists and the setup window is open — this
 	// handler already refused above otherwise.
 	if err == nil && request.Skip {
-		if saveErr := s.auth.save(config.Auth{Disabled: true}); saveErr != nil {
+		if saveErr := s.auth.save(config.Auth{Disabled: true, Tokens: s.auth.credentials().Tokens}); saveErr != nil {
 			writeAuthError(w, http.StatusServiceUnavailable, AuthCodeUnavailable, "the choice could not be persisted")
 			return
 		}
@@ -719,7 +752,7 @@ func (s *Server) completeAuthSetup(w http.ResponseWriter, r *http.Request, reque
 		writeAuthError(w, http.StatusServiceUnavailable, AuthCodeUnavailable, "authentication is unavailable")
 		return
 	}
-	if err := s.auth.save(config.Auth{Username: request.Username, PasswordHash: record}); err != nil {
+	if err := s.auth.save(config.Auth{Username: request.Username, PasswordHash: record, Tokens: s.auth.credentials().Tokens}); err != nil {
 		writeAuthError(w, http.StatusServiceUnavailable, AuthCodeUnavailable, "credentials could not be persisted")
 		return
 	}
@@ -851,7 +884,8 @@ func (s *Server) handleAuthPassword(w http.ResponseWriter, r *http.Request) {
 		writeAuthError(w, http.StatusServiceUnavailable, AuthCodeUnavailable, "authentication is unavailable")
 		return
 	}
-	if err := s.auth.save(config.Auth{Username: principal, PasswordHash: next}); err != nil {
+	// The API tokens stay: each is listed in Settings and is revoked there, one by one.
+	if err := s.auth.save(config.Auth{Username: principal, PasswordHash: next, Tokens: credentials.Tokens}); err != nil {
 		writeAuthError(w, http.StatusServiceUnavailable, AuthCodeUnavailable, "credentials could not be persisted")
 		return
 	}

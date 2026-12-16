@@ -277,6 +277,7 @@ func main() {
 	go supervise(ctx, "DNS chain guard", srv.NativeDNSChainGuardLoop)
 	go supervise(ctx, "native resolver", srv.NativeResolverLoop) // the DNS plane's DoH/DoT on a plan that runs no proxy core      // restarts dnsmasq when a tunnel its upstream chain binds to was recreated
 	go supervise(ctx, "fakeip", srv.FakeIPLoop)                  // FakeIP lists: resolver on loopback and their DNAT mappings
+	go supervise(ctx, "route hints", srv.RouteHintLoop)          // sites that hang directly: counted in RAM, checked a few times an hour
 	srv.StartTelegram(ctx)                                       // the Telegram bot, when enabled in Settings (off by default)
 	go supervise(ctx, "auto update", srv.AutoUpdateLoop)         // opt-in binary update, serialized with Apply
 	// The Telegram bridge (tg-ws-proxy) on the LAN, when enabled (off by default); the shutdown below

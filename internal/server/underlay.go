@@ -76,7 +76,7 @@ func underlayConfigs(p *model.Profile) []underlay.Config {
 			cfg.Name = e.ID
 		}
 		for _, id := range e.Carrier.Paths {
-			name := id
+			name := strings.TrimPrefix(id, model.WANPathPrefix) // a provider channel goes by its interface
 			if pe := p.EndpointByID(id); pe != nil && pe.Name != "" {
 				name = pe.Name
 			}
@@ -87,6 +87,23 @@ func underlayConfigs(p *model.Profile) []underlay.Config {
 	return out
 }
 
+// underlayWanted is underlayConfigs narrowed to what this router runs: on KeeneticOS tunnels carried by
+// other tunnels, on OpenWrt tunnels moved between provider channels (Multi-WAN, underlay_openwrt.go).
+func underlayWanted(p *model.Profile, wan bool) []underlay.Config {
+	var out []underlay.Config
+	for _, c := range underlayConfigs(p) {
+		if e := p.EndpointByID(c.ID); e != nil && e.Carrier.IsWANCarrier() == wan {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// wanLive: provider channels are chosen here (OpenWrt, not the demo).
+func (s *Server) wanLive() bool {
+	return !s.config().Demo && s.detectedPlatform() == platform.OpenWrt
+}
+
 func sameUnderlayConfig(a, b underlay.Config) bool {
 	ja, _ := json.Marshal(a)
 	jb, _ := json.Marshal(b)
@@ -95,8 +112,8 @@ func sameUnderlayConfig(a, b underlay.Config) bool {
 
 // underlayLoop keeps one controller per carried tunnel running, in step with the saved profile.
 func (s *Server) underlayLoop(ctx context.Context) {
-	if s.config().Demo || s.detectedPlatform() != platform.Keenetic {
-		return // the demo serves in-memory tunnels; v1 carries tunnels on KeeneticOS only
+	if s.config().Demo || (s.detectedPlatform() != platform.Keenetic && s.detectedPlatform() != platform.OpenWrt) {
+		return // the demo serves in-memory tunnels; KeeneticOS carries tunnels, OpenWrt picks channels
 	}
 	s.underlay.mu.Lock()
 	s.underlay.loopCtx = ctx
@@ -108,6 +125,13 @@ func (s *Server) underlayLoop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			s.underlayStopAll()
+			if s.wanLive() {
+				// WayHop stopping takes its channel routes with it: left behind, they would pin each
+				// tunnel's server to a channel nothing watches any more.
+				sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				s.sweepWANRoutes(sctx, nil)
+				cancel()
+			}
 			return
 		case <-t.C:
 		}
@@ -119,9 +143,15 @@ func (s *Server) underlayReconcile(ctx context.Context) {
 		return
 	}
 	p := s.store.Profile()
+	wan := s.wanLive()
 	want := map[string]underlay.Config{}
-	for _, c := range underlayConfigs(&p) {
-		want[c.ID] = c
+	if !wan || !mwan3Active() {
+		for _, c := range underlayWanted(&p, wan) {
+			want[c.ID] = c
+		}
+	}
+	if wan {
+		s.sweepWANRoutes(ctx, wanKeep(&p, want))
 	}
 	u := &s.underlay
 	u.mu.Lock()
@@ -159,8 +189,18 @@ func (s *Server) underlayReconcile(ctx context.Context) {
 		if _, ok := u.stopping[id]; ok {
 			continue // the previous run is still releasing; started at a later pass
 		}
-		dev := &keeneticUnderlay{s: s, tunnel: id, showInterface: u.show}
-		m := underlay.NewMachine(c, underlay.Timing{}, dev, dev)
+		var m *underlay.Machine
+		if wan {
+			run := s.wanRun
+			if run == nil {
+				run = runWANCommand
+			}
+			dev := &openwrtWAN{s: s, tunnel: id, run: run, ups: s.wanUplinks}
+			m = underlay.NewMachine(c, underlay.Timing{}, dev, dev)
+		} else {
+			dev := &keeneticUnderlay{s: s, tunnel: id, showInterface: u.show}
+			m = underlay.NewMachine(c, underlay.Timing{}, dev, dev)
+		}
 		tunnelID, tunnelName := id, c.Name
 		m.OnEvent = func(e underlay.Event) { s.recordUnderlayEvent(tunnelID, tunnelName, e) }
 		rctx, cancel := context.WithCancel(ctx)

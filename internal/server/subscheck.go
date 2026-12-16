@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"time"
+
+	"wayhop/internal/config"
 )
 
 // subscriptionVerdict maps a configured auto-refreshing subscription's last-run state to a battery
@@ -33,11 +35,30 @@ func subscriptionVerdict(refreshHours int, last time.Time, errStr string, now ti
 func (s *Server) subscriptionCheck(_ context.Context) healthRow {
 	row := healthRow{ID: "subscription", Label: "Subscription auto-refresh is healthy"}
 	c := s.config()
-	if c.Subscription.URL == "" || c.Subscription.RefreshHours <= 0 {
-		row.Status, row.Summary = "na", "no auto-refreshing subscription — nothing to keep fresh"
-		return row
+	// The worst of every auto-refreshing subscription, named when there is more than one.
+	rank := map[string]int{"fail": 3, "warn": 2, "pass": 1}
+	seen, several := false, 0
+	for _, sub := range c.SubList() {
+		if sub.URL != "" && sub.RefreshHours > 0 {
+			several++
+		}
 	}
-	last, _, errStr := s.subStatus.snapshot()
-	row.Status, row.Summary, row.Fix = subscriptionVerdict(c.Subscription.RefreshHours, last, errStr, time.Now())
+	for _, sub := range c.SubList() {
+		if sub.URL == "" || sub.RefreshHours <= 0 {
+			continue
+		}
+		last, _, errStr := s.subStatusFor(c, config.SubIDOf(sub)).snapshot()
+		st, sum, fix := subscriptionVerdict(sub.RefreshHours, last, errStr, time.Now())
+		if several > 1 {
+			sum = subLogName(sub) + ": " + sum
+		}
+		if !seen || rank[st] > rank[row.Status] {
+			row.Status, row.Summary, row.Fix = st, sum, fix
+		}
+		seen = true
+	}
+	if !seen {
+		row.Status, row.Summary = "na", "no auto-refreshing subscription — nothing to keep fresh"
+	}
 	return row
 }

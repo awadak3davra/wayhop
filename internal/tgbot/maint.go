@@ -137,6 +137,9 @@ func (v view) Maintenance(s Status) (string, *Keyboard) {
 	}
 	if s.Routing.Off {
 		b.WriteString(v.t("st.routingoff") + "\n")
+		if s.Routing.KillSwitch {
+			b.WriteString(v.t("rt.ks.held") + "\n")
+		}
 	}
 	b.WriteString("\n<i>" + v.t("mt.hint") + "</i>")
 	var rows [][]InlineButton
@@ -344,6 +347,9 @@ func (b *Bot) ask(ctx context.Context, v view, m *Message, action, ref string) {
 		}
 		if action == actRoutingOff {
 			q.WriteString(v.t("rt.off.ask"))
+			if st.Routing.KillSwitch {
+				q.WriteString("\n" + v.t("rt.ks.held"))
+			}
 			ok = v.t("rt.off.ok")
 		} else {
 			q.WriteString(v.t("rt.on.ask"))
@@ -450,7 +456,13 @@ func (b *Bot) switchRouting(ctx context.Context, v view, m *Message, on bool, wh
 		b.show(ctx, m, v.t("rt.fail", esc(truncate(errorText(v, err), 600))), back)
 		return
 	}
-	b.show(ctx, m, v.t(done, esc(who)), back)
+	text := v.t(done, esc(who))
+	if !on {
+		if st := b.status(ctx); st.Routing.Off && st.Routing.KillSwitch {
+			text += "\n" + v.t("rt.ks.held")
+		}
+	}
+	b.show(ctx, m, text, back)
 }
 
 // backup sends the full backup to the chat as a file.
@@ -510,13 +522,19 @@ func (b *Bot) refreshSub(ctx context.Context, v view, m *Message) {
 	cctx, cancel := context.WithTimeout(ctx, listsWait)
 	added, err := b.be.RefreshSubscription(cctx)
 	cancel()
-	if err != nil {
-		b.show(ctx, m, v.t("mt.sub.fail", esc(errorText(v, err))), v.maintBack())
-		return
-	}
 	var extra []InlineButton
 	if added > 0 {
 		extra = append(extra, btn(v.t("b.apply"), cbAsk+actApply))
+	}
+	if err != nil {
+		// One subscription failing does not undo what the others added: both are said, and Apply
+		// stays on offer for what was staged.
+		text := v.t("mt.sub.fail", esc(errorText(v, err)))
+		if added > 0 {
+			text = v.t("mt.sub.done", added) + "\n" + text
+		}
+		b.show(ctx, m, text, v.maintBack(extra...))
+		return
 	}
 	b.show(ctx, m, v.t("mt.sub.done", added), v.maintBack(extra...))
 }

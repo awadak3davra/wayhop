@@ -280,7 +280,8 @@ func TestChainGuardIdleWhileRoutingIsOff(t *testing.T) {
 
 // Switching on writes back only the kept rows the configuration switched on still serves: a loopback
 // row on WayHop's resolver port goes when that configuration does not answer there, a row bound to a
-// tunnel that is gone goes; with nothing left the chain stays aside and routing goes on all the same.
+// tunnel that is absent goes only when no bound row is up; with nothing left the chain stays aside and
+// routing goes on all the same.
 func TestRoutingOnLeavesOutKeptDNSRowsNothingServes(t *testing.T) {
 	s, _, h := routingDNSServer(t)
 	h.host.Probe = func(context.Context, string) error { return nil } // WayHop's resolver, while it ran
@@ -302,7 +303,9 @@ func TestRoutingOnLeavesOutKeptDNSRowsNothingServes(t *testing.T) {
 	if _, err := s.setRouting(context.Background(), true, routingByPanel); err != nil {
 		t.Fatalf("switch on: %v", err)
 	}
-	want := []nativedns.ChainRow{{Address: "1.1.1.1", Iface: "nwg0"}, {Address: "8.8.8.8"}}
+	// nwg1 is absent now, but nwg0 is up: nwg1's row stays (dnsmasq picks it up when it appears), so a
+	// tunnel being recreated does not lose its upstream for good.
+	want := []nativedns.ChainRow{{Address: "1.1.1.1", Iface: "nwg1"}, {Address: "1.1.1.1", Iface: "nwg0"}, {Address: "8.8.8.8"}}
 	if got := h.inForce(t); !reflect.DeepEqual(got, want) {
 		t.Fatalf("chain after on = %+v, want %+v", got, want)
 	}

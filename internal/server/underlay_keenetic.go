@@ -628,8 +628,24 @@ func showKeeneticInterface(ctx context.Context, name string) (string, error) {
 // (amneziawg-go, a wr_* device) has none and never will. "" when the carrier is usable (or there is
 // none, or this is not KeeneticOS, where nothing is checked here).
 func (s *Server) underlayCarrierProblem(e model.Endpoint) string {
-	if e.Carrier == nil || !s.underlayLive() || s.store == nil {
+	if e.Carrier == nil || s.store == nil {
 		return ""
+	}
+	// Asked on every platform, at save: the store keeps a profile as written and only Apply validates
+	// it whole, so without this a second channel-pinned tunnel to one server was saved and then held
+	// every Apply back (model.validateCarriers says the same).
+	if srv := e.CarrierServer(); srv != "" && e.Carrier.IsWANCarrier() {
+		for _, o := range s.store.Profile().Endpoints {
+			if o.ID != e.ID && o.Carrier != nil && o.Carrier.IsWANCarrier() && o.CarrierServer() == srv {
+				return fmt.Sprintf("%q also reaches server %s through provider channels; one route per server serves both, so only one of them can choose a channel", o.Name, srv)
+			}
+		}
+	}
+	if !s.underlayLive() {
+		return ""
+	}
+	if e.Carrier.IsWANCarrier() {
+		return "provider channels are chosen by WayHop on OpenWrt; on KeeneticOS pick the uplink in the router's own Internet settings"
 	}
 	p := s.store.Profile()
 	k := &keeneticUnderlay{s: s}

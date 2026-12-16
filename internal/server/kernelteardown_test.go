@@ -121,7 +121,7 @@ func TestRemoveRoutingReloadsTheResolverPastAFailedTeardown(t *testing.T) {
 	rev := &appliedRevision{Rev: "r1"}
 	rev.Materialization.SchemaVersion = ExecutionSnapshotSchemaV1
 	rev.Materialization.Kernel = executionKernelArtifactV1{Action: ExecutionEnsurePresent, Ipset: &ipset}
-	err := removeRouting(context.Background(), ops, rev)
+	_, err := removeRouting(context.Background(), ops, rev)
 	if err == nil || !strings.Contains(err.Error(), "boom") {
 		t.Fatalf("the teardown failure must be reported: %v", err)
 	}

@@ -227,7 +227,11 @@ func (s *Server) armFailSafe(live *appliedRevision) {
 			// off, not the committed one (which could not run then). Undoing it switches routing off.
 			err := s.rollbackLiveToOffLocked(ctx, live, mark, routingByRollback)
 			defer s.setStage("")
-			s.alert(failSafeRollbackAlert(lost, timedOut, err) + " Routing is switched off again, as it was before the test.")
+			held := false
+			if off := s.routingOffRecord(); off != nil {
+				held = off.KillSwitchHeld
+			}
+			s.alert(failSafeRollbackAlert(lost, timedOut, err) + " Routing is switched off again, as it was before the test." + killSwitchOffAlertNote(held))
 			return err
 		}
 		plane, err := s.rollbackTo(ctx, s.productionExecOps(), s.rollbackBase(), failed)

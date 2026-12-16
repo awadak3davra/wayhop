@@ -50,12 +50,10 @@ import (
 // into service, the same as one Apply, and at most one per list per feedAutoMinGap.
 
 const (
-	// feedAutoMaxShare and feedAutoMaxLines bound a change that may go in unreviewed: added plus
-	// removed entries against the content in service.
-	feedAutoMaxShare = 0.25
-	feedAutoMaxLines = 5000
-	// feedAutoMinKeep: a list that shrinks below this share of what is in service waits.
-	feedAutoMinKeep = 0.5
+	// The size of a change does not hold it: a feed that downloaded whole and is not empty goes in,
+	// however much of the list it replaces (the operator's decision, 15.12). What still holds one is
+	// below (feedAutoHold).
+	//
 	// feedAutoMinGap is how long after one automatic update of a list the next one waits for review.
 	feedAutoMinGap = 6 * time.Hour
 	// feedCheckWindow is the connectivity check after a swap, one probe every feedCheckEvery; two
@@ -125,6 +123,9 @@ type feedListState struct {
 type feedAutoBox struct {
 	mu    sync.Mutex
 	lists map[string]*feedListState
+	// pass makes one feedAutoPass wait for another (the refresh loop's and a manual refresh's), so the
+	// second does not find the first's swap holding applyMu and report the update held for it.
+	pass sync.Mutex
 
 	now     func() time.Time
 	sleep   func(context.Context, time.Duration) error
@@ -265,11 +266,12 @@ type feedCase struct {
 	LastApplied, Now   time.Time
 }
 
-// feedAutoHold is why a pending feed update must wait for review, "" when it may go in by itself. The
-// rules (decided design, wave 9): an Apply or Safe Test running; an empty list; an automatic update of
-// this list less than 6 h ago; a change over 25 % or over 5000 lines, or a list that shrinks below
-// half; an entry too broad, or covering the LAN, the WAN gateway, the router or a configured server;
-// a feed that came over the provider while the list downloads through a tunnel.
+// feedAutoHold is why a pending feed update must wait, "" when it may go in by itself. What holds
+// one: an Apply or Safe Test running (it is tried again after); an empty list; an automatic update of
+// this list less than 6 h ago (it goes in once that has passed); an entry too broad, or covering the
+// LAN, the WAN gateway, the router or a configured server; a feed that came over the provider while
+// the list downloads through a tunnel. How much of the list an update changes is not a reason: a big
+// change goes in like a small one (a failed download never reaches here, the list in service stays).
 func feedAutoHold(c feedCase) string {
 	if c.Busy != "" {
 		return c.Busy
@@ -279,22 +281,6 @@ func feedAutoHold(c feedCase) string {
 	}
 	if !c.LastApplied.IsZero() && c.Now.Sub(c.LastApplied) < feedAutoMinGap {
 		return feedHoldRecent
-	}
-	for _, f := range []struct{ old, new []string }{{c.OldCIDRs, c.NewCIDRs}, {c.OldNames, c.NewNames}} {
-		added, removed := feedDelta(f.old, f.new)
-		changed := added + removed
-		if changed == 0 {
-			continue
-		}
-		if float64(len(f.new)) < feedAutoMinKeep*float64(len(f.old)) {
-			return fmt.Sprintf("the list shrinks by more than half (%d to %d)", len(f.old), len(f.new))
-		}
-		if changed > feedAutoMaxLines {
-			return fmt.Sprintf("the change is too large to apply unreviewed: %d lines (over %d)", changed, feedAutoMaxLines)
-		}
-		if len(f.old) == 0 || float64(changed) > feedAutoMaxShare*float64(len(f.old)) {
-			return fmt.Sprintf("the change is too large to apply unreviewed: +%d -%d of %d (over 25%%)", added, removed, len(f.old))
-		}
 	}
 	// Only the entries this update adds: one already in service was accepted before (reviewed or not),
 	// and checking the whole list held every later update of a list carrying one such entry, for good.
@@ -478,6 +464,8 @@ func (s *Server) feedAutoPass(ctx context.Context) {
 	if s == nil || s.store == nil || s.config().Demo {
 		return
 	}
+	s.feedAuto.pass.Lock()
+	defer s.feedAuto.pass.Unlock()
 	base := s.committedRevision()
 	if base == nil || base.Desired == nil {
 		return

@@ -98,6 +98,10 @@ func TestValidateDNS_Errors(t *testing.T) {
 		{"empty tag", srv(DNSServer{Tag: "", Type: "local"}), "empty tag"},
 		{"network server needs address", srv(DNSServer{Tag: "a", Type: "https", Server: ""}), "empty server address"},
 		{"hostname needs bootstrap", srv(DNSServer{Tag: "a", Type: "https", Server: "cloudflare-dns.com"}), "needs a bootstrap"},
+		// Not a host at all: said as such, before the bootstrap question, bootstrap or not.
+		{"server with spaces", srv(DNSServer{Tag: "a", Type: "https", Server: "not a host!!", DomainResolver: "b"}), "not an IP address or a host name"},
+		{"server as a URL", srv(DNSServer{Tag: "a", Type: "https", Server: "https://dns.google/dns-query"}), "not an IP address or a host name"},
+		{"server with a port", srv(DNSServer{Tag: "a", Type: "udp", Server: "8.8.8.8:53"}), "not an IP address or a host name"},
 		{"fakeip needs range", srv(DNSServer{Tag: "a", Type: "fakeip"}), "needs an inet4_range"},
 		{"fakeip range must be a CIDR not a bare IP", srv(DNSServer{Tag: "a", Type: "fakeip", Inet4Range: "198.18.0.1"}), "must be a CIDR"},
 		{"leakproof rejects plaintext", &DNSSettings{Enabled: true, LeakProof: true, Servers: []DNSServer{{Tag: "a", Type: "udp", Server: "8.8.8.8"}}}, "not allowed with leak protection"},

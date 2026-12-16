@@ -241,6 +241,7 @@ func (s *Server) SampleInterfacesLoop(ctx context.Context) {
 	// One sample right away so a dashboard opened moments after boot isn't blank.
 	first := readInterfaces()
 	s.ifaceHist.push(ifaceSnap{T: time.Now().UnixMilli(), Ifaces: first})
+	prevIfs := first
 	if s.dayHist != nil {
 		s.dayHist.observe(time.Now().UnixMilli(), first) // baseline only; no delta exists yet
 	}
@@ -252,6 +253,8 @@ func (s *Server) SampleInterfacesLoop(ctx context.Context) {
 		case <-t.C:
 			now, ifs := time.Now().UnixMilli(), readInterfaces()
 			s.ifaceHist.push(ifaceSnap{T: now, Ifaces: ifs})
+			s.observeIfaceTraffic(time.UnixMilli(now), prevIfs, ifs)
+			prevIfs = ifs
 			if s.dayHist != nil {
 				s.dayHist.observe(now, ifs)
 			}
@@ -353,6 +356,9 @@ func (s *Server) sampleOutbounds(ctx context.Context) {
 		rates := make(map[string]float64, len(tagBytes))
 		for tag, b := range tagBytes {
 			rates[tag] = float64(b) / dt
+			if s.exitHist != nil {
+				s.exitHist.Add(tag, time.UnixMilli(now), b)
+			}
 		}
 		o.rates = rates // absent tag = idle this interval; the client fills 0 for its known proxy exits
 	}

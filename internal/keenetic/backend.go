@@ -32,6 +32,17 @@ type Plan struct {
 	// operator attached to it in KeeneticOS, to undo an Apply that did not create it.
 	KeptInterfaces []string `json:",omitempty"`
 
+	// AdoptedRoutes names (by RouteKey identity) the Routes the operator already had on the router
+	// before WayHop first wrote that identity: a manual host route to the VPN server through the ISP,
+	// or a subnet route the operator later moved into a list. NDM merges an identical `ip route` into
+	// the existing one, so a removal by identity would delete the operator's own route, and nothing
+	// would put it back. Such a route is never sent (it is already in force, and a re-send would land
+	// WayHop's comment on the operator's line) and never removed: TeardownCommands,
+	// RouteTeardownCommands and every cleanup leave it out. Decided by AdoptRoutes from the running
+	// config the plan was compiled against, and carried from plan to plan while the route stays.
+	// Absent in a plan stored by an earlier build: nothing adopted, as before.
+	AdoptedRoutes []string `json:",omitempty"`
+
 	// GlobalPriority is the `ip global` ladder this plan wants: NDM interface name → priority. It is
 	// how a default route is expressed natively — KeeneticOS routes everything through the highest
 	// global connection — and it is kept OUT of Interfaces on purpose: those blocks describe

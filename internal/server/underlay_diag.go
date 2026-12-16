@@ -192,7 +192,7 @@ func (s *Server) cascadeRows(parent context.Context) []healthRow {
 		}
 	} else if s.underlayLive() && s.store != nil {
 		p := s.store.Profile()
-		for _, c := range underlayConfigs(&p) {
+		for _, c := range underlayWanted(&p, false) {
 			ids, names = append(ids, c.ID), append(names, c.Name)
 		}
 	}

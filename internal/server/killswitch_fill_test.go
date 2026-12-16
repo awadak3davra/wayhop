@@ -219,22 +219,25 @@ func TestKeeneticHookBootFillAndBoundedLift(t *testing.T) {
 	lifted := filepath.Join(dir.native, "ready"+pbr.StampLifted)
 	deadline := time.Now().Add(60 * time.Second)
 	var log string
+	var seen time.Time
 	for time.Now().Before(deadline) {
 		b, _ := os.ReadFile(logPath)
 		log = string(b)
 		if _, err := os.Stat(lifted); err == nil {
+			seen = time.Now()
 			break
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	st, err := os.Stat(lifted)
-	if err != nil {
+	if seen.IsZero() {
 		t.Fatalf("no lift by the timer:\n%s", log)
 	}
-	// Whoever lifted it (the timer, or a run that found it due), not before it was due. The 100 ms is
-	// file-time granularity, far below the one second this could be early by.
-	if st.ModTime().Before(dueNoEarlier.Add(-100 * time.Millisecond)) {
-		t.Fatalf("lifted at %v, before it was due (no earlier than %v):\n%s", st.ModTime(), dueNoEarlier, log)
+	// Whoever lifted it (the timer, or a run that found it due), not before it was due. Judged on the
+	// monotonic clock, as the hook's timer runs on /proc/uptime: the stamp's mtime is wall-clock time,
+	// and a WSL wall clock steps back by about 1.5 s every few seconds, which made a lift on time look
+	// early. The lift is seen within the 100 ms poll, far below the second this could be early by.
+	if seen.Before(dueNoEarlier) {
+		t.Fatalf("lifted %v before it was due:\n%s", dueNoEarlier.Sub(seen), log)
 	}
 	for _, want := range []string{"ip route del default table 407", "ip -6 route del default table 407",
 		"ip route replace blackhole 149.154.160.0/20 table 407", "ip route replace blackhole 198.51.100.7 table 407",

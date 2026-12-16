@@ -128,6 +128,22 @@ func TestInstalledReportsFork(t *testing.T) {
 	}
 }
 
+// Public issue #1 (14.12): the Components page showed 1.14.9-extended-2.7.5 with no version. The
+// string is read like 1.14.3-extended-2.7.3 by the Installed path that page uses.
+func TestInstalledReportsBothForkReleases(t *testing.T) {
+	for raw, want := range map[string][3]string{
+		"1.14.9-extended-2.7.5": {"1.14.9", "2.7.5", "sing-box-extended 2.7.5 (sing-box 1.14.9)"},
+		"1.14.3-extended-2.7.3": {"1.14.3", "2.7.3", "sing-box-extended 2.7.3 (sing-box 1.14.3)"},
+	} {
+		dir := t.TempDir()
+		in := New(dir, "arm64", nil).Installed(installedFork(t, dir, raw))
+		if !in.Present || in.Version != want[0] || in.Variant != VariantExtended || in.VariantVersion != want[1] ||
+			in.RawVersion != raw || in.Label != want[2] {
+			t.Errorf("%s: Installed = %+v", raw, in)
+		}
+	}
+}
+
 // Upstream over the fork is refused before anything is fetched, unless the switch was confirmed;
 // a fork tag is looked up in the fork's repository.
 func TestInstallRefusesUnconfirmedVariantSwitch(t *testing.T) {

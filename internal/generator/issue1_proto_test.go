@@ -34,6 +34,7 @@ func outboundByTag(t *testing.T, cfg map[string]any, tag string) map[string]any 
 func TestCoreIsExtended(t *testing.T) {
 	for v, want := range map[string]bool{
 		"sing-box version 1.14.3-extended-2.7.3\n\nEnvironment: go1.25": true,
+		"sing-box version 1.14.9-extended-2.7.5\n\nEnvironment: go1.25": true,
 		"1.15.0-alpha.3-extended-2.8.0":                                 true,
 		"sing-box version 1.14.5\n":                                     false,
 		"":                                                              false,

@@ -160,7 +160,21 @@ function testTuningFields(test, opts) {
   };
   // setType: the tolerance compares the delays of two working members, which only a fastest group does.
   const setType = v => { if (tolField) tolField.hidden = v !== "urltest"; };
-  return { node, read, setType };
+  // problems: a value read() would quietly replace with its default (a -5 interval saved as 60) is said
+  // at its field instead, before Save. An emptied box still means the default.
+  const problems = () => {
+    const bad = (inp, ok) => inp.value.trim() !== "" && !ok(Number(inp.value));
+    const out = [];
+    // 5 s at least, as the server holds it (minGroupProbeInterval): 1 to 4 was refused there in English.
+    if (bad(interval, v => Number.isInteger(v) && v >= 5)) out.push([interval, t("Enter a whole number of seconds, 5 or more")]);
+    // The core is handed the probe URL verbatim: one it cannot fetch fails every probe of every member.
+    const u = url.value.trim();
+    if (u && !/^https?:\/\/[^\s/?#]+\S*$/i.test(u)) out.push([url, t("Enter a full address such as http://cp.cloudflare.com/generate_204, with no spaces.")]);
+    if (!tolField.hidden && bad(tolerance, v => Number.isInteger(v) && v >= 0)) out.push([tolerance, t("Enter 0 ms or more")]);
+    if (bad(failCycles, v => Number.isInteger(v) && v >= 1 && v <= 10)) out.push([failCycles, t("Enter 1 to 10")]);
+    return out;
+  };
+  return { node, read, setType, problems, url, interval };
 }
 
 // allDownField is the ONE choice for what a group does when every member is down: straight through
@@ -353,10 +367,12 @@ function groupDialog(g) {
   async function save(btn) {
     const members = picked();
     if (!name.value.trim()) return typeof checkFields === "function" ? checkFields([[name, t("Name required")]]) : toast("Name required", "err");
-    if (!members.length) return toast("Pick at least one member", "err");
+    if (!members.length) return toast(t("Pick at least one member"), "err");
     if (type.value === "fallback" && failback.read() == null) {
       return typeof checkFields === "function" ? checkFields([[failback.input, t("Enter 1 to 120 minutes")]]) : toast(t("Enter 1 to 120 minutes"), "err");
     }
+    const tp = tuning.problems();
+    if (tp.length) return typeof checkFields === "function" ? checkFields(tp) : toast(tp[0][1], "err");
     if (btn) { if (btn.disabled) return; btn.disabled = true; } // in-flight guard — no duplicate POST from a double-click
     let out;
     if (edit) {
@@ -385,7 +401,12 @@ function groupDialog(g) {
     try {
       if (edit) await api.post("/api/groups", out, ifMatch(g)); // refused if g changed since it was loaded (QA-152)
       else await api.post("/api/groups", out);
-    } catch (e) { if (btn) btn.disabled = false; return toast(e.message, "err"); } // nothing saved — the dialog stays open for a retry
+    } catch (e) {
+      if (btn) btn.disabled = false; // nothing saved — the dialog stays open for a retry
+      // A name another group has is said under the name, in the operator's language.
+      if (!(typeof fieldFromServer === "function" && fieldFromServer(e.message, [[/^A group named /, name], [/^the probe URL /, tuning.url], [/^the probe interval /, tuning.interval]]))) toast(e.message, "err");
+      return;
+    }
     back.remove(); await loadProfile(); route();
     toast(edit ? t("Saved {0}", out.name) : t("Created {0}", out.name), "ok");
     // The default route is a separate, confirmed step (setDefault / unsetDefault name the risk and
@@ -397,12 +418,19 @@ function groupDialog(g) {
 
   // No standing footnote about the order: the hint under the type says what the order means for the
   // type chosen (syncType), and the footer line only explains what is being touched.
+  // The subscriptions whose servers join this group by themselves (Settings › Automation): said here,
+  // where the members are, so a member that appears after a refresh is not a surprise.
+  const fedBy = el("div", { class: "hint", hidden: "" });
+  if (edit) api.get("/api/subscription/info").then(info => {
+    const names = ((info && info.subscriptions) || []).filter(x => x.target_group === g.id).map(x => "«" + (x.name || x.source || t("Subscription")) + "»");
+    if (names.length) { fedBy.textContent = t("New servers of {0} join this group by themselves.", names.join(", ")); fedBy.hidden = false; }
+  }).catch(() => {});
   const notes = dialogNotes("");
   const body = notes.wire(el("div", {},
     el("div", { class: "field" }, el("label", {}, "Group name"), name),
     el("div", { class: "field" }, el("label", {}, "Type"), type, typeCards, typeHint),
     election.node,
-    el("div", { class: "field" }, membersLabel, checks, coreWarn, orderWarn),
+    el("div", { class: "field" }, membersLabel, checks, coreWarn, orderWarn, fedBy),
     allDown.node,
     interrupt.node,
     failback.node,

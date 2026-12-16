@@ -51,6 +51,15 @@
     });
   }
 
+  // Escape closes an open drawer, as it closes the panel's dialogs and menus: opening it puts focus
+  // inside, and a keyboard user had no other way out than tabbing to an item. The toggle's click
+  // fires "change", which hands focus back to the burger.
+  document.addEventListener("keydown", function (event) {
+    if (event.key === "Escape" && toggle && toggle.checked && !document.querySelector("[role=dialog], [role=alertdialog]")) {
+      toggle.click();
+    }
+  });
+
   window.addEventListener("hashchange", function () {
     if (toggle) toggle.checked = false;
     syncExpanded();

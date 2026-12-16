@@ -16,6 +16,7 @@ import (
 	"wayhop/internal/config"
 	"wayhop/internal/core"
 	"wayhop/internal/dnscheck"
+	"wayhop/internal/exithist"
 	"wayhop/internal/failover"
 	"wayhop/internal/failsafe"
 	"wayhop/internal/health"
@@ -41,6 +42,14 @@ type Server struct {
 	cfg *config.Config
 	// nativeResolver is WayHop's own DNS forwarder for a plan that runs no proxy core (nativeresolver.go).
 	nativeResolver nativeResolverRuntime
+	// routeHints counts direct connections that hang and checks them through an exit (routehints.go).
+	routeHints routeHintState
+	// routes is the route table Handler registered, with each route's access class: GET /api/routes.
+	routes []routeInfo
+	// wanRun replaces the commands Multi-WAN runs (ubus, ip, ping): a test seam. nil = the real ones.
+	wanRun wanCommand
+	// warp is the Cloudflare WARP registration's state (warp.go).
+	warp warpState
 	// fakeIP answers FakeIP lists' names and keeps their kernel mappings (fakeipruntime.go).
 	fakeIP fakeIPRuntime
 	// routingUndo keeps what recent routing-list deletes removed, for the panel's Undo (routingundo.go).
@@ -56,6 +65,9 @@ type Server struct {
 	// outbound derives an approximate per-outbound throughput from Clash /connections, so proxy exits
 	// (VLESS/SOCKS — no kernel interface) show a speed on the dashboard too. See ifacehistory.go.
 	outbound *obSampler
+	// exitHist is each exit's traffic over the last day (minute and ten-minute buckets), RAM-only,
+	// fed by SampleInterfacesLoop (exittraffic.go).
+	exitHist *exithist.History
 	clash    *clash.Client
 	singbox  *core.SingBox
 	// coreProbe* is the last answer of the core's API as /api/health asked it (see coreAnswers).
@@ -67,6 +79,8 @@ type Server struct {
 	store           *store.Store
 	updater         *updater.Updater
 	monitor         *health.Monitor
+	// tunnelTruth runs the first look at the router's adopted tunnels, before the first health answer.
+	tunnelTruth sync.Once
 	// cidrChecks records when each routing list was last FETCHED, which is not when it last
 	// changed — see cidrchecked.go.
 	cidrChecks *cidrCheckState
@@ -158,6 +172,8 @@ type Server struct {
 	ksn ksNames
 	// ksLearn is the plan the learn loop reads the core's connections for (killswitchlearn.go).
 	ksLearn atomic.Pointer[ksLearnTarget]
+	// offKeep walks the kill-switched names while routing is off (routingoffkeep.go).
+	offKeep offKeepState
 	// ksLocal is the router's own routes as the nft guard is told them (killswitchlocal.go).
 	ksLocal ksLocal
 	// ksRemote is the kill-switched remote lists' prefixes as the nft guard is told them
@@ -351,6 +367,9 @@ type Server struct {
 	nativeOnlyOK   bool
 
 	subStatus subRefreshStatus // last subscription auto-refresh outcome (for the Settings card)
+	// subStatuses are the refresh outcomes of the subscriptions after the first, by ID (subStatusFor).
+	subStatusMu sync.Mutex
+	subStatuses map[string]*subRefreshStatus
 
 	updErrMu sync.Mutex        // guards updErrs
 	updErrs  map[string]string // engine id -> last install-failure reason, so the Updater can show WHY it failed after the toast fades / a reload
@@ -455,6 +474,7 @@ func New(cfg *config.Config, hub *traffic.Hub, cl *clash.Client, sb *core.SingBo
 	s.ifaceHist = newIfaceRing(90)
 	s.dayHist = newDayRing()
 	s.outbound = newObSampler() // per-outbound (proxy-exit) rate sampler, refreshed by SampleInterfacesLoop
+	s.exitHist = exithist.New()
 	return s
 }
 
@@ -468,37 +488,47 @@ func (s *Server) Plugins() *plugin.Manager { return s.plugins }
 // Handler returns the root http.Handler with all routes mounted.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	s.routes = nil
 	// Public bootstrap surface. Static assets contain no runtime state and health is liveness only.
 	// Every other route is explicitly session-protected below, and route registration panics on an
 	// unknown classification.
 	s.route(mux, authRoutePublic, "GET /api/auth/status", s.handleAuthStatus)
 	s.route(mux, authRoutePublic, "POST /api/auth/setup", s.handleAuthSetup)
 	s.route(mux, authRoutePublic, "POST /api/auth/login", s.handleAuthLogin)
-	s.route(mux, authRouteProtected, "POST /api/auth/logout", s.handleAuthLogout)
-	s.route(mux, authRouteProtected, "POST /api/auth/password", s.handleAuthPassword)
+	s.route(mux, authRouteSession, "POST /api/auth/logout", s.handleAuthLogout)
+	s.route(mux, authRouteSession, "POST /api/auth/password", s.handleAuthPassword)
 	s.route(mux, authRoutePublic, "GET /api/health", s.handleHealth)
-	s.route(mux, authRouteProtected, "GET /api/health/endpoints", s.handleHealthEndpoints)
-	s.route(mux, authRouteProtected, "GET /api/failover/state", s.handleFailoverState)
+	// API tokens (apitoken.go) and the API description made from this table.
+	s.route(mux, authRouteSession, "GET /api/tokens", s.handleTokens)
+	s.route(mux, authRouteSession, "POST /api/tokens", s.handleTokenCreate)
+	s.route(mux, authRouteSession, "DELETE /api/tokens/{id}", s.handleTokenDelete)
+	s.route(mux, authRouteRead, "GET /api/routes", s.handleRoutes)
+	s.route(mux, authRouteRead, "GET /api/health/endpoints", s.handleHealthEndpoints)
+	s.route(mux, authRouteRead, "GET /api/failover/state", s.handleFailoverState)
 	// Fastest tunnel per routing list (listfastest.go): state reads, a measurement on demand, and the
 	// pin/exclude settings (staged like any edit, run by Apply).
-	s.route(mux, authRouteProtected, "GET /api/lists/fastest", s.handleFastestLists)
-	s.route(mux, authRouteProtected, "GET /api/lists/{id}/fastest", s.handleFastestList)
+	s.route(mux, authRouteRead, "GET /api/lists/fastest", s.handleFastestLists)
+	s.route(mux, authRouteRead, "GET /api/lists/{id}/fastest", s.handleFastestList)
 	s.route(mux, authRouteProtected, "POST /api/lists/{id}/fastest/probe", s.handleFastestProbe)
 	s.route(mux, authRouteProtected, "POST /api/lists/{id}/fastest/pin", s.handleFastestPin)
 	s.route(mux, authRouteProtected, "POST /api/lists/{id}/fastest/unpin", s.handleFastestUnpin)
 	s.route(mux, authRouteProtected, "POST /api/lists/{id}/fastest/exclude", s.handleFastestExclude)
-	s.route(mux, authRouteProtected, "GET /api/failover/events", s.handleFailoverEvents)
+	s.route(mux, authRouteRead, "GET /api/failover/events", s.handleFailoverEvents)
 	// Carried tunnels' carrier failover (underlay.go): state, a carrier chosen by hand, a try of the first path.
-	s.route(mux, authRouteProtected, "GET /api/underlay", s.handleUnderlay)
+	s.route(mux, authRouteRead, "GET /api/underlay", s.handleUnderlay)
 	s.route(mux, authRouteProtected, "POST /api/underlay/{id}/select", s.handleUnderlaySelect)
 	s.route(mux, authRouteProtected, "POST /api/underlay/{id}/retry", s.handleUnderlayRetry)
-	s.route(mux, authRouteProtected, "GET /api/underlay/observe", s.handleUnderlayObserve) // any WG-family tunnel, carried or not
+	s.route(mux, authRouteRead, "GET /api/underlay/observe", s.handleUnderlayObserve)      // any WG-family tunnel, carried or not
 	s.route(mux, authRouteProtected, "POST /api/underlay/{id}/diag", s.handleUnderlayDiag) // on-demand tunnel test, one at a time
-	s.route(mux, authRouteProtected, "GET /api/health/history", s.handleHealthHistory)
+	s.route(mux, authRouteRead, "GET /api/wan", s.handleWAN)                               // provider channels a tunnel can be pinned to (Multi-WAN)
+	s.route(mux, authRouteRead, "GET /api/warp", s.handleWarp)                             // the Cloudflare WARP registration, without its secrets
+	s.route(mux, authRouteProtected, "POST /api/warp", s.handleWarpCreate)                 // register (once) and build the WARP connection
+	s.route(mux, authRouteProtected, "DELETE /api/warp", s.handleWarpDelete)               // delete the registration at Cloudflare
+	s.route(mux, authRouteRead, "GET /api/health/history", s.handleHealthHistory)
 	s.route(mux, authRouteProtected, "POST /api/health/test/{id}", s.handleHealthTest)
 	s.route(mux, authRouteProtected, "/api/traffic/recent", s.handleTrafficRecent)
 	s.route(mux, authRouteProtected, "/api/traffic/stream", s.handleTrafficStream)
-	s.route(mux, authRouteProtected, "GET /metrics", s.handleMetrics)
+	s.route(mux, authRouteRead, "GET /metrics", s.handleMetrics)
 
 	// Profile API (M2b). Go 1.22 method+wildcard routing.
 	s.route(mux, authRouteProtected, "POST /api/import", s.handleImport)
@@ -522,8 +552,8 @@ func (s *Server) Handler() http.Handler {
 	s.route(mux, authRouteProtected, "POST /api/device-groups", s.handleUpsertDeviceGroup)
 	s.route(mux, authRouteProtected, "DELETE /api/device-groups/{id}", s.handleDeleteDeviceGroup)
 	s.route(mux, authRouteProtected, "GET /api/routing/catalog", s.handleRoutingCatalog)
-	s.route(mux, authRouteProtected, "GET /api/routing/status", s.handleRoutingStatus)
-	s.route(mux, authRouteProtected, "GET /api/routing/traffic", s.handleRoutingTraffic)
+	s.route(mux, authRouteRead, "GET /api/routing/status", s.handleRoutingStatus)
+	s.route(mux, authRouteRead, "GET /api/routing/traffic", s.handleRoutingTraffic)
 	s.route(mux, authRouteProtected, "POST /api/routing/refresh", s.handleRoutingRefresh)
 	// Feed status per list and "Apply source updates only" (feedauto.go).
 	s.route(mux, authRouteProtected, "GET /api/routing/feeds", s.handleRoutingFeeds)
@@ -537,7 +567,7 @@ func (s *Server) Handler() http.Handler {
 	s.route(mux, authRouteProtected, "GET /api/keenetic/policies", s.handleKeeneticPolicies)
 	s.route(mux, authRouteProtected, "POST /api/routing/import/hydraroute", s.handleRoutingImportHydraRoute)
 	// The routing switch (routingswitch.go): WayHop's routing off / back on, configuration untouched.
-	s.route(mux, authRouteProtected, "GET /api/routing/switch", s.handleRoutingSwitchGet)
+	s.route(mux, authRouteRead, "GET /api/routing/switch", s.handleRoutingSwitchGet)
 	s.route(mux, authRouteProtected, "POST /api/routing/switch", s.handleRoutingSwitchSet)
 	// DNS section: DNS-plane CRUD + provider presets (dns.go). /api/dns/doh-resolvers stays below.
 	s.route(mux, authRouteProtected, "GET /api/dns", s.handleGetDNS)
@@ -548,9 +578,9 @@ func (s *Server) Handler() http.Handler {
 	s.route(mux, authRouteProtected, "POST /api/dns/native/chain/plan", s.handleDNSChainPlan)
 	s.route(mux, authRouteProtected, "POST /api/dns/native/chain", s.handleDNSChainSet)
 	s.route(mux, authRouteProtected, "POST /api/dns/native/chain/restore", s.handleDNSChainRestore)
-	s.route(mux, authRouteProtected, "GET /api/dns/check", s.handleDNSCheckState)
+	s.route(mux, authRouteRead, "GET /api/dns/check", s.handleDNSCheckState)
 	s.route(mux, authRouteProtected, "POST /api/dns/check", s.handleDNSCheckStart)
-	s.route(mux, authRouteProtected, "GET /api/dns/fast", s.handleDNSFastState)
+	s.route(mux, authRouteRead, "GET /api/dns/fast", s.handleDNSFastState)
 	s.route(mux, authRouteProtected, "POST /api/dns/fast", s.handleDNSFastStart)
 	s.route(mux, authRouteProtected, "GET /api/dns/fast/auto", s.handleDNSAutoState)
 	s.route(mux, authRouteProtected, "PUT /api/dns/fast/auto", s.handleDNSAutoSet)
@@ -565,44 +595,53 @@ func (s *Server) Handler() http.Handler {
 	s.route(mux, authRouteProtected, "POST /api/subscription/refresh", s.handleSubRefreshNow)
 	s.route(mux, authRouteProtected, "POST /api/subscription/options", s.handleSubOptions)
 	s.route(mux, authRouteProtected, "POST /api/subscription/target", s.handleSubTarget) // the group new servers join
+	s.route(mux, authRouteProtected, "POST /api/subscription/name", s.handleSubRename)
+	s.route(mux, authRouteRead, "GET /api/routehints", s.handleRouteHints)                   // sites that hang directly
+	s.route(mux, authRouteProtected, "POST /api/routehints/check", s.handleRouteHintCheck)   // open one directly and through an exit
+	s.route(mux, authRouteProtected, "POST /api/routehints/add", s.handleRouteHintAdd)       // into a list's own entries
+	s.route(mux, authRouteProtected, "POST /api/routehints/ignore", s.handleRouteHintIgnore) // set aside, or hints off/on
+	s.route(mux, authRouteProtected, "POST /api/awg/check", s.handleAWGCheck)                // AmneziaWG settings, checked before saving
+	s.route(mux, authRouteProtected, "POST /api/awg/ipacket", s.handleAWGIPacket)            // an I1-I5 value of a common shape
+	s.route(mux, authRouteProtected, "DELETE /api/subscription/{id}", s.handleSubDelete)
 	s.route(mux, authRouteProtected, "POST /api/apply/confirm", s.handleApplyConfirm)
 	s.route(mux, authRouteProtected, "POST /api/apply/rollback", s.handleApplyRollback)
 	s.route(mux, authRouteProtected, "POST /api/apply/extend", s.handleApplyExtend)
-	s.route(mux, authRouteProtected, "GET /api/apply/status", s.handleApplyStatus)
+	s.route(mux, authRouteRead, "GET /api/apply/status", s.handleApplyStatus)
 	s.route(mux, authRouteProtected, "GET /api/apply/plan", s.handleApplyPlan)
 	s.route(mux, authRouteProtected, "POST /api/apply/ack", s.handleApplyAck)
-	s.route(mux, authRouteProtected, "GET /api/state", s.handleState) // saved vs applied vs pending (survives reload)
+	s.route(mux, authRouteRead, "GET /api/state", s.handleState) // saved vs applied vs pending (survives reload)
 	// Structured "what would Apply change?" review: per-field diff vs the applied baseline, grouped
 	// by subsystem, secrets never included.
 	s.route(mux, authRouteProtected, "GET /api/changeset", s.handleChangeSet)
 	// Undo part of the pending set (field | object | subsystem | all) — reverts the REAL stored data.
 	s.route(mux, authRouteProtected, "POST /api/changeset/undo", s.handleChangeSetUndo)
 	s.route(mux, authRouteProtected, "POST /api/speedtest", s.handleSpeedtest)
-	s.route(mux, authRouteProtected, "GET /api/throughput", s.handleThroughput)
+	s.route(mux, authRouteRead, "GET /api/throughput", s.handleThroughput)
 	s.route(mux, authRouteProtected, "POST /api/throughput/measure", s.handleThroughputMeasure)
 	s.route(mux, authRouteProtected, "DELETE /api/throughput/measure", s.handleThroughputCancel)
 	s.route(mux, authRouteProtected, "GET /api/plugins", s.handlePlugins)
 	s.route(mux, authRouteProtected, "GET /api/watchdog", s.handleWatchdog)
-	s.route(mux, authRouteProtected, "GET /api/system", s.handleSystem)
-	s.route(mux, authRouteProtected, "GET /api/system/recent", s.handleSystemRecent)         // RAM-only per-iface history (seeds the graph on load)
-	s.route(mux, authRouteProtected, "GET /api/traffic/outbounds", s.handleTrafficOutbounds) // per-outbound rates so proxy exits (VLESS/SOCKS) show a speed
-	s.route(mux, authRouteProtected, "GET /api/connections", s.handleConnections)
+	s.route(mux, authRouteRead, "GET /api/system", s.handleSystem)
+	s.route(mux, authRouteRead, "GET /api/system/recent", s.handleSystemRecent)         // RAM-only per-iface history (seeds the graph on load)
+	s.route(mux, authRouteRead, "GET /api/traffic/outbounds", s.handleTrafficOutbounds) // per-outbound rates so proxy exits (VLESS/SOCKS) show a speed
+	s.route(mux, authRouteRead, "GET /api/traffic/history", s.handleTrafficHistory)     // one exit's traffic over 5 min / 1 h / 24 h (RAM-only)
+	s.route(mux, authRouteRead, "GET /api/connections", s.handleConnections)
 	s.route(mux, authRouteProtected, "DELETE /api/connections/{id}", s.handleCloseConnection)
-	s.route(mux, authRouteProtected, "GET /api/conntrack", s.handleConntrack)
-	s.route(mux, authRouteProtected, "GET /api/exit-ip", s.handleExitIP)
-	s.route(mux, authRouteProtected, "GET /api/exit-ips", s.handleExitIPs)
+	s.route(mux, authRouteRead, "GET /api/conntrack", s.handleConntrack)
+	s.route(mux, authRouteRead, "GET /api/exit-ip", s.handleExitIP)
+	s.route(mux, authRouteRead, "GET /api/exit-ips", s.handleExitIPs)
 	s.route(mux, authRouteProtected, "GET /api/pbr/preview", s.handlePBRPreview)
 	s.route(mux, authRouteProtected, "GET /api/netvpn/plan", s.handleNetvpnPlan)
 	// Native and kernel mutations happen only inside POST /api/apply.
-	s.route(mux, authRouteProtected, "GET /api/pbr/status", s.handlePBRStatus)
+	s.route(mux, authRouteRead, "GET /api/pbr/status", s.handlePBRStatus)
 	s.route(mux, authRouteProtected, "GET /api/pbr/lists/memory", s.handlePBRListMemory)
 	s.route(mux, authRouteProtected, "GET /api/vpn/discover", s.handleVPNDiscover)
 	s.route(mux, authRouteProtected, "POST /api/vpn/adopt", s.handleVPNAdopt)
 	s.route(mux, authRouteProtected, "POST /api/endpoints/{id}/replace-tunnel", s.handleReplaceTunnel)
 	s.route(mux, authRouteProtected, "POST /api/drift/ignore", s.handleDriftIgnore)
 	s.route(mux, authRouteProtected, "GET /api/native/capabilities", s.handleNativeCapabilities)
-	s.route(mux, authRouteProtected, "GET /api/interfaces", s.handleInterfaces)
-	s.route(mux, authRouteProtected, "GET /api/devices", s.handleDevices)
+	s.route(mux, authRouteRead, "GET /api/interfaces", s.handleInterfaces)
+	s.route(mux, authRouteRead, "GET /api/devices", s.handleDevices)
 	s.route(mux, authRouteProtected, "GET /api/clients/destinations", s.handleClientDestinations)
 	s.route(mux, authRouteProtected, "GET /api/dns/doh-resolvers", s.handleDoHResolvers)
 
@@ -668,7 +707,7 @@ func (s *Server) Handler() http.Handler {
 
 	// Engine version manager (Updater) + WayHop self-update.
 	s.route(mux, authRouteProtected, "GET /api/updater/engines", s.handleUpdaterEngines)
-	s.route(mux, authRouteProtected, "GET /api/updater/self", s.handleSelfStatus)
+	s.route(mux, authRouteRead, "GET /api/updater/self", s.handleSelfStatus)
 	s.route(mux, authRouteProtected, "GET /api/updater/storage", s.handleUpdaterStorage)
 	s.route(mux, authRouteProtected, "POST /api/updater/self/install", s.handleSelfUpdate)
 	s.route(mux, authRouteProtected, "PUT /api/updater/self/auto", s.handleSelfAuto)
@@ -711,11 +750,14 @@ func (s *Server) Handler() http.Handler {
 	})
 	s.route(mux, authRoutePublic, "/", s.staticHandler().ServeHTTP)
 	// Outer-to-inner: security headers (set even on Host-guard rejections) -> Host
-	// allow-list (DNS-rebinding guard) -> access log (sees only accepted hosts) ->
+	// allow-list (DNS-rebinding guard) -> proxy-on-the-router guard -> access log (sees only accepted hosts) ->
 	// gzip -> same-origin guard on mutating methods ->
 	// request-body size cap -> routes.
+	// The proxy guard comes right after the Host guard: a visitor through KeenDNS while that way in
+	// is off reaches nothing, the sign-in page included (proxyhdr.go).
 	chain := hostAllowGuard(newHostDecider(s.allowedHosts, s.allowAnyHost),
-		logRequests(gzipMiddleware(sameOriginGuard(limitBody(mux)))))
+		routerProxyGuard(func() bool { return s.config().TrustProxyHeaders },
+			logRequests(gzipMiddleware(sameOriginGuard(limitBody(mux))))))
 	// Security headers are outermost so literally every response carries them, including a Host
 	// rejection that intentionally never reaches the access log or route stack. Host accessors are
 	// still read per request, so saved policy applies without a restart.

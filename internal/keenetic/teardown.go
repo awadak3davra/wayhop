@@ -19,9 +19,11 @@ import (
 //
 // One removal per identity: a plan stored by a build that still wrote the same route under two
 // comments names it twice, and the adapter refuses a list with a repeated command, whole.
+//
+// A route the operator already had (Plan.AdoptedRoutes) is not WayHop's to remove and is left out.
 func TeardownCommands(plan *Plan) []string {
 	out := make([]string, 0, len(plan.Routes)+len(plan.Interfaces))
-	for _, r := range uniqueRoutes(plan.Routes) {
+	for _, r := range OwnedRoutes(plan) {
 		out = append(out, "no "+routeKey(r))
 	}
 	for _, block := range plan.Interfaces {
@@ -59,10 +61,70 @@ func RouteTeardownCommands(plan *Plan) []string {
 		return nil
 	}
 	out := make([]string, 0, len(plan.Routes))
-	for _, r := range uniqueRoutes(plan.Routes) {
+	for _, r := range OwnedRoutes(plan) {
 		out = append(out, "no "+routeKey(r))
 	}
 	return out
+}
+
+// OwnedRoutes is the plan's Routes, one per identity, without the ones the operator already had
+// (AdoptedRoutes): the routes WayHop itself writes and may remove. Pure.
+func OwnedRoutes(plan *Plan) []string {
+	if plan == nil {
+		return nil
+	}
+	adopted := plan.AdoptedRouteSet()
+	out := make([]string, 0, len(plan.Routes))
+	for _, r := range uniqueRoutes(plan.Routes) {
+		if !adopted[routeKey(r)] {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// AdoptedRouteSet is AdoptedRoutes as a set of RouteKey identities (nil for none).
+func (p *Plan) AdoptedRouteSet() map[string]bool {
+	if p == nil || len(p.AdoptedRoutes) == 0 {
+		return nil
+	}
+	set := make(map[string]bool, len(p.AdoptedRoutes))
+	for _, key := range p.AdoptedRoutes {
+		set[key] = true
+	}
+	return set
+}
+
+// AdoptRoutes records in plan.AdoptedRoutes the routes of plan the operator already had: those whose
+// identity present reports in the running config plan was compiled against, and that are not
+// WayHop's own from the previous plan. A route the previous plan wrote itself is present now because
+// WayHop put it there, so it stays WayHop's; one the previous plan had adopted stays adopted while it
+// is still there (NDM landing WayHop's comment on the operator's line changes nothing about whose it
+// is). An adopted route the operator has since deleted is WayHop's to write from now on. present nil
+// adopts nothing. Pure.
+func AdoptRoutes(plan, previous *Plan, present func(identity string) bool) {
+	if plan == nil {
+		return
+	}
+	plan.AdoptedRoutes = nil
+	if present == nil {
+		return
+	}
+	previousAdopted := previous.AdoptedRouteSet()
+	previousOwned := make(map[string]bool)
+	if previous != nil {
+		for _, r := range previous.Routes {
+			if key := routeKey(r); !previousAdopted[key] {
+				previousOwned[key] = true
+			}
+		}
+	}
+	for _, r := range uniqueRoutes(plan.Routes) {
+		key := routeKey(r)
+		if present(key) && (previousAdopted[key] || !previousOwned[key]) {
+			plan.AdoptedRoutes = append(plan.AdoptedRoutes, key)
+		}
+	}
 }
 
 // RouteKey is the identity of a rendered route line (see routeKey): the tokens `show

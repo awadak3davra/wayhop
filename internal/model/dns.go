@@ -207,6 +207,32 @@ func (p *Profile) ValidateDNS() error {
 	return validateDNS(p.DNS, ids, enabled, p.Endpoints)
 }
 
+// validDNSServerAddr reports whether a resolver's server is an IP literal (an IPv6 one in brackets
+// too) or a host name: labels of letters, digits, '-' and '_', no scheme, port, path or spaces. A
+// URL pasted whole goes in two fields: the host here, the path in DoH path.
+func validDNSServerAddr(s string) bool {
+	s = strings.TrimSpace(s)
+	if net.ParseIP(strings.TrimSuffix(strings.TrimPrefix(s, "["), "]")) != nil {
+		return true
+	}
+	s = strings.TrimSuffix(s, ".")
+	if s == "" || len(s) > 253 {
+		return false
+	}
+	for _, l := range strings.Split(s, ".") {
+		if l == "" || len(l) > 63 || l[0] == '-' || l[len(l)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(l); i++ {
+			c := l[i]
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // validateDNS checks the DNS plane: unique server tags, known types/strategy, a server address for
 // network types, a bootstrap resolver for hostname servers (no cleartext bootstrap leak), FakeIP
 // ranges + IndependentCache coupling, resolvable detours/final/rule targets, and the LeakProof
@@ -252,6 +278,11 @@ func validateDNS(dns *DNSSettings, ids map[string]string, enabled map[string]boo
 		if networkDNSTypes[s.Type] {
 			if strings.TrimSpace(s.Server) == "" {
 				return fmt.Errorf("dns server %q (%s): empty server address", s.Tag, s.Type)
+			}
+			// Said here, at Save: otherwise the first to object was sing-box at Apply, in its own words,
+			// after the bootstrap check below had asked for a resolver to look the "name" up.
+			if !validDNSServerAddr(s.Server) {
+				return fmt.Errorf("dns server %q: server %q is not an IP address or a host name", s.Tag, s.Server)
 			}
 			// A hostname upstream needs a bootstrap resolver, else sing-box does a CLEARTEXT A-lookup
 			// of the DoH/DoT hostname → the ISP sees which resolver you use. IP-literal upstreams

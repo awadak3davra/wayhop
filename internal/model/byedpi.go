@@ -58,6 +58,20 @@ var byedpiRefused = map[string]string{
 // accepted, so a strategy cannot point ciadpi at a file on the router.
 var byedpiInlineOnly = map[string]bool{"hosts": true, "ipset": true, "fake-data": true}
 
+// ByeDPIStrategyQuote names a word of the strategy with a quote in it, flag values included. Each word
+// goes to ciadpi as it is, with no shell between, so a quote copied from a guide (--disorder "1")
+// stays in the value. Asked where a strategy is saved, not by Validate: a stored one must not block
+// every Apply or a restore.
+func ByeDPIStrategyQuote(params map[string]any) string {
+	raw, _ := params["strategy"].(string)
+	for _, tok := range strings.Fields(raw) {
+		if strings.ContainsAny(tok, `"'`) {
+			return fmt.Sprintf("strategy word %q has a quote: words are passed as they are, so leave quotes out", tok)
+		}
+	}
+	return ""
+}
+
 // ByeDPIStrategy returns the strategy argv for a ByeDPI connection: params["strategy"] split on
 // white space (the default when empty), every token checked. It never contains the listener flags.
 func ByeDPIStrategy(params map[string]any) ([]string, error) {

@@ -276,6 +276,8 @@ func (s *Server) reconcileNativeResolverFor(rev *appliedRevision, evenOff bool) 
 	if !want {
 		return
 	}
+	// Not part of the identity above: which answers the hints hear does not change the forwarder.
+	cfg.OnAnswer = s.noteRouteHintAnswer
 	srv, err := dnsfwd.New(cfg)
 	if err == nil {
 		err = srv.Start()

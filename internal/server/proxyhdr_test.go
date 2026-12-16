@@ -2,11 +2,14 @@ package server
 
 import (
 	"crypto/tls"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"wayhop/internal/config"
 )
 
 // proxiedRequestFrom is a request from remote with the given headers, as a proxy on the router sends it.
@@ -80,6 +83,7 @@ func TestAuthSetupWindowIgnoresLoopbackFromAProxy(t *testing.T) {
 	s, handler, cfgPath := authTestServer(t)
 	s.cfgMu.Lock()
 	s.cfg.Demo = false
+	s.cfg.TrustProxyHeaders = true // the way in is on: the window still does not open for it
 	s.cfgMu.Unlock()
 	pinAuthClock(s, 24*time.Hour)
 	headers := map[string]string{"X-Forwarded-For": "198.51.100.4", "X-Forwarded-Proto": "https"}
@@ -102,9 +106,10 @@ func TestAuthSetupWindowIgnoresLoopbackFromAProxy(t *testing.T) {
 }
 
 // Behind KeenDNS every visitor's peer is 127.0.0.1. With TrustProxyHeaders each counts as the client
-// the proxy named, so one visitor's failures do not lock out another; without it they share a bucket.
+// the proxy named, so one visitor's failures do not lock out another. (Without it they are refused
+// outright: TestRouterProxyGuard.)
 func TestAuthLockoutPerForwardedClient(t *testing.T) {
-	for _, trust := range []bool{true, false} {
+	for _, trust := range []bool{true} {
 		s, handler, _ := authTestServer(t)
 		pinAuthClock(s, 0)
 		setupAuth(t, handler, false, nil)
@@ -135,6 +140,9 @@ func TestAuthLockoutPerForwardedClient(t *testing.T) {
 func TestAuthCookieSecureBehindHTTPSProxy(t *testing.T) {
 	s, handler, _ := authTestServer(t)
 	pinAuthClock(s, 0)
+	s.cfgMu.Lock()
+	s.cfg.TrustProxyHeaders = true
+	s.cfgMu.Unlock()
 	headers := map[string]string{"X-Forwarded-For": "198.51.100.4", "X-Forwarded-Proto": "https"}
 	got := proxiedRequestFrom(t, handler, "127.0.0.1:4242", http.MethodPost, "/api/auth/setup", authSetupBody, headers)
 	if got.Code != http.StatusCreated {
@@ -143,5 +151,55 @@ func TestAuthCookieSecureBehindHTTPSProxy(t *testing.T) {
 	cookies := got.Result().Cookies()
 	if len(cookies) != 1 || !cookies[0].Secure {
 		t.Fatalf("session cookie behind an HTTPS proxy = %+v, want Secure", cookies)
+	}
+}
+
+// Access through a proxy on the router is off until the operator turns it on: every request such a
+// proxy forwards is refused, the sign-in page and its assets included. A request from the local
+// network, and one made on the router itself, are not affected.
+func TestRouterProxyGuard(t *testing.T) {
+	s, handler, _ := authTestServer(t)
+	pinAuthClock(s, 0)
+	viaKeenDNS := map[string]string{"X-Forwarded-For": "198.51.100.4", "X-Forwarded-Proto": "https"}
+	for _, path := range []string{"/", "/api/auth/status", "/app.js"} {
+		got := proxiedRequestFrom(t, handler, "127.0.0.1:4242", http.MethodGet, path, "", viaKeenDNS)
+		if got.Code != http.StatusForbidden || !strings.Contains(got.Body.String(), "Settings > Security") {
+			t.Fatalf("%s through the proxy while off = %d %q", path, got.Code, got.Body.String())
+		}
+	}
+	if got := proxiedRequestFrom(t, handler, "127.0.0.1:4242", http.MethodGet, "/api/auth/status", "", nil); got.Code != http.StatusOK {
+		t.Fatalf("on the router itself = %d", got.Code)
+	}
+	// A header from a LAN peer proves nothing and is not read.
+	if got := proxiedRequestFrom(t, handler, "192.168.1.20:4242", http.MethodGet, "/api/auth/status", "", viaKeenDNS); got.Code != http.StatusOK {
+		t.Fatalf("from the LAN with a forwarded header = %d", got.Code)
+	}
+	s.cfgMu.Lock()
+	s.cfg.TrustProxyHeaders = true
+	s.cfgMu.Unlock()
+	if got := proxiedRequestFrom(t, handler, "127.0.0.1:4242", http.MethodGet, "/api/auth/status", "", viaKeenDNS); got.Code != http.StatusOK {
+		t.Fatalf("through the proxy while on = %d", got.Code)
+	}
+}
+
+// Switching the way in off from a page opened through it is refused: the next request would be.
+func TestRouterProxyCannotSwitchItselfOff(t *testing.T) {
+	s := &Server{}
+	old := config.Default()
+	old.TrustProxyHeaders = true
+	s.cfg = old
+	next := *old
+	next.TrustProxyHeaders = false
+	body, err := json.Marshal(next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodPut, "/api/config", strings.NewReader(string(body)))
+	r.RemoteAddr = "127.0.0.1:4242"
+	r.Header.Set("X-Forwarded-For", "198.51.100.4")
+	w := httptest.NewRecorder()
+	s.handlePutConfig(w, r)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "local network") {
+		t.Fatalf("switch-off through the proxy = %d %s", w.Code, w.Body.String())
 	}
 }

@@ -155,6 +155,9 @@ func (v view) Status(s Status) (string, *Keyboard) {
 	}
 	if s.Routing.Off {
 		b.WriteString("<i>" + v.t("st.routingoff") + "</i>\n")
+		if s.Routing.KillSwitch {
+			b.WriteString("<i>" + v.t("rt.ks.held") + "</i>\n")
+		}
 	}
 	b.WriteString("\n")
 

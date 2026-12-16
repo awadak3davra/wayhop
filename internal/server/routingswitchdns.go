@@ -89,7 +89,24 @@ func (s *Server) restoreDNSChainFor(ctx context.Context, rows []nativedns.ChainR
 		rev = s.committedRevision()
 	}
 	kept := len(rows)
+	keptBound := 0
+	for _, r := range rows {
+		if r.Iface != "" {
+			keptBound++
+		}
+	}
 	rows = s.liveChainRows(rows, rev)
+	leftBound := 0
+	for _, r := range rows {
+		if r.Iface != "" {
+			leftBound++
+		}
+	}
+	if keptBound > 0 && leftBound == 0 {
+		// Said where the operator reads it, not only in the log: lookups that went through a tunnel now
+		// go through the provider in plain text until the DNS page's chain is written again.
+		s.alert("⚠️ WayHop: routing is on, but none of the tunnels the DNS page's upstream chain used is up, so those upstreams are left out; DNS lookups go through the provider until you save the DNS page's chain again.")
+	}
 	if len(rows) == 0 {
 		log.Printf("routing: the DNS page's upstream chain stays aside: the configuration switched on no longer runs the resolver or the tunnels its rows use")
 		return nil
@@ -126,12 +143,23 @@ func (s *Server) liveChainRows(rows []nativedns.ChainRow, rev *appliedRevision) 
 			ours[p] = true
 		}
 	}
+	// A bound row whose interface is absent right now is kept when another bound row is up: the chain's
+	// trial passes on that one, and dnsmasq picks the interface up when it appears. Dropping it (an
+	// Apply from off that is still recreating the tunnel) wrote a chain without it for good, and with the
+	// last bound row gone every lookup left in plain text by the provider.
+	liveBound := false
+	for _, r := range rows {
+		if r.Iface != "" && s.ifindex(r.Iface) != 0 {
+			liveBound = true
+			break
+		}
+	}
 	out := make([]nativedns.ChainRow, 0, len(rows))
 	for _, r := range rows {
 		if ip := net.ParseIP(r.Address); ip != nil && ip.IsLoopback() && ours[r.Port] && r.Port != served {
 			continue
 		}
-		if r.Iface != "" && s.ifindex(r.Iface) == 0 {
+		if r.Iface != "" && !liveBound && s.ifindex(r.Iface) == 0 {
 			continue
 		}
 		out = append(out, r)
@@ -147,9 +175,11 @@ func withDNSChain(off *routingOffRecord, rows []nativedns.ChainRow) *routingOffR
 }
 
 // removeRoutingAndDNS is removeRouting followed by the DNS chain's removal and, on OpenWrt, setting
-// dnsmasq's forward to WayHop's resolver aside; failures are joined.
-func (s *Server) removeRoutingAndDNS(ctx context.Context, ops applyExecOps, revs ...*appliedRevision) error {
-	return errors.Join(removeRouting(ctx, ops, revs...), s.removeDNSChain(ctx), s.removeDNSForward(ctx))
+// dnsmasq's forward to WayHop's resolver aside; failures are joined. held is removeRouting's: the
+// kill-switched lists stay blocked.
+func (s *Server) removeRoutingAndDNS(ctx context.Context, ops applyExecOps, revs ...*appliedRevision) (held bool, err error) {
+	held, err = removeRouting(ctx, ops, revs...)
+	return held, errors.Join(err, s.removeDNSChain(ctx), s.removeDNSForward(ctx))
 }
 
 // The OpenWrt half (nativedns/openwrt_aside.go). WayHop does not write OpenWrt's dnsmasq, but the

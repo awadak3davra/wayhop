@@ -51,7 +51,7 @@ func TestImportWritesNumericServerDotted(t *testing.T) {
 		t.Errorf("server %q sni %+v, want 203.0.113.1 for both", e.Server, e.TLS)
 	}
 	if _, err := Parse("trojan://secret@120:443?sni=example.com#Node"); err == nil ||
-		!strings.Contains(err.Error(), "neither an IP address nor a host name") {
+		!strings.Contains(err.Error(), "server 120 (0.0.0.120) is not an address a connection can be made to") {
 		t.Errorf("server 120 imported or refused for another reason: %v", err)
 	}
 
@@ -79,5 +79,49 @@ func TestImportWritesNumericServerDotted(t *testing.T) {
 	eps, errs := ParseSubscription(sub)
 	if len(eps) != 1 || eps[0].Server != "203.0.113.1" || len(errs) != 1 {
 		t.Errorf("subscription: %d endpoints %v, errors %v; want the numeric server dotted and line 2 refused", len(eps), eps, errs)
+	}
+}
+
+// Issue #1 (0.6.3 report): an entry named like a server whose host is "120" was shown as one of the
+// provider's info messages. It still is no address a connection can be made to (0.0.0.120 to
+// inet_aton, a name DNS does not have to Go), so it is refused, but as a line not imported with that
+// reason. A message on the same host, 0.0.0.0 itself, port 1 and the placeholder account stay info.
+func TestMisreadNumericServerIsReportedNotInfo(t *testing.T) {
+	sub := strings.Join([]string{
+		"trojan://secret@120:7443?type=tcp&security=tls&sni=example.com&fp=qq&alpn=h2,http/1.1#Node-1",
+		"trojan://secret@120:7443?security=tls&sni=example.com#Expire: 2026-12-31",
+		"trojan://secret@0:443?security=tls&sni=example.com#Node-2",
+		"trojan://secret@120:1?security=tls&sni=example.com#Node-3",
+		"vless://00000000-0000-0000-0000-000000000000@120:443?security=tls&sni=example.com#Node-4",
+		"trojan://secret@0x7b:443?security=tls&sni=example.com#Node-5",
+	}, "\n")
+	got := SubscriptionInfoLines(sub)
+	lines := map[int]bool{}
+	for _, l := range got {
+		lines[l.Line] = true
+	}
+	if len(got) != 4 || lines[1] || lines[6] || !lines[2] || !lines[3] || !lines[4] || !lines[5] {
+		t.Errorf("info lines %+v, want lines 2-5 (a message, 0.0.0.0, port 1, the zero account), not 1 or 6", got)
+	}
+	_, errs := ParseSubscription(sub)
+	var line1, line6 string
+	for _, e := range errs {
+		switch {
+		case strings.HasPrefix(e, "line 1 ("):
+			line1 = e
+		case strings.HasPrefix(e, "line 6 ("):
+			line6 = e
+		}
+	}
+	if !strings.Contains(line1, "server 120 (0.0.0.120) is not an address a connection can be made to") {
+		t.Errorf("line 1 error %q, want the reason naming 0.0.0.120 (all errors %v)", line1, errs)
+	}
+	if !strings.Contains(line6, "(0.0.0.123) is not an address") {
+		t.Errorf("line 6 error %q, want the reason naming 0.0.0.123", line6)
+	}
+	for _, e := range errs {
+		if strings.Contains(e, "secret") {
+			t.Errorf("an error carries the password: %q", e)
+		}
 	}
 }

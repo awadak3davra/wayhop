@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os/exec"
 	"strconv"
@@ -136,13 +137,22 @@ func exactKeeneticDetail(line, _ string, runErr error) error {
 	if len(words) > 3 {
 		words = words[:3]
 	}
+	command := strings.Join(words, " ")
 	reason := "ndmc exit"
-	if runErr == nil {
+	var start *exactKeeneticNDMCStartError
+	switch {
+	case runErr == nil:
 		reason = "NDM refused"
-	} else if errors.Is(runErr, errExactKeeneticApply) {
+	case errors.As(runErr, &start):
+		return fmt.Errorf("%w: %s", errExactKeeneticApply, start.detail(command))
+	case errors.Is(runErr, errExactKeeneticNDMCTimeout):
+		reason = fmt.Sprintf("ndmc did not answer within %s", exactKeeneticNDMCTimeout)
+	case errors.Is(runErr, errExactKeeneticNDMCExit):
+		reason = "ndmc exited with an error"
+	case errors.Is(runErr, errExactKeeneticApply):
 		reason = "ndmc failed or timed out"
 	}
-	return fmt.Errorf("%w: %s on %q", errExactKeeneticApply, reason, strings.Join(words, " "))
+	return fmt.Errorf("%w: %s on %q", errExactKeeneticApply, reason, command)
 }
 
 // ndmc may exit zero even when NDM rejected one command. The interactive client can expose the
@@ -201,12 +211,21 @@ func runExactKeeneticCommand(ctx context.Context, stdin, name string, args ...st
 		args[1] == "" || len(args[1]) > exactKeeneticMaxCommandBytes {
 		return "", errExactKeeneticPlan
 	}
+	return runExactKeeneticNDMCBinary(ctx, name, args)
+}
+
+// runExactKeeneticNDMCBinary runs an already-validated ndmc command line. The binary is a parameter
+// only so a test can stand in for /bin/ndmc.
+func runExactKeeneticNDMCBinary(ctx context.Context, bin string, args []string) (string, error) {
 	runCtx, cancel := context.WithTimeout(ctx, exactKeeneticNDMCTimeout)
 	defer cancel()
 	output := newApplyHostCommandOutput(exactKeeneticNDMCOutputLimit, cancel)
-	cmd := exec.CommandContext(runCtx, name, args...)
+	// stderr is never shown (NDM may echo a key); a bounded copy is kept only to recognise ndmc's own
+	// start-up failure (exactKeeneticNDMCStartFailure), of which only the hex code is reported.
+	var stderrHead cappedHostOutput
+	cmd := exec.CommandContext(runCtx, bin, args...)
 	cmd.Stdout = applyHostCommandWriter{output: output, retain: true}
-	cmd.Stderr = applyHostCommandWriter{output: output}
+	cmd.Stderr = io.MultiWriter(applyHostCommandWriter{output: output}, &stderrHead)
 	cmd.WaitDelay = applyHostCommandWaitDelay
 	err := cmd.Run()
 	switch {
@@ -217,9 +236,12 @@ func runExactKeeneticCommand(ctx context.Context, stdin, name string, args ...st
 	case errors.Is(ctx.Err(), context.Canceled):
 		return "", context.Canceled
 	case errors.Is(ctx.Err(), context.DeadlineExceeded), errors.Is(runCtx.Err(), context.DeadlineExceeded):
-		return "", errExactKeeneticApply
+		return "", errExactKeeneticNDMCTimeout
 	case err != nil:
-		return "", errExactKeeneticApply
+		if code, ok := exactKeeneticNDMCStartFailure(output.stdoutString() + "\n" + stderrHead.String()); ok {
+			return "", &exactKeeneticNDMCStartError{code: code}
+		}
+		return "", errExactKeeneticNDMCExit
 	default:
 		return output.stdoutString(), nil
 	}
@@ -795,8 +817,11 @@ func (adapter *exactKeeneticNativeAdapter) commit(
 			return exactKeeneticOwn(err)
 		}
 	}
-	if len(target.Keenetic.Routes) != 0 {
-		if _, err := adapter.runner.ParseBatch(ctx, append([]string(nil), target.Keenetic.Routes...)); err != nil {
+	// A route the operator already had (AdoptedRoutes) is in force and is not re-sent: NDM would merge
+	// it into theirs and land WayHop's comment on the operator's line. The read-back below still
+	// requires it.
+	if routes := keenetic.OwnedRoutes(target.Keenetic); len(routes) != 0 {
+		if _, err := adapter.runner.ParseBatch(ctx, routes); err != nil {
 			cleanup()
 			return exactKeeneticOwn(err)
 		}
@@ -1164,7 +1189,16 @@ func verifyExactKeeneticRunningConfigLeaving(
 			}
 		}
 	}
+	// An adopted route is the operator's own line, never sent by WayHop: it is held to being in force
+	// by its identity, whatever the operator's line carries after it.
+	adopted := target.Keenetic.AdoptedRouteSet()
 	for _, route := range target.Keenetic.Routes {
+		if key := keenetic.RouteKey(route); adopted[key] {
+			if !containsRetiredNDMIdentity(lines, normalizeNDMCommand(key)) {
+				return false
+			}
+			continue
+		}
 		if !containsExactNDMLine(lines, normalizeNDMCommand(route)) {
 			return false
 		}
@@ -1202,7 +1236,11 @@ func normalizedNDMConfigLines(config string) []string {
 	return result
 }
 
-func normalizeNDMCommand(command string) string { return strings.Join(strings.Fields(command), " ") }
+// normalizeNDMCommand is command with whitespace collapsed, for comparison only. An IPv4 host route
+// is read in the form WayHop writes it, with its 255.255.255.255 mask: KeeneticOS 5.x prints a /32
+// without the mask, and every check that held a written route line or identity to the running config
+// (commit and postcheck, the removals due, abort, routing off) missed it and saw it as absent.
+func normalizeNDMCommand(command string) string { return keenetic.CanonicalRouteLine(command) }
 
 func containsExactNDMLine(lines []string, expected string) bool {
 	for _, line := range lines {
@@ -1318,6 +1356,19 @@ func validExactKeeneticTarget(target nativeplan.Plan) bool {
 			return false
 		}
 		kept[iface] = true
+	}
+	// An adopted route is spared by every removal, so it must be the identity of one of this plan's own
+	// routes, once: an entry naming anything else would shield a route the plan does not describe.
+	routeKeys := make(map[string]bool, len(plan.Routes))
+	for _, route := range plan.Routes {
+		routeKeys[keenetic.RouteKey(route)] = true
+	}
+	adopted := make(map[string]bool, len(plan.AdoptedRoutes))
+	for _, key := range plan.AdoptedRoutes {
+		if adopted[key] || !routeKeys[key] {
+			return false
+		}
+		adopted[key] = true
 	}
 	// A device WayHop's userspace AmneziaWG runs is not an NDM interface: no route and no ladder rung
 	// may name it, or NDM refuses the batch at commit (or, worse, resolves the name to something else).

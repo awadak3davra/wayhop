@@ -68,6 +68,11 @@ func Reconcile(previous, target *Plan, capabilities platform.CapabilitySet, netw
 		for _, command := range keenetic.TeardownCommands(target.Keenetic) {
 			targetOwned[command] = true
 		}
+		// Nor a route the target adopts as the operator's: the previous plan's adopted routes are not
+		// in its teardown either (keenetic.TeardownCommands), so an operator's route is never removed.
+		for _, key := range target.Keenetic.AdoptedRoutes {
+			targetOwned["no "+key] = true
+		}
 		for _, command := range keenetic.TeardownCommands(previous.Keenetic) {
 			if !targetOwned[command] {
 				result.KeeneticTeardown = append(result.KeeneticTeardown, command)

@@ -44,6 +44,7 @@ func (s *Server) config() config.Config {
 	s.cfgMu.Lock()
 	defer s.cfgMu.Unlock()
 	c := *s.cfg
+	c.CloneSubs() // the subscription endpoints write MoreSubscriptions in place under cfgMu
 	// A value copy ALIASES the Features map. Nothing writes it any more — the optional-module
 	// (Plugins/IPTV) surface that did now sits in deferred/features/plugins-iptv/_go/ — but the field
 	// stays for config-file compatibility, and the clone stays because aliasing a map across a
@@ -97,11 +98,18 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 	if cfg.Subscription.URL != "" {
 		cfg.Subscription.URL = config.RedactedMark
 	}
+	for i := range cfg.MoreSubscriptions { // config() gave this copy its own slice
+		if cfg.MoreSubscriptions[i].URL != "" {
+			cfg.MoreSubscriptions[i].URL = config.RedactedMark
+		}
+	}
 	// The HWIDs stay readable here: the Subscription tab shows the one it sends and the generated
 	// one "Generate" would send, and on its own an ID opens nothing - the URL beside it is masked.
 	if cfg.Auth.PasswordHash != "" {
 		cfg.Auth.PasswordHash = config.RedactedMark
 	}
+	cfg.Auth.Tokens = nil // listed by GET /api/tokens, without their hashes
+	cfg.Warp = nil        // GET /api/warp says what the panel needs, without the token and key
 	cfg.Telegram = cfg.Telegram.Redacted()
 	// GET /api/telegram-bridge is where the secret is shown, inside the link a client needs.
 	cfg.TelegramBridge = cfg.TelegramBridge.Redacted()
@@ -233,12 +241,32 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 	if in.DataDir == "" {
 		in.DataDir = old.DataDir
 	}
+	// Switching the proxy way in off from a page opened through it would cut the very session that
+	// asked: the next request is refused. Done from the local network instead.
+	if old.TrustProxyHeaders && !in.TrustProxyHeaders && viaRouterProxy(r) {
+		writeErr(w, http.StatusBadRequest, "this page is open through a proxy on the router (KeenDNS), and switching that access off would cut this session; switch it off from the local network")
+		return
+	}
 	if why := changedPathProblem(old, *in); why != "" {
 		writeErr(w, http.StatusBadRequest, why)
 		return
 	}
 	if why := changedListenProblem(old, *in); why != "" {
 		writeErr(w, http.StatusBadRequest, why)
+		return
+	}
+	// The fail-safe pings this after every Apply: a target that cannot be pinged ("exa mple") never
+	// answers, so every Apply was rolled back, and with auto-reboot on the router rebooted. Only a
+	// change is examined, as for the paths: a stored one never blocks other saves.
+	if t := in.FailSafe.Target; t != old.FailSafe.Target && t != "" && (!plausibleServer(t) || strings.ContainsRune(t, ':') && net.ParseIP(t) == nil) {
+		writeErr(w, http.StatusBadRequest, "failsafe target: enter a valid host or IP address")
+		return
+	}
+	// Validate asks the webhook only for its scheme, so "https://" or "https://hook .test/h" was
+	// saved and every crash alert then failed unseen. A change must name a host; a stored one is left
+	// alone, as above.
+	if u := in.Watchdog.NotifyURL; u != old.Watchdog.NotifyURL && u != "" && !config.HTTPURLWithHost(u) {
+		writeErr(w, http.StatusBadRequest, "watchdog notify_url: enter a full address such as https://hook.example.com/path, with no spaces")
 		return
 	}
 	rev, err := s.persistConfigAt(in, want, nil)
@@ -742,6 +770,9 @@ func (s *Server) handleConfigReset(w http.ResponseWriter, r *http.Request) {
 	def.Ports.UI = old.Ports.UI
 	def.AllowedHosts = old.AllowedHosts
 	def.AllowAnyHost = old.AllowAnyHost
+	// Kept like the Host allow-list: a reset made through KeenDNS would otherwise lock out the page
+	// that asked for it.
+	def.TrustProxyHeaders = old.TrustProxyHeaders
 	def.Subscription = old.Subscription // moot (Subscription not copied) but explicit
 	// A process started with -demo stays a demo: the reset turned demo off in memory, /api/config
 	// then offered a Restart the demo cannot do (503). config.json keeps its own value either way.

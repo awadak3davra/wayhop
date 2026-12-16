@@ -349,7 +349,24 @@ const DIST = 'web/dist';
 // pages, so their strings stay in the initial dictionary.
 // +300 B (294355 B locally; CI measured 294724 B for 294262 B local, +462 B): the DNS page names a
 // rule's routing lists itself, and four strings it shared with the initial page moved back there.
-const BUDGET = 266 * 1000 + 12105 + 4200 + 4000 + 400 + 100 + 300 + 200 + 200 + 800 + 500 + 200 + 2300 + 2700 + 800 + 300;
+// +600 B for 0.6.6 (295125 B locally, 20 B over; CI runs about 400-470 B above local): a connection's
+// traffic history, the KeenDNS switch's new wording and the subscription picker in Settings (pick,
+// rename, delete), each with its ten translations; Settings is an initial-payload page.
+// +500 B (295754 B locally, 49 B over): the routing switch's question and the routing-off banner say
+// when the kill-switched lists stay blocked; one string with ten translations, in the initial
+// dictionary because the switch lives in the header of every page.
+// +1400 B (297364 B locally, 159 B over the +1000 taken before; CI runs about 400-470 B above local):
+// the 0.6.6 QA round's fixes in the initial app.js and dictionary: the toast after "Refresh sources"
+// says whether the update goes in by itself, a port taken twice names the field that has it, a
+// resolver's server, a network tool's target, a list's bad entries, a group's taken name and a
+// subscription filter's broken regex are refused in words, each Undo in Review names its change, a
+// restore or list save names the entries it kept that match nothing, an IPv6 server is bracketed, and
+// the page translator leaves the operator's own names alone; each new string with its ten translations.
+// +600 more (2000; 298126 B locally, 521 B over): twelve of the full check's sentences the daemon sends
+// in English (tunnel ping notes, a shallow group, lists nothing carries, the resolver note) now have
+// translations. The split keeps every daemon text in the initial dictionary, since hcText can show it
+// on any page, so they cannot wait for Diagnostics' own file.
+const BUDGET = 266 * 1000 + 12105 + 4200 + 4000 + 400 + 100 + 300 + 200 + 200 + 800 + 500 + 200 + 2300 + 2700 + 800 + 300 + 600 + 500 + 2000;
 
 const gz = (buf) => zlib.gzipSync(buf, { level: 9 }).length;
 

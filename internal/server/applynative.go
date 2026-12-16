@@ -157,6 +157,17 @@ func buildExecutionNativeArtifactV1(
 	}
 	if artifact.Plan.Keenetic != nil {
 		artifact.Plan.Keenetic.RunningConfigRev = capture.KeeneticConfigRev
+		// The routes the operator already had, from the same running config the plan was compiled
+		// against: never sent, never removed (keenetic.Plan.AdoptedRoutes).
+		var previousKeenetic *keenetic.Plan
+		if previous != nil {
+			previousKeenetic = previous.Keenetic
+		}
+		var present func(string) bool
+		if capture.ndmPresent != nil {
+			present = func(identity string) bool { return capture.ndmPresent[identity] }
+		}
+		keenetic.AdoptRoutes(artifact.Plan.Keenetic, previousKeenetic, present)
 	}
 	return artifact, nil
 }
@@ -356,8 +367,11 @@ func ownershipBaseline(live, committed *executionMaterializationV1, capture *exe
 		for _, route := range u.Routes {
 			routes[keenetic.RouteKey(route)] = true
 		}
+		// A route the committed plan adopted is the operator's, not WayHop's to remove: it stays out of
+		// the union, and the next compile finds it present and adopts it again.
+		committedAdopted := k.AdoptedRouteSet()
 		for _, route := range k.Routes {
-			if key := keenetic.RouteKey(route); !routes[key] && present(key) && committedRouteAllowed(route, committedOwnership) {
+			if key := keenetic.RouteKey(route); !routes[key] && !committedAdopted[key] && present(key) && committedRouteAllowed(route, committedOwnership) {
 				u.Routes = append(u.Routes, route)
 				added = true
 			}

@@ -201,10 +201,16 @@ function credsBlock(sv) {
   // password or key the chosen sign-in needs (an action that logs in cannot run without it).
   const checks = (withSecret) => {
     const pv = port.value.trim(), pn = Number(pv);
+    // The daemon's own shape for both (netdiag.ValidTarget): no leading "-", so neither reads as an
+    // ssh option. A user it refused ("ro ot", "root@x") was its English words in a toast.
+    const shape = v => /^[A-Za-z0-9._:[\]][A-Za-z0-9._:[\]-]{0,252}$/.test(v);
+    const uv = user.value.trim();
     const out = [
-      [host, host.value.trim() ? "" : t("Enter the server address.")],
+      // The shape at the field: the daemon's refusal of "bad host!!" came back as a toast, field unmarked.
+      [host, !host.value.trim() ? t("Enter the server address.")
+        : shape(host.value.trim()) ? "" : t("Enter a host name or an IP address, with no options or spaces.")],
       [port, !pv || (Number.isInteger(pn) && pn >= 1 && pn <= 65535) ? "" : t("Enter a port between 1 and 65535.")],
-      [user, user.value.trim() ? "" : t("Enter the user name.")],
+      [user, !uv ? t("Enter the user name.") : shape(uv) ? "" : t("Enter a user name of letters, digits, dots, dashes or underscores, without @ or spaces.")],
     ];
     if (withSecret) out.push(mode === "password" ? [pw, pw.value ? "" : t("Enter the SSH password.")] : [key, key.value.trim() ? "" : t("Paste the SSH private key.")]);
     return out;

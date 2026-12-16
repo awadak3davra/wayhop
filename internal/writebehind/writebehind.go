@@ -120,6 +120,22 @@ func (w *Writer) Flush() error {
 	return w.flushLocked()
 }
 
+// Drop forgets a pending change: nothing is written for it. fileGone also forgets what the file was
+// last known to hold (its owner took the file away), so the next change is written whatever it holds.
+func (w *Writer) Drop(fileGone bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.dirty, w.producer = false, nil
+	w.dropBufLocked()
+	if w.timer != nil {
+		w.timer.Stop()
+		w.timer = nil
+	}
+	if fileGone {
+		w.hasHash = false
+	}
+}
+
 // Pending reports whether a change waits to be written.
 func (w *Writer) Pending() bool {
 	w.mu.Lock()

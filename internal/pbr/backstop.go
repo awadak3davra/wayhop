@@ -146,22 +146,9 @@ func (b Backstop) Routes() int { return len(b.V4) + len(b.V6) }
 // the backstop's route cap and boot hold, and its NDM-window exposure is the operator's own choice.
 func (pl *Plan) KillSwitchBackstop(io IpsetOptions) Backstop {
 	io.withDefaults()
-	failClosed := map[string]bool{}
-	blackhole := map[string]bool{}
-	for _, e := range pl.Egresses {
-		if e.Kind == EgressInterface && e.FailClosed {
-			failClosed[e.Tag] = true
-		}
-		if e.Kind == EgressBlackhole {
-			blackhole[e.Tag] = true
-		}
-	}
 	var b Backstop
 	var v4, v6 []netip.Prefix
-	for _, z := range pl.Zones {
-		if z.SrcScoped || z.NDMPolicy != "" || !(failClosed[z.EgressTag] || z.KillSwitchBlock && blackhole[z.EgressTag]) {
-			continue
-		}
+	for _, z := range pl.backstopZones() {
 		for _, c := range z.V4 {
 			if p, err := netip.ParsePrefix(c); err == nil {
 				v4 = append(v4, p.Masked())
@@ -194,6 +181,58 @@ func (pl *Plan) KillSwitchBackstop(io IpsetOptions) Backstop {
 	sort.Strings(b.ZoneSets6)
 	return b
 }
+
+// backstopZones is the zones KillSwitchBackstop holds, in plan order.
+func (pl *Plan) backstopZones() []Zone {
+	if pl == nil {
+		return nil
+	}
+	failClosed := map[string]bool{}
+	blackhole := map[string]bool{}
+	for _, e := range pl.Egresses {
+		if e.Kind == EgressInterface && e.FailClosed {
+			failClosed[e.Tag] = true
+		}
+		if e.Kind == EgressBlackhole {
+			blackhole[e.Tag] = true
+		}
+	}
+	var out []Zone
+	for _, z := range pl.Zones {
+		if z.SrcScoped || z.NDMPolicy != "" || !(failClosed[z.EgressTag] || z.KillSwitchBlock && blackhole[z.EgressTag]) {
+			continue
+		}
+		out = append(out, z)
+	}
+	return out
+}
+
+// BackstopNames is one backstopped zone's own names and the two sets dnsmasq resolves them into.
+type BackstopNames struct {
+	Set4, Set6 string
+	Domains    []string
+}
+
+// KillSwitchBackstopNames is the names of the zones KillSwitchBackstop holds by set: what dnsmasq
+// resolves into those sets while the plane is installed, and what the daemon resolves itself while
+// routing is switched off and only the backstop holds (server/routingoffkeep.go). A remote list's
+// names are not here: dnsmasq reads them from the list's own file.
+func (pl *Plan) KillSwitchBackstopNames(io IpsetOptions) []BackstopNames {
+	io.withDefaults()
+	var out []BackstopNames
+	for _, z := range pl.backstopZones() {
+		if len(z.Domains) == 0 {
+			continue
+		}
+		out = append(out, BackstopNames{Set4: io.setName(z.Name, "4"), Set6: io.setName(z.Name, "6"),
+			Domains: append([]string(nil), z.Domains...)})
+	}
+	return out
+}
+
+// DomainNames is entries read as the names dnsmasq matches (each with every name under it):
+// lowercased, de-duplicated, sorted, with what is not a plain name left out.
+func DomainNames(entries []string) []string { return normalizeDomains(entries) }
 
 // AggregatePrefixes returns the smallest set of prefixes covering exactly the union of in: contained
 // prefixes are dropped and sibling halves merged into their parent, repeatedly. The input is not
@@ -794,6 +833,16 @@ func (pl *Plan) BackstopRulesTeardownFor(opt Options, io IpsetOptions, ifaces []
 			}
 		}
 	}
+	return b.String()
+}
+
+// BackstopTeardown is the text the Keenetic teardown program removes the backstop with (its rules,
+// then its table), as RenderKeeneticTeardown writes it; "" when the plan has no backstop. Routing
+// switched off while a kill switch is on keeps the backstop: the daemon runs the teardown without
+// this text.
+func (pl *Plan) BackstopTeardown(opt Options, io IpsetOptions) string {
+	var b strings.Builder
+	pl.renderBackstopTeardown(&b, opt, io)
 	return b.String()
 }
 

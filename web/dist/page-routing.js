@@ -207,7 +207,9 @@ async function rlBulkEnable(want) {
   route();
   // Put back switches the same lists the other way (C3B-R4: switching many lists off is the riskier
   // group change, and a single delete already had its undo).
-  rlBulkSummary(done, failed, want ? "{0} list switched on|{0} lists switched on" : "{0} list switched off|{0} lists switched off",
+  // L(): a key handed on in a variable is invisible to the i18n harvest, and these four had no
+  // translations ("2 lists switched off." in a Russian panel).
+  rlBulkSummary(done, failed, want ? L("{0} list switched on|{0} lists switched on") : L("{0} list switched off|{0} lists switched off"),
     changed.length ? () => rlBulkRevert(changed.map(id => [id, { enabled: !want }])) : null);
 }
 
@@ -294,7 +296,7 @@ async function bulkSetExit(field, value) {
   rlSelected.clear();
   updateDirty();
   route();
-  rlBulkSummary(done, failed, field === "outbound" ? "{0} list rerouted|{0} lists rerouted" : "{0} list changed|{0} lists changed",
+  rlBulkSummary(done, failed, field === "outbound" ? L("{0} list rerouted|{0} lists rerouted") : L("{0} list changed|{0} lists changed"),
     undo.length ? () => rlBulkRevert(undo) : null);
 }
 
@@ -724,7 +726,7 @@ function openRoutingList(rl) {
   autoCb.checked = typeof rl.auto_apply === "boolean" ? rl.auto_apply : autoDefault;
   const autoField = el("div", { class: "field rl-autoapply" },
     el("label", { class: "check" }, autoCb, el("span", {}, t("Apply updates automatically"))),
-    el("div", { class: "hint" }, t("A downloaded update goes into service by itself, without restarting anything, and is checked for a minute; a large or unusual update, or one during a Safe Test, waits for your review. Off: every update waits in «Review and apply».")));
+    el("div", { class: "hint" }, t("A downloaded update goes into service by itself, whatever its size, without restarting anything, and is checked for a minute; an empty or unusual update, or one during a Safe Test, waits for your review. Off: every update waits in «Review and apply».")));
   const syncAutoField = () => { autoField.hidden = !(cidrSrc.value.trim() || rl.domain_source); };
   cidrSrc.addEventListener("input", syncAutoField);
   syncAutoField();
@@ -875,9 +877,23 @@ function openRoutingList(rl) {
     if (fastErr) return toast(fastErr, "err");
     if (btn) { if (btn.disabled) return; btn.disabled = true; } // in-flight guard — no duplicate POST from a double-click (mirrors the group editors)
     // An edit is refused, nothing saved, if the list was saved by anything else since it was loaded (QA-152).
-    try { await api.post("/api/routing", body, ifMatch(rl)); back.remove(); await loadProfile(); route(); toast(editing ? t("Saved {0}", body.name) : t("Added {0}", body.name), "ok"); }
+    try {
+      const r = await api.post("/api/routing", body, ifMatch(rl)); back.remove(); await loadProfile(); route(); toast(editing ? t("Saved {0}", body.name) : t("Added {0}", body.name), "ok");
+      if (r && r.unmatchable_entries && r.unmatchable_entries.length) unmatchableToast(r.unmatchable_entries);
+    }
     catch (e) {
       if (btn) btn.disabled = false;
+      // A source address that cannot be fetched (server: "The [CIDR |domain ]source "x" must be ..."), in
+      // the operator's language: under the URL field for the list's own source, else a toast.
+      const bad = /^The (CIDR |domain )?source (".*?") must be /.exec(e.message || "");
+      if (bad) {
+        // The CIDR source also takes asn:N,N, which the URL sentence did not mention; it is said under
+        // its own field (it was a toast that sent an asn: typo looking for an https address).
+        if (bad[1] === "CIDR ") { fieldError(cidrSrc, t("{0} cannot be used: enter asn: and AS numbers separated by commas (asn:64512,64513), or a full https:// or http:// address without spaces.", bad[2])); openFoldsAround(cidrSrc); cidrSrc.focus(); return; }
+        const say = t("The address {0} cannot be downloaded: enter a full https:// or http:// address without spaces, such as https://example.com/list.srs.", bad[2]);
+        if (!bad[1] && mode.value === "url") { fieldError(source, say); source.focus(); } else toast(say, "err");
+        return;
+      }
       // A refusal that names a field is written under that field; anything else stays a toast.
       if (!fieldFromServer(e.message, [[/\bname\b/i, name], [/\bsource\b|\burl\b/i, mode.value === "url" ? source : null],
         [/\bmanual\b|\bentr(y|ies)\b|\bdomain\b/i, mode.value === "manual" ? manual : null]])) toast(e.message, "err");
@@ -1351,6 +1367,10 @@ function fastestEditor(rl, routeSel) {
     if (targets.some(x => !/^[^\s:]+:\d{1,5}$|^\[[0-9a-fA-F:]+\]:\d{1,5}$/.test(x))) return t("A probe target is host:port, e.g. www.example.com:443.");
     const iv = parseInt(interval.value, 10) || 0;
     if (iv && (iv < 30 || iv > 600)) return t("Measure every 30 to 600 seconds.");
+    // The other bounds of model.FastestPolicyProblem: a -1 dwell was saved and failed the next Apply.
+    const dw = parseInt(dwell.value, 10) || 0, ms = parseInt(dms.value, 10) || 0, pct = parseInt(dpct.value, 10) || 0;
+    if (dw < 0 || dw > 86400) return t("Minimum time on a tunnel: 0 to 86400 seconds.");
+    if (ms < 0 || ms > 5000 || pct < 0 || pct > 500) return t("Switch thresholds: 0 to 5000 ms and 0 to 500 %.");
     body.fastest = Object.assign({}, rl.fastest || {}, {
       enabled: fastCb.checked, targets, mode: modeSel.value || undefined,
       interval_sec: iv, switch_delta_ms: parseInt(dms.value, 10) || 0, switch_delta_pct: parseInt(dpct.value, 10) || 0,
@@ -1502,4 +1522,56 @@ function fastestReasonWord(r) {
   return ({ elected: "elected", faster: "faster", dead: "tunnel down", recovered: "recovered", pinned: "pinned",
     unpinned: "unpinned", all_down: "all down", manual: "excluded by you", flapping: "frequent switches",
     targets_down: "targets unreachable" })[r] || r;
+}
+
+// routeHintsCard: sites whose direct connections hang (GET /api/routehints, server/routehints.go),
+// each checked directly and through an exit a few times an hour, with a click to add it to a list.
+// A fold read when opened, so the page costs no request for it until somebody looks; once opened it
+// opens by itself on the next visit.
+const RL_HINTS_OPEN = "wayhop.routing.hints";
+function routeHintsCard() {
+  const box = el("details", { class: "card rh-card" }, el("summary", { class: "card-title" }, t("Sites that do not open directly")));
+  const body = el("div", {});
+  box.appendChild(body);
+  const post = async (path, data, after) => {
+    try { const r = await api.post(path, data); if (after) after(r); } catch (e) { toast(e.message, "err"); }
+    load();
+  };
+  const row = (h, lists) => {
+    const word = h.state === "blocked" ? t("Does not open directly; opens through {0}.", h.exit_name)
+      : h.state === "opens" ? t("Opens directly: nothing to do.")
+        : h.state === "fails" ? t("Fails directly and through {0}.", h.exit_name) : t("Not checked yet.");
+    const pick = el("select", { "aria-label": t("Add to list"), style: "width:auto;max-width:260px" }, ...lists.map(l => el("option", { value: l.id }, l.name || l.id)));
+    const add = el("button", { type: "button", class: "btn btn-sm" }, t("Add to list"));
+    add.addEventListener("click", () => post("/api/routehints/add", { key: h.key, list: pick.value },
+      async () => { toastSavedPendingApply(t("Added to «{0}»", pick.selectedOptions[0].textContent)) /* no full stop: toastSavedPendingApply adds one */; await loadProfile(); route(); }));
+    const check = el("button", { type: "button", class: "btn btn-ghost btn-sm" }, t("Check"));
+    check.addEventListener("click", () => { check.disabled = true; post("/api/routehints/check", { key: h.key }); });
+    const aside = el("button", { type: "button", class: "btn btn-ghost btn-sm" }, t("Set aside"));
+    aside.addEventListener("click", () => post("/api/routehints/ignore", { key: h.key }));
+    return el("div", { class: "rh-row", style: "padding:8px 0;display:grid;gap:4px" },
+      el("div", {}, el("strong", {}, h.name || h.addrs.join(", ")), " ", el("span", { class: "hint" }, tn("{0} hung connection|{0} hung connections", h.hung))),
+      el("div", { class: "hint" }, word),
+      el("div", { style: "display:flex;flex-wrap:wrap;gap:8px;align-items:center" },
+        ...(lists.length && h.state !== "opens" ? [pick, add] : []), check, aside));
+  };
+  async function load() {
+    let r;
+    try { r = await api.get("/api/routehints"); } catch (e) { body.replaceChildren(el("div", { class: "field-err" }, e.message)); return; }
+    const lists = (state.profile.routing_lists || []).filter(l => l.outbound !== "direct" && l.outbound !== "block");
+    const turn = (off) => el("button", { type: "button", class: "btn btn-ghost btn-sm" }, off ? t("Turn on") : t("Turn off hints"));
+    if (r.off) {
+      const on = turn(true); on.addEventListener("click", () => post("/api/routehints/ignore", { off: false }));
+      body.replaceChildren(el("div", { class: "hint" }, t("Hints are off.")), on);
+      return;
+    }
+    const off = turn(false); off.addEventListener("click", () => post("/api/routehints/ignore", { off: true }));
+    body.replaceChildren(
+      ...(r.hints.length ? r.hints.map(h => row(h, lists)) : [el("div", { class: "hint" }, t("Nothing found: direct connections open normally."))]),
+      ...(r.named ? [] : [el("div", { class: "hint" }, t("Names come from the DNS resolver of WayHop. Without it only addresses are shown."))]),
+      el("div", { class: "hint" }, t("Checks left this hour: {0}", r.checks_left), " ", off));
+  }
+  box.addEventListener("toggle", () => { localStorage.setItem(RL_HINTS_OPEN, box.open ? "1" : "0"); if (box.open) load(); });
+  if (localStorage.getItem(RL_HINTS_OPEN) === "1") box.open = true;
+  return box;
 }

@@ -417,6 +417,35 @@ func validateRoutingListFastest(p *Profile, rl RoutingList, ids map[string]strin
 	if len(rl.Candidates) > 0 && rl.Outbound != rl.Candidates[0] {
 		return fmt.Errorf("routing list %q: outbound %q must be the first candidate %q", rl.ID, rl.Outbound, rl.Candidates[0])
 	}
+	if err := FastestPolicyProblem(rl); err != nil {
+		return err
+	}
+	f := rl.Fastest
+	if f == nil {
+		return nil
+	}
+	cands := map[string]bool{}
+	for _, c := range ListCandidates(p, rl) {
+		cands[c] = true
+	}
+	if f.Pinned != "" && !cands[f.Pinned] {
+		return fmt.Errorf("routing list %q: pinned %q is not one of its tunnels", rl.ID, f.Pinned)
+	}
+	for _, x := range f.Excluded {
+		if !cands[x] {
+			return fmt.Errorf("routing list %q: excluded %q is not one of its tunnels", rl.ID, x)
+		}
+	}
+	if f.PinnedUntil < 0 {
+		return fmt.Errorf("routing list %q: pinned_until must not be negative", rl.ID)
+	}
+	return nil
+}
+
+// FastestPolicyProblem checks a list's own fastest settings (mode, targets, interval, thresholds,
+// dwell, all-down action), which need nothing else of the profile. The routing-list write asks it of
+// a changed policy: the store keeps an invalid draft, so a -1 dwell was saved and blocked every Apply.
+func FastestPolicyProblem(rl RoutingList) error {
 	f := rl.Fastest
 	if f == nil {
 		return nil
@@ -447,21 +476,6 @@ func validateRoutingListFastest(p *Profile, rl RoutingList, ids map[string]strin
 	case "", OnAllDownWAN, OnAllDownBlock, OnAllDownKeep:
 	default:
 		return fmt.Errorf("routing list %q: on_all_down %q (wan|block|keep)", rl.ID, f.OnAllDown)
-	}
-	cands := map[string]bool{}
-	for _, c := range ListCandidates(p, rl) {
-		cands[c] = true
-	}
-	if f.Pinned != "" && !cands[f.Pinned] {
-		return fmt.Errorf("routing list %q: pinned %q is not one of its tunnels", rl.ID, f.Pinned)
-	}
-	for _, x := range f.Excluded {
-		if !cands[x] {
-			return fmt.Errorf("routing list %q: excluded %q is not one of its tunnels", rl.ID, x)
-		}
-	}
-	if f.PinnedUntil < 0 {
-		return fmt.Errorf("routing list %q: pinned_until must not be negative", rl.ID)
 	}
 	return nil
 }

@@ -49,12 +49,31 @@ const chrome = spawn(CHROME, ['--headless=new', '--disable-gpu', '--no-sandbox',
 
 // A stable identity for an element, so "was this focused" can be answered without holding node refs
 // across evaluations. Index within its own tag keeps it unique when classes repeat.
+// A control is named by what it is and says (tag, first class, its label or text), numbered only among
+// controls that say the same. It used to be its index among every node of its tag in the document, so
+// one <a> appearing above it between the list of exposed controls and the walk renamed every later
+// link: CI reported "a#9.why-off-fix" unreached when the walk had focused it as "a#10.why-off-fix".
 const IDENT = `(n) => {
   if (!n) return null;
-  const same = [...document.querySelectorAll(n.tagName)];
-  return n.tagName.toLowerCase() + '#' + same.indexOf(n) +
-    (n.className ? '.' + String(n.className).trim().split(/\\s+/)[0] : '');
+  const sig = (x) => x.tagName.toLowerCase() +
+    (x.className && typeof x.className === 'string' ? '.' + x.className.trim().split(/\\s+/)[0] : '') +
+    '[' + String(x.getAttribute('aria-label') || x.getAttribute('name') || x.getAttribute('href') ||
+      (x.textContent || '').trim() || x.getAttribute('type') || '').replace(/\\s+/g, ' ').slice(0, 48) + ']';
+  const me = sig(n);
+  const same = [...document.querySelectorAll(n.tagName)].filter((x) => sig(x) === me);
+  return me + (same.length > 1 ? '#' + same.indexOf(n) : '');
 }`;
+
+// SETTLED resolves once #view has gone 700 ms without a DOM change, or after 8 s regardless.
+const SETTLED = `new Promise((done) => {
+  const v = document.querySelector('#view') || document.body;
+  let quiet;
+  const obs = new MutationObserver(() => { clearTimeout(quiet); quiet = setTimeout(finish, 700); });
+  const cap = setTimeout(finish, 8000);
+  function finish() { obs.disconnect(); clearTimeout(cap); clearTimeout(quiet); done(true); }
+  obs.observe(v, { childList: true, subtree: true }); // nodes added or removed shift the indexes; attributes do not
+  quiet = setTimeout(finish, 700);
+})`;
 
 const EXPOSED = `(() => {
   const ident = ${IDENT};
@@ -160,6 +179,11 @@ try {
   for (const p of PAGES) {
     await ev(`location.hash = '#${p}'`);
     await sleep(2800);
+    // Controls are named by their index among same-tag nodes, so a card that fills in late (Settings'
+    // Telegram card fetches its state, then swaps its button for a disabled one with an install link)
+    // shifted every later <a> between the list of exposed controls and the walk: CI once reported
+    // "a#9.why-off-fix" unreached on a page with nothing wrong. Wait until #view stops changing.
+    await ev(SETTLED);
 
     const exposed = await ev(EXPOSED);
     if (exposed === null) { bad++; console.error(`FAIL  ${p}: no #view`); continue; }
@@ -176,6 +200,7 @@ try {
       return d.length;
     })()`);
     await sleep(600);
+    await ev(SETTLED);
     const exposedOpen = await ev(EXPOSED);
     const capOpen = Math.max(TAB_FLOOR, exposedOpen.length + 60);
     const opened = folds ? await walk(capOpen) : closed;

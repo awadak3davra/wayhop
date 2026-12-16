@@ -553,15 +553,28 @@ func binaryRunnable(path string, versionArgs []string) (version string, err erro
 	return v, err
 }
 
+// VersionProbeTimeout bounds one version command, here and in the daemon's own `sing-box version`
+// probes (server.coreVersionProbeTimeout is this value): a cold start of a 35-65 MB core on a router
+// with little free RAM passes 4 s. The updater kept 5 s after the daemon's budget went to 15 s, so the
+// Components page could show an installed core with no version (public issue #1: Keenetic, 32 MB
+// available RAM) for a binary the daemon's probe, waiting longer, could still read.
+const VersionProbeTimeout = 15 * time.Second
+
 // binaryRunnableOut is binaryRunnable with the command's output.
 func binaryRunnableOut(path string, versionArgs []string) (version, output string, err error) {
 	if len(versionArgs) == 0 {
 		return "", "", nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), VersionProbeTimeout)
 	defer cancel()
 	out, runErr := exec.CommandContext(ctx, path, versionArgs...).CombinedOutput()
-	v := parseVersion(string(out))
+	// The version line first: a warning printed before it with an x.y.z of its own (a deprecated
+	// option, a kernel version) was read as the binary's version. The whole output stays the fallback
+	// for a binary whose version is not on its first line.
+	v := parseVersion(versionLine(string(out)))
+	if v == "" {
+		v = parseVersion(string(out))
+	}
 	if runErr != nil {
 		var exitErr *exec.ExitError
 		if !errors.As(runErr, &exitErr) {

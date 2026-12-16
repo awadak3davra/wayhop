@@ -671,6 +671,13 @@ func parseShadowsocks(raw string) (*model.Endpoint, error) {
 	if host == "" || port == 0 {
 		return nil, errors.New("ss: missing host/port")
 	}
+	// A user part that is neither base64 of "method:password" nor that pair in plain text left the whole
+	// string as the method and no password: the link was shown as a found Shadowsocks node, and Add then
+	// failed in the core's check with nothing that pointed at the link.
+	// The "none" cipher has no password, so only it may come without one.
+	if method == "" || (password == "" && method != "none" && method != "plain") {
+		return nil, errors.New("ss: missing method:password in the link")
+	}
 	e := &model.Endpoint{
 		Engine:   model.EngineSingBox,
 		Protocol: model.ProtoShadowsocks,

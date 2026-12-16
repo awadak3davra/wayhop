@@ -28,6 +28,10 @@ func TestUpsertRoutingListRefusesABadFeedSource(t *testing.T) {
 		{"domain_source", "asn:13335"},
 		{"domain_source", "ftp://x.y/list"},
 		{"domain_source", "http:///path"},
+		// The list's own rule-set URL: the core fetches a remote rule-set over HTTP(S) only.
+		{"source", "ftp://example.com/x.srs"},
+		{"source", "example.com/rules.srs"},
+		{"source", "https://exa mple.com/x.srs"},
 	} {
 		s, _ := sharehandlers_server(t)
 		w := postRoutingList(s, `{"id":"l","name":"L","manual":["a.a"],"`+tc.field+`":"`+tc.value+`","outbound":"direct","enabled":true}`)
@@ -39,7 +43,7 @@ func TestUpsertRoutingListRefusesABadFeedSource(t *testing.T) {
 		}
 	}
 	s, _ := sharehandlers_server(t)
-	if w := postRoutingList(s, `{"id":"l","name":"L","cidr_source":"asn:AS13335, 15169","domain_source":"https://example.com/d.txt","outbound":"direct","enabled":true}`); w.Code != http.StatusOK {
+	if w := postRoutingList(s, `{"id":"l","name":"L","source":"https://example.com/geosite-x.srs","cidr_source":"asn:AS13335, 15169","domain_source":"https://example.com/d.txt","outbound":"direct","enabled":true}`); w.Code != http.StatusOK {
 		t.Fatalf("good sources = %d (%s), want 200", w.Code, w.Body)
 	}
 	old := model.RoutingList{ID: "old", Name: "Old", Enabled: true, Outbound: "direct", CIDRSource: "https://bad host/x", Manual: []string{"a.a"}}

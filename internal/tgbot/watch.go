@@ -146,9 +146,9 @@ func (w *watcher) step(now time.Time, p Pulse, log EventLog, status func() Statu
 	// routing is back (the monitor needs a probe round to see them up again).
 	switch {
 	case !w.prev.RoutingOff && p.RoutingOff:
-		out = append(out, routingSwitched(now, true))
+		out = append(out, routingSwitched(now, true, p.KillSwitchHeld))
 	case w.prev.RoutingOff && !p.RoutingOff:
-		out = append(out, routingSwitched(now, false))
+		out = append(out, routingSwitched(now, false, false))
 	}
 	quiet = quiet || p.RoutingOff || w.prev.RoutingOff
 
@@ -841,9 +841,14 @@ func coreDown(now time.Time, was time.Duration, lastErr string) Alert {
 
 // routingSwitched tells every chat that WayHop's routing was switched off, or back on. Filed under
 // the Apply news: it changes what the router runs, like a Keep or a rollback does.
-func routingSwitched(now time.Time, off bool) Alert {
+func routingSwitched(now time.Time, off, held bool) Alert {
 	if off {
-		a := simpleAlert(KindApply, SevWarning, now, func(lang string) string { return T(lang, "al.routing.off") })
+		a := simpleAlert(KindApply, SevWarning, now, func(lang string) string {
+			if held {
+				return T(lang, "al.routing.off") + "\n" + T(lang, "rt.ks.held")
+			}
+			return T(lang, "al.routing.off")
+		})
 		a.Incident = "routing"
 		return a
 	}

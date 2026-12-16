@@ -55,7 +55,7 @@ func getRec(t *testing.T, h http.HandlerFunc, url string) *httptest.ResponseReco
 // TestApplyConfigFields_CopiesEveryExportedField is the guard against the
 // silently-dropped-field class (gateway, then offload, then IgnoredDrift): every exported config
 // field must be copied by applyConfigFields except the three written by their own endpoints —
-// Subscription, Features and IgnoredDrift — each of which is asserted here to stay UNcopied.
+// Subscription, MoreSubscriptions, Features and IgnoredDrift — each of which is asserted here to stay UNcopied.
 func TestApplyConfigFields_CopiesEveryExportedField(t *testing.T) {
 	in := &config.Config{
 		Listen: ":9999", DataDir: "/x", Demo: true, Gateway: true,
@@ -77,6 +77,7 @@ func TestApplyConfigFields_CopiesEveryExportedField(t *testing.T) {
 		Watchdog:          config.Watchdog{NotifyURL: "https://x"},
 		Auth:              config.Auth{Username: "operator", PasswordHash: "hash"},
 		Subscription:      config.Subscription{URL: "https://provider.example/sub", RefreshHours: 6},
+		MoreSubscriptions: []config.Subscription{{ID: "sub-two", URL: "https://other.example/sub"}},
 		AllowedHosts:      []string{"router.lan"},
 		AllowAnyHost:      true,
 		TrustProxyHeaders: true,
@@ -87,6 +88,8 @@ func TestApplyConfigFields_CopiesEveryExportedField(t *testing.T) {
 		Telegram:          config.Telegram{Enabled: true, Token: "123456:abcdefghijklmnopqrstuvwxyz"},
 		TelegramBridge:    config.TelegramBridge{Enabled: true, Port: 2443, Secret: "0123456789abcdef0123456789abcdef"},
 		DNSAutoFastest:    &config.DNSAutoFastest{Enabled: true, LastTo: "Google"},
+		RouteHints:        &config.RouteHints{Off: true, Ignore: []string{"example.com"}},
+		Warp:              &config.WarpAccount{ID: "dev", Token: "tok", PrivateKey: "key", Created: 1},
 	}
 	dst := &config.Config{}
 
@@ -123,6 +126,12 @@ func TestApplyConfigFields_CopiesEveryExportedField(t *testing.T) {
 		}
 		gotIn := vIn.Field(i).Interface()
 		gotDst := vDst.Field(i).Interface()
+		if f.Name == "MoreSubscriptions" {
+			if gotDst != nil && !reflect.ValueOf(gotDst).IsNil() {
+				t.Errorf("MoreSubscriptions must NOT be copied (the subscription endpoints write it), got %+v", gotDst)
+			}
+			continue
+		}
 		if f.Name == "Subscription" {
 			if !reflect.DeepEqual(gotDst, config.Subscription{}) {
 				t.Errorf("Subscription must NOT be copied (dedicated import settings endpoint), got %+v", gotDst)
@@ -150,6 +159,22 @@ func TestApplyConfigFields_CopiesEveryExportedField(t *testing.T) {
 			// save sending back an older copy must not undo either.
 			if dst.DNSAutoFastest != nil {
 				t.Errorf("DNSAutoFastest must NOT be copied (its own endpoint), got %+v", dst.DNSAutoFastest)
+			}
+			continue
+		}
+		if f.Name == "RouteHints" {
+			// Written by /api/routehints/ignore (routehints.go); a Settings save sending back an older
+			// copy must not bring a set-aside site back.
+			if dst.RouteHints != nil {
+				t.Errorf("RouteHints must NOT be copied (its own endpoint), got %+v", dst.RouteHints)
+			}
+			continue
+		}
+		if f.Name == "Warp" {
+			// Written by /api/warp (warp.go); a Settings save or a restored backup carries the masked
+			// token and key, which must never replace the registration.
+			if dst.Warp != nil {
+				t.Errorf("Warp must NOT be copied (its own endpoint), got %+v", dst.Warp)
 			}
 			continue
 		}

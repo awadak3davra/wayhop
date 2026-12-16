@@ -157,9 +157,17 @@ func reloadKeeneticDnsmasq(ctx context.Context, runner exactKeeneticKernelRunner
 // removeKeeneticPBRHook takes the plane's files back off the router. A hook left behind would keep
 // re-installing rules that the ledger no longer owns, which is the one failure mode that survives a
 // clean teardown of everything else.
-func removeKeeneticPBRHook() error {
+func removeKeeneticPBRHook() error { return removeKeeneticPBRHookKeeping(false) }
+
+// removeKeeneticPBRHookKeeping is removeKeeneticPBRHook that may keep the kill switch's learned
+// addresses: routing switched off with a kill switch on keeps them for its hold (routingoffhold.go).
+func removeKeeneticPBRHookKeeping(keepLearned bool) error {
+	paths := []string{keeneticPBRHookPath, keeneticPBRDnsmasqConfPath, keeneticPBRRestorePath}
+	if !keepLearned {
+		paths = append(paths, ksLearnedPath)
+	}
 	var firstErr error
-	for _, path := range []string{keeneticPBRHookPath, keeneticPBRDnsmasqConfPath, keeneticPBRRestorePath, ksLearnedPath} {
+	for _, path := range paths {
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) && firstErr == nil {
 			firstErr = err
 		}

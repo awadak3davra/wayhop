@@ -133,8 +133,9 @@ func (adapter *exactKeeneticNativeAdapter) routingOff(ctx context.Context, targe
 			return changed, fmt.Errorf("%w: %s still reads ip global %d, not %d", errExactKeeneticApply, iface, observed[iface], want)
 		}
 	}
+	// A route the operator already had (AdoptedRoutes) stays: it was theirs before WayHop routed.
 	afterLines := normalizedNDMConfigLines(after)
-	for _, route := range plan.Routes {
+	for _, route := range keenetic.OwnedRoutes(plan) {
 		if key := normalizeNDMCommand(keenetic.RouteKey(route)); containsRetiredNDMIdentity(afterLines, key) {
 			return changed, fmt.Errorf("%w: %q is still in force", errExactKeeneticApply, key)
 		}

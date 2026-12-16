@@ -17,10 +17,11 @@ import (
 )
 
 // handleRoutingRefresh (POST /api/routing/refresh) re-fetches every routing list that has a
-// CIDRSource and updates its CIDRCache (last-good kept on a per-feed failure). It does NOT
-// apply: the refreshed content waits in Review & Apply as a source update, which goes in with the
-// next Apply or alone with "Apply source updates only" (feedauto.go); the refresh loop, not this
-// button, is what puts an auto-applying list's update in by itself. Returns per-list cache sizes + any per-feed errors so the UI can report
+// CIDRSource and updates its CIDRCache (last-good kept on a per-feed failure). It does not apply in
+// the request: the refreshed content waits in Review & Apply as a source update, which goes in with
+// the next Apply or alone with "Apply source updates only" (feedauto.go), and an auto-applying list's
+// update is decided right after, in the background (feedAutoSoon); "waits" says whether any list that
+// changed waits for the user. Returns per-list cache sizes + any per-feed errors so the UI can report
 // "refreshed N, M failed", and under refused, by list ID, the entries a feed that did load carried
 // and no list may: those are named, not counted as failures.
 //
@@ -36,12 +37,25 @@ func (s *Server) handleRoutingRefresh(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = decodeJSONBody(r.Body, &body) // absent or empty: refresh all
 	s.forgetRoutingProbes()           // the dots painted after a refresh are asked again, not remembered
+	before := listCaches(s.store.Profile().RoutingLists)
 	var changed bool
 	var errs []error
 	if body.ID != "" {
 		changed, errs = s.refreshListByID(ctx, body.ID)
 	} else {
 		changed, errs = s.refreshAll(ctx)
+	}
+	// waits: a list that changed waits for Review & Apply (it does not apply its updates by itself), so
+	// the panel says "click Apply" only then.
+	waits := false
+	now := s.store.Profile()
+	for id, c := range listCaches(now.RoutingLists) {
+		if before[id] == c {
+			continue
+		}
+		if rl := now.RoutingListByID(id); rl == nil || !rl.FeedAutoApply() {
+			waits = true
+		}
 	}
 	errStrs := make([]string, 0, len(errs))
 	refused := map[string][]string{}
@@ -70,6 +84,7 @@ func (s *Server) handleRoutingRefresh(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"changed": changed,
+		"waits":   waits,
 		"errors":  errStrs,
 		"refused": refused,
 		"lists":   lists,
@@ -288,7 +303,18 @@ func (s *Server) refreshAll(ctx context.Context) (changed bool, errs []error) {
 			errs = append(errs, err)
 		}
 	}
+	if changed {
+		s.feedAutoSoon()
+	}
 	return changed, errs
+}
+
+// feedAutoSoon decides what a manual refresh (the panel's button, the bot's command) just staged now,
+// on its own goroutine, rather than at the refresh loop's next tick up to an hour away: a list that
+// applies its updates by itself must not sit in the panel as "press Apply" meanwhile.
+func (s *Server) feedAutoSoon() {
+	ctx := s.bgContext()
+	s.goBackground(func() { s.feedAutoPass(ctx) })
 }
 
 // refreshListByID refreshes one list's feeds, recording the outcome as refreshAll does.
@@ -303,6 +329,9 @@ func (s *Server) refreshListByID(ctx context.Context, id string) (changed bool, 
 	}
 	ch, err := s.refreshOne(ctx, *rl)
 	s.noteFeedRefresh(*rl, time.Now(), err)
+	if ch {
+		s.feedAutoSoon()
+	}
 	if err != nil {
 		return ch, []error{err}
 	}

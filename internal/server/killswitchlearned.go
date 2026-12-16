@@ -176,16 +176,7 @@ func (s *Server) learnedWriter() *writebehind.Writer {
 	if data, err := os.ReadFile(l.path); err == nil {
 		fi, _ := os.Stat(l.path)
 		l.w.Seed(data, fi.ModTime())
-		var es []ksEntry
-		for _, line := range strings.Split(string(data), "\n") {
-			if f := strings.Fields(line); len(f) >= 5 && f[0] == "add" {
-				if p, ok := parseSetEntry(f[2]); ok {
-					ttl, _ := strconv.Atoi(f[4])
-					es = append(es, ksEntry{f[1], p, ttl})
-				}
-			}
-		}
-		l.lastKey, l.hasKey = entriesKey(es), true
+		l.lastKey, l.hasKey = entriesKey(learnedFileEntries(data)), true
 	}
 	return l.w
 }
@@ -193,9 +184,14 @@ func (s *Server) learnedWriter() *writebehind.Writer {
 // produceLearned reads the kill-switched domain sets of the installed plane with their timeouts and
 // renders the file. Unchanged members give back the bytes on flash, which the writer skips.
 func (s *Server) produceLearned(read func(ctx context.Context, set string) ([]ksEntry, error)) func() ([]byte, error) {
+	return s.produceLearnedOf(s.kernelBaseline, read)
+}
+
+// produceLearnedOf is produceLearned for the plane kernel names.
+func (s *Server) produceLearnedOf(kernel func() *executionKernelArtifactV1, read func(ctx context.Context, set string) ([]ksEntry, error)) func() ([]byte, error) {
 	return func() ([]byte, error) {
-		k := s.kernelBaseline()
-		if k == nil {
+		k := kernel()
+		if k == nil || k.Ipset == nil || k.Plan == nil {
 			return nil, errNoLearned
 		}
 		bs := k.Plan.KillSwitchBackstop(keeneticKillSwitchOptions(*k.Ipset))
@@ -234,9 +230,14 @@ func (s *Server) produceLearned(read func(ctx context.Context, set string) ([]ks
 
 // learnedReader reads a set's learned entries through the artifact's authenticated ipset.
 func (s *Server) learnedReader() func(ctx context.Context, set string) ([]ksEntry, error) {
+	return s.learnedReaderOf(s.kernelBaseline)
+}
+
+// learnedReaderOf is learnedReader for the plane kernel names.
+func (s *Server) learnedReaderOf(kernel func() *executionKernelArtifactV1) func(ctx context.Context, set string) ([]ksEntry, error) {
 	return func(ctx context.Context, set string) ([]ksEntry, error) {
-		k := s.kernelBaseline()
-		if k == nil {
+		k := kernel()
+		if k == nil || k.Ipset == nil {
 			return nil, errNoLearned
 		}
 		if s.ksb.reader != nil { // tests: the stand-in set reader, timeouts unknown (a day)
@@ -289,5 +290,100 @@ func (s *Server) saveLearnedNow() {
 	w.Mark(s.produceLearned(s.learnedReader()))
 	if err := w.Flush(); err != nil {
 		log.Printf("kill switch: learned addresses: %v", err)
+	}
+}
+
+// saveLearnedOf writes the file now from the sets of k, a plane about to be taken down while its kill
+// switch is held (routing switched off, routingoffhold.go). The holding teardown keeps the file, and
+// the hold puts its addresses into the backstop's table, after a reboot too. Sets that cannot be read
+// or hold nothing (the plane is already gone: a reboot, a crash) leave the file as it is.
+func (s *Server) saveLearnedOf(k executionKernelArtifactV1) {
+	if s.config().Demo || k.Plan == nil || k.Ipset == nil || !k.Plan.KillSwitchDomains() {
+		return
+	}
+	get := func() *executionKernelArtifactV1 { return &k }
+	w := s.learnedWriter()
+	data, err := s.produceLearnedOf(get, s.learnedReaderOf(get))()
+	if err != nil || len(learnedFileEntries(data)) == 0 {
+		// Nothing to save. A change the mirror marked for the plane going away is dropped rather than
+		// retried against no plane (it would only log), and the key is forgotten: it now describes
+		// nothing on flash.
+		w.Drop(false)
+		l := &s.ksl
+		l.mu.Lock()
+		l.hasKey = false
+		l.mu.Unlock()
+		return
+	}
+	w.Mark(func() ([]byte, error) { return data, nil })
+	if err := w.Flush(); err != nil {
+		log.Printf("kill switch: learned addresses before routing went off: %v", err)
+	}
+}
+
+// learnedFilePath is where the file is.
+func (s *Server) learnedFilePath() string {
+	l := &s.ksl
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.path == "" {
+		return ksLearnedPath
+	}
+	return l.path
+}
+
+// learnedFileNow is the file's entries as it is on flash now (none when it cannot be read).
+func (s *Server) learnedFileNow() []ksEntry {
+	data, err := os.ReadFile(s.learnedFilePath())
+	if err != nil {
+		return nil
+	}
+	return learnedFileEntries(data)
+}
+
+// learnedFileEntries reads the file's entries (renderLearned's `add` lines).
+func learnedFileEntries(data []byte) []ksEntry {
+	var es []ksEntry
+	for _, line := range strings.Split(string(data), "\n") {
+		if f := strings.Fields(line); len(f) >= 5 && f[0] == "add" {
+			if p, ok := parseSetEntry(f[2]); ok {
+				ttl, _ := strconv.Atoi(f[4])
+				es = append(es, ksEntry{f[1], p, ttl})
+			}
+		}
+	}
+	return es
+}
+
+// learnedFileMembers is the file's addresses by set, whatever their timeouts: the off state's hold
+// keeps what it holds until routing is on again, as the table it puts them in does.
+func (s *Server) learnedFileMembers() ksMembers {
+	bySet := map[string][]netip.Prefix{}
+	for _, e := range s.learnedFileNow() {
+		bySet[e.set] = append(bySet[e.set], e.p)
+	}
+	return func(_ context.Context, set string) ([]netip.Prefix, error) { return bySet[set], nil }
+}
+
+// removeLearnedFile takes the file away with the hold it was kept for. A write still pending for the
+// hold (routingoffkeep.go) is dropped with it: it would put the file back.
+func (s *Server) removeLearnedFile() {
+	l := &s.ksl
+	l.mu.Lock()
+	path := l.path
+	w := l.w
+	l.hasKey = false
+	l.mu.Unlock()
+	if path == "" {
+		path = ksLearnedPath
+	}
+	if w != nil {
+		w.Drop(true)
+	}
+	s.offKeep.mu.Lock()
+	s.offKeep.filed, s.offKeep.extra = nil, nil
+	s.offKeep.mu.Unlock()
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		log.Printf("kill switch: remove %s: %v", path, err)
 	}
 }

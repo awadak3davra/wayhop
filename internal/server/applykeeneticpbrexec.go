@@ -161,20 +161,12 @@ func (adapter *exactKeeneticKernelAdapter) apply(
 	return nil
 }
 
-// teardown removes the plane in the mirror order: rules first, then the sets they referenced. A set
-// destroyed while a rule still references it is refused by the kernel, so the reverse would leave
-// both behind.
-func (adapter *exactKeeneticKernelAdapter) teardown(
-	ctx context.Context,
-	artifact executionKernelIpsetArtifactV1,
-) error {
-	return adapter.teardownSparing(ctx, artifact, nil)
-}
-
-// teardownSparing is teardown for a plane being replaced: the DNS redirect and refusals the
-// replacement installs too (read from its Script) are left in place, so a list edit does not open a
-// window in which client DNS escapes interception and encrypted DNS connects until the new program
-// has run. nil spares nothing.
+// teardownSparing removes the plane in the mirror order: rules first, then the sets they referenced
+// (a set destroyed while a rule still references it is refused by the kernel, so the reverse would
+// leave both behind). For a plane being replaced, the DNS redirect and refusals the replacement
+// installs too (read from its Script) are left in place, so a list edit does not open a window in
+// which client DNS escapes interception and encrypted DNS connects until the new program has run.
+// nil spares nothing.
 func (adapter *exactKeeneticKernelAdapter) teardownSparing(
 	ctx context.Context,
 	artifact executionKernelIpsetArtifactV1,
@@ -197,6 +189,51 @@ func (adapter *exactKeeneticKernelAdapter) teardownSparing(
 		return fmt.Errorf("%w: netfilter.d hook: %v", errExactProductionKernelApply, hookErr)
 	}
 	return nil
+}
+
+// teardownHolding is teardown for routing switched off while a kill switch is on: the program runs
+// without the backstop's lines (keeneticTeardownProgramHolding), so its rules and table hold the
+// kill-switched destinations through the teardown and after it.
+func (adapter *exactKeeneticKernelAdapter) teardownHolding(
+	ctx context.Context,
+	artifact executionKernelIpsetArtifactV1,
+	plan *pbr.Plan,
+) error {
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	if !validExecutionKernelIpsetArtifact(artifact) {
+		return errExactKernelArtifact
+	}
+	hookErr := removeKeeneticPBRHook()
+	program, kept := keeneticTeardownProgramHolding(artifact, plan)
+	if !kept {
+		// A program that does not carry the backstop's teardown as this build renders it (an older
+		// artifact): it runs whole, and the hold installed after it puts the backstop back.
+		log.Printf("routing: the kill switch backstop could not be kept through the plane's teardown; it is put back after it")
+	}
+	if _, err := adapter.runner.Run(ctx, program, executionToolShell, "-s"); err != nil {
+		return fmt.Errorf("%w: teardown script: %v", errExactProductionKernelApply, err)
+	}
+	if hookErr != nil {
+		return fmt.Errorf("%w: netfilter.d hook: %v", errExactProductionKernelApply, hookErr)
+	}
+	return nil
+}
+
+// keeneticTeardownProgramHolding is keeneticTeardownProgram without the backstop's teardown (its ip
+// rules and the flush of its table). kept is false when the program does not carry that text, and
+// the program is then returned whole.
+func keeneticTeardownProgramHolding(artifact executionKernelIpsetArtifactV1, plan *pbr.Plan) (program string, kept bool) {
+	program = keeneticTeardownProgram(artifact)
+	if plan == nil {
+		return program, false
+	}
+	backstop := plan.BackstopTeardown(exactKernelOptions(), keeneticKillSwitchOptions(artifact))
+	if backstop == "" || !strings.Contains(program, backstop) {
+		return program, false
+	}
+	return strings.Replace(program, backstop, "", 1), true
 }
 
 // postcheck proves the plane is actually in the kernel rather than merely reported as applied.

@@ -48,6 +48,9 @@ func profileRevOf(r *http.Request) store.Rev {
 type savedRev[T any] struct {
 	Object T
 	store.Saved
+	// Unmatchable names entries the save kept that match nothing (a routing list's older lines,
+	// which only an added line is refused for); written only when there are some.
+	Unmatchable []string
 }
 
 // MarshalJSON writes the object's own fields with rev and was beside them.
@@ -63,6 +66,9 @@ func (s savedRev[T]) MarshalJSON() ([]byte, error) {
 	m["rev"], _ = json.Marshal(s.Rev)
 	if s.Was != "" {
 		m["was"], _ = json.Marshal(s.Was)
+	}
+	if len(s.Unmatchable) > 0 {
+		m["unmatchable_entries"], _ = json.Marshal(s.Unmatchable)
 	}
 	return json.Marshal(m)
 }

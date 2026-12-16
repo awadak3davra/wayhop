@@ -66,7 +66,23 @@ function telegramSummary(m) {
 
 // telegramCardFill fills the Settings card (app.js telegramCard) with the state and the button that
 // opens the manager. The card refreshes after anything the manager saves.
+// tgCardLoad reads url into a Settings card and keeps the reader on the slot, so the card's 15-second
+// refresh re-reads the state and repaints only when it changed. The refresh used to rebuild the
+// card: every 15 s its button was replaced, the bridge's install link with it, and someone moving
+// through Settings by keyboard lost their place (the keyboard gate caught it as an unreachable link).
+function tgCardLoad(slot, url, fill, fail) {
+  let last = null;
+  slot._tgRefresh = () => api.get(url).then(v => {
+    const k = JSON.stringify(v);
+    if (k === last) return;
+    last = k;
+    fill(v);
+  }).catch(e => { last = null; fail(e); });
+  return slot._tgRefresh();
+}
+
 function telegramCardFill(slot) {
+  if (slot._tgRefresh) return slot._tgRefresh();
   const line = el("div", { class: "tg-card-line" });
   const manage = el("button", { class: "btn", type: "button", "aria-label": t("Set up…") + " " + t("Telegram bot") }, t("Set up…"));
   const fill = m => {
@@ -85,7 +101,7 @@ function telegramCardFill(slot) {
   slot.innerHTML = "";
   slot.appendChild(line);
   slot.appendChild(manage);
-  api.get("/api/telegram").then(fill).catch(() => {
+  tgCardLoad(slot, "/api/telegram", fill, () => {
     line.innerHTML = "";
     line.appendChild(el("span", { class: "hint" }, t("The bot's state could not be read.")));
   });
@@ -258,7 +274,14 @@ async function telegramManage(onChange) {
       toast(okMsg, "ok");
       changed();
       dlg.markClean(); // saved: closing the dialog now loses nothing
-    } catch (e) { toast(e.message, "err"); }
+    } catch (e) {
+      // The daemon's two shape refusals (config.TelegramBot validation) under their field, translated;
+      // they were English toasts.
+      const m = e.message || "";
+      if (/^telegram: the token should look like/.test(m)) { fieldError(tokenInput, t("The token looks like 123456789:AA… — copy it from @BotFather.")); tokenInput.focus(); }
+      else if (/^telegram: the Bot API server /.test(m)) { fieldError(apiBase, t("Enter a full address such as https://api.example.com, with no spaces.")); openFoldsAround(apiBase); apiBase.focus(); }
+      else toast(m, "err");
+    }
     finally { btn.disabled = false; }
   };
   saveAll.addEventListener("click", () => save(saveAll, t("Saved.")));
@@ -611,6 +634,7 @@ function tgBridgeInstallLink(onGo) {
 // tgBridgeCardFill fills the Settings card (app.js telegramCard(true)): the state, and the button
 // that opens the dialog. The card refreshes after anything the dialog saves.
 function tgBridgeCardFill(slot) {
+  if (slot._tgRefresh) return slot._tgRefresh();
   const line = el("div", { class: "tg-card-line" });
   const manage = el("button", { class: "btn", type: "button", "aria-label": t("Set up…") + " " + t("Telegram bridge") }, t("Set up…"));
   const manageSlot = el("span", {}, manage);
@@ -642,7 +666,7 @@ function tgBridgeCardFill(slot) {
   slot.innerHTML = "";
   slot.appendChild(line);
   slot.appendChild(manageSlot);
-  api.get("/api/telegram-bridge").then(fill).catch(e => {
+  tgCardLoad(slot, "/api/telegram-bridge", fill, e => {
     line.innerHTML = "";
     line.appendChild(el("span", { class: "hint" }, errNode(e.message)));
   });

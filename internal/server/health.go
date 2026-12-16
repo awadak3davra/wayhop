@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"strconv"
 	"time"
+
+	"wayhop/internal/model"
 )
 
 // handleHealthEndpoints returns the accumulated per-target health snapshot
@@ -14,7 +16,30 @@ func (s *Server) handleHealthEndpoints(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, []any{})
 		return
 	}
+	s.firstTunnelTruth(r.Context())
 	writeJSON(w, http.StatusOK, s.monitor.Snapshot())
+}
+
+// firstTunnelTruth asks the router once per run which adopted tunnels exist, before the first health
+// answer. Until something asked (the Connections page, the panel's poll), a daemon just started
+// answered from the probe alone, and a stopped OS tunnel read "Working · 115 ms" and "Exits: 1 of 3
+// up" on the Dashboard of a panel opened at once. Only a profile with adopted tunnels asks.
+func (s *Server) firstTunnelTruth(ctx context.Context) {
+	s.tunnelTruth.Do(func() {
+		eps := s.store.Profile().Endpoints
+		adopted := false
+		for _, e := range eps {
+			adopted = adopted || e.Engine == model.EngineExternal
+		}
+		if !adopted {
+			return
+		}
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if disc := s.discoverNative(ctx); disc.Err == nil {
+			s.monitor.SetNotRunning(notRunningIDs(missingAdoptedTunnels(eps, disc, s.config().IgnoredDrift)))
+		}
+	})
 }
 
 // handleFailoverState returns the REAL failover state for the Failover UI: the actually-elected

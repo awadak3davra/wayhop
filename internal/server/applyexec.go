@@ -53,6 +53,9 @@ type applyExecOps struct {
 	nativeRoutingOff  func(context.Context, nativeplan.Plan) (changed bool, err error)
 	nativeRoutingSave func(context.Context, nativeplan.Plan) error
 	resolverReload    func(context.Context, executionKernelArtifactV1) error
+	// killSwitchOffHold says how routing switched off keeps the kill switch of the plane that ran
+	// (routingoffhold.go); nil, or a nil hold: nothing is kept.
+	killSwitchOffHold func(executionKernelArtifactV1) *killSwitchOffHold
 }
 
 // applyExecResult says what an execution did.
@@ -318,8 +321,9 @@ func (s *Server) productionExecOps() applyExecOps {
 		kernelTeardown: func(ctx context.Context, artifact executionKernelArtifactV1) error {
 			return s.kernelTeardown(ctx, artifact)
 		},
-		kernelPostcheck: s.kernelPostcheck,
-		resolverReload:  reloadResolverAfterTeardown,
+		kernelPostcheck:   s.kernelPostcheck,
+		resolverReload:    reloadResolverAfterTeardown,
+		killSwitchOffHold: s.killSwitchOffHoldFor,
 		plugins: func(_ context.Context, specs []executionPluginSpecV1) []map[string]any {
 			if s.plugins == nil {
 				return []map[string]any{}
@@ -601,18 +605,15 @@ func (s *Server) kernelStep(ctx context.Context, target executionKernelArtifactV
 				return fmt.Errorf("%w: %v", errExactProductionKernelApply, err)
 			}
 		}
-		// The hook goes in before the old plane is retired, and takes the plane with it if it fails.
-		// A plane installed without one survives only until NDM's next firewall rebuild — minutes, on
-		// a router where an interface flap triggers it — and would disappear with the panel still
-		// reporting applied.
+		// The hook goes in before the old plane is retired. A plane installed without one survives only
+		// until NDM's next firewall rebuild, so a failed hook write fails the step and the Apply rolls
+		// back. The plane that is running stays as it is: tearing it (and the replaced one, with the kill
+		// switch backstop) down here left nothing marking or blackholing kill-switched traffic until the
+		// rollback put a plane back, and nothing at all when the hook write failed again there (a full
+		// /opt). The rollback's kernel step goes in over it, make-before-break, as any Apply does; the
+		// hook install's own undo has put the previous hook back.
 		if _, err := installKeeneticPBRHook(*target.Ipset); err != nil {
-			_ = adapter.teardown(ctx, *target.Ipset)
-			if replaced {
-				if tdErr := s.kernelTeardown(ctx, *previous); tdErr != nil {
-					log.Printf("apply: previous Keenetic plane teardown: %v", tdErr)
-				}
-			}
-			return fmt.Errorf("install the netfilter.d re-assert hook: %w", err)
+			return fmt.Errorf("install the netfilter.d re-assert hook (the running plane and the kill switch backstop are left in place for the rollback): %w", err)
 		}
 		if replaced {
 			if err := s.retireKeeneticPlane(ctx, *previous.Ipset, *target.Ipset); err != nil {
@@ -734,6 +735,17 @@ func (s *Server) kernelTeardown(ctx context.Context, artifact executionKernelArt
 // kernelTeardownSparing is kernelTeardown that leaves in place the Keenetic DNS rules the program
 // spare also installs; nil spares nothing.
 func (s *Server) kernelTeardownSparing(ctx context.Context, artifact executionKernelArtifactV1, spare []byte) error {
+	return s.kernelTeardownWith(ctx, artifact, spare, false)
+}
+
+// kernelTeardownHolding is kernelTeardown for routing switched off while a kill switch is on
+// (routingoffhold.go): everything goes except what holds the kill-switched destinations without the
+// plane, the Keenetic backstop's rules and table and the nft guard with its boot copy.
+func (s *Server) kernelTeardownHolding(ctx context.Context, artifact executionKernelArtifactV1) error {
+	return s.kernelTeardownWith(ctx, artifact, nil, true)
+}
+
+func (s *Server) kernelTeardownWith(ctx context.Context, artifact executionKernelArtifactV1, spare []byte, holdKS bool) error {
 	if artifact.Action != ExecutionEnsurePresent {
 		return nil
 	}
@@ -742,13 +754,24 @@ func (s *Server) kernelTeardownSparing(ctx context.Context, artifact executionKe
 		if err != nil {
 			return fmt.Errorf("%w: adapter: %v", errExactProductionKernelApply, err)
 		}
-		hookErr := removeKeeneticPBRHook()
+		if holdKS {
+			// Before the sets go: the hold puts what was learned into the table after a reboot too.
+			s.saveLearnedOf(artifact)
+		}
+		hookErr := removeKeeneticPBRHookKeeping(holdKS)
 		// The steps after the program run whatever it returned, as on the nft plane: a failed
 		// command there would otherwise leave the backstop's routes, the mirror's extra rules and
 		// the fast plane's DNS state behind with routing off. A partial teardown is reported as such.
-		planErr := keeneticTeardownRun(ctx, adapter, *artifact.Ipset, spare)
+		var planErr error
+		if holdKS {
+			planErr = keeneticTeardownHoldRun(ctx, adapter, *artifact.Ipset, artifact.Plan)
+		} else {
+			planErr = keeneticTeardownRun(ctx, adapter, *artifact.Ipset, spare)
+		}
 		// The backstop's rules went with the program; its routes go after them.
-		if spare == nil {
+		if holdKS {
+			s.keeneticFastLeft() // the backstop stays; the fast plane's policy file went with the hook
+		} else if spare == nil {
 			s.dropExtraIfaces(ctx, artifact.Plan, *artifact.Ipset, nil)
 			s.clearKillSwitchBackstop(ctx)
 			s.keeneticFastLeft() // its policy file went with the hook; so does a watch of it
@@ -778,9 +801,14 @@ func (s *Server) kernelTeardownSparing(ctx context.Context, artifact executionKe
 	}
 	// A plane taken down with nothing to replace it (routing switched off, an Apply with no baseline
 	// to return to): the guard would hold the kill-switched addresses with no tunnel route left to
-	// take. It goes after the plane, as the Keenetic backstop's routes do.
-	s.syncBootGuard(nil)
-	guardErr := adapter.dropGuard(ctx)
+	// take. It goes after the plane, as the Keenetic backstop's routes do. Not when routing goes off
+	// with a kill switch on: then holding them with no tunnel route is the point, and the hold
+	// replaces the guard with its off form (routingoffhold.go).
+	var guardErr error
+	if !holdKS {
+		s.syncBootGuard(nil)
+		guardErr = adapter.dropGuard(ctx)
+	}
 	if planErr == nil {
 		return guardErr // a snippet that was not removed is logged, as before
 	}
@@ -797,6 +825,12 @@ func (s *Server) kernelTeardownSparing(ctx context.Context, artifact executionKe
 // keeneticTeardownRun runs the Keenetic plane's teardown program; tests replace it.
 var keeneticTeardownRun = func(ctx context.Context, adapter *exactKeeneticKernelAdapter, artifact executionKernelIpsetArtifactV1, spare []byte) error {
 	return adapter.teardownSparing(ctx, artifact, spare)
+}
+
+// keeneticTeardownHoldRun runs it without the backstop's lines (routing off, kill switch on); tests
+// replace it.
+var keeneticTeardownHoldRun = func(ctx context.Context, adapter *exactKeeneticKernelAdapter, artifact executionKernelIpsetArtifactV1, plan *pbr.Plan) error {
+	return adapter.teardownHolding(ctx, artifact, plan)
 }
 
 // kernelTeardownRunner is the runner an nft plane is taken down with; tests replace it.

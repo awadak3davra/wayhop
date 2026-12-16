@@ -15,10 +15,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
 
 	"wayhop/internal/config"
 	"wayhop/internal/generator"
@@ -194,10 +198,14 @@ func (s *Server) handleRestoreProfile(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.FlushListCaches(); err != nil {
 		log.Printf("profile restore: the restored lists' contents could not be written yet: %v", err)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	out := map[string]any{
 		"restored": true, "endpoints": len(p.Endpoints), "groups": len(p.Groups),
 		"rules": len(p.Rules), "lists": len(p.RoutingLists),
-	})
+	}
+	if bad := unmatchableEntries(p); len(bad) > 0 {
+		out["unmatchable_entries"] = bad
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) handleUpsertEndpoint(w http.ResponseWriter, r *http.Request) {
@@ -214,8 +222,20 @@ func (s *Server) handleUpsertEndpoint(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, msg)
 		return
 	}
+	// A server with a space, a path or a scheme in it cannot be dialled: it was saved and failed only
+	// in the core's check at Apply. A new or changed one is refused here; a stored one stays editable.
+	if old := cur.EndpointByID(e.ID); (old == nil || old.Server != e.Server) && !plausibleServer(e.Server) {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("server %q: enter a valid host or IP address", e.Server))
+		return
+	}
 	status, body := s.saveEndpoint(r.Context(), e, r.URL.Query(), rev)
 	writeJSON(w, status, body)
+}
+
+// plausibleServer is false for a server no dialler can use: whitespace, or a URL's "/", "?", "#",
+// "@" or "\". Empty is left to the endpoint's own checks (a realm connection has no server).
+func plausibleServer(s string) bool {
+	return strings.IndexFunc(s, unicode.IsSpace) < 0 && !strings.ContainsAny(s, `/?#@\`)
 }
 
 // handlePatchEndpoint switches one connection on or off and changes nothing else.
@@ -583,6 +603,21 @@ func (s *Server) handleDeleteEndpoint(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": id, "moved_to": replacement})
 }
 
+// groupProbeURLProblem returns g's probe URL when it is new or changed and cannot be probed ("https://",
+// "cp.cloudflare.com/x", one with a space): the core is handed it verbatim, every probe of every member
+// then fails and the group is taken for down. "" when it is fine, empty, or the stored group's own.
+func groupProbeURLProblem(p model.Profile, g model.Group) string {
+	if g.Test == nil || g.Test.URL == "" || config.HTTPURLWithHost(g.Test.URL) {
+		return ""
+	}
+	for _, old := range p.Groups {
+		if old.ID == g.ID && old.Test != nil && old.Test.URL == g.Test.URL {
+			return ""
+		}
+	}
+	return g.Test.URL
+}
+
 func (s *Server) handleUpsertGroup(w http.ResponseWriter, r *http.Request) {
 	rev := profileRevOf(r)
 	var g model.Group
@@ -598,6 +633,10 @@ func (s *Server) handleUpsertGroup(w http.ResponseWriter, r *http.Request) {
 	}
 	if other := duplicateGroupName(s.store.Profile(), g); other != "" {
 		writeErr(w, http.StatusBadRequest, fmt.Sprintf("A group named %q already exists. Choose another name, so the two can be told apart in every list.", other))
+		return
+	}
+	if u := groupProbeURLProblem(s.store.Profile(), g); u != "" {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("the probe URL %q must be a full http:// or https:// address with a host and no spaces", u))
 		return
 	}
 	saved, err := s.store.UpsertGroupAt(g, rev)
@@ -708,15 +747,13 @@ func (s *Server) handleUpsertRoutingList(w http.ResponseWriter, r *http.Request)
 	// So is an entry with a "/" that is not an IP prefix, which no plane can match and none reports.
 	// Only entries this save adds: a list that already holds one keeps working as it did, and a change
 	// of its outbound from the row's select is not refused over an entry it does not touch.
-	added := newManualEntries(&cur, rl)
-	if bad := model.MalformedManualPrefix(added); bad != "" {
-		writeErr(w, http.StatusBadRequest, fmt.Sprintf("routing list %q: entry %q is not an IP prefix such as 192.0.2.0/24, and a name cannot hold \"/\" (type a site as example.com, without its address path)", rl.ID, bad))
-		return
-	}
 	// And an entry that is neither an address nor a name (spaces, "*", "300.1.1.1"): the core would
-	// take it as a domain suffix no query has. Same rule as above: only what this save adds.
-	if bad := model.BadManualEntry(added); bad != "" {
-		writeErr(w, http.StatusBadRequest, fmt.Sprintf("Entry %q is not a site name or an IP address. Type a site as example.com (no spaces or *; .example.com also matches its subdomains) or an address as 192.0.2.1 or 192.0.2.0/24.", strings.TrimSpace(bad)))
+	// take it as a domain suffix no query has. Same rule as above: only what this save adds. Every such
+	// entry is named at once (up to manualBadNamed): one per answer made a paste with nine of them
+	// nine rounds of Save.
+	added := newManualEntries(&cur, rl)
+	if bad := badManualEntries(added); len(bad) > 0 {
+		writeErr(w, http.StatusBadRequest, badManualMessage(bad))
 		return
 	}
 	rl.Manual = model.DedupManualEntries(rl.Manual)
@@ -736,9 +773,25 @@ func (s *Server) handleUpsertRoutingList(w http.ResponseWriter, r *http.Request)
 			return
 		}
 	}
+	// A rule-set URL is handed to the core as a remote rule-set, which it fetches over HTTP(S) only: an
+	// ftp:// or schemeless one was saved, and Apply then failed in the core's check of the whole config.
+	if stored == nil || stored.Source != rl.Source {
+		if p := model.DomainSourceProblem(rl.Source); p != "" {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("The source %q %s.", rl.Source, p))
+			return
+		}
+	}
 	if stored == nil || stored.DomainSource != rl.DomainSource {
 		if p := model.DomainSourceProblem(rl.DomainSource); p != "" {
 			writeErr(w, http.StatusBadRequest, fmt.Sprintf("The domain source %q %s.", rl.DomainSource, p))
+			return
+		}
+	}
+	// The fastest-tunnel settings this save changes: the store keeps an invalid draft, so a dwell of -1
+	// was saved and only failed at the next Apply. A stored policy left as it is stays editable.
+	if stored == nil || !reflect.DeepEqual(stored.Fastest, rl.Fastest) {
+		if err := model.FastestPolicyProblem(rl); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
 	}
@@ -761,7 +814,86 @@ func (s *Server) handleUpsertRoutingList(w http.ResponseWriter, r *http.Request)
 			rl.CIDRCache, rl.DomainCache = nil, nil
 		}
 	}
-	writeJSON(w, http.StatusOK, savedRev[model.RoutingList]{Object: rl, Saved: saved})
+	// The lines this save did not add are not refused, but they are named: an editor saved unchanged
+	// otherwise said "Saved" over entries that route nothing.
+	writeJSON(w, http.StatusOK, savedRev[model.RoutingList]{Object: rl, Saved: saved,
+		Unmatchable: unmatchableEntries(model.Profile{RoutingLists: []model.RoutingList{rl}})})
+}
+
+// manualBadNamed is how many refused entries one answer names.
+const manualBadNamed = 10
+
+// badManualEntries is the entries no plane can match: a "/" that is not an IP prefix
+// (MalformedManualPrefix) or neither an address nor a name (BadManualEntry), in the order typed, the
+// first manualBadNamed of them.
+func badManualEntries(entries []string) []string {
+	var bad []string
+	rest := entries
+	for len(bad) < manualBadNamed {
+		b := model.MalformedManualPrefix(rest)
+		if b == "" {
+			b = model.BadManualEntry(rest)
+		}
+		if b == "" {
+			break
+		}
+		next := rest[:0:0]
+		for _, e := range rest {
+			if e != b {
+				next = append(next, e)
+			}
+		}
+		if len(next) == len(rest) {
+			break // the check named something not in the list as typed: stop rather than loop
+		}
+		bad, rest = append(bad, strings.TrimSpace(b)), next
+	}
+	// Each check finds its own kind first; the answer lists them as the operator typed them.
+	at := map[string]int{}
+	for i, e := range entries {
+		if _, ok := at[strings.TrimSpace(e)]; !ok {
+			at[strings.TrimSpace(e)] = i
+		}
+	}
+	sort.SliceStable(bad, func(i, j int) bool { return at[bad[i]] < at[bad[j]] })
+	return bad
+}
+
+// unmatchableEntries is, per routing list of p, the manual entries no plane can match, as
+// `List name: "a", "b"`. A restore keeps them, as an older backup may hold them and refusing the whole
+// file over a useless line would lose the rest; the answer names them so the operator can fix them,
+// where a list save would have refused them.
+func unmatchableEntries(p model.Profile) []string {
+	var out []string
+	for _, rl := range p.RoutingLists {
+		bad := badManualEntries(rl.Manual)
+		if len(bad) == 0 {
+			continue
+		}
+		q := make([]string, len(bad))
+		for i, b := range bad {
+			q[i] = strconv.Quote(b)
+		}
+		name := rl.Name
+		if name == "" {
+			name = rl.ID
+		}
+		out = append(out, name+": "+strings.Join(q, ", "))
+	}
+	return out
+}
+
+// badManualMessage says which entries were refused and how to write one that is not.
+func badManualMessage(bad []string) string {
+	const how = "Type a site as example.com (no spaces, * or address path; .example.com also matches its subdomains) or an address as 192.0.2.1 or 192.0.2.0/24."
+	if len(bad) == 1 {
+		return fmt.Sprintf("Entry %q is not a site name or an IP address. %s", bad[0], how)
+	}
+	q := make([]string, len(bad))
+	for i, b := range bad {
+		q[i] = strconv.Quote(b)
+	}
+	return fmt.Sprintf("Entries %s are not site names or IP addresses. %s", strings.Join(q, ", "), how)
 }
 
 // newManualEntries are the typed entries of rl that the stored list of the same id does not hold.
@@ -1378,6 +1510,10 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 		// made once and kept), "custom" (HWID), or absent to keep the stored one.
 		HWIDMode string `json:"hwid_mode"`
 		HWID     string `json:"hwid"`
+		// Sub is the subscription a fetched URL is stored as: absent = the first (as before 0.6.6),
+		// "new" = another one (the first while it has no URL; the one that already has this URL, if
+		// any), or a subscription's ID = that one, its URL replaced (a provider that reset the token).
+		Sub *string `json:"sub"`
 	}
 	if err := decodeJSONBody(r.Body, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON body")
@@ -1390,8 +1526,9 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 	}
 	body.HWID = strings.TrimSpace(body.HWID)
 	text := body.Text
-	name := "" // subscription display name, from the server's Profile-Title header (URL path only)
-	hwid := "" // the x-hwid the fetch sent (URL path only)
+	subID := "" // the subscription a fetched URL was stored as
+	name := ""  // subscription display name, from the server's Profile-Title header (URL path only)
+	hwid := ""  // the x-hwid the fetch sent (URL path only)
 	if body.URL != "" {
 		u, perr := url.Parse(body.URL)
 		if perr != nil {
@@ -1406,6 +1543,19 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		if code, msg := s.subImportTargetProblem(body.Sub, body.URL); code != 0 {
+			writeErr(w, code, msg)
+			return
+		}
+		cfgNow := s.config()
+		storedID := subImportStoredID(&cfgNow, body.Sub, body.URL)
+		// "new" with a link already stored is that subscription fetched again: with no User-Agent
+		// given it asks the way it is stored to, as a refresh would.
+		if body.Sub != nil && *body.Sub == "new" && body.UserAgent == "" && storedID != "new" {
+			if sub := cfgNow.SubByID(storedID); sub != nil {
+				body.UserAgent = sub.UserAgent
+			}
+		}
 		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 		defer cancel()
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, body.URL, nil)
@@ -1413,7 +1563,7 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "bad url: "+err.Error())
 			return
 		}
-		if hwid, err = s.subscriptionHWID(body.HWIDMode, body.HWID, body.URL); err != nil {
+		if hwid, err = s.subscriptionHWID(body.HWIDMode, body.HWID, body.URL, storedID); err != nil {
 			code := http.StatusInternalServerError
 			if errors.Is(err, errStoredHWID) {
 				code = http.StatusBadRequest
@@ -1447,15 +1597,32 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 		// Remember the URL so the opt-in periodic refresh (SubscriptionRefreshLoop)
 		// can re-fetch it later and add newly-rotated endpoints. This does NOT enable
 		// refresh (RefreshHours stays untouched — opt-in); it only records the source.
+		// Not while a refresh runs: one of the old link, finishing after the new link is stored, would
+		// merge the old link's servers under an origin no subscription has any more (never pruned) and
+		// report a refresh of the new link that never happened. The delete handler waits the same way.
+		s.subStatus.run.Lock()
 		s.cfgMu.Lock()
+		prevSub, prevMore := s.cfg.Subscription, append([]config.Subscription(nil), s.cfg.MoreSubscriptions...)
 		// The User-Agent and HWID that fetched it are kept with it, so the scheduled refresh asks the
 		// same way. Only here, after the fetch: the HWID belongs to this URL, and a failed import (or
 		// one that never got here) must leave the stored URL asking as before.
-		sub := &s.cfg.Subscription
+		sub, created, terr := s.subImportTargetLocked(body.Sub, body.URL)
+		if terr != nil {
+			s.cfgMu.Unlock()
+			s.subStatus.run.Unlock()
+			writeErr(w, http.StatusBadRequest, terr.Error())
+			return
+		}
+		if sub.Name == "" && name != "" {
+			sub.Name = cleanSubName(name)
+			created = true // saved below with the rest
+		}
+		subID = config.SubIDOf(*sub)
 		// A NEW subscription removes on refresh what its provider drops (config.Subscription.Prune);
 		// the one already stored keeps the setting it had, which for one imported before the setting
 		// existed is off, and an operator's explicit choice is never overridden.
 		newSub := sub.URL != body.URL && sub.Prune == nil
+		relinked := sub.URL != "" && sub.URL != body.URL // its refresh status was the old link's
 		if newSub || sub.URL != body.URL || sub.UserAgent != body.UserAgent || sub.HWID != hwid {
 			if newSub {
 				on := true
@@ -1467,9 +1634,26 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 			sub.URL, sub.UserAgent, sub.HWID = body.URL, body.UserAgent, hwid
 			if err := s.cfg.Save(); err != nil {
 				log.Printf("wayhop: could not persist subscription URL for auto-refresh: %v", err)
+				if created {
+					// A new subscription only in memory would be gone after a restart, its servers
+					// with an origin no subscription has: the import stops here instead.
+					s.cfg.Subscription, s.cfg.MoreSubscriptions = prevSub, prevMore
+					s.cfgMu.Unlock()
+					s.subStatus.run.Unlock()
+					writeErr(w, http.StatusInternalServerError, "the subscription could not be saved: "+err.Error())
+					return
+				}
+			}
+		} else if created {
+			if err := s.cfg.Save(); err != nil {
+				log.Printf("wayhop: could not persist the subscription's name: %v", err)
 			}
 		}
 		s.cfgMu.Unlock()
+		if relinked {
+			s.subStatusFor(s.config(), subID).forget()
+		}
+		s.subStatus.run.Unlock()
 	}
 	// Notes are what an entry carried that its endpoint keeps differently or not at all (a Clash smux
 	// setting sing-box has no field for): said in the preview, where the operator still chooses.
@@ -1489,15 +1673,19 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 	if held > 0 {
 		notes = append(notes, fmt.Sprintf("%d XHTTP connection(s) will be added disabled: %s.", held,
 			generator.XHTTPNeedsExtendedReason(coreVer)))
-	}
-	// A fetched subscription is previewed as its refresh will read it: the provider's info entries
+	} // A fetched subscription is previewed as its refresh will read it: the provider's info entries
 	// (traffic left, expiry) are said instead of offered as connections, the stored include/exclude
 	// setting applies, and what it offers carries the subscription's origin, so a later refresh can
 	// tell its own endpoints from the operator's. Pasted text has no source and carries none.
 	f := subFilter{} // pasted text is not the stored subscription, so its filter does not apply
 	if body.URL != "" {
 		var ferr error
-		if f, ferr = compileSubFilter(s.config().Subscription); ferr != nil {
+		c := s.config()
+		target := c.SubByID(subID)
+		if target == nil {
+			target = &config.Subscription{}
+		}
+		if f, ferr = compileSubFilter(*target); ferr != nil {
 			f = subFilter{} // a hand-edited filter that no longer compiles hides nothing here; refresh refuses it
 		}
 	}
@@ -1522,6 +1710,7 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 		// the mode from it: "generate" when it is the generated one.
 		out["hwid"] = hwid
 		out["generated_hwid"] = s.config().Subscription.GeneratedHWID
+		out["sub"] = subID
 	}
 	writeJSON(w, http.StatusOK, out)
 }

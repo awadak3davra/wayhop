@@ -121,6 +121,10 @@ func filterRecords(msg []byte, drop uint16, emptyAnswers bool) ([]byte, error) {
 			records = append(records, record{section: section, start: off, rr: rr})
 			if dropRecord(section, rr.typ, drop, emptyAnswers) {
 				removed++
+			} else if _, changed, err := stripAddressHint(msg[rr.rdataStart:rr.rdataEnd], rr.typ, drop); err != nil {
+				return nil, errNoRewrite
+			} else if changed {
+				removed++ // the record stays, rewritten without the hint
 			}
 			off = next
 		}
@@ -152,6 +156,9 @@ func filterRecords(msg []byte, drop uint16, emptyAnswers bool) ([]byte, error) {
 		if err != nil || len(rdata) > 0xffff {
 			return nil, errNoRewrite
 		}
+		if rdata, _, err = stripAddressHint(rdata, r.rr.typ, drop); err != nil {
+			return nil, errNoRewrite
+		}
 		out = append(out, owner...)
 		out = append(out, msg[r.rr.ttlOffset-4:r.rr.ttlOffset+4]...) // type, class, TTL
 		out = binary.BigEndian.AppendUint16(out, uint16(len(rdata)))
@@ -162,6 +169,74 @@ func filterRecords(msg []byte, drop uint16, emptyAnswers bool) ([]byte, error) {
 	binary.BigEndian.PutUint16(out[8:10], kept[1])
 	binary.BigEndian.PutUint16(out[10:12], kept[2])
 	return out, nil
+}
+
+const (
+	typeSVCB  = 64
+	typeHTTPS = 65
+	// SvcParamKeys of the address hints (RFC 9460 section 14.3.2).
+	svcKeyIPv4Hint = 4
+	svcKeyIPv6Hint = 6
+)
+
+// stripAddressHint is an SVCB or HTTPS record's data without the address hint of the family drop
+// leaves out (ipv6hint when AAAA goes, ipv4hint when A goes), and whether it had one. A client that
+// connects on the hints (Safari, Chrome with HTTPS records) would otherwise reach an address of the
+// family the strategy keeps from it, and with ipv4_only chosen because the tunnels carry no IPv6,
+// leave by the provider. Other types, and no family dropped, come back as they are. The data is the
+// RFC 9460 wire form: SvcPriority, an uncompressed TargetName, then key-sorted key/length/value params.
+func stripAddressHint(data []byte, typ, drop uint16) ([]byte, bool, error) {
+	if typ != typeSVCB && typ != typeHTTPS {
+		return data, false, nil
+	}
+	var key uint16
+	switch drop {
+	case typeAAAA:
+		key = svcKeyIPv6Hint
+	case typeA:
+		key = svcKeyIPv4Hint
+	default:
+		return data, false, nil
+	}
+	if len(data) < 3 {
+		return nil, false, errNoRewrite
+	}
+	off := 2
+	for {
+		if off >= len(data) {
+			return nil, false, errNoRewrite
+		}
+		n := int(data[off])
+		if n&0xc0 != 0 { // TargetName is never compressed
+			return nil, false, errNoRewrite
+		}
+		off += 1 + n
+		if n == 0 {
+			break
+		}
+	}
+	cut, cutEnd := -1, -1
+	for off < len(data) {
+		if off+4 > len(data) {
+			return nil, false, errNoRewrite
+		}
+		k := binary.BigEndian.Uint16(data[off : off+2])
+		l := int(binary.BigEndian.Uint16(data[off+2 : off+4]))
+		end := off + 4 + l
+		if end > len(data) {
+			return nil, false, errNoRewrite
+		}
+		if k == key {
+			cut, cutEnd = off, end
+		}
+		off = end
+	}
+	if cut < 0 {
+		return data, false, nil
+	}
+	out := make([]byte, 0, len(data)-(cutEnd-cut))
+	out = append(out, data[:cut]...)
+	return append(out, data[cutEnd:]...), true, nil
 }
 
 // dropRecord says whether a record of typ in section (0 answer, 1 authority, 2 additional) goes.

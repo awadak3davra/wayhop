@@ -205,7 +205,7 @@ function openFoldsAround(n) {
 function fieldFromServer(msg, pairs) {
   const m = String(msg || "");
   for (const [re, input] of pairs || []) {
-    if (input && re.test(m)) { fieldError(input, m); input.focus(); return true; }
+    if (input && re.test(m)) { const h = errHuman(m); fieldError(input, h ? h.text : m); openFoldsAround(input); input.focus(); return true; }
   }
   return false;
 }
@@ -303,7 +303,11 @@ function handleAuthAPIError(error) {
   // QA-152: the daemon refused a save made from a copy something else has saved over since. Nothing
   // was saved; the page is replaced with the current version (route() also closes the form), and the
   // caller's toast says why.
-  if (error.status === 412) loadProfile().then(route, () => {});
+  if (error.status === 412) {
+    // The daemon writes this one in English (staleBody), and every page toasts it.
+    if (error.data && error.data.code === "STALE") error.message = t("Something else saved this first (another tab, device or script), and saving would have put the older version back. Nothing was saved: the page now shows the current version, so make the change again.");
+    loadProfile().then(route, () => {});
+  }
   return error;
 }
 
@@ -743,6 +747,7 @@ function renderRoutingSwitch() {
   if (on) return;
   host.appendChild(el("div", { class: "ab-row" },
     el("span", { class: "ab-msg" }, t("WayHop's routing is off: all traffic goes straight out through the WAN."),
+      r.kill_switch_held ? " " + t("The kill-switched lists stay blocked: their traffic is never sent to the provider.") : null,
       r.error ? el("span", { class: "ab-stage" }, " — " + r.error) : null),
     el("div", { class: "ab-actions" },
       // Nothing applied to restore, or the last switch-on failed: Switch on can only repeat that, and
@@ -754,8 +759,10 @@ function renderRoutingSwitch() {
 }
 async function toggleRouting(enable) {
   if (routingBusy) return;
+  const rs = (state.applyState || {}).routing || {};
   const msg = enable ? t("Switch WayHop's routing back on? The last applied configuration is restored.")
-    : t("Switch WayHop's routing off? All traffic goes straight out through the WAN; the tunnels stay up but carry nothing. Your configuration is kept.");
+    : t("Switch WayHop's routing off? All traffic goes straight out through the WAN; the tunnels stay up but carry nothing. Your configuration is kept.") +
+      (rs.kill_switch_would_hold ? " " + t("The kill-switched lists stay blocked: their traffic is never sent to the provider.") : "");
   // Switching off sends every device straight to the provider: the safe answer has the focus, and
   // both buttons say what they do (C4B-H1, RULES R4).
   if (!await modalConfirm(msg, enable ? { okLabel: t("Switch routing on"), cancelLabel: t("Keep it off") }
@@ -918,7 +925,16 @@ const ERR_KINDS = [
   [/invalid character .* looking for|cannot unmarshal|unexpected end of JSON/i, L("The answer could not be read: it is not in the expected format. Check that the address points at the right thing.")],
   // Validator words reaching a form raw (U-D4, U-A10): the field in plain words, the raw text in details.
   [/\bport\b[^:\n]{0,30}\bout of range\b/i, L("A port is out of range: enter a number from 1 to 65535.")],
-  [/needs a bootstrap domain_resolver/i, L("A resolver given by a host name needs a bootstrap resolver to look that name up: pick one, or enter an IP address.")],
+  [/^Entr(?:y|ies) (.+?) (?:is not a site name or an IP address|are not site names or IP addresses)\. /,
+    m => t("Not a site name or an IP address: {0}. Type a site as example.com (no spaces, * or address path; .example.com also matches its subdomains) or an address as 192.0.2.1 or 192.0.2.0/24.", m[1])],
+  [/(?:^|: )enter a valid host or IP( address)?$/i,L("Enter a host name or an IP address, with no options or spaces.")],
+  [/dns server "[^"]*": server "[^"]*" is not an IP address or a host name/i, L("The resolver's server must be an IP address or a host name, with no https://, port or path: a DoH path goes in «DoH path».")],
+  [/^A group named (".*") already exists\. /, m => t("A group named {0} already exists: choose another name.", m[1])],
+  // The three Settings refusals still written under their fields in English (config.Validate).
+  [/^offload_devices entry (".*?") must be/, m => t("{0} is not an interface name: use letters, digits, dots, dashes or underscores, up to 15 characters.", m[1])],
+  [/^throughput budget and WAN idle threshold are out of range/, L("Enter a monthly budget from 0 to 10000000 MB.")],
+  [/^throughput source ".*" must be an http\(s\) URL/, L("Enter the test file address with http:// or https://, without a user name, password or #.")],
+  [/needs a bootstrap domain_resolver/i,L("A resolver given by a host name needs a bootstrap resolver to look that name up: pick one, or enter an IP address.")],
   [/\bndmc\b|\bNDM\b/, L("The router's own configuration service (NDM) refused the command. The details say what it answered.")],
   [/sing-box|decode config|FATAL\[/i, L("sing-box refused the configuration. The details name the part it did not accept; Diagnostics, Log analysis explains known errors.")],
   [/context canceled/i, L("The operation was cancelled before it finished.")],
@@ -957,6 +973,15 @@ function errNode(msg) {
 // with the next Apply, on every page (UI review cycle 2, wave 5: Settings, Routing and DNS each said
 // it differently, or not at all). Its button opens the same Review & Apply dialog as the header.
 // what (optional) names the change first ("route → NL"), already translated by the caller.
+function hostPort(h, p) {
+  h = String(h || "");
+  return (h.includes(":") && !h.startsWith("[") ? "[" + h + "]" : h) + (p ? ":" + p : "");
+}
+
+function unmatchableToast(lines) {
+  toast(t("These entries match nothing and were kept as they are — fix them in their list: {0}.", lines.join("; ")), "info");
+}
+
 function toastSavedPendingApply(what) {
   toast((what ? what + ". " : "") + t("Saved. Takes effect after «Review and apply»."), "ok",
     typeof openReviewChanges === "function" ? { label: t("Review and apply"), onclick: () => openReviewChanges() } : null);
@@ -1120,17 +1145,33 @@ function tn(key, n, ...args) {
 // and title/placeholder/aria-label whose English text is a dictionary key is swapped.
 // This translates pages/modals built from hardcoded English without wrapping each
 // string in t(); dynamic data isn't a key, so it passes through. No-op for English.
+// The operator's own names are data, not UI text: a list named "Block" must not read "Блокировать".
+let i18nNamesFor = null, i18nNames = null;
+function i18nUserNames() {
+  const p = typeof state !== "undefined" && state ? state.profile : null;
+  if (!p) return null;
+  if (p !== i18nNamesFor) {
+    i18nNamesFor = p;
+    i18nNames = new Set();
+    for (const k of ["endpoints", "groups", "routing_lists", "rules"]) {
+      for (const o of p[k] || []) if (o && o.name) i18nNames.add(String(o.name).trim());
+    }
+  }
+  return i18nNames;
+}
 function i18nApply(root) {
   if (!root) return;
   const d = DICTS[lang()];
   if (!d) return;
+  const names = i18nUserNames();
   const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
   const nodes = [];
   for (let n = w.nextNode(); n; n = w.nextNode()) nodes.push(n);
   for (const node of nodes) {
     const tx = node.nodeValue;
-    if (d[tx] != null) { node.nodeValue = d[tx]; continue; }
     const tr = tx.trim();
+    if (names && names.has(tr)) continue;
+    if (d[tx] != null) { node.nodeValue = d[tx]; continue; }
     if (!tr || d[tr] == null) continue;
     const lead = tx.slice(0, tx.length - tx.trimStart().length);
     const trail = tx.slice(tx.trimEnd().length);
@@ -1139,7 +1180,7 @@ function i18nApply(root) {
   ["title", "placeholder", "aria-label"].forEach(attr => {
     root.querySelectorAll("[" + attr + "]").forEach(e => {
       const v = e.getAttribute(attr);
-      if (v && d[v] != null) e.setAttribute(attr, d[v]);
+      if (v && d[v] != null && !(names && names.has(v.trim()))) e.setAttribute(attr, d[v]);
     });
   });
 }
@@ -1838,6 +1879,9 @@ async function route() {
   pageRepaint = null; // the page being replaced stops being repainted (see onPageRepaint)
   const gen = ++routeGen; // this navigation's token
   const view = $("#view");
+  // A same-page redraw (a delete, an Undo) destroyed the focused control and left focus on <body>.
+  const same = routeKey === key;
+  routeKey = key;
   view.innerHTML = "";
   pillGen++; // invalidate refreshPills' cached node lists — the page DOM is being rebuilt
   // Skeleton placeholder so the four core pages (which await loadProfile/loadHealth before appending
@@ -1866,7 +1910,9 @@ async function route() {
   if (gen !== routeGen) return; // a newer navigation superseded us — discard this render
   skel.remove();
   i18nApply(container); // localize the freshly-rendered (English) page in place
+  if (same && document.activeElement === document.body) { const h = $("#pagetitle"); h.tabIndex = -1; h.focus(); }
 }
+let routeKey = "";
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 
 /* ---------- pages ---------- */
@@ -4479,6 +4525,7 @@ async function renderRouting(view) {
     card.appendChild(how);
   }
   view.appendChild(card);
+  view.appendChild(routeHintsCard());
   // What these lists cost the router, in kernel memory, per list. A routing list is not free: each one
   // is an ipset the kernel holds resident, and on a 256 MB router that is a budget being spent without
   // a bill. Measured on a live box, two open feeds account for about a megabyte between them
@@ -4872,9 +4919,10 @@ function openDeviceGroup(g, onSaved, inline) {
 
 
 // refreshCidrSources re-fetches every routing list that has an auto-refresh CIDR source
-// (POST /api/routing/refresh) and reports the result. It updates each list's cached CIDRs
-// but does NOT apply — the user clicks Apply to activate (matching the stage-then-Apply
-// model). A no-op (friendly toast) when no list has a CIDR source configured.
+// (POST /api/routing/refresh) and reports the result. It updates each list's cached CIDRs;
+// a list that applies its updates by itself takes them in right after, the others wait for
+// Apply (r.waits says whether any changed list does). A no-op (friendly toast) when no list
+// has a CIDR source configured.
 async function refreshCidrSources(btn) {
   if (btn) { if (btn.disabled) return; btn.disabled = true; } // guard: the refresh is multi-second — no double-submit
   try {
@@ -4884,7 +4932,8 @@ async function refreshCidrSources(btn) {
     const errN = (r.errors || []).length, ref = refusedLines(r);
     if (!srcN) { toast(t("No auto-refresh CIDR sources — set one on a list first."), "ok"); return; }
     const msg = (r.changed ? t("Refreshed") : t("No changes")) + " · " + tn("{0} source|{0} sources", srcN) +
-      (errN ? " · " + t("{0} failed", errN) : "") + ref.map(m => " · " + m).join("") + (r.changed ? t(" — click Apply to activate.") : "");
+      (errN ? " · " + t("{0} failed", errN) : "") + ref.map(m => " · " + m).join("") +
+      (r.changed ? (r.waits === false ? t(" — the update goes in by itself.") : t(" — click Apply to activate.")) : "");
     toast(msg, errN ? "err" : ref.length ? "info" : "ok");
   } catch (e) { toast(e.message, "err"); }
   finally { if (btn) btn.disabled = false; } // harmless if route() already replaced the button
@@ -5732,9 +5781,11 @@ async function renderDNS(view) {
   togs.appendChild(dnsToggleRow(t("Break hardcoded encrypted resolvers"), "intercept_reject_encrypted",
     t("Refuses DoT and well-known DoH addresses, so such devices fall back to plain DNS and get intercepted. DoH to other hosts cannot be caught."),
     { key: "intercept", reason: t("Turn on interception first: without it, nothing catches the plain lookups these devices fall back to.") }));
-  const stratWords = { prefer_ipv4: t("Prefer IPv4"), ipv4_only: t("IPv4 only"), prefer_ipv6: t("Prefer IPv6"), ipv6_only: t("IPv6 only") };
+  // "" (no strategy written: the core asks for both families) was shown as Prefer IPv4 and, once
+  // changed, could not be chosen again; it is an option of its own.
+  const stratWords = { "": t("Default (the core decides)"), prefer_ipv4: t("Prefer IPv4"), ipv4_only: t("IPv4 only"), prefer_ipv6: t("Prefer IPv6"), ipv6_only: t("IPv6 only") };
   const strat = el("select", { id: "dns-strategy" }, ...Object.keys(stratWords).map(s => el("option", { value: s }, stratWords[s])));
-  strat.value = dnsState.strategy || "prefer_ipv4";
+  strat.value = dnsState.strategy || "";
   strat.onchange = () => { dnsState.strategy = strat.value; saveDNS(t("strategy → {0}", stratWords[strat.value])).then(ok => { if (ok) paintPendingMarks("dns:dns:Strategy"); }); };
   togs.appendChild(el("div", { class: "field dns-tog-field" }, el("label", { for: "dns-strategy" }, t("IP strategy"), pendingMark("dns:dns:Strategy")), strat,
     el("div", { class: "hint" }, t("IPv4 only suits tunnels without IPv6: DNS cannot leak over v6 then."))));
@@ -5752,7 +5803,9 @@ async function renderDNS(view) {
     { label: t("+ Add resolver"), onclick: () => openDNSServer(null) }));
   else {
     foldList(sc, dnsState.servers.map((s, i) => dnsServerRow(s, i))); // top 5, "Show all N" for the rest
-    const fin = el("select", {}, el("option", { value: "" }, t("(first resolver)")), ...dnsState.servers.map(s => el("option", { value: s.tag }, s.tag)));
+    // A switched-off resolver cannot be the default (Validate refused it in English), so the stored
+    // default is always an enabled one and stays listed.
+    const fin = el("select", {}, el("option", { value: "" }, t("(first resolver)")), ...dnsState.servers.filter(s => s.enabled).map(s => el("option", { value: s.tag }, s.tag)));
     fin.value = dnsState.final || "";
     fin.onchange = () => { dnsState.final = fin.value; saveDNS(t("default → {0}", fin.value || t("first"))); };
     sc.appendChild(el("div", { class: "field", style: "margin-top:16px;margin-bottom:0" },
@@ -6135,7 +6188,7 @@ function subMeta(e) {
   const realm = e.params && e.params.realm && (e.params.realm.split("/")[2] || "").replace(/^.*@/, "");
   // An SSH exit is a login: user@host, root when none is set, as sing-box does.
   const login = e.protocol === "ssh" ? ((e.params && e.params.user) || "root") + "@" : "";
-  sub.appendChild(el("span", { class: "addr" }, realm ? "realm " + realm : login + e.server + ":" + e.port));
+  sub.appendChild(el("span", { class: "addr" }, realm ? "realm " + realm : login + hostPort(e.server, e.port)));
   return sub;
 }
 // exitState is THE answer to "what is this exit doing", in one vocabulary for every page: the
@@ -7140,8 +7193,8 @@ async function askRun(kind, value, body) {
       body.appendChild(el("div", { class: "ask-verdict " + (alive ? "ok" : "err") },
         alive ? t("{0} answered in {1} ms", nameOf(id) || id, h.latency_ms || "?")
               : t("{0} did not answer", nameOf(id) || id)));
-      if (h && h.cause) body.appendChild(el("div", { class: "hint" }, h.cause));
-      if (h && h.cause_fix) body.appendChild(el("div", { class: "hint" }, "↳ " + h.cause_fix));
+      if (h && h.cause) body.appendChild(el("div", { class: "hint" }, t(h.cause)));
+      if (h && h.cause_fix) body.appendChild(el("div", { class: "hint" }, "↳ " + t(h.cause_fix)));
       if (h && h.success_rate != null) {
         body.appendChild(el("div", { class: "hint" },
           t("{0}% of the last probes answered", h.success_rate)));
@@ -7403,7 +7456,7 @@ function renderDiagOutput(wrap) {
       st === "running" ? "running…" : st === "stopped" ? "stopped" : st === "error" ? "error" : "done"));
   if (st === "running") right.appendChild(el("button", { class: "btn btn-sm", onclick: () => { if (state.diag && state.diag.abort) state.diag.abort.abort(); } }, "Stop"));
   wrap.appendChild(el("div", { class: "row-between", style: "margin-bottom:8px" },
-    el("div", { class: "card-title" }, diagToolLabel(d.tool) + " · " + d.target), right));
+    el("div", { class: "card-title" }, t(diagToolLabel(d.tool)) + " · " + d.target), right));
   const lines = el("div", { class: "diag-out" });
   (d.lines || []).forEach(l => lines.appendChild(el("div", { class: "diag-line" }, l || " ")));
   wrap.appendChild(lines);
@@ -7465,7 +7518,8 @@ async function runDiagStream(tool, target, egress, wrap) {
   } catch (e) {
     if (state.diag !== myDiag) return;
     myDiag.status = e.name === "AbortError" ? "stopped" : "error";
-    if (e.name !== "AbortError") diagAppend("error: " + e.message);
+    const human = e.name !== "AbortError" ? errHuman(e.message) : null;
+    if (e.name !== "AbortError") diagAppend(human ? human.text : "error: " + e.message);
     diagRefresh();
   }
 }
@@ -7753,7 +7807,7 @@ function secretInput(v, ph, label) {
 // still the authority); it just catches the common foot-guns before a round-trip
 // (a blank port that becomes 0 → 400, a malformed listen, a non-URL webhook).
 function isHostPort(s) { const m = /^(.*):(\d{1,5})$/.exec(s || ""); return !!m && +m[2] >= 1 && +m[2] <= 65535; }
-function isHTTPUrl(s) { return /^https?:\/\//i.test(s || ""); }
+function isHTTPUrl(s) { return /^https?:\/\/[^\s/]\S*$/i.test(s); }
 function normalizeHostJS(h) {
   // Mirror the server's normalizeHost: strip :port and IPv6 brackets, lower-case.
   // A bare IPv6 (multiple colons, no brackets) must NOT have its last group treated
@@ -7761,7 +7815,7 @@ function normalizeHostJS(h) {
   h = String(h || "").trim().toLowerCase();
   const m = h.match(/^\[(.+?)\](?::\d+)?$/); // [ipv6] or [ipv6]:port
   if (m) return m[1];
-  if ((h.match(/:/g) || []).length === 1) h = h.replace(/:\d+$/, "");
+  if (h.split(":").length == 2) h = h.replace(/:\d+$/, "");
   return h;
 }
 function validateSettingsClient(next) {
@@ -7773,7 +7827,7 @@ function validateSettingsClient(next) {
   if (next.clash.controller && !isHostPort(next.clash.controller)) errs.push(t("Clash controller must be host:port."));
   if (next.core_restart && !/^(([01]?\d|2[0-3]):[0-5]\d|([1-9]|1\d|2[0-4])h)$/.test(next.core_restart)) errs.push(t("Scheduled core restart") + ": HH:MM / 1h-24h");
   if (next.watchdog.notify_url && !isHTTPUrl(next.watchdog.notify_url)) errs.push(t("Webhook URL must start with http:// or https://."));
-  (next.updater.mirrors || []).filter(Boolean).forEach(m => { if (!isHTTPUrl(m)) errs.push(t("Component download mirror is not a URL: ") + m); });
+  (next.updater.mirrors || []).forEach(m => m && !isHTTPUrl(m) && errs.push(t("Component download mirror is not a URL: ") + m));
   return errs;
 }
 
@@ -7829,7 +7883,7 @@ const SETTING_META = {
   "Listen host": { cfg: "listen", project: hostOfListen, lockout: true, restart: true },
   "Web UI": { cfg: "ports.ui", lockout: true, restart: true },
   "Addresses the panel opens by": { cfg: "allowed_hosts", project: v => (v || []).join("\n"), lockout: true },
-  "Behind a proxy on this router (KeenDNS)": { cfg: "trust_proxy_headers" },
+  "Allow access through a proxy on this router (KeenDNS)": { cfg: "trust_proxy_headers" },
   "Clash API": { cfg: "ports.clash", restart: true },
   "DNS": { cfg: "ports.dns", restart: true },
   "Mixed (socks+http)": { cfg: "ports.mixed", restart: true },
@@ -8243,6 +8297,9 @@ function accountCard(status) {
         el("div", { class: "hint" }, t("The password is stored only as a memory-hard Argon2id hash."))),
       el("button", { class: "btn btn-sm", onclick: ev => signOut(ev.currentTarget) }, t("Sign out"))));
     body.appendChild(changePasswordForm(status.principal || ""));
+    const tk = el("div", {});
+    body.appendChild(tk);
+    loadChunk("page-api").then(() => apiTokensFill(tk)).catch(e => tk.replaceChildren(errNode(e.message)));
   })();
   return card;
 }
@@ -8393,28 +8450,39 @@ function automationCard(cfg, onServerChange) {
   row(t("Drop old connections after a switch"),
     groups.length ? t("On in {0} of {1} groups", drops.length, groups.length) : t("No exit group."), null, "#failover", t("Exit groups"));
   // The subscription's target group: a select that saves at once (no Save), so it is not a checkbox.
+  // One pair of rows per subscription, each naming the one it changes (sub); with one, as before.
   const subRow = row(t("New subscription servers join a group"), t("loading…"), null, "#connections", t("Connections"));
-  api.get("/api/subscription/info").then(info => {
-    const st = subRow.querySelector(".auto-state"), acts = subRow.querySelector(".auto-acts");
-    if (!info || !info.configured) { st.textContent = t("No subscription imported from a link."); return; }
-    const sel = el("select", { class: "inp", "data-nodirty": "", "aria-label": t("Group new subscription servers join") },
+  const subRows = (info, label) => {
+    const r = label ? row(t("New subscription servers join a group") + " · " + label, "", null, "#connections", t("Connections")) : subRow;
+    const st = r.querySelector(".auto-state"), acts = r.querySelector(".auto-acts");
+    const sel = el("select", { class: "inp", "data-nodirty": "", "aria-label": t("Group new subscription servers join") + (label ? " · " + label : "") },
       el("option", { value: "" }, t("Off")), ...auto.map(g => el("option", { value: g.id }, g.name || g.id)));
     sel.value = info.target_group || "";
     const say = () => { const g = findGroup(sel.value); st.textContent = sel.value ? t("Servers a refresh brings that can run are added to «{0}» (fastest or in-order groups only); then Apply.", g ? g.name || g.id : sel.value) : t("Off: new servers are added to the list only."); };
     say();
     sel.addEventListener("change", async () => {
       const prev = info.target_group || "";
-      try { await api.post("/api/subscription/target", { group: sel.value }); info.target_group = sel.value; say(); }
+      try { await api.post("/api/subscription/target", { sub: info.id || "", group: sel.value }); info.target_group = sel.value; say(); }
       catch (e) { sel.value = prev; toast(e.message, "err"); }
     });
     acts.insertBefore(sel, acts.firstChild);
     const hours = info.refresh_hours || 0;
-    row(t("Subscription refresh"), hours > 0 ? t("Every {0} h", hours) : t("Off"), null, "#settings", t("Subscription auto-refresh"))
+    row(t("Subscription refresh") + (label ? " · " + label : ""), hours > 0 ? t("Every {0} h", hours) : t("Off"), null, "#settings", t("Subscription auto-refresh"))
       .querySelector("a").addEventListener("click", ev => {
         ev.preventDefault();
         const c = [...document.querySelectorAll(".card")].find(n => /Subscription auto-refresh|auto-refresh/i.test((n.querySelector(".card-title") || {}).textContent || "") && n !== card);
         if (c) c.scrollIntoView({ block: "start", behavior: "smooth" });
       });
+  };
+  api.get("/api/subscription/info").then(async info => {
+    if (!info || !info.configured) { subRow.querySelector(".auto-state").textContent = t("No subscription imported from a link."); return; }
+    const subs = (info.subscriptions || []).filter(x => x.configured);
+    if (subs.length < 2) { subRows(info, ""); return; }
+    subRow.remove();
+    for (const x of subs) {
+      const i = x.id === info.id ? info : await api.get("/api/subscription/info?sub=" + encodeURIComponent(x.id)).catch(() => null);
+      if (i && i.configured) subRows(i, x.name || x.source || x.id);
+    }
   }).catch(() => { subRow.querySelector(".auto-state").textContent = t("Could not read the subscription."); });
   const feeds = (p.routing_lists || []).filter(l => l.cidr_source || l.domain_source);
   row(t("Routing list sources"), feeds.length ? tn("{0} list downloads updates from its source|{0} lists download updates from their sources", feeds.length) : t("No list has a source."),
@@ -8524,11 +8592,48 @@ async function renderSettings(view) {
     const bodyDiv = el("div", {}, el("div", { class: "hint" }, t("loading…")));
     card.appendChild(bodyDiv);
     view.appendChild(card);
-    api.get("/api/subscription/info").then(info => {
+    // Several subscriptions: a picker on top, and every call below names the one shown (sub). The
+    // body is built once: settingsIndex may have moved its fields into rows of their own by the time
+    // another one is picked, so a pick, a rename or a delete refills the same controls (fill).
+    const infoOf = id => api.get("/api/subscription/info" + (id ? "?sub=" + encodeURIComponent(id) : ""));
+    let fill = null;
+    const refill = id => infoOf(id).then(i => { if (i && i.configured && fill) fill(i); else route(); }).catch(e => toast(e.message, "err"));
+    infoOf("").then(info => {
       bodyDiv.innerHTML = "";
       const configured = !!(info && info.configured);
       info = info || {};
+      let sub = info.id || "";
+      const subs = (info.subscriptions || []).filter(x => x.configured);
+      const subOpts = i => (i.subscriptions || []).filter(x => x.configured).map(x =>
+        el("option", { value: x.id }, (x.name || x.source || x.id) + " · " + tn("{0} connection|{0} connections", x.endpoints || 0)));
+      const pick = el("select", { class: "inp", "data-nodirty": "", "aria-label": t("Subscription") }, ...subOpts(info));
+      pick.value = sub;
+      pick.addEventListener("change", () => refill(pick.value));
+      if (subs.length > 1) bodyDiv.appendChild(el("div", { class: "field" }, el("label", {}, t("Subscription")), pick));
+      const title = el("div", { style: "font-weight:600" });
+      const rename = el("button", { class: "btn btn-sm", type: "button" }, t("Rename"));
+      const showTitle = () => { title.replaceChildren(info.name || info.source || ""); rename.hidden = false; };
+      if (configured) {
+        showTitle();
+        rename.addEventListener("click", () => {
+          const inp = el("input", { type: "text", value: info.name || "", maxlength: "64", "data-nodirty": "", "aria-label": t("Name of this subscription") });
+          const ok = el("button", { class: "btn btn-sm", type: "button" }, t("Save"));
+          ok.addEventListener("click", async () => {
+            try { await api.post("/api/subscription/name", { sub, name: inp.value }); refill(sub); } catch (e) { toast(e.message, "err"); }
+          });
+          title.replaceChildren(el("div", { style: "display:flex;gap:8px" }, inp, ok));
+          rename.hidden = true; inp.focus();
+        });
+        const del = el("button", { class: "btn btn-sm btn-danger", type: "button" }, t("Delete subscription"));
+        del.addEventListener("click", async () => {
+          if (!await modalConfirm(t("Forget «{0}»? It is no longer refreshed. Its connections stay in Connections until you delete them.", info.name || info.source || sub), { danger: true, okLabel: t("Delete subscription") })) return;
+          try { await api.del("/api/subscription/" + encodeURIComponent(sub)); refill(""); } catch (e) { toast(e.message, "err"); }
+        });
+        bodyDiv.appendChild(el("div", { class: "row-between", style: "margin-bottom:10px;gap:8px;flex-wrap:wrap" },
+          title, el("div", { style: "display:flex;gap:8px" }, rename, del)));
+      }
       if (!configured) bodyDiv.appendChild(el("div", { class: "hint" }, t("No imported subscription. Import a subscription URL under Connections to enable periodic auto-refresh.")));
+      let fb = null; // the filter block's controls, for fill
       const filterBlock = () => {
         // Filter and cleanup: which of the provider's entries are imported, and whether a refresh
         // removes the connections it created once the provider stops listing them. Before the first
@@ -8539,15 +8644,20 @@ async function renderSettings(view) {
         const exc = el("input", { type: "text", value: info.exclude || "", maxlength: "512", spellcheck: "false", placeholder: t("e.g. Russia, test"), "aria-label": t("Skip names containing") });
         const byServer = el("input", { type: "checkbox" }); byServer.checked = !!info.match_server;
         const prune = el("input", { type: "checkbox" }); prune.checked = !!info.prune;
+        fb = { inc, exc, byServer, prune };
         const saveOpts = el("button", { class: "btn btn-sm" }, t("Save filter"));
         saveOpts.addEventListener("click", async () => {
           saveOpts.disabled = true;
           try {
-            const body = { include: inc.value, exclude: exc.value, match_server: byServer.checked };
+            const body = { sub, include: inc.value, exclude: exc.value, match_server: byServer.checked };
             if (configured) body.prune = prune.checked;
             await api.post("/api/subscription/options", body);
             toast(t("Subscription filter saved. It applies from the next refresh."), "ok");
-          } catch (e) { toast(e.message, "err"); }
+          } catch (e) {
+            const re = /^(include|exclude): not a valid regular expression/.exec(e.message || "");
+            if (re) { const f = re[1] === "include" ? inc : exc; fieldError(f, t("Not a valid regular expression: check the brackets, or write plain words separated by commas.")); f.focus(); }
+            else toast(e.message, "err");
+          }
           finally { saveOpts.disabled = false; }
         });
         return el("div", { style: "margin-top:14px" },
@@ -8568,8 +8678,8 @@ async function renderSettings(view) {
       // `source` is a display-only scheme+host identity from the server. The raw provider URL
       // can carry account credentials in userinfo, query parameters, or its path and is never
       // part of this public DTO (nor accepted as a fallback here).
-      bodyDiv.appendChild(el("div", { class: "hint", style: "margin-bottom:10px;word-break:break-all" },
-        t("Source: ") + (info.source || "—")));
+      const srcLine = el("div", { class: "hint", style: "margin-bottom:10px;word-break:break-all" }, t("Source: ") + (info.source || "—"));
+      bodyDiv.appendChild(srcLine);
       // Checkboxes, not switches: both wait for this card's own Save (RULES S4/F10, B-S5).
       const enable = el("input", { type: "checkbox" }); enable.checked = (info.refresh_hours || 0) > 0;
       const hours = el("input", { type: "number", min: "1", max: "168", value: String(info.refresh_hours > 0 ? info.refresh_hours : 24), style: "width:80px" });
@@ -8616,13 +8726,13 @@ async function renderSettings(view) {
       save.addEventListener("click", async () => {
         const h = enable.checked ? Math.max(1, Math.min(168, parseInt(hours.value, 10) || 24)) : 0;
         save.disabled = true;
-        try { await api.post("/api/subscription/autorefresh", { hours: h }); toast(h > 0 ? t("Auto-refresh every {0} h", h) : t("Auto-refresh disabled"), "ok"); }
+        try { await api.post("/api/subscription/autorefresh", { sub, hours: h }); toast(h > 0 ? t("Auto-refresh every {0} h", h) : t("Auto-refresh disabled"), "ok"); }
         catch (e) { toast(e.message, "err"); }
         finally { save.disabled = false; }
       });
       now.addEventListener("click", async () => {
         const prev = now.textContent; now.disabled = true; now.textContent = t("Refreshing…");
-        try { const r = await api.post("/api/subscription/refresh", {}); const n = (r && r.added) || 0; toast(tn("Refreshed — {0} new connection|Refreshed — {0} new connections", n), "ok"); renderStatus(Math.floor(Date.now() / 1000), n, "", 0, "", r && r.result); }
+        try { const r = await api.post("/api/subscription/refresh", { sub }); const n = (r && r.added) || 0; toast(tn("Refreshed — {0} new connection|Refreshed — {0} new connections", n), "ok"); renderStatus(Math.floor(Date.now() / 1000), n, "", 0, "", r && r.result); }
         catch (e) { toast(e.message, "err"); }
         finally { now.disabled = false; now.textContent = prev; }
       });
@@ -8632,6 +8742,17 @@ async function renderSettings(view) {
         save, now));
       bodyDiv.appendChild(filterBlock());
       bodyDiv.appendChild(statusLine);
+      fill = i => {
+        info = i; sub = i.id || "";
+        pick.replaceChildren(...subOpts(i)); pick.value = sub;
+        showTitle();
+        srcLine.textContent = t("Source: ") + (i.source || "—");
+        enable.checked = (i.refresh_hours || 0) > 0;
+        hours.value = String(i.refresh_hours > 0 ? i.refresh_hours : 24);
+        fb.inc.value = i.include || ""; fb.exc.value = i.exclude || "";
+        fb.byServer.checked = !!i.match_server; fb.prune.checked = !!i.prune;
+        renderStatus(i.last_refresh_unix || 0, i.last_added || 0, i.last_error || "", i.last_skipped || 0, i.last_skipped_reason || "", i.last_result);
+      };
       associateLabels(bodyDiv); // this card's fields are built in an async .then, AFTER route()'s one-shot associateLabels ran
     }).catch(() => { bodyDiv.innerHTML = ""; bodyDiv.appendChild(el("div", { class: "hint" }, t("Could not load subscription info."))); });
   })();
@@ -9002,11 +9123,13 @@ async function renderSettings(view) {
     // The same checks, written at the field they are about (and focus on the first): the four ports
     // and the core override's JSON, which used to save unflagged or report under the whole group.
     const portIns = [pUI, pClash, pDNS, pMixed];
+    const portNames = [t("Web UI"), t("Clash API"), t("DNS"), t("Mixed (socks+http)")];
     const portErr = p => {
       const v = Number(p.value);
       if (!(Number.isInteger(v) && v >= 1 && v <= 65535)) return t("Enter a port between 1 and 65535.");
       if (p === pUI && uiPortCheck().err) return uiPortCheck().err; // also refuses the Clash controller's port
-      return portIns.filter(q => Number(q.value) === v).length > 1 ? t("Port {0} is already used by another field here.", v) : "";
+      const other = portIns.findIndex(q => q !== p && Number(q.value) === v);
+      return other >= 0 ? t("Port {0} is already used by «{1}».", v, portNames[other]) : "";
     };
     let jsonErr = "";
     if (next.core_override) {
@@ -9015,7 +9138,9 @@ async function renderSettings(view) {
         if (!o || typeof o !== "object" || Array.isArray(o)) jsonErr = t("The override must be one JSON object in curly braces.");
       } catch (e) { jsonErr = t("Not valid JSON: {0}", e.message); }
     }
-    const fieldsOk = checkFields([...portIns.map(p => [p, portErr(p)]), [coreOverride, jsonErr]]);
+    const lh = listen.value.trim(), lhErr = lh && lh !== hostOfListen(cfg.listen) && !/^(\d{1,3}\.){3}\d{1,3}$|^[0-9a-f:.]*:[0-9a-f:.]*$/i.test(lh)
+      ? t("Enter an IP address of this router, or leave it empty for all of them.") : "";
+    const fieldsOk = checkFields([...portIns.map(p => [p, portErr(p)]), [coreOverride, jsonErr], [listen, lhErr]]);
     if (jsonErr && !errs.length) errBox.appendChild(el("div", { class: "err-row" }, t("Core override (JSON)") + ": " + jsonErr));
     if (errs.length || lockedOut || !fieldsOk) { if (fieldsOk) errBox.scrollIntoView({ block: "nearest" }); return; }
 
@@ -9087,7 +9212,7 @@ async function renderSettings(view) {
       // A refusal that names a field goes under that field (the daemon's own wording stays).
       if (!fieldFromServer(e.message, [[/core[_ ]override|override/i, coreOverride], [/clash.*port|ports?\.clash/i, pClash],
         [/dns.*port|ports?\.dns/i, pDNS], [/mixed/i, pMixed], [/\blisten\b|ports?\.ui/i, pUI], [/notify_url|webhook/i, wdURL],
-        [/core_restart/i, coreRestart]])) toast(e.message, "err");
+        [/core_restart/i, coreRestart], [/^failsafe target/i, fsTarget], [/throughput budget/i, tpBudget], [/throughput source/i, tpURL], [/^offload_devices/, offloadDevs]])) toast(e.message, "err");
     }
     finally { save.disabled = false; saveOnly.disabled = false; }
   }
@@ -9192,8 +9317,8 @@ async function renderSettings(view) {
     // addresses and that a restart is needed. hostAllowGuard does the opposite on all three counts.
     el("div", { class: "card-title", style: "margin-bottom:8px" }, t("Security")),
     field(t("Addresses the panel opens by"), el("div", {}, allowedHosts, hostsHere, el("div", { class: "hint", style: "margin-top:6px" }, t("Host allow-list, one hostname or IP per line: a defense against DNS rebinding. The panel always answers on this router's own addresses (its interface IPs, loopback and hostname) and refuses any other name. Add here the other names you open it by, such as a local DNS name. Entries are added to the router's own addresses and never replace them, so the LAN IP keeps working. Takes effect on Save, no restart needed.")))),
-    el("label", { class: "check", style: "display:inline-flex;margin-top:10px" }, trustProxy, el("span", {}, t("Behind a proxy on this router (KeenDNS)"))),
-    el("div", { class: "hint", style: "margin-top:6px" }, t("For KeenDNS or another reverse proxy on this router: each visitor's failed sign-ins then count against the address the proxy adds to X-Forwarded-For, not against all visitors at once. Leave off without such a proxy."))));
+    el("label", { class: "check", style: "display:inline-flex;margin-top:10px" }, trustProxy, el("span", {}, t("Allow access through a proxy on this router (KeenDNS)"))),
+    el("div", { class: "hint", style: "margin-top:6px" }, t("Off: anyone who comes through KeenDNS or another reverse proxy on this router is refused, since such a proxy puts the panel on the internet. On: they get the sign-in page, and failed sign-ins count per visitor (X-Forwarded-For). Change it from the local network."))));
 
   // Backup & restore — download/upload the whole config + reset to defaults.
   const includeSecrets = el("input", { type: "checkbox" });
@@ -9270,6 +9395,7 @@ async function renderSettings(view) {
       const r = await api.post("/api/backup/restore", parsed);
       toast(t("Restored {0} connections, {1} groups, {2} servers — review and press Apply to activate.", r.endpoints, r.groups, r.servers), "ok");
       if (r.routing_mode_note) toast(r.routing_mode_note, "err"); // QA-153
+      if (r.unmatchable_entries && r.unmatchable_entries.length) unmatchableToast(r.unmatchable_entries);
       await loadProfile();
       route();
     } catch (e) { toast(e.message, "err"); }
@@ -9519,6 +9645,7 @@ const CS_VALUE_KEY = {
   Changed: L("review value: changed"), "all devices": L("review value: all devices"), daily: L("review value: daily"),
   "every hour": L("review value: every hour"), "(no outbound)": L("review value: no outbound"),
   mixed: L("review value: routing mode mixed"), tun: L("review value: routing mode tun"),
+  "default (mixed)": L("review value: routing mode mixed"), "default (tun)": L("review value: routing mode tun"),
   hybrid: L("review value: routing mode hybrid"), fast: L("review value: routing mode fast"),
   password: L("review value: password"), uuid: L("review value: uuid"), "user name": L("review value: user name"),
   // The DNS plane's address-family strategy, sent as sing-box spells it (wave 7: "ipv4_only" showed raw).
@@ -9686,6 +9813,8 @@ function csRow(ch, onUndo, common) {
     ? el("span", { class: "hint cs-undo-blocked" }, t(CS_UNDO_BLOCKED[ch.undo_blocked] || "Cannot be undone on its own."))
     : el("button", {
       class: "btn btn-ghost btn-sm", type: "button", title: t("Undo this change"),
+      // Named: a screen reader met a column of identical "Undo" buttons.
+      "aria-label": t("Undo the change to {0}", planeRow ? t(ch.field) : objName + (ch.field && ch.field !== ch.object_name ? " · " + t(ch.field) : "")),
       onclick: () => onUndo({ scope: ch.field ? "field" : "object", id: ch.id, field: ch.field, object_type: ch.object_type }),
     }, t("Undo"));
   return el("div", { class: "cs-row" },
@@ -10129,7 +10258,7 @@ async function openReviewChanges(opts) {
       const host = feedOnly ? el("details", { class: "cs-preflight-other" },
         el("summary", {}, tn("{0} finding about the rest of the configuration (does not affect source updates)|{0} findings about the rest of the configuration (do not affect source updates)", hard.length + acks.length + notes.length))) : null;
       const head = hard.length ? t("Resolve the blocked issues before applying")
-        : acks.length ? t("Confirm the warnings to continue") : t("Notes about this configuration");
+        : acks.length && (pending || count || windowOpen) ? t("Confirm the warnings to continue") : t("Notes about this configuration");
       box.appendChild(el("div", { class: "cs-decision" }, el("div", { class: "cs-preflight-head" }, head)));
       // A failed capability probe produces fewer findings, and rendering nothing would read as "all
       // clear" — say so, and offer a fresh probe.
@@ -10897,7 +11026,7 @@ function foMoreMenu(gname, ...items) {
 // opening moves focus to the first item and closing returns it to the button; Arrow Up/Down, Home and
 // End move between items; a dialog opening closes it (modal() and modalConfirm() call closeMenus()).
 let openMenuState = null; // { box, btn, list, set } of the menu that is open now
-function menuItems(list) { return [...list.querySelectorAll("button:not([disabled]), [role=menuitem]:not([aria-disabled=true])")].filter(n => !n.hidden); }
+function menuItems(list) { return [...list.querySelectorAll("button, [role=menuitem]")].filter(n => !n.hidden && !n.disabled && n.getAttribute("aria-disabled") !== "true"); }
 // closeMenus closes the open menu, if any. refocus: put focus back on its button (Escape, an item
 // chosen) — skipped when focus has already moved somewhere outside the menu (an outside click).
 function closeMenus(refocus) {
@@ -10919,7 +11048,8 @@ function menuButton(btn, items, cls) {
   const list = el("div", { class: "fo-more-list", role: "menu", hidden: "" }, ...items);
   btn.setAttribute("aria-expanded", "false");
   btn.setAttribute("aria-haspopup", "menu");
-  menuItems(list).forEach(n => n.setAttribute("role", "menuitem"));
+  // A disabled button is an item too (the keyboard walk skips it).
+  list.querySelectorAll("button").forEach(n => n.setAttribute("role", "menuitem"));
   const box = el("div", { class: "fo-more" + (cls ? " " + cls : "") }, btn, list);
   const set = open => { list.hidden = !open; btn.setAttribute("aria-expanded", open ? "true" : "false"); };
   const me = { box, btn, list, set };

@@ -1,6 +1,7 @@
 package nativeplan
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -126,6 +127,47 @@ func TestReconcileKeeneticTeardownExcludesAdoptedInterfaces(t *testing.T) {
 	joined := strings.Join(result.KeeneticTeardown, "\n")
 	if !strings.Contains(joined, "no interface Wireguard10") || strings.Contains(joined, "Wireguard5") {
 		t.Fatalf("unsafe Keenetic teardown:\n%s", joined)
+	}
+}
+
+// A route the operator had before WayHop (keenetic.Plan.AdoptedRoutes) never enters the teardown,
+// neither when it leaves the plan nor while the target adopts it; a plan stored by an earlier build
+// (no such set) keeps removing its own routes as before.
+func TestReconcileKeeneticNeverRemovesAdoptedRoute(t *testing.T) {
+	const bypass = "ip route 198.51.100.7 255.255.255.255 ISP !wr_bypass"
+	const removal = "no ip route 198.51.100.7 255.255.255.255 ISP"
+	previous := &Plan{Platform: platform.Keenetic, Keenetic: &keenetic.Plan{
+		Interfaces:    [][]string{{"interface Wireguard10", "up"}},
+		Routes:        []string{"ip route 203.0.113.0 255.255.255.0 Wireguard10 auto", bypass},
+		AdoptedRoutes: []string{"ip route 198.51.100.7 255.255.255.255 ISP"},
+	}, Decisions: []EndpointDecision{{EndpointID: "owned", Path: PathNativeManage,
+		Interface: "Wireguard10", RollbackCap: "native.operation.amneziawg.remove"}}}
+	target := &Plan{Platform: platform.Keenetic, Keenetic: &keenetic.Plan{IfaceFor: map[string]string{}}}
+	caps := usableCapabilities("native.operation.amneziawg.remove")
+	result, err := Reconcile(previous, target, caps, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(result.KeeneticTeardown, removal) || !slices.Contains(result.KeeneticTeardown, "no ip route 203.0.113.0 255.255.255.0 Wireguard10") {
+		t.Fatalf("teardown = %q: the operator's route must stay, WayHop's must go", result.KeeneticTeardown)
+	}
+	// The previous plan wrote the route itself; a target that finds the same identity adopted (it
+	// cannot by AdoptRoutes, but a stored plan might say so) still never has it removed under it.
+	previous.Keenetic.AdoptedRoutes = nil
+	target.Keenetic.Routes = []string{bypass}
+	target.Keenetic.AdoptedRoutes = []string{"ip route 198.51.100.7 255.255.255.255 ISP"}
+	if result, err = Reconcile(previous, target, caps, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(result.KeeneticTeardown, removal) {
+		t.Fatalf("teardown removes a route the target adopts: %q", result.KeeneticTeardown)
+	}
+	target.Keenetic.Routes, target.Keenetic.AdoptedRoutes = nil, nil
+	if result, err = Reconcile(previous, target, caps, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(result.KeeneticTeardown, removal) {
+		t.Fatalf("an older plan's own route is no longer removed: %q", result.KeeneticTeardown)
 	}
 }
 

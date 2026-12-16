@@ -446,6 +446,71 @@ func TestSubscriptionHWID_FullBackupRestore(t *testing.T) {
 	}
 }
 
+// The HWID of a subscription after the first travels too. Its link does not, so a restore onto a fresh
+// router keeps it on a placeholder the import dialog offers; onto a router that has the subscription it
+// goes back on it; a bad entry refuses the restore before anything changes.
+func TestSubscriptionHWID_MoreSubscriptionsBackupRestore(t *testing.T) {
+	srvA, hA := backup_newServer(t)
+	tsA := httptest.NewServer(hA)
+	defer tsA.Close()
+	if err := srvA.store.Replace(sampleProfile()); err != nil {
+		t.Fatal(err)
+	}
+	srvA.cfgMu.Lock()
+	srvA.cfg.Subscription.URL = "https://one.example/sub"
+	srvA.cfg.MoreSubscriptions = []config.Subscription{
+		{ID: "sub-0a0b0c", Name: "Second", URL: "https://two.example/sub", HWID: otherTestHWID},
+		{ID: "sub-0d0e0f", Name: "Third", URL: "https://three.example/sub"}, // no HWID: nothing to carry
+	}
+	srvA.cfgMu.Unlock()
+	_, bundle, _ := backup_get(t, tsA, "/api/backup")
+	if !strings.Contains(string(bundle), otherTestHWID) || strings.Contains(string(bundle), "two.example") || strings.Contains(string(bundle), "sub-0d0e0f") {
+		t.Fatalf("the backup must carry the second subscription's HWID, no link, and nothing for one without an HWID: %s", bundle)
+	}
+
+	srvB, hB := backup_newServer(t)
+	tsB := httptest.NewServer(hB)
+	defer tsB.Close()
+	if code, out := backup_post(t, tsB, "/api/backup/restore", bundle); code != http.StatusOK {
+		t.Fatalf("restore: %d %s", code, out)
+	}
+	more := srvB.config().MoreSubscriptions
+	if len(more) != 1 || more[0].ID != "sub-0a0b0c" || more[0].Name != "Second" || more[0].HWID != otherTestHWID || more[0].URL != "" {
+		t.Fatalf("placeholder = %+v", more)
+	}
+	var waiting *subSummary
+	for _, sum := range srvB.subSummaries(srvB.config()) {
+		if sum.ID == "sub-0a0b0c" {
+			waiting = &sum
+		}
+	}
+	if waiting == nil || !waiting.Waiting || waiting.Configured {
+		t.Fatalf("the placeholder is not offered as waiting for a link: %+v", waiting)
+	}
+	// Restored again: the same subscription, not a second placeholder.
+	if code, out := backup_post(t, tsB, "/api/backup/restore", bundle); code != http.StatusOK || len(srvB.config().MoreSubscriptions) != 1 {
+		t.Fatalf("second restore: %d %s, %+v", code, out, srvB.config().MoreSubscriptions)
+	}
+
+	for _, bad := range []string{`[{"id":"../x","hwid":"` + otherTestHWID + `"}]`, `[{"id":"sub-0a0b0c","hwid":"no good"}]`} {
+		var b map[string]any
+		_ = json.Unmarshal(bundle, &b)
+		var entries any
+		_ = json.Unmarshal([]byte(bad), &entries)
+		b["more_subscription_hwids"] = entries
+		raw, _ := json.Marshal(b)
+		srvC, hC := backup_newServer(t)
+		tsC := httptest.NewServer(hC)
+		if code, _ := backup_post(t, tsC, "/api/backup/restore", raw); code != http.StatusBadRequest {
+			t.Errorf("restore with %s: %d, want 400", bad, code)
+		}
+		if len(srvC.store.Profile().Endpoints) != 0 || len(srvC.config().MoreSubscriptions) != 0 {
+			t.Errorf("a refused restore (%s) still changed something", bad)
+		}
+		tsC.Close()
+	}
+}
+
 // Finding 1 of the gap-25 review: the generated ID is made once. Off and a custom ID used to overwrite
 // the one field it lived in, so going back to Generate made a new ID, another device slot each time.
 func TestSubscriptionHWID_GeneratedSurvivesOffAndCustom(t *testing.T) {

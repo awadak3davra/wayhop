@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"wayhop/internal/config"
 	"wayhop/internal/model"
@@ -114,6 +116,10 @@ func (s *Server) handleSetDNS(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, msg)
 		return
 	}
+	if msg := dnsServerPathProblem(cand.DNS, dns); msg != "" {
+		writeErr(w, http.StatusBadRequest, msg)
+		return
+	}
 	cand.DNS = dns
 	if err := cand.ValidateDNS(); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -137,6 +143,30 @@ func (s *Server) handleSetDNS(w http.ResponseWriter, r *http.Request) {
 	// newGen is the generation this write produced, read under the store's write lock — so the plane
 	// returned here and the rev returned with it are the same published pair (no separate Gen()).
 	writeJSON(w, http.StatusOK, map[string]any{"dns": dns, "configured": dns != nil, "rev": newGen})
+}
+
+// dnsServerPathProblem refuses a DoH path that is not a URL path ("dns query", "dns-query"): it was
+// stored, and the resolver then asked a URL its server cannot answer. Only a path the stored server of
+// the same tag does not already hold is examined, so a plane saved before this check stays editable.
+func dnsServerPathProblem(stored, next *model.DNSSettings) string {
+	if next == nil {
+		return ""
+	}
+	had := map[string]string{}
+	if stored != nil {
+		for _, sv := range stored.Servers {
+			had[sv.Tag] = sv.Path
+		}
+	}
+	for _, sv := range next.Servers {
+		if p, ok := had[sv.Tag]; sv.Path == "" || ok && p == sv.Path {
+			continue
+		}
+		if !strings.HasPrefix(sv.Path, "/") || strings.IndexFunc(sv.Path, unicode.IsSpace) >= 0 {
+			return fmt.Sprintf("dns server %q: the DoH path %q must start with / and hold no spaces, such as /dns-query", sv.Tag, sv.Path)
+		}
+	}
+	return ""
 }
 
 // dnsRuleEntryProblem refuses, in a rule of next, a query type that is no record type and a domain or

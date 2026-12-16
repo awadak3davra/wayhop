@@ -81,9 +81,11 @@ func (s *Server) failApplyFromOff(ctx context.Context, ops applyExecOps, off *ro
 			errs = append(errs, fmt.Errorf("undo the attempt: %w", err))
 		}
 		attempt := &appliedRevision{Rev: rev, Materialization: *m}
-		if err := s.removeRoutingAndDNS(ctx, ops, attempt, off.Leftover, s.committedRevision()); err != nil {
+		held, err := s.removeRoutingAndDNS(ctx, ops, attempt, off.Leftover, s.committedRevision())
+		if err != nil {
 			errs = append(errs, err)
 		}
+		off = withKillSwitchHeld(off, held)
 		if err := errors.Join(errs...); err != nil {
 			removed = false
 			msg += "; removing what it installed failed as well: " + err.Error()
@@ -131,8 +133,13 @@ func (s *Server) rollbackLiveToOffLocked(ctx context.Context, live *appliedRevis
 	defer s.kickNativeResolver()
 	defer s.kickFakeIP()
 	if !s.config().Demo {
-		err := errors.Join(s.removeRoutingAndDNS(ctx, s.productionExecOps(), live, committed), keepErr)
+		held, rmErr := s.removeRoutingAndDNS(ctx, s.productionExecOps(), live, committed)
+		err := errors.Join(rmErr, keepErr)
 		s.markKernelPlane(kernelPlaneUnknown)
+		if held {
+			off = withKillSwitchHeld(off, held)
+			saveErr = s.publishRoutingOff(off, false)
+		}
 		if err != nil {
 			s.publishRoutingOff(withRoutingError(off, err.Error()), false)
 			log.Printf("routing: the test that switched routing on was undone (%s), but part of its routing could not be removed: %v", by, err)

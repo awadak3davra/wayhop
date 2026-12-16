@@ -2743,16 +2743,20 @@ globalThis.pi = pluralIndex; globalThis.tn = tn;`, context);
   check(/async function confirmEndpointReplace\(e\)/.test(add),
     'one helper owns the "this id already exists" check');
   const calls = (add.match(/await confirmEndpointReplace\(e\)/g) || []).length;
-  check(calls === 3, 'the paste, manual and ByeDPI tabs all ask before overwriting', `calls=${calls}`);
+  check(calls === 4, 'the paste, manual, ByeDPI and WARP tabs all ask before overwriting', `calls=${calls}`);
   const manual = add.slice(add.indexOf('function manualTab()'), add.indexOf('function byedpiTab()'));
   check(/confirmEndpointReplace/.test(manual),
     'the manual tab specifically no longer posts an endpoint blind');
   check(/replacing \? t\("Replaced \{0\}"/.test(manual),
     'and it reports a replacement as a replacement, not as "Added"');
   // The ByeDPI tab's id comes from the name, so a second "ByeDPI" would land on the first one.
-  const bye = add.slice(add.indexOf('function byedpiTab()'), add.indexOf('function subTab()'));
+  const bye = add.slice(add.indexOf('function byedpiTab()'), add.indexOf('function warpTab()'));
   check(/await confirmEndpointReplace\(e\)/.test(bye) && /replacing \? t\("Replaced \{0\}"/.test(bye),
     'the ByeDPI tab asks before overwriting and says when it replaced one');
+  // The WARP connection has one fixed id (one registration, one key), so making it again lands on it.
+  const warpT = add.slice(add.indexOf('function warpTab()'), add.indexOf('function subTab()'));
+  check(/await confirmEndpointReplace\(e\)/.test(warpT) && /replacing \? t\("Replaced \{0\}"/.test(warpT),
+    'the WARP tab asks before overwriting and says when it replaced one');
 }
 // The routing-list editor submits the WHOLE struct, and the store reads a missing domain_source as
 // a CHANGED one - which also drops domain_cache and domain_refreshed. The form has no input for the
@@ -2865,9 +2869,31 @@ globalThis.pi = pluralIndex; globalThis.tn = tn;`, context);
 // Competitor gap 2: the Subscription tab sends the User-Agent the daemon fetches with and keeps for
 // the scheduled refresh, and shows the stored one again.
 {
-  check(/api\.post\("\/api\/subscription", \{ url: url\.value\.trim\(\), text: ta\.value, user_agent: ua\.value\.trim\(\)(, \.\.\.hw\.body\(\))? \}\)/.test(conns)
-    && /c\.subscription\.user_agent && !ua\.value\) ua\.value = c\.subscription\.user_agent/.test(conns),
+  check(/const body = \{ url: url\.value\.trim\(\), text: ta\.value, user_agent: ua\.value\.trim\(\)(, \.\.\.hw\.body\(\))? \};[\s\S]{0,400}api\.post\("\/api\/subscription", body\)/.test(conns)
+    && /if \(!uaTouched\) ua\.value = \(s && s\.user_agent\) \|\| "";/.test(conns),
     'the subscription fetch sends the chosen User-Agent and the tab shows the stored one');
+}
+
+// 0.6.6, several subscriptions: with one stored, a fetched link is saved as a new one or as a new
+// link for one already here (sub), and the steps after it (target group, auto-update) name the
+// subscription it was saved as. Settings' card refills the same controls on a pick, since the
+// Settings index may already have moved its fields into rows of their own.
+{
+  check(/if \(fetchedUrl\) body\.sub = targetField\.hidden \? "new" : target\.value;/.test(conns)
+    && /if \(s\) hw\.show\(s\); else hw\.reset\(\);/.test(conns)
+    && /subId = r\.sub \|\| "";/.test(conns)
+    && /api\.post\("\/api\/subscription\/target", \{ sub: subId, group: g\.id \}\)/.test(conns)
+    && /subAutoUpdateStep\(info\.refresh_hours \|\| 0, subId\)/.test(conns)
+    && /api\.post\("\/api\/subscription\/autorefresh", \{ sub, hours: h \}\)/.test(conns),
+    'the import saves the link as the chosen subscription and its later steps name that one');
+  check(/pick\.addEventListener\("change", \(\) => refill\(pick\.value\)\)/.test(app)
+    && /fill = i => \{[\s\S]{0,200}pick\.replaceChildren/.test(app)
+    && /api\.post\("\/api\/subscription\/autorefresh", \{ sub, hours: h \}\)/.test(app)
+    && /const body = \{ sub, include: inc\.value/.test(app)
+    && /api\.post\("\/api\/subscription\/refresh", \{ sub \}\)/.test(app),
+    'Settings picks a subscription in place and every subscription call names it');
+  check(/api\.post\("\/api\/subscription\/target", \{ sub: info\.id \|\| "", group: sel\.value \}\)/.test(app),
+    'Automation sets the target group of the subscription its row names');
 }
 
 // Competitor gap 25: the Subscription tab's HWID (x-hwid). A device-limited panel (Remnawave) answers
@@ -2878,9 +2904,9 @@ globalThis.pi = pluralIndex; globalThis.tn = tn;`, context);
 // The daemon keeps the generated ID apart from the one the URL is fetched with (generated_hwid), so
 // "Generated" is that ID, shown again after Off or Custom, and never a new one.
 {
-  check(/api\.post\("\/api\/subscription", \{ url: url\.value\.trim\(\), text: ta\.value, user_agent: ua\.value\.trim\(\), \.\.\.hw\.body\(\) \}\)/.test(conns)
+  check(/const body = \{ url: url\.value\.trim\(\), text: ta\.value, user_agent: ua\.value\.trim\(\), \.\.\.hw\.body\(\) \};[\s\S]{0,400}api\.post\("\/api\/subscription", body\)/.test(conns)
     && /if \("hwid" in r\) hw\.show\(r\);/.test(conns)
-    && /if \(c && c\.subscription\) hw\.load\(c\.subscription\);/.test(conns),
+    && /else if \(c && c\.subscription\) hw\.load\(c\.subscription\);/.test(conns),
     'the subscription fetch sends the HWID choice, and the tab shows the stored and the just-used ID');
   const src = functionSource(conns, 'fHWID');
   check(src.includes('t("Panels with a device limit (Remnawave) answer 404 without it. A generated ID is random and kept: a new one takes another device slot.")'),
@@ -3123,6 +3149,24 @@ globalThis.pi = pluralIndex; globalThis.tn = tn;`, context);
   check(/view\.appendChild\(telegramCard\(\)\);\s*view\.appendChild\(telegramCard\(true\)\);/.test(app)
     && /\(bridge \? tgBridgeCardFill : telegramCardFill\)\(slot\)/.test(functionSource(app, 'telegramCard')),
     'Settings shows the bridge card next to the bot card, filled from the route chunk');
+  // The 15-second refresh repaints a Telegram card only when its state changed: rebuilding it replaced
+  // the button and the bridge's install link under a keyboard user (the keyboard gate's flake on 0.6.5).
+  for (const fn of ['telegramCardFill', 'tgBridgeCardFill']) {
+    check(/^function \w+\(slot\) \{\s*if \(slot\._tgRefresh\) return slot\._tgRefresh\(\);/.test(functionSource(tg, fn)),
+      `${fn}: a refresh of a filled card re-reads the state instead of rebuilding the card`);
+  }
+  {
+    const lctx = vm.createContext({ answers: [], fills: 0 });
+    vm.runInContext(`const api = { get: () => Promise.resolve(answers.shift()) };
+      ${functionSource(tg, 'tgCardLoad')}
+      globalThis.slot = {};
+      globalThis.go = () => tgCardLoad(slot, '/x', () => { fills++; }, () => {});`, lctx);
+    lctx.answers.push({ a: 1 }, { a: 1 }, { a: 2 });
+    await vm.runInContext('go()', lctx);
+    await vm.runInContext('slot._tgRefresh()', lctx);
+    await vm.runInContext('slot._tgRefresh()', lctx);
+    check(lctx.fills === 2, 'tgCardLoad repaints on the first read and on a change, not on a same answer', String(lctx.fills));
+  }
 
   const ctx = vm.createContext({});
   vm.runInContext(`${functionSource(updater, 'componentsToShow')}\nglobalThis.run = componentsToShow;`, ctx);
@@ -3234,7 +3278,9 @@ globalThis.pi = pluralIndex; globalThis.tn = tn;`, context);
     };
     const el = (tag, attrs, ...kids) => Object.assign(tinyEl(tag, attrs, ...kids), { replaceChildren(...k) { this.children = k; } });
     const context = vm.createContext({
-      el, t: fmt, state: { profile: { rules: [], dns: {} } }, nameOf: (id) => ({ srs: 'RU bundle', yt: 'YouTube' })[id] || id,
+      // The lists' names come from the profile: nameOf names exits, and a stub that named lists here
+      // hid the panel showing "cidr-telegram" where the list is called "Telegram networks".
+      el, t: fmt, state: { profile: { rules: [], dns: {}, routing_lists: [{ id: 'srs', name: 'RU bundle' }, { id: 'yt', name: 'YouTube' }] } }, nameOf: (id) => id,
       fetch: async (p) => ({ ok: true, json: async () => answers[p] }),
     });
     vm.runInContext(`${functionSource(diagnostics, 'diagNowCard')}\nglobalThis.run = diagNowCard;`, context);
@@ -3619,7 +3665,7 @@ const oneLine = (src, name) => (src.match(new RegExp(`^const ${name} = .*;$`, 'm
     await context.load();
     check(context.ifMatch(first)['If-Match'] === 'ea42' && context.ifMatch(context.state.profile.endpoints[0])['If-Match'] === 'ea44',
       'an object held from before a reload keeps its own revision; the reloaded one has the new one');
-    check(/if \(error\.status === 412\) loadProfile\(\)\.then\(route, \(\) => \{\}\);/.test(functionSource(app, 'handleAuthAPIError')),
+    check(/if \(error\.status === 412\) \{[\s\S]*?loadProfile\(\)\.then\(route, \(\) => \{\}\);\s*\}/.test(functionSource(app, 'handleAuthAPIError')),
       'a 412 reloads the profile and the page (closing the form) instead of leaving the stale copy up');
     check(/async post\(p, body, h, m\) \{\s*await waitForAuthentication\(\);/.test(app) && /method: m \|\| "POST", headers: authRequestHeaders\(\{ "content-type": "application\/json", \.\.\.h \}, true\)/.test(app),
       'api.post passes a method and headers through');
@@ -3685,10 +3731,10 @@ const oneLine = (src, name) => (src.match(new RegExp(`^const ${name} = .*;$`, 'm
       nameOf: (id) => ((profile.groups.find((g) => g.id === id) || {}).name || id),
       memberPicker: (r) => { rows = r; return formEl('div'); }, healthMap: {},
       $$: () => rows.filter((r) => r.checked).map((r) => ({ value: r.e.id })),
-      testTuningFields: () => ({ node: formEl('div'), read: () => undefined }),
+      testTuningFields: () => ({ node: formEl('div'), read: () => undefined, problems: () => [] }),
       dialogNotes: () => ({ wire: (x) => x, footer: (...b) => b }), MEMBER_ORDER_HINT: '',
       modal: (o) => { footer = o.footer; return { remove() {} }; },
-      api: { post: async (url, body, h) => { sent.push({ url, body, h }); return {}; } },
+      api: { post: async (url, body, h) => { sent.push({ url, body, h }); return {}; }, get: async () => ({ subscriptions: [] }) },
       loadProfile: async () => {}, route: () => {},
     });
     vm.runInContext(`${functionSource(failover, 'allDownField')}
@@ -4371,6 +4417,70 @@ globalThis.filterRaw = dnsCheckText(DNS_FAST_FILTER_TEXT, "future_filter");`, ra
     'the Dashboard exit grid orders a long list by health and folds past what works');
   check(/n\.hidden = !exitGridAll/.test(grid) && /aria-expanded/.test(grid),
     'and one button shows the folded tiles in the same grid');
+}
+
+// The arrow keys walk a menu's items. A disabled <button role=menuitem> (the first list's "Move up")
+// was one of them, focus could not land on it, and the keys stopped there: "Move down" and "Delete"
+// were out of reach from the keyboard.
+{
+  const ctx = vm.createContext({});
+  vm.runInContext(`${functionSource(app, 'menuItems')}\nglobalThis.mi = menuItems;`, ctx);
+  const item = (name, disabled, aria) => ({ name, hidden: false, disabled, getAttribute: (a) => (a === 'aria-disabled' ? aria : null) });
+  const list = { querySelectorAll: () => [item('edit', false, null), item('up', true, null), item('down', false, null), item('aria-off', false, 'true'), item('delete', false, null)] };
+  const names = ctx.mi(list).map((n) => n.name).join(',');
+  check(names === 'edit,down,delete', 'a menu\'s arrow keys skip its disabled items', names);
+  // A same-page redraw (a delete from a row menu, an Undo) destroyed the focused control and left a
+  // keyboard user on <body>; route() hands focus to the page title instead.
+  const rt = functionSource(app, 'route');
+  check(/routeKey === key/.test(rt) && /activeElement === document\.body/.test(rt) && /#pagetitle/.test(rt),
+    'a same-page redraw that loses focus puts it on the page title');
+  // Renaming a resolver left the default, the rules and other resolvers' bootstrap naming the old tag,
+  // and the save was refused in the daemon's English; the dialog now carries them to the new tag and
+  // puts them back if the save fails.
+  check(/was !== o\.tag/.test(dns) && /dnsState\.final === was/.test(dns) && /r\.server === was/.test(dns)
+    && /s\.domain_resolver === was/.test(dns) && /dnsState\.rules = prevRules; dnsState\.final = prevFinal/.test(dns),
+    'a renamed resolver takes its references along');
+  // The bootstrap list offered local, fakeip and disabled resolvers the daemon refuses, and deleting a
+  // resolver others bootstrap through left them naming it: both ended in an English refusal.
+  check(/dnsBootable\(x\) \|\| x\.tag === cur\.domain_resolver/.test(dns) && /x\.domain_resolver = bootTo/.test(dns)
+    && /function dnsBootable\(x\) \{ return !!x && x\.enabled && DNS_NET_TYPES\.includes\(x\.type\); \}/.test(dns),
+    'a bootstrap is only a resolver the daemon takes, and a deleted one is replaced');
+  // Switching off the default resolver, or another's bootstrap, was refused in the daemon's English.
+  check(/const off = editing && cur\.enabled !== false && !o\.enabled/.test(dns) && /dnsState\.final === cur\.tag \? t\(/.test(dns)
+    && /\[enChk, offErr\]/.test(dns), 'switching off a resolver others need is refused at its switch');
+  // The default-resolver list offered switched-off resolvers, which the daemon refuses as the default.
+  check(/t\("\(first resolver\)"\)\), \.\.\.dnsState\.servers\.filter\(s => s\.enabled\)/.test(app),
+    'the default-resolver list holds only switched-on resolvers');
+  // The group dialog took any probe URL ("https://", one with a space) and intervals of 1 to 4 s that the
+  // server refuses in English; "Pick at least one member" was never translated.
+  {
+    const fo = fs.readFileSync('web/dist/page-failover.js', 'utf8');
+    check(/Number\.isInteger\(v\) && v >= 5/.test(fo) && /out\.push\(\[url, t\(/.test(fo)
+      && /toast\(t\("Pick at least one member"\)/.test(fo) && /\[\/\^the probe URL \/, tuning\.url\]/.test(fo),
+      'the group dialog checks its probe URL and interval as the server does');
+  }
+  // A bad CIDR source was a toast asking for an https address, though asn:N,N is valid there too.
+  {
+    const rt = fs.readFileSync('web/dist/page-routing.js', 'utf8');
+    check(/if \(bad\[1\] === "CIDR "\) \{ fieldError\(cidrSrc, t\(/.test(rt), 'a bad CIDR source is said under its field with both forms');
+    check(/if \(dw < 0 \|\| dw > 86400\) return t\(/.test(rt) && /ms < 0 \|\| ms > 5000 \|\| pct < 0 \|\| pct > 500/.test(rt),
+      'the fastest-tunnel dwell and thresholds are checked before Save');
+  }
+  // Three Settings refusals were written in English, one of them as a toast.
+  check(/\[\/\^offload_devices entry \(".\*\?"\) must be\//.test(app) && /\[\/\^throughput budget and WAN idle threshold/.test(app)
+    && /\[\/\^offload_devices\/, offloadDevs\]/.test(app), 'the last English Settings refusals are translated and placed');
+  // A stale save (412 STALE) was toasted in the daemon's English on every page.
+  check(/error\.data\.code === "STALE"\) error\.message = t\("Something else saved this first/.test(functionSource(app, 'handleAuthAPIError')),
+    'a stale save is said in the panel language');
+  // The DNS strategy showed "" as Prefer IPv4 and could not go back to it.
+  check(/const stratWords = \{ "": t\("Default \(the core decides\)"\)/.test(app) && /strat\.value = dnsState\.strategy \|\| "";/.test(app),
+    'the DNS strategy offers and shows the unset default');
+  // "Where does a domain go?" refused a pasted address in the daemon's English; it traces its host.
+  {
+    const dg = fs.readFileSync('web/dist/page-diagnostics.js', 'utf8');
+    check(/d = new URL\(d\)\.hostname/.test(dg) && /d = d\.split\(c\)\[0\]/.test(dg)
+      && /e\.message\.includes\("a valid domain is required"\) \? t\(/.test(dg), 'the domain trace takes a pasted address by its host');
+  }
 }
 
 if (failures.length) {
