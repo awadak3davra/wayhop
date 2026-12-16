@@ -1,6 +1,10 @@
 {
   "note": "Tests that do not run, and the condition under which that is expected. `when` is checked by scripts/check-skips.mjs against this host, so the manifest is true anywhere rather than only on the machine it was written on: a skip where the condition says the test should RUN is a failure, and so is a test that runs while its condition says it should be inert. Regenerate deliberately, never automatically.",
   "skips": {
+    "TestOpenWrtWANNetns": {
+      "why": "WAYHOP_NETNS not set — the Multi-WAN namespace test needs root and iproute2; scripts run it as root with WAYHOP_NETNS=1",
+      "when": "env:WAYHOP_NETNS"
+    },
     "TestAllProtocolsGenerate": {
       "why": "WR_SINGBOX not set — ran generation-only (set it to a sing-box binary for a real `check`)",
       "when": "env:WR_SINGBOX"
