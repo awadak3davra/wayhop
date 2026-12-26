@@ -592,7 +592,31 @@ func (s *Server) datapathCoreReasons(cfg config.Config, prof model.Profile) []st
 	if s.detectedPlatform() == platform.Keenetic && !cfg.Demo {
 		return keenetic.CoreReasons(&prof, s.keeneticRoutePlanes(prof))
 	}
+	if s.detectedPlatform() == platform.OpenWrt && !cfg.Demo && desiredRoutingMode(cfg) == "fast" {
+		return s.openwrtFastCoreReasons(cfg, prof)
+	}
 	return nil
+}
+
+// openwrtFastCoreReasons names what keeps an OpenWrt fast plan on the core, of the two things its owner
+// can change: who answers the DNS plane, and a remote list with no copy on the router yet.
+func (s *Server) openwrtFastCoreReasons(cfg config.Config, prof model.Profile) []string {
+	var out []string
+	if ok, why := openwrtNativeDNSWhy(platform.OpenWrt, cfg, prof, openwrtReviewBindings(&prof)); !ok {
+		if why == "" {
+			why = strings.Join(keenetic.DNSPlaneCoreReasons(&prof, keenetic.RoutePlanes{NativeResolver: nativeResolverHere(platform.OpenWrt, cfg)}), "; ")
+		}
+		if why != "" {
+			out = append(out, "DNS: "+why)
+		}
+	}
+	held := remoteHeld(&prof, s.pbrCompileOptions(cfg).RemoteSets)
+	for i := range prof.RoutingLists {
+		if rl := &prof.RoutingLists[i]; rl.Enabled && rl.Source != "" && !held(rl.ID) {
+			out = append(out, "list "+quoteName(listName(rl))+" has no copy on the router that works without sing-box")
+		}
+	}
+	return out
 }
 
 // keeneticRoutePlanes is the keenetic.RoutePlanes the native plan compiles with, from the same
@@ -650,7 +674,7 @@ func (s *Server) datapathRequiresCore(cfg config.Config, prof model.Profile) boo
 		return false
 	}
 	if s.detectedPlatform() == platform.OpenWrt && !cfg.Demo && mode == "fast" {
-		nativeDNS := openwrtNativeDNS(platform.OpenWrt, cfg, prof, openwrtResolverBindings(&prof, nil))
+		nativeDNS := openwrtNativeDNS(platform.OpenWrt, cfg, prof, openwrtReviewBindings(&prof))
 		opts := s.pbrCompileOptions(cfg)
 		held := remoteHeld(&prof, opts.RemoteSets)
 		if generator.FastPlaneCoreFreeHeld(&prof, nativeDNS, held) && !telegramNeedsCore(cfg) {

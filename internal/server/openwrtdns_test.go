@@ -8,6 +8,7 @@ import (
 	"wayhop/internal/generator"
 	"wayhop/internal/model"
 	"wayhop/internal/nativeplan"
+	"wayhop/internal/netvpn"
 	"wayhop/internal/pbr"
 	"wayhop/internal/platform"
 )
@@ -251,5 +252,36 @@ func TestNativeResolverStrategyReachesTheForwarder(t *testing.T) {
 	_, keyPlain, _, ok := s.nativeResolverWantedFor(rev(plain), true)
 	if !ok || keyPlain == key {
 		t.Fatalf("a strategy change must change the forwarder's identity: %q vs %q", key, keyPlain)
+	}
+}
+
+// A resolver through an imported WireGuard .conf (engine sing-box) is dialled through the device the
+// router makes for it. Asked before that device was planned, the answer was sing-box: a router without
+// it said "the fast routing mode still needs it" and could not switch routing on.
+func TestOpenWrtAResolverThroughPlainWireGuardNeedsNoCore(t *testing.T) {
+	f := openwrtCoreFreeTestFixture(t, func(_ *config.Config, p *model.Profile) {
+		p.RoutingLists = p.RoutingLists[:1]
+		p.Endpoints = append(p.Endpoints, model.Endpoint{ID: "wg-conf", Name: "wg", Engine: model.EngineSingBox,
+			Protocol: model.ProtoWireGuard, Server: "198.51.100.40", Port: 443, Enabled: true, Params: executionAWGEndpoint("k").Params})
+		p.DNS = &model.DNSSettings{Enabled: true, ServeClients: true, Final: "ads", Servers: []model.DNSServer{
+			{Tag: "ads", Type: "https", Server: "192.0.2.53", SNI: "dns.example", Detour: "wg-conf", Enabled: true}}}
+	})
+	if f.server.datapathRequiresCore(f.desired.Config, f.desired.Profile) {
+		t.Fatalf("a resolver through plain WireGuard asks for the core: %v", f.server.datapathCoreReasons(f.desired.Config, f.desired.Profile))
+	}
+	b := openwrtReviewBindings(&f.desired.Profile)
+	if want := netvpn.InterfaceName(*f.desired.Profile.EndpointByID("wg-conf")); b["wg-conf"] != want {
+		t.Fatalf("bindings = %v, want wg-conf on %s", b, want)
+	}
+	// Through a proxy the core is needed, and the refusal says for what.
+	p := f.desired.Profile
+	dns := *p.DNS
+	dns.Servers = []model.DNSServer{{Tag: "doq", Type: "quic", Server: "192.0.2.53", Enabled: true}}
+	dns.Final, p.DNS = "doq", &dns
+	if !f.server.datapathRequiresCore(f.desired.Config, p) {
+		t.Fatal("DoQ needs the core")
+	}
+	if why := strings.Join(f.server.datapathCoreReasons(f.desired.Config, p), "; "); !strings.Contains(why, "DNS: ") || !strings.Contains(why, "doq") {
+		t.Fatalf("reasons = %q", why)
 	}
 }

@@ -635,7 +635,7 @@ serviço grava uma linha `SECURITY:` no log em cada início que a usa. Não rode
 
 ## Compilar a partir do código-fonte
 
-Requer Go 1.25 ou mais novo (a CI compila com Go 1.27.5). A interface é embutida no binário, então
+Requer Go 1.26 ou mais novo (a CI compila com Go 1.27.5). A interface é embutida no binário, então
 uma mudança nela exige uma nova compilação.
 
 ```powershell

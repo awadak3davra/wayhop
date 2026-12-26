@@ -1674,7 +1674,10 @@ function dnsFastUse(session, entry, result) {
       (item.proto === "dot" ? "DoT" : "DoH") + (item.ms ? " · " + t("{0} ms", item.ms) : ""))));
   transport.value = measured.some(item => item.proto === result.best) ? result.best : measured[0].proto;
   const measured0 = session.state && session.state.report;
-  const detour = routingOutboundSelect(measured0 && measured0.demo ? primaryDetourGuess() : (session.via || "direct"), false);
+  // Opened for the resolver already in use, it keeps that one's way out; the way it was measured
+  // through is only a guess for a new one.
+  const now = dnsFastList(dnsState && dnsState.servers).find(x => x && x.tag === "fast_" + String(entry.id || "resolver").replace(/[^A-Za-z0-9_]/g, "_"));
+  const detour = routingOutboundSelect(now ? now.detour || "direct" : measured0 && measured0.demo ? primaryDetourGuess() : (session.via || "direct"), false);
   detour.id = "dns-fast-use-detour";
   const directWarn = el("div", { class: "hint qp-warn" }, t("The provider sees that you use this resolver, though not what you ask."));
   const syncDetour = () => { directWarn.hidden = detour.value !== "direct"; };
@@ -2878,6 +2881,9 @@ async function openDNSServer(idx) {
       const det = detourSel.value; if (det && det !== "direct") o.detour = det;
       const boot = bootSel.value; if (boot) o.domain_resolver = boot;
       if (doh) { const pth = pathIn.value.trim(); if (pth) o.path = pth; }
+      // The name its certificate is checked against has no field here. Dropped, a server given by
+      // address was then checked against that address: the test failed and, saved anyway, so did DNS.
+      if (editing && cur.sni && o.server === cur.server && ty !== "udp" && ty !== "tcp") o.sni = cur.sni;
     }
     if (ty === "fakeip") {
       o.inet4_range = i4In.value.trim() || "198.18.0.0/15";

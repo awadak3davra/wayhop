@@ -18,6 +18,7 @@ import (
 	"wayhop/internal/generator"
 	"wayhop/internal/model"
 	"wayhop/internal/nativedns"
+	"wayhop/internal/pbr"
 	"wayhop/internal/platform"
 	"wayhop/internal/srs"
 )
@@ -56,7 +57,8 @@ const (
 // listShape is what Review knows of a downloaded rule-set.
 type listShape struct {
 	source   string
-	everyone bool // a rule of it is addresses alone, so a DNS rule naming the list takes every name
+	everyone bool     // a rule of it is addresses alone, so a DNS rule naming the list takes every name
+	names    []string // its names, kept only for a core that has to be given them (listnames.go)
 	read     time.Time
 	tried    time.Time
 	busy     chan struct{} // closed when the reading under way ends
@@ -88,7 +90,12 @@ func (s *Server) learnDNSLists(ctx context.Context) {
 	var wait []chan struct{}
 	now := time.Now()
 	for _, rl := range s.dnsRemoteLists(cfg, &prof) {
-		if ch := s.readListShape(*rl, now); ch != nil {
+		if ch := s.readListShape(*rl, now, false); ch != nil {
+			wait = append(wait, ch)
+		}
+	}
+	for _, rl := range generator.NamesNeeded(&prof, s.coreVersion(cfg)) {
+		if ch := s.readListShape(*rl, now, true); ch != nil {
 			wait = append(wait, ch)
 		}
 	}
@@ -108,7 +115,7 @@ func (s *Server) learnDNSLists(ctx context.Context) {
 
 // readListShape starts reading rl unless its answer still stands or it was tried a minute ago. The
 // channel closes when the reading ends; nil when there is nothing to wait for.
-func (s *Server) readListShape(rl model.RoutingList, now time.Time) chan struct{} {
+func (s *Server) readListShape(rl model.RoutingList, now time.Time, names bool) chan struct{} {
 	b := &s.dnsLists
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -119,7 +126,7 @@ func (s *Server) readListShape(rl model.RoutingList, now time.Time) chan struct{
 	switch {
 	case e.busy != nil:
 		return e.busy
-	case !e.read.IsZero() && now.Sub(e.read) < dnsListAge, now.Sub(e.tried) < time.Minute:
+	case !e.read.IsZero() && now.Sub(e.read) < dnsListAge && (!names || !e.everyone || e.names != nil), now.Sub(e.tried) < time.Minute:
 		return nil
 	}
 	done := make(chan struct{})
@@ -133,6 +140,12 @@ func (s *Server) readListShape(rl model.RoutingList, now time.Time) chan struct{
 		ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 		defer cancel()
 		everyone, err := s.fetchListShape(ctx, rl)
+		var held []string
+		if err == nil && everyone && names {
+			var set pbr.RemoteSet
+			set, err = s.fetchRemoteSet(ctx, rl)
+			held = namesToHold(set)
+		}
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		defer close(done)
@@ -145,7 +158,7 @@ func (s *Server) readListShape(rl model.RoutingList, now time.Time) chan struct{
 			// The transport's error quotes the whole address, a token in its query included.
 			log.Printf("review: list %q was not read: %s", rl.ID, redactSubscriptionError(err.Error()))
 		} else {
-			e.everyone, e.read = everyone, time.Now()
+			e.everyone, e.names, e.read = everyone, held, time.Now()
 		}
 		b.m[rl.ID] = e
 	})

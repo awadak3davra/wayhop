@@ -350,7 +350,7 @@ func (s *Server) runApply(ctx context.Context, req applyRequest) (*applyResult, 
 	m, warnings, err := materialize(materializeInput{
 		desired: desired, host: host, native: withCommittedSlots(nativeCapture, s.committedRevision()),
 		previous: previous, kernelOptions: kernelOptions,
-		ndmPolicies: ndmPolicies,
+		ndmPolicies: ndmPolicies, listNames: s.listNames(desired.Config, &desired.Profile),
 	})
 	if err != nil {
 		stage, detail, remedy := materializeFailure(err)

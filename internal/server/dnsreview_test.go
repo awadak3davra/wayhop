@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"wayhop/internal/config"
@@ -74,9 +75,9 @@ var (
 // named: a rule-set whose single rule has names and addresses (itdoginfo's service lists) is asked for
 // its names only (proven on sing-box 1.13.13 and 1.14.3).
 func TestDNSReview_DownloadedList(t *testing.T) {
-	hits := 0
+	var hits atomic.Int32 // the lists are read several at a time
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits++
+		hits.Add(1)
 		if r.URL.Path == "/split.json" {
 			_, _ = w.Write([]byte(`{"version":3,"rules":[{"domain_suffix":["in.example"]},{"ip_cidr":["203.0.113.0/24"]}]}`))
 			return
@@ -104,8 +105,8 @@ func TestDNSReview_DownloadedList(t *testing.T) {
 	}
 	prof := s.store.Profile()
 	const id = "dns.rule.takes_every_name"
-	if got := foundItems(t, s.dnsReviewFindings(cfg, &prof, true), id); got != "" || hits != 0 {
-		t.Fatalf("before a Review read them: %q, %d downloads (an Apply must make none)", got, hits)
+	if got := foundItems(t, s.dnsReviewFindings(cfg, &prof, true), id); got != "" || hits.Load() != 0 {
+		t.Fatalf("before a Review read them: %q, %d downloads (an Apply must make none)", got, hits.Load())
 	}
 	rec := httptest.NewRecorder()
 	s.handleApplyPlan(rec, httptest.NewRequest("GET", "/api/apply/plan", nil))
@@ -115,11 +116,11 @@ func TestDNSReview_DownloadedList(t *testing.T) {
 	if got := foundItems(t, s.dnsReviewFindings(cfg, &prof, true), id); got != "discord-voice-ip-list.srs; discord-voice-ip-list.json; split.json" {
 		t.Fatalf("named: %q", got)
 	}
-	if hits != len(names) {
-		t.Fatalf("%d downloads for %d lists", hits, len(names))
+	if int(hits.Load()) != len(names) {
+		t.Fatalf("%d downloads for %d lists", hits.Load(), len(names))
 	}
 	s.learnDNSLists(t.Context())
-	if hits != len(names) {
+	if int(hits.Load()) != len(names) {
 		t.Fatal("a list that was read, or failed a moment ago, was downloaded again")
 	}
 	// Another source has not been read; a rule switched off, or a plan without a core, asks nothing.

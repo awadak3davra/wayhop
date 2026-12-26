@@ -61,7 +61,8 @@ offers it about a minute after the update.
 - **A list can look up its names through its own exit.** With the new tick in the list's settings its
   sites answer with addresses near that exit. The question goes to your default DNS resolver through the
   list's tunnel; behind a kill switch it never goes to the provider. Needs WayHop's DNS answering the
-  home and a list for all devices; where it cannot work the tick says why.
+  home and a list for all devices; where it cannot work the tick says why. The same on sing-box 1.12,
+  1.13 and 1.14.
 - **A new file from the provider goes into the connection you already have.** Connections, the
   connection, More, "Update from a file or link" takes the new server, keys and protocol settings;
   groups, lists, rules and DNS stay, and so does a name you gave it. What changes is shown before
@@ -315,6 +316,21 @@ offers it about a minute after the update.
   does not answer; "IPv6 only" on a router without IPv6 and a group with one connection are pointed out.
 
 ### Fixed
+- The SSH library behind "Set up Server" is updated: a hostile server could hang the connection
+  (GO-2026-6354, GO-2026-6355).
+- The warning under a list whose source does not answer no longer says that sing-box downloads it and
+  the Apply would roll back where no sing-box runs: WayHop goes on with the copy it has.
+- **Editing an encrypted resolver keeps it working.** The editor dropped the name its certificate is
+  checked against: a resolver given by address, such as Control D or NextDNS from the list, then failed
+  the test and, saved anyway, answered nothing. "Change" on the resolver in use also keeps its way out
+  instead of offering the one it was measured through.
+- **OpenWrt: routing can be switched on without sing-box when the DNS default goes through an imported
+  WireGuard connection.** The router carries such a connection itself, and the refusal named no reason;
+  now it says what still needs sing-box.
+- **OpenWrt: a WireGuard connection stays up when wireguard-tools was installed after the last reboot.**
+  The network service does not know that protocol until it restarts, and the connection went down at the
+  next Apply. It is written for the AmneziaWG protocol the service does know, which carries plain
+  WireGuard.
 - **Without sing-box, routing can be switched on when the default resolver goes through one of its
   connections.** After a firmware update of OpenWrt, which removes sing-box, "Switch on" was refused
   with leak protection on, even with another encrypted resolver on the DNS page. WayHop's own resolver

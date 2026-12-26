@@ -4571,13 +4571,13 @@ globalThis.filterRaw = dnsCheckText(DNS_FAST_FILTER_TEXT, "future_filter");`, ra
       isConnected: true,
     };
     let savedMsg = null, savedQuiet = null;
-    let apiCalls = 0;
+    let apiCalls = 0, outAsked = null;
     let saveSucceeds = true;
 
     const useCtx = vm.createContext({
       el: mockEl, t: fmt, L: (s) => s,
       dnsFastList: (v) => Array.isArray(v) ? v : [],
-      routingOutboundSelect: () => mockEl('select', { value: 'direct' }),
+      routingOutboundSelect: (via) => { outAsked = via; return mockEl('select', { value: 'direct' }); },
       modal: (opts) => { modalOpts = opts; return fakeModal; },
       dnsSaveChain: Promise.resolve(),
       dnsState: { enabled: false, servers: [] },
@@ -4618,6 +4618,15 @@ globalThis.filterRaw = dnsCheckText(DNS_FAST_FILTER_TEXT, "future_filter");`, ra
     const srv = (useCtx.dnsState.servers || [])[0];
     check(srv && srv.tag === 'fast_cloudflare' && srv.type === 'tls' && srv.server === '1.1.1.1' && srv.sni === 'one.one.one.one',
       'the Use dialog sets the fast_ server with TLS transport');
+
+    // Reopened for the resolver in use it offers that one's own way out, not the way it was measured.
+    const known = { id: 'cloudflare', name: 'Cloudflare', ip: '1.1.1.1', host: 'one.one.one.one' }, ok = { best: 'dot', transports: [{ proto: 'dot', status: 'ok' }] };
+    useCtx.dnsFastUse({ via: 'measured' }, known, ok);
+    check(outAsked === 'direct', 'the Use dialog keeps the way out of the resolver in use', outAsked);
+    useCtx.dnsFastUse({ via: 'measured' }, { ...known, id: 'other' }, ok);
+    check(outAsked === 'measured', 'a new one is offered the way it was measured through', outAsked);
+    check(dns.includes('if (editing && cur.sni && o.server === cur.server && ty !== "udp" && ty !== "tcp") o.sni = cur.sni;')
+      && dns.indexOf('o.sni = cur.sni;') < dns.indexOf('api.post("/api/dns/server/test", o)'), 'the resolver editor keeps the name of the certificate, in the test and in the save');
 
     // On failed save: dnsState is reverted and dialog stays open
     saveSucceeds = false;
@@ -6389,6 +6398,9 @@ globalThis.filterRaw = dnsCheckText(DNS_FAST_FILTER_TEXT, "future_filter");`, ra
   check(made.some(n => n.a && n.a.class === 'hint ae-note' && n.kids.join() === 'said by the caller'), 'a sentence of the panel is not taken for a daemon text');
   check(!/note: (?:d|data)\.remedy/.test(app) && (app.match(/errSaid\((?:d|data)\.remedy\)/g) || []).length === 3, 'the daemon\'s remedy still comes in the reader\'s words');
 }
+
+// 26.12: a failing list source is told as the core's own download only where a core runs.
+check(fs.readFileSync('web/dist/app.js', 'utf8').includes('if (err && sbx.running && coreFetched(lists[id])) {'), 'no core runs: the list warning does not speak of its download');
 
 if (failures.length) {
   console.error(`interaction regressions FAILED (${failures.length}/${checks}):\n  - ${failures.join('\n  - ')}`);

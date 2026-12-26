@@ -36,6 +36,9 @@ type RemoteSet struct {
 	// Unrepresentable names the matchers the kernel and the resolver cannot express (domain_keyword,
 	// domain_regex, geosite, ports, processes...). A list with any is not fast-pathed.
 	Unrepresentable []string
+	// AddressRule says a rule of it is addresses alone, which hides the names from sing-box 1.12's DNS
+	// rules (generator.NamesNeeded).
+	AddressRule bool `json:",omitempty"`
 	// ViaCore says the content was decompiled by the sing-box binary because WayHop's own reader
 	// (internal/srs) did not know the rule-set's version: refreshing the list needs the binary.
 	ViaCore bool `json:",omitempty"`

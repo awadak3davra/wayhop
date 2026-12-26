@@ -10,6 +10,7 @@ import (
 	"wayhop/internal/keenetic"
 	"wayhop/internal/model"
 	"wayhop/internal/nativeplan"
+	"wayhop/internal/netvpn"
 	"wayhop/internal/pbr"
 	"wayhop/internal/platform"
 )
@@ -119,6 +120,22 @@ func openwrtResolverBindings(prof *model.Profile, native *nativeplan.Plan) map[s
 		}
 		if dev := pbr.KernelIface(e); dev != "" {
 			out[e.ID] = dev
+		}
+	}
+	return out
+}
+
+// openwrtReviewBindings is openwrtResolverBindings before a native plan is compiled, for who asks
+// whether one will need the core at all: a plain WireGuard connection (engine sing-box, what an imported
+// .conf becomes) gets a device of the router's own there (compileOpenWrtNativeEndpoint), under
+// netvpn.InterfaceName. Read as sing-box's, a resolver through it kept a router without sing-box from
+// switching routing on.
+func openwrtReviewBindings(prof *model.Profile) map[string]string {
+	out := openwrtResolverBindings(prof, nil)
+	for i := range prof.Endpoints {
+		e := &prof.Endpoints[i]
+		if out[e.ID] == "" && e.Enabled && e.Engine == model.EngineSingBox && e.Protocol == model.ProtoWireGuard && e.OwnsResource() {
+			out[e.ID] = netvpn.InterfaceName(*e)
 		}
 	}
 	return out

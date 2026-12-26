@@ -654,7 +654,7 @@ func (s *Server) coreGuardFormWith(ctx context.Context, committed *appliedRevisi
 	}
 	m, _, err := materialize(materializeInput{
 		desired: desired, host: host, native: native, previous: &committed.Materialization,
-		kernelOptions: kernelOptions, ndmPolicies: ndm,
+		kernelOptions: kernelOptions, ndmPolicies: ndm, listNames: s.listNames(desired.Config, &desired.Profile),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("its form without the core cannot be materialized: %w", err)

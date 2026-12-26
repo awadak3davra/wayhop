@@ -33,6 +33,8 @@ type materializeInput struct {
 	// ndmPolicies is KeeneticOS's access policies by name → mark as this Apply captured them (the demo's
 	// in demo): the core routes a list sent to one by a `direct` outbound carrying that mark.
 	ndmPolicies map[string]uint32
+	// listNames are the names sing-box 1.12 has to be given (listnames.go).
+	listNames map[string][]string
 	// ruleSetDir is where the core reads the routing lists' downloaded feeds from (generator
 	// Options.RuleSetDir); "" means coreRuleSetDir.
 	ruleSetDir string
@@ -293,6 +295,7 @@ func materialize(in materializeInput) (executionMaterializationV1, []string, err
 			compat := executionKeeneticCompatibilityOptions(desired)
 			compat.CoreVersion = executionCoreVersion(host.Host)
 			compat.NDMPolicies = in.ndmPolicies
+			compat.ListNames = in.listNames
 			compat.RuleSetDir = in.ruleSetDir
 			genProfile := profile
 			if mode == "hybrid" || mode == "fast" {
@@ -351,6 +354,7 @@ func materialize(in materializeInput) (executionMaterializationV1, []string, err
 		}
 		opts.CoreVersion = executionCoreVersion(host.Host)
 		opts.NDMPolicies = in.ndmPolicies
+		opts.ListNames = in.listNames
 		opts.RuleSetDir = in.ruleSetDir
 		if gotPlatform == platform.OpenWrt && (mode == "hybrid" || mode == "fast") && opts.TunEnabled {
 			// The kill-switch guard passes traffic by the TUN's device name, so the name is stated;

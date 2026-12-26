@@ -4638,6 +4638,8 @@ async function paintRoutingStatus() {
   });
   // A "From URL" rule-set (.srs/.json) is not downloaded by WayHop: the core fetches it when it
   // starts (generator routingFrom), so a failing source is said together with what Apply does (U-F1).
+  // Not where no core runs: WayHop holds the list itself there, and a copy of it survives the failure.
+  const sbx = (state.health || {}).singbox || {};
   const lists = {};
   ((state.profile && state.profile.routing_lists) || []).forEach(l => { lists[l.id] = l; });
   const coreFetched = l => !!(l && l.source && l.enabled !== false &&
@@ -4651,7 +4653,7 @@ async function paintRoutingStatus() {
     if (say) {
       // Raw Go network text ("Get …: dial tcp …: i/o timeout") is said as a sentence; raw under details (U-F8).
       e.append("⚠ ", errNode(say));
-      if (err && coreFetched(lists[id])) {
+      if (err && sbx.running && coreFetched(lists[id])) {
         e.appendChild(el("div", { class: "muted" }, t("On Apply the proxy core downloads this list itself; if the source still fails then, the core does not start and the Apply rolls back. Fix the URL or switch the list off first.")));
       }
     }

@@ -301,7 +301,8 @@ func TestKeeneticPlanesReplaceEachOtherOnAStrictKernel(t *testing.T) {
 		}
 		cmd := exec.Command(sh, "-s")
 		cmd.Stdin = strings.NewReader(script)
-		cmd.Env = append(os.Environ(), strictIPState+"="+state, "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		// A race build sleeps a second whenever it exits, and each `ip` here is one run of this binary.
+		cmd.Env = append(os.Environ(), "GORACE=atexit_sleep_ms=0", strictIPState+"="+state, "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 		if out, _ := cmd.CombinedOutput(); strings.Contains(string(out), "strict ip:") {
 			t.Fatalf("the shim does not know a command: %s", out)
 		}

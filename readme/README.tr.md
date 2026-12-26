@@ -632,7 +632,7 @@ router'ı bununla çalıştırmayın.
 
 ## Kaynaktan derleme
 
-Go 1.25 veya daha yenisi gerekir (CI, Go 1.27.5 ile derler). Arayüz ikili dosyaya gömülüdür, bu
+Go 1.26 veya daha yenisi gerekir (CI, Go 1.27.5 ile derler). Arayüz ikili dosyaya gömülüdür, bu
 yüzden arayüzdeki bir değişiklik yeniden derleme gerektirir.
 
 ```powershell

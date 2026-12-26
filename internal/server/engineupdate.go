@@ -446,7 +446,7 @@ func (s *Server) engineDiff(ctx context.Context, c *appliedRevision) ([]string, 
 	previous := &c.Materialization
 	m, _, err := materialize(materializeInput{
 		desired: snap, host: host, native: native, previous: previous, kernelOptions: kernelOptions,
-		ndmPolicies: ndmPolicies,
+		ndmPolicies: ndmPolicies, listNames: s.listNames(snap.Config, &snap.Profile),
 	})
 	if err != nil {
 		_, detail, _ := materializeFailure(err)

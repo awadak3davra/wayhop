@@ -650,7 +650,7 @@ l'utilise. Ne faites pas tourner un routeur avec elle.
 
 ## Compiler depuis les sources
 
-Il faut Go 1.25 ou plus récent (la CI compile avec Go 1.27.5). L'interface est intégrée au binaire :
+Il faut Go 1.26 ou plus récent (la CI compile avec Go 1.27.5). L'interface est intégrée au binaire :
 la modifier demande donc une nouvelle compilation.
 
 ```powershell

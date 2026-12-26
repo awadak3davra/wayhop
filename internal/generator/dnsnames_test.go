@@ -38,7 +38,7 @@ func TestADNSRuleNamesOnlyTheNamesOfAList(t *testing.T) {
 			model.DNSRule{ID: "a", RuleSets: []string{"ads"}, Server: "reject"},
 			model.DNSRule{ID: "b", RuleSets: []string{"ips"}, Server: "reject"},
 			model.DNSRule{ID: "c", RuleSets: []string{"names", "ads"}, GeoSite: []string{"test"}, Server: "dns_local"})
-		res := gen_must(t, p, Options{MixedPort: 7890, RuleSetDir: dir})
+		res := gen_must(t, p, Options{MixedPort: 7890, RuleSetDir: dir, CoreVersion: checkedCore(t)})
 		content := map[string]string{}
 		for _, s := range res.Config["route"].(map[string]any)["rule_set"].([]map[string]any) {
 			b, _ := json.Marshal(s["rules"])
@@ -79,7 +79,7 @@ func TestAFakeIPDefaultStarts(t *testing.T) {
 	fake := model.DNSServer{Tag: "fake", Type: "fakeip", Inet4Range: "198.18.0.0/15", Enabled: true}
 	for _, final := range []string{"fake", ""} {
 		p := dnsNamesProfile([]model.DNSServer{fake, dohVPN}, final)
-		res, err := Generate(p, Options{MixedPort: 7890, TunEnabled: true})
+		res, err := Generate(p, Options{MixedPort: 7890, TunEnabled: true, CoreVersion: checkedCore(t)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -110,7 +110,7 @@ func TestATunnelsOwnNameNeedsNoTunnel(t *testing.T) {
 	} {
 		p := dnsNamesProfile(c.servers, "doh")
 		p.DNS.ServeClients = c.serve
-		res := gen_must(t, p, Options{MixedPort: 7890, DNSPort: 5353})
+		res := gen_must(t, p, Options{MixedPort: 7890, DNSPort: 5353, CoreVersion: checkedCore(t)})
 		if got := res.Config["route"].(map[string]any)["default_domain_resolver"].(map[string]any)["server"]; got != c.resolver {
 			t.Errorf("%s: default_domain_resolver %v, want %s", c.name, got, c.resolver)
 		}
@@ -129,7 +129,7 @@ func TestATunnelsOwnNameNeedsNoTunnel(t *testing.T) {
 	// Addresses need no resolver: nothing is added.
 	p := dnsNamesProfile([]model.DNSServer{dohVPN}, "doh")
 	p.Endpoints[0].Server = "203.0.113.9"
-	res := gen_must(t, p, Options{MixedPort: 7890})
+	res := gen_must(t, p, Options{MixedPort: 7890, CoreVersion: checkedCore(t)})
 	if n := len(res.Config["dns"].(map[string]any)["servers"].([]map[string]any)); n != 1 {
 		t.Errorf("%d servers for a tunnel dialled by address", n)
 	}
@@ -142,7 +142,7 @@ func TestATunnelsOwnNameWithAnOverride(t *testing.T) {
 		t.Helper()
 		p := dnsNamesProfile(servers, "doh")
 		p.DNS.ServeClients = true
-		res := gen_must(t, p, Options{MixedPort: 7890, DNSPort: 5353, CoreOverride: override})
+		res := gen_must(t, p, Options{MixedPort: 7890, DNSPort: 5353, CoreOverride: override, CoreVersion: checkedCore(t)})
 		feedSingBoxCheck(t, res)
 		b, err := json.Marshal(res.Config["dns"])
 		if err != nil {

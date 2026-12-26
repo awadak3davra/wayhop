@@ -308,6 +308,8 @@ type Options struct {
 	// OwnDNS go through a selector of their own there, which the daemon keeps on the tunnel the table
 	// holds. Nil where the core routes the list: the lookups then take the very outbound its traffic does.
 	KernelLists map[string]bool
+	// ListNames are the names of the lists NamesNeeded asks for (sing-box 1.12), by list id.
+	ListNames map[string][]string
 
 	// NDMPolicies is KeeneticOS's access policies by name → mark, read from the router for this
 	// generation. A routing list sent to "ndm-policy:<name>" needs its policy here (see
@@ -646,7 +648,7 @@ func Generate(p *model.Profile, opts Options) (*Result, error) {
 		dnsBlock, dnsSets = dnsFrom(p, opts, seen)
 		sets = append(sets, dnsSets...)
 		nameSets, nameFiles := dnsNameSets(p, dnsBlock, hybrid, opts.RuleSetDir)
-		sets = append(append(sets, nameSets...), kernelListSets(p, dnsBlock, opts)...)
+		sets = append(append(append(sets, nameSets...), heldNameSets(p, dnsBlock, opts)...), kernelListSets(p, dnsBlock, opts)...)
 		res.RuleSetFiles = append(res.RuleSetFiles, nameFiles...)
 	}
 	if len(sets) > 0 {
@@ -1044,6 +1046,9 @@ func dnsFrom(p *model.Profile, opts Options, seen map[string]bool) (map[string]a
 		for _, listID := range r.RuleSets {
 			listTags = append(listTags, dnsListTagsFor(p, listID, opts.Hybrid, opts.FastDNS, opts.RuleSetDir)...)
 		}
+		if own := listDNSRule(d, r.ID); own != nil {
+			listTags = opts.heldNames(p, own.ListID, listTags)
+		}
 		if len(r.RuleSets) > 0 && len(listTags) == 0 {
 			// Every list the rule names emits no names here (switched off, kernel-routed in hybrid, gone, only
 			// prefixes).
@@ -1085,11 +1090,13 @@ func dnsFrom(p *model.Profile, opts Options, seen map[string]bool) (map[string]a
 			// A downloaded list may hold addresses too, and a rule of addresses alone in it would make this one
 			// take every name at home, or ask every name here and then weigh the answer (DNSRemoteLists). Read
 			// as the asker's, addresses do neither; what makes the rule go by the set's names alone was measured
-			// on 1.13.13 (a name of its own beside the set) and 1.14.3 (an asker of its own).
+			// on 1.12.17, 1.13.13, 1.13.21 (a name of its own beside the set) and 1.14.3. An asker of its own goes
+			// with it everywhere: from some 1.13 on, a rule with names AND addresses asks for one as well, and
+			// without it such a list's names went to the default resolver. A set 1.12 cannot read is not here
+			// (NamesNeeded).
 			m["rule_set_ip_cidr_match_source"] = true
-			if VPNDNSCarried(opts.CoreVersion) {
-				m["source_ip_cidr"] = []string{"0.0.0.0/0", "::/0"}
-			} else {
+			m["source_ip_cidr"] = []string{"0.0.0.0/0", "::/0"}
+			if !VPNDNSCarried(opts.CoreVersion) {
 				m["domain"] = []string{listDNSNoName}
 			}
 		}

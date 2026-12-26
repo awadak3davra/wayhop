@@ -650,6 +650,7 @@ func (a *remoteSetAcc) add(names, cidrs []string) {
 		}
 	}
 	a.set.CIDRs = append(a.set.CIDRs, cidrs...)
+	a.set.AddressRule = a.set.AddressRule || len(names) == 0 && len(cidrs) > 0
 }
 
 func (a *remoteSetAcc) finish() pbr.RemoteSet {

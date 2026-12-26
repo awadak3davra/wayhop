@@ -59,7 +59,7 @@ func TestChatMenus(t *testing.T) {
 	if len(got) != 2 || !strings.Contains(own, "speed") || !strings.Contains(own, "maint") ||
 		!strings.Contains(own, T("en", "cmd.status")) || strings.Contains(view, "speed") || strings.Contains(view, "maint") ||
 		!strings.Contains(view, T("ru", "cmd.status")) {
-		t.Fatalf("menus %q", got)
+		t.Fatalf("menus %v", got)
 	}
 	sent := count()
 	h.bot.menuOnce(ctx)
@@ -169,7 +169,7 @@ func TestStaleMenusAreTakenBack(t *testing.T) {
 	h.bot.menuOnce(ctx)
 	calls := chatMenuCalls(h)
 	if _, ok := calls[700]; !ok || calls[owner.ID] == nil || len(h.api.callsTo("deleteMyCommands")) != 2 {
-		t.Fatalf("menus %q", calls)
+		t.Fatalf("menus %v", calls)
 	}
 	if stale := h.st.Telegram().StaleMenus; !slices.Equal(stale, []int64{800}) {
 		t.Fatalf("still listed: %v", stale)
@@ -198,7 +198,7 @@ func TestChatMenuFollowsAGroupThatBecameASupergroup(t *testing.T) {
 	h.bot.menuOnce(ctx)
 	h.bot.menuOnce(ctx)
 	if chats := h.st.Telegram().Chats; chats[1].ID != -1001 || chatMenuCalls(h)[-1001] == nil {
-		t.Fatalf("chats %+v, menus %q", chats, chatMenuCalls(h))
+		t.Fatalf("chats %+v, menus %v", chats, chatMenuCalls(h))
 	}
 }
 

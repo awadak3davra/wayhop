@@ -325,6 +325,10 @@ func TestListDNSSingBoxRuntime(t *testing.T) {
 	names, addrs := `{"domain_suffix":["set.example"]}`, `{"ip_cidr":["198.51.100.0/24"]}`
 	shapes := map[string]string{"/after.json": names + "," + addrs, "/before.json": addrs + "," + names, "/names.json": names,
 		"/one.json": `{"domain_suffix":["set.example"],"ip_cidr":["198.51.100.0/24"]}`}
+	// 1.12 stops at the set's first rule, and one of addresses alone fits every question there: the daemon
+	// gives it the names of such a set (NamesNeeded), and every later version goes without.
+	held := map[string][]string{"set": {"set.example"}}
+	heldNamesOf := map[string]map[string][]string{"before": held, "after": held}
 	set := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"version":1,"rules":[` + shapes[r.URL.Path] + "]}"))
 	}))
@@ -362,7 +366,8 @@ func TestListDNSSingBoxRuntime(t *testing.T) {
 		}
 		dir := t.TempDir()
 		res, err := Generate(p, Options{MixedPort: ports[0], DNSPort: ports[1], CoreVersion: ver, CacheFile: filepath.Join(dir, "cache.db"),
-			ClashAddr: fmt.Sprintf("127.0.0.1:%d", ports[2]), Hybrid: c.fast, FastDNS: c.fast, KernelLists: map[string]bool{"set": true, "man": true}})
+			ClashAddr: fmt.Sprintf("127.0.0.1:%d", ports[2]), Hybrid: c.fast, FastDNS: c.fast, KernelLists: map[string]bool{"set": true, "man": true},
+			ListNames: heldNamesOf[c.shape]})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -390,8 +395,13 @@ func TestListDNSSingBoxRuntime(t *testing.T) {
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
 		}
-		time.Sleep(2 * time.Second)
 		addr := fmt.Sprintf("127.0.0.1:%d", ports[1])
+		for i := 0; i < 200; i++ { // it answers once the set is in
+			if got, err := dnsAnswer(addr, "up.example"); err == nil && got != "" {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
 		for name, want := range map[string]string{"a.set.example": c.want, "man.example": c.want, "else.example": "192.0.2.1"} {
 			if got, err := dnsAnswer(addr, name); got != want || want != "" && err != nil {
 				t.Errorf("%s, set %s, fast %v: %s = %q (%v), want %q", strings.SplitN(ver, "\n", 2)[0], c.shape, c.fast, name, got, err, want)
@@ -405,6 +415,33 @@ func TestListDNSSingBoxRuntime(t *testing.T) {
 		ownAsked.Clear()
 		if t.Failed() {
 			t.Log(log.String())
+		}
+	}
+}
+
+// The names of a list go to sing-box 1.12 in a set of their own, and to no later version.
+func TestListNamesAreForOldCoresAlone(t *testing.T) {
+	p := listDNSGenProfile()
+	p.RoutingLists = []model.RoutingList{{ID: "set", Source: "https://lists.example/a.srs", Outbound: "nl", Enabled: true, OwnDNS: true}}
+	tag := HeldNamesTag(&p.RoutingLists[0])
+	for ver, want := range map[string]string{"1.12.17": tag, "1.13.21": "rs-set", "1.14.3": "rs-set", "1.15.0-alpha.12": "rs-set", "": "rs-set"} {
+		for names, want := range map[string]string{"set.example": want, "": "rs-set"} {
+			o := Options{MixedPort: 1080, DNSPort: 5353, CoreVersion: ver, ListNames: map[string][]string{"set": strings.Fields(names)}}
+			res, err := Generate(p, o)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dns, _ := json.Marshal(res.Config["dns"].(map[string]any)["rules"])
+			sets, _ := json.Marshal(res.Config["route"].(map[string]any)["rule_set"])
+			if !strings.Contains(string(dns), `"rule_set":["`+want+`"]`) {
+				t.Errorf("%s, names %q: rules %s, want %s", ver, names, dns, want)
+			}
+			if got := strings.Contains(string(sets), `"domain_suffix":["set.example"]`); got != (want == tag) {
+				t.Errorf("%s, names %q: sets %s", ver, names, sets)
+			}
+			if want == tag && strings.Contains(string(dns), listDNSNoName) {
+				t.Errorf("%s: a set of names alone needs no more: %s", ver, dns)
+			}
 		}
 	}
 }

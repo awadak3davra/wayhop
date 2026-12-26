@@ -655,7 +655,7 @@ Betreiben Sie keinen Router damit.
 
 ## Aus dem Quellcode bauen
 
-Nötig ist Go 1.25 oder neuer (die CI baut mit Go 1.27.5). Die Oberfläche ist in die Binärdatei
+Nötig ist Go 1.26 oder neuer (die CI baut mit Go 1.27.5). Die Oberfläche ist in die Binärdatei
 eingebettet, eine Änderung daran erfordert also einen neuen Build.
 
 ```powershell

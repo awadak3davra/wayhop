@@ -392,3 +392,22 @@ func TestDecideOpenWrt_NoAcceleratorStaysUnset(t *testing.T) {
 		t.Errorf("want an unset accelerator, got %+v", caps.Accel)
 	}
 }
+
+// netifd reads its handlers when it starts: wireguard-tools installed later left wireguard.sh on the
+// router and no such protocol in netifd, and the interface written for it stayed down.
+func TestAHandlerNetifdHasNotLoadedIsNotUsed(t *testing.T) {
+	files := []string{"amneziawg.sh", "wireguard.sh"}
+	loaded := parseProtoHandlers(`{"amneziawg":{"no_device":true},"static":{},"dhcp":{}}`)
+	if caps := decideOpenWrt(hostInputs{netifdProtos: files, netifdLoaded: loaded}); caps.NetifdProtos["wireguard"] || !caps.NetifdProtos["amneziawg"] {
+		t.Fatalf("handlers = %v, want amneziawg alone", caps.NetifdProtos)
+	}
+	for name, answer := range map[string]map[string]bool{
+		"both loaded":          {"amneziawg": true, "wireguard": true},
+		"no answer":            parseProtoHandlers("Command failed"),
+		"neither known by now": {"static": true}, // the restart is offered for the pair (awgnetifd.go)
+	} {
+		if caps := decideOpenWrt(hostInputs{netifdProtos: files, netifdLoaded: answer}); !caps.NetifdProtos["wireguard"] {
+			t.Errorf("%s: wireguard is gone", name)
+		}
+	}
+}

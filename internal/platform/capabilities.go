@@ -2,6 +2,7 @@ package platform
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -93,6 +94,7 @@ type hostInputs struct {
 	// OpenWrt surfaces.
 	lsmod          string          // `cat /proc/modules` / `lsmod` text
 	netifdProtos   []string        // base names from /lib/netifd/proto/*.sh (e.g. "amneziawg.sh")
+	netifdLoaded   map[string]bool // what the running netifd answers to `get_proto_handlers`; nil unknown
 	tools          map[string]bool // present CLIs: awg, wg, openvpn, sing-box
 	flowtableSysfs bool            // /sys/module/nf_flow_table exists (catches a BUILT-IN flowtable that /proc/modules omits)
 	// hwOffloadSysfs is the same lesson applied to the HARDWARE half. Looking for mtk_ppe / mtk_hnat
@@ -120,6 +122,12 @@ type hostInputs struct {
 func decideOpenWrt(in hostInputs) Capabilities {
 	lsmod := strings.ToLower(in.lsmod)
 	protos := protoSet(in.netifdProtos)
+	// netifd reads the handlers only when it starts. With wireguard-tools installed after that, an
+	// interface written as proto=wireguard stayed down until the next reboot, while the amneziawg handler
+	// netifd does have carries plain WireGuard (native.*.wireguard falls back to it).
+	if in.netifdLoaded["amneziawg"] && !in.netifdLoaded["wireguard"] {
+		delete(protos, "wireguard")
+	}
 
 	caps := Capabilities{
 		Platform: string(OpenWrt),
@@ -476,6 +484,7 @@ func DetectCapabilitiesObservedContext(ctx context.Context) (Capabilities, []str
 		}
 		if protos, ok := listProtoHandlersOK("/lib/netifd/proto"); ok {
 			in.netifdProtos = protos
+			in.netifdLoaded = loadedProtoHandlers(ctx)
 		} else {
 			probeErrors = append(probeErrors, "OpenWrt netifd protocol capability probe failed")
 		}
@@ -508,6 +517,29 @@ func DetectCapabilitiesObservedContext(ctx context.Context) (Capabilities, []str
 			SingboxPresent:  in.tools["sing-box"],
 		}, []string{"router platform capability probe could not identify the host"}
 	}
+}
+
+// loadedProtoHandlers asks the running netifd which protocols it knows; nil when it did not say.
+func loadedProtoHandlers(ctx context.Context) map[string]bool {
+	out, err := runCapabilityCommandBounded(ctx, capabilityProbeCommandTimeout, capabilityProbeCommandOutputLimit,
+		capabilityProbeCommandWaitDelay, "ubus", "call", "network", "get_proto_handlers")
+	if err != nil {
+		return nil
+	}
+	return parseProtoHandlers(out)
+}
+
+// parseProtoHandlers reads the object ubus prints: one key a handler.
+func parseProtoHandlers(raw string) map[string]bool {
+	var m map[string]json.RawMessage
+	if json.Unmarshal([]byte(raw), &m) != nil || len(m) == 0 {
+		return nil
+	}
+	set := make(map[string]bool, len(m))
+	for name := range m {
+		set[name] = true
+	}
+	return set
 }
 
 // commandExists reports whether a CLI is on PATH (best-effort).

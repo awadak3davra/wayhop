@@ -42,7 +42,7 @@ func TestATunnelsNameStaysWithADirectServerOfTheProfile(t *testing.T) {
 		p := dnsNamesProfile(c.servers, c.final, c.rules...)
 		p.RoutingLists = append(p.RoutingLists, remote)
 		p.DNS.ServeClients = true
-		res := gen_must(t, p, Options{MixedPort: 7890, DNSPort: 5353})
+		res := gen_must(t, p, Options{MixedPort: 7890, DNSPort: 5353, CoreVersion: checkedCore(t)})
 		got := ""
 		rules, _ := res.Config["dns"].(map[string]any)["rules"].([]map[string]any)
 		if len(rules) > 0 && rules[0]["disable_cache"] == true && slices.Equal(strs(rules[0]["domain"]), own.Domain) {

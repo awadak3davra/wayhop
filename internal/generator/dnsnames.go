@@ -1,6 +1,8 @@
 package generator
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"slices"
@@ -74,6 +76,54 @@ func listDNSRule(d *model.DNSSettings, id string) *model.ListDNS {
 		}
 	}
 	return nil
+}
+
+// NamesNeeded are the lists whose own lookups (RoutingList.OwnDNS) the core named by coreVersion may need the
+// names of. sing-box 1.12 goes through a downloaded set rule by rule and stops at the first that fits; a rule of
+// addresses alone fits every question there, so no form of the DNS rule sees the names behind it, and they
+// were asked at the default resolver. Given the names (Options.ListNames), the rule names a set of those.
+func NamesNeeded(p *model.Profile, coreVersion string) (out []*model.RoutingList) {
+	if m := coreMinor(coreVersion); m < 0 || m > 12 {
+		return nil
+	}
+	for i := range p.RoutingLists {
+		if rl := &p.RoutingLists[i]; rl.Enabled && rl.OwnDNS && rl.Source != "" && model.ListDNSApplies(rl) && singboxConsumableSource(rl) {
+			out = append(out, rl)
+		}
+	}
+	return out
+}
+
+// HeldNamesTag is the inline set with the names of rl's source: of that source alone, so the names of an
+// earlier one are not taken for them (server/listnames.go reads them back from the config).
+func HeldNamesTag(rl *model.RoutingList) string {
+	sum := sha256.Sum256([]byte(rl.Source))
+	return dnsNamesTag(rl.ID) + "~" + hex.EncodeToString(sum[:4])
+}
+
+// heldNames is tags with the downloaded set of the list given way to its names, where they are given.
+func (o Options) heldNames(p *model.Profile, listID string, tags []string) []string {
+	rl := p.RoutingListByID(listID)
+	if rl == nil || len(o.ListNames[listID]) == 0 || !slices.Contains(NamesNeeded(p, o.CoreVersion), rl) {
+		return tags
+	}
+	out := slices.Clone(tags)
+	for i, t := range out {
+		if t == "rs-"+listID {
+			out[i] = HeldNamesTag(rl)
+		}
+	}
+	return out
+}
+
+func heldNameSets(p *model.Profile, block map[string]any, opts Options) (sets []map[string]any) {
+	used := dnsUsedSets(block)
+	for _, rl := range NamesNeeded(p, opts.CoreVersion) {
+		if tag := HeldNamesTag(rl); used[tag] {
+			sets = append(sets, map[string]any{"tag": tag, "type": "inline", "rules": []map[string]any{{"domain_suffix": opts.ListNames[rl.ID]}}})
+		}
+	}
+	return sets
 }
 
 // kernelListSets are the downloaded sets the rules of block name for lists the fast plane keeps out of the core.

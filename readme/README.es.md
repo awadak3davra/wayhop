@@ -645,7 +645,7 @@ con ella.
 
 ## Compilar desde el código fuente
 
-Requiere Go 1.25 o posterior (la CI compila con Go 1.27.5). La interfaz va incluida en el binario,
+Requiere Go 1.26 o posterior (la CI compila con Go 1.27.5). La interfaz va incluida en el binario,
 así que un cambio en ella exige volver a compilar.
 
 ```powershell

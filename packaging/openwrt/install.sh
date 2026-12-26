@@ -196,7 +196,7 @@ awg_installer() { # tmpdir -> sets AWG_SH to a verified install-awg.sh; 1 when t
 with_awg() { # extra install-awg.sh args... -> 0 done, 1 failed, 2 refused
   hdr "AmneziaWG 3.1 (--with-awg)"
   _ad="$(mktemp -d 2>/dev/null)" || _ad=""
-  [ -n "$_ad" ] || { _ad="/tmp/wayhop-awg.$$"; (umask 077; mkdir -p "$_ad"); }
+  [ -n "$_ad" ] || { _ad="/tmp/wayhop-awg.$$"; (umask 077; mkdir "$_ad") || { warn "AmneziaWG NOT installed: $_ad already exists (WayHop itself is fine)"; return 1; }; }
   if ! awg_installer "$_ad"; then
     rm -rf "$_ad"; warn "AmneziaWG NOT installed: no verified install-awg.sh (WayHop itself is fine)"; return 1
   fi

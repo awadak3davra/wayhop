@@ -122,6 +122,14 @@ func TestFetchedDomainFeedKeepsTheCore(t *testing.T) {
 	}
 }
 
+// checkedCore is the version feedSingBoxCheck runs, "" without one: 1.15 refuses the schema of 1.12.
+func checkedCore(t *testing.T) string {
+	if bin := os.Getenv("WR_SINGBOX"); bin != "" {
+		return singboxVersionOf(t, bin)
+	}
+	return ""
+}
+
 func feedSingBoxCheck(t *testing.T, res *Result) {
 	t.Helper()
 	bin := os.Getenv("WR_SINGBOX")

@@ -2482,6 +2482,7 @@ func (s *Server) genOptionsWithPlan(p *model.Profile, c config.Config) (generato
 	// which only the router knows; read only when such a list exists. A policy it does not have stays
 	// unknown here, and Generate names it.
 	opts.NDMPolicies = s.reviewNDMPolicies(context.Background(), c, p).marks
+	opts.ListNames = s.listNames(c, p)
 	if (mode != "hybrid" && mode != "fast") || p == nil {
 		return opts, nil
 	}
