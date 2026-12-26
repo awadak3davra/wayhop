@@ -48,10 +48,28 @@ func (s *Server) listNames(cfg config.Config, prof *model.Profile) map[string][]
 	if len(unknown) == 0 {
 		return out
 	}
-	running := configInlineNames(cfg.SingBox.Config)
+	core, err := os.ReadFile(cfg.SingBox.Config)
+	if err != nil {
+		return out
+	}
+	running := configInlineNames(core)
 	for _, rl := range unknown {
 		if names := running[generator.HeldNamesTag(rl)]; len(names) > 0 {
 			out[rl.ID] = names
+		}
+	}
+	return out
+}
+
+// committedListNames are the names the applied config was given. What is built from it without an Apply (a
+// feed's swap, the check after an update) takes them: a list downloaded anew since would read as a change
+// of the core's config, and hold every other list's update until an Apply.
+func committedListNames(applied *executionMaterializationV1, prof *model.Profile) map[string][]string {
+	out := map[string][]string{}
+	running := configInlineNames(applied.Core.Config)
+	for i := range prof.RoutingLists {
+		if rl := &prof.RoutingLists[i]; len(running[generator.HeldNamesTag(rl)]) > 0 {
+			out[rl.ID] = running[generator.HeldNamesTag(rl)]
 		}
 	}
 	return out
@@ -74,10 +92,9 @@ func (s *Server) heldListNames(rl *model.RoutingList) (names []string, known boo
 	return nil, false
 }
 
-// configInlineNames are the names of the inline sets of the core config at file, by tag.
-func configInlineNames(file string) map[string][]string {
-	b, err := os.ReadFile(file)
-	if err != nil {
+// configInlineNames are the names of the inline sets of a core config, by tag.
+func configInlineNames(config []byte) map[string][]string {
+	if len(config) == 0 {
 		return nil
 	}
 	var c struct {
@@ -90,7 +107,7 @@ func configInlineNames(file string) map[string][]string {
 			} `json:"rule_set"`
 		}
 	}
-	if err := json.Unmarshal(b, &c); err != nil {
+	if err := json.Unmarshal(config, &c); err != nil {
 		log.Printf("list names: the running core config was not read: %v", err)
 		return nil
 	}

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 	"wayhop/internal/generator"
 	"wayhop/internal/model"
 	"wayhop/internal/pbr"
+	"wayhop/internal/store"
 )
 
 // sing-box 1.12 is given the names of a list that starts with addresses: read when a Review opens, and taken
@@ -100,5 +102,56 @@ func TestListNamesForOldCores(t *testing.T) {
 	core("1.13.21")
 	if got := s.listNames(s.config(), &prof); got != nil {
 		t.Fatalf("1.13 reads the list itself, got %v", got)
+	}
+}
+
+// A list whose names changed since the Apply is not a change of the core's config for what is built without
+// one: the update of another list went on hold, and the check after a WayHop update asked for an Apply.
+func TestListNamesNewContentHoldsNoOtherList(t *testing.T) {
+	s, _ := applytest_server(t)
+	s.cfg.RoutingMode = "hybrid"
+	s.cfg.SingBox.Bin = filepath.Join(t.TempDir(), "sing-box")
+	if err := os.WriteFile(s.cfg.SingBox.Bin, []byte("#!/bin/sh\necho sing-box version 1.12.17\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	apply_seedVLESS(t, s)
+	if err := s.store.SetDNS(&model.DNSSettings{Enabled: true, ServeClients: true, Final: reviewDoH.Tag, Servers: []model.DNSServer{reviewDoH}}); err != nil {
+		t.Fatal(err)
+	}
+	const src = "https://lists.example/split.srs"
+	for _, rl := range []model.RoutingList{
+		{ID: "split", Name: "split", Source: src, Outbound: "v1", Enabled: true, OwnDNS: true},
+		{ID: "core", Name: "core", Outbound: "v1", Enabled: true, CIDRSource: "https://feed.example/core", CIDRCache: feedCIDRs(4000, 100), AutoApply: on()},
+	} {
+		if err := s.store.UpsertRoutingList(rl); err != nil {
+			t.Fatal(err)
+		}
+	}
+	held := func(name string) {
+		s.fastDNS.mu.Lock()
+		defer s.fastDNS.mu.Unlock()
+		s.fastDNS.remote = map[string]fastRemoteEntry{"split": {fetched: time.Now(), set: pbr.RemoteSet{Source: src,
+			AddressRule: true, Domains: []string{name}, CIDRs: []string{"203.0.113.0/24"}}}}
+	}
+	held("one.example")
+	if _, aerr := s.runApply(context.Background(), applyRequest{Save: true}); aerr != nil {
+		t.Fatalf("apply: %v", aerr.body())
+	}
+	base := s.committedRevision()
+	if !strings.Contains(string(base.Materialization.Core.Config), "one.example") {
+		t.Fatalf("the applied config has no names: %s", base.Materialization.Core.Config)
+	}
+	held("two.example")
+	if diff, err := s.engineDiff(context.Background(), base); err != nil || slices.Contains(diff, enginePlaneCore) {
+		t.Errorf("the check after an update: %v, %v", diff, err)
+	}
+	if _, err := s.store.SetRoutingListCaches(map[string]store.CacheUpdate{"core": {Source: "https://feed.example/core", CIDRs: feedCIDRs(4000, 110)}}); err != nil {
+		t.Fatal(err)
+	}
+	if swap, hold, err := s.feedPrepare(context.Background(), []string{"core"}); err != nil || hold != "" || swap == nil {
+		t.Errorf("the other list: swap %v, hold %q, %v", swap != nil, hold, err)
+	}
+	if got := s.listNames(s.config(), &base.Desired.Profile)["split"]; !slices.Equal(got, []string{"two.example"}) {
+		t.Errorf("the next Apply takes %v", got)
 	}
 }
