@@ -95,7 +95,7 @@ func WireguardCommands(e model.Endpoint, o WireguardOpts) ([]string, error) {
 	if priv == "" || peer == "" {
 		return nil, fmt.Errorf("endpoint %q: missing private_key/peer_public_key", e.ID)
 	}
-	// Refused, not skipped, for the reason AWGObfuscationDropped exists: a tunnel without the server's
+	// Refused, not skipped: a tunnel without the server's
 	// 3.x settings comes up on the router and is never answered. The native planner refuses such an
 	// endpoint first; this is the writer holding the same line.
 	if e.Protocol == model.ProtoAmneziaWG {
@@ -154,12 +154,13 @@ func WireguardCommands(e model.Endpoint, o WireguardOpts) ([]string, error) {
 	// the key bytes; this is the belt for all the rest).
 	add := func(s string) { c = append(c, ndmLine(s)) }
 	add(fmt.Sprintf("interface Wireguard%d", o.Index))
-	add("description " + ndmQuote(name))
+	add("description " + ndmDescription(name, e.ID))
 	add("security-level public")
 
 	hasV6 := false
 	var v6Addrs []string
 	for _, a := range util.LocalAddrs(p) {
+		a = util.TunnelAddr(a, nil)
 		am, err := cidrToAddrMask(a)
 		if err != nil {
 			continue
@@ -199,7 +200,7 @@ func WireguardCommands(e model.Endpoint, o WireguardOpts) ([]string, error) {
 		add("ping-check profile " + o.PingProfile)
 	}
 	add("wireguard private-key " + wgKey(priv))
-	if asc := ascArgs(p); asc != "" {
+	if asc := ascArgs(p, isAWG); asc != "" {
 		add("wireguard asc " + asc)
 	}
 	add("wireguard peer " + wgKey(peer))
@@ -231,25 +232,30 @@ func WireguardCommands(e model.Endpoint, o WireguardOpts) ([]string, error) {
 	return c, nil
 }
 
-// AWGObfuscationDropped reports that this endpoint is configured as AmneziaWG but its 9-arg
-// obfuscation base is incomplete, so the rendered interface carries NO `wireguard asc` line and the
-// router runs it as plain WireGuard. Dropping the line is right for a WG endpoint - it has no such
-// params - but for an AWG one it is a DOWNGRADE, and it used to happen in silence: the panel showed
-// AmneziaWG with the boxes the operator filled in, the router ran an unobfuscated tunnel. Against an
-// AmneziaWG peer that simply never answers; against a plain-WG peer it works, and the operator
-// believes they have obfuscation they do not have.
-func AWGObfuscationDropped(e model.Endpoint) bool {
-	return e.Engine == model.EngineAmneziaWG && ascArgs(e.Params) == ""
-}
+// ascUnset is what AmneziaWG does with each of ascBase left out: no junk packets, no padding, and
+// WireGuard's own message types.
+var ascUnset = map[string]string{"jc": "0", "jmin": "0", "jmax": "0", "s1": "0", "s2": "0", "h1": "1", "h2": "2", "h3": "3", "h4": "4"}
 
-// ascArgs builds the `wireguard asc` argument string from the model's obfuscation params,
-// or "" when the 9-arg base is incomplete (a plain WireGuard endpoint → no asc line).
-func ascArgs(p map[string]any) string {
+// ascArgs builds the `wireguard asc` argument string from the model's obfuscation params, or "" for a
+// connection without any. The line takes all nine base values, and a .conf may leave some out (Jc, Jmin
+// and Jmax alone are what a plain WireGuard server is called with): for an AmneziaWG connection those are
+// written as what unset means to every other client. Without the line the router ran such a connection as
+// plain WireGuard, which its server may not answer and which hides nothing.
+func ascArgs(p map[string]any, isAWG bool) string {
+	if isAWG && len(awg.Beyond(p, awg.GenNone)) == 0 {
+		return ""
+	}
 	var args []string
 	for _, k := range ascBase {
 		v := numStr(p[k])
+		if v == "" && !isAWG {
+			return ""
+		}
+		if v == "" && k == "jmax" {
+			v = numStr(p["jmin"]) // junk no larger than its own least size is a length below zero
+		}
 		if v == "" {
-			return "" // not a full AWG param set → plain WireGuard (no obfuscation)
+			v = ascUnset[k]
 		}
 		args = append(args, v)
 	}
@@ -357,6 +363,19 @@ func ndmQuote(s string) string {
 		return `"` + strings.ReplaceAll(s, `"`, ``) + `"`
 	}
 	return s
+}
+
+// ndmDescription is a connection's name as the `description` argument. The name is free text: a quote
+// or a closing backslash would leave the argument open, a tab would cut the line inside its quotes
+// (ndmLine), and a name with nothing usable in it would leave the argument out, each of which has the
+// whole block refused. It is cut at a line break like every other value; with nothing left, id names it.
+func ndmDescription(name, id string) string {
+	name = ndmLine(strings.ReplaceAll(name, "\t", " "))
+	name = strings.TrimRight(strings.ReplaceAll(name, `"`, ""), `\`)
+	if strings.TrimSpace(name) == "" {
+		name = id
+	}
+	return ndmQuote(name)
 }
 
 func str(p map[string]any, k string) string {

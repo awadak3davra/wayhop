@@ -28,12 +28,14 @@ func TestParseProcStartTicks(t *testing.T) {
 	}
 }
 
-func TestParseBootTime(t *testing.T) {
-	if v, ok := parseBootTime("cpu  1 2 3\nbtime 1760600000\nprocesses 9\n"); !ok || v != 1760600000 {
-		t.Errorf("btime %d %v", v, ok)
+func TestParseUptime(t *testing.T) {
+	if v, ok := parseUptime("67863.92 1411198.50\n"); !ok || v.Round(10*time.Millisecond) != 67863920*time.Millisecond {
+		t.Errorf("uptime %v %v", v, ok)
 	}
-	if _, ok := parseBootTime("cpu 1 2 3\n"); ok {
-		t.Error("no btime parsed")
+	for _, bad := range []string{"", "x 1", "0.00 0.00"} {
+		if _, ok := parseUptime(bad); ok {
+			t.Errorf("%q parsed", bad)
+		}
 	}
 }
 
@@ -50,7 +52,7 @@ func TestNetifdStartTime(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	write("stat", "cpu 1 2 3\nbtime 1760600000\n")
+	write("uptime", "100.50 90.00\n")
 	write("1/comm", "procd\n")
 	write("1/stat", "1 (procd) S 0 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 5 0 0 0")
 	write("self/comm", "wayhop\n")
@@ -59,9 +61,9 @@ func TestNetifdStartTime(t *testing.T) {
 	}
 	write("812/comm", "netifd\n")
 	write("812/stat", "812 (netifd) S 1 812 812 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 2345 0 0 0")
-	got, ok := netifdStartTime(proc)
-	if want := time.Unix(1760600000, 0).Add(23450 * time.Millisecond); !ok || !got.Equal(want) {
-		t.Errorf("start %v %v, want %v", got, ok, want)
+	got, ok := netifdStartTime(proc) // up 100.50 s, started 23.45 s after boot
+	if ago := time.Since(got); !ok || ago < 77050*time.Millisecond || ago > 78*time.Second {
+		t.Errorf("started %v ago (%v), want 77.05 s", ago, ok)
 	}
 }
 

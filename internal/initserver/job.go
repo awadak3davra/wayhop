@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strconv"
 	"sync"
+	"time"
 )
 
 // StepState is the outcome of one provisioning/hardening step.
@@ -144,6 +145,25 @@ func (j *Job) Snapshot() JobView {
 		ID: j.id, Kind: j.kind, ServerID: j.serverID,
 		Steps: steps, Console: console, Done: j.done, OK: j.ok, Result: result,
 	}
+}
+
+// ForgetAfter takes one value out of the job's result once d has passed: a private key is for the page
+// that asked for it, and a job stays readable until 32 newer ones or a restart.
+func (j *Job) ForgetAfter(key string, d time.Duration) {
+	time.AfterFunc(d, func() {
+		j.mu.Lock()
+		defer j.mu.Unlock()
+		if _, has := j.result[key]; !has {
+			return
+		}
+		result := make(map[string]any, len(j.result))
+		for k, v := range j.result {
+			if k != key {
+				result[k] = v
+			}
+		}
+		j.result = result
+	})
 }
 
 // maxJobHistory is the rolling cap on jobs the manager keeps in memory.

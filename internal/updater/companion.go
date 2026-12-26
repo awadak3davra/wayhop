@@ -61,7 +61,11 @@ func companionReleases(rels []Release, prefix string) []Release {
 		}
 		byVer := map[string][]Asset{}
 		var vers []string // in asset order, so one release carrying two versions still lists stably
+		var signed []Asset
 		for _, a := range r.Assets {
+			if a.Name == releaseSumsName || a.Name == releaseSumsName+".sig" {
+				signed = append(signed, a)
+			}
 			if v, ok := companionVersion(a.Name, prefix); ok {
 				if _, dup := byVer[v]; !dup {
 					vers = append(vers, v)
@@ -80,6 +84,7 @@ func companionReleases(rels []Release, prefix string) []Release {
 				Name:       fmt.Sprintf("%s%s (shipped with WayHop %s)", prefix, v, r.Tag),
 				Prerelease: r.Prerelease,
 				Assets:     assets,
+				signed:     signed,
 			}
 			if !seen {
 				order = append(order, v)

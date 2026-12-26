@@ -140,7 +140,7 @@ func parseClash(text string) (eps []model.Endpoint, errs, notes []string) {
 	if len(proxies) == 0 {
 		return nil, []string{"clash: no proxies found under proxies:"}, nil
 	}
-	seen := map[string]bool{}
+	seen := map[string]int{}
 	for i, p := range proxies {
 		if why := p[clashBadEntry]; why != "" {
 			errs = append(errs, fmt.Sprintf("clash proxy #%d: %s", i+1, why))
@@ -162,6 +162,7 @@ func parseClash(text string) (eps []model.Endpoint, errs, notes []string) {
 		for _, n := range muxNotes {
 			notes = append(notes, fmt.Sprintf("clash proxy %q: %s", p["name"], n))
 		}
+		e.Name = cleanName(e.Name)
 		if e.ID == "" {
 			e.ID = genID(e)
 		}
@@ -252,8 +253,14 @@ func extractProxies(text string) ([]proxyMap, error) {
 	// cur holds the raw (untrimmed) lines of the current block-style proxy so the
 	// block parser can use indentation to resolve nested *-opts mappings.
 	var cur []string
+	size := 0 // of cur
 	flush := func() error {
 		if len(cur) == 0 {
+			return nil
+		}
+		if size > maxEntrySize {
+			cur = nil
+			out = append(out, proxyMap{clashBadEntry: errEntryTooLong.Error()})
 			return nil
 		}
 		pm, err := parseBlockProxy(cur)
@@ -299,6 +306,9 @@ func extractProxies(text string) ([]proxyMap, error) {
 			if err := flush(); err != nil {
 				return nil, err
 			}
+			if len(out) >= maxEntries {
+				return nil, errTooManyEntries
+			}
 			item := strings.TrimSpace(ln[dash+1:])
 			// Strip a trailing inline comment (e.g. `- {...}  # node name`) so the
 			// flow-mapping `}`-suffix check and the block field below see clean
@@ -307,7 +317,7 @@ func extractProxies(text string) ([]proxyMap, error) {
 			item = strings.TrimSpace(stripInlineComment(item))
 			if strings.HasPrefix(item, "{") {
 				// Flow-style on the dash line.
-				pm, err := parseFlowMapping(item)
+				pm, err := parseFlowEntry(item)
 				if err != nil {
 					pm = proxyMap{clashBadEntry: err.Error()}
 				}
@@ -318,11 +328,13 @@ func extractProxies(text string) ([]proxyMap, error) {
 			// just after the dash. We synthesize a column so the block parser sees
 			// the dash-line field at the shallowest level, and deeper fields nest
 			// under it. The dash column + 2 ("- " width) is the field's real column.
-			cur = []string{strings.Repeat(" ", dash+2) + item}
+			cur, size = []string{strings.Repeat(" ", dash+2) + item}, dash+len(item)
 			continue
 		}
 		// Continuation field of the current block proxy — keep raw indentation.
-		cur = append(cur, ln)
+		if size += len(ln); size <= maxEntrySize {
+			cur = append(cur, ln)
+		}
 	}
 	if err := flush(); err != nil {
 		return nil, err
@@ -339,15 +351,19 @@ func parseInlineSeq(s string) ([]proxyMap, error) {
 	}
 	inner := s[1 : len(s)-1]
 	var out []proxyMap
-	for _, frag := range splitTopLevel(inner, ',') {
+	frags := splitTopLevelMax(inner, ',', maxEntries)
+	if len(frags) > maxEntries {
+		return nil, errTooManyEntries
+	}
+	for _, frag := range frags {
 		frag = strings.TrimSpace(frag)
 		if frag == "" {
 			continue
 		}
 		if !strings.HasPrefix(frag, "{") {
-			return nil, fmt.Errorf("inline proxies entry is not a mapping: %q", frag)
+			return nil, errors.New("inline proxies entry is not a mapping") // not quoted: it may hold a password
 		}
-		pm, err := parseFlowMapping(frag)
+		pm, err := parseFlowEntry(frag)
 		if err != nil {
 			pm = proxyMap{clashBadEntry: err.Error()}
 		}
@@ -393,7 +409,7 @@ func parseBlockProxy(lines []string) (proxyMap, error) {
 			k := stack[len(stack)-1].prefix
 			if pm[k] == "" {
 				pm[k] = item
-			} else {
+			} else if len(pm[k]) < maxListField {
 				pm[k] = pm[k] + "," + item
 			}
 			continue
@@ -434,6 +450,14 @@ func parseBlockProxy(lines []string) (proxyMap, error) {
 		pm[dotted] = unquote(val)
 	}
 	return pm, nil
+}
+
+// parseFlowEntry is parseFlowMapping for a whole proxy, which has a length it cannot pass.
+func parseFlowEntry(s string) (proxyMap, error) {
+	if len(s) > maxEntrySize {
+		return nil, errEntryTooLong
+	}
+	return parseFlowMapping(s)
 }
 
 // parseFlowMapping parses an inline flow mapping `{k: v, k2: {a: b}, ...}` into a
@@ -477,7 +501,8 @@ func foldFlowMapping(s, prefix string, pm proxyMap, depth int) error {
 		}
 		key, val, ok := splitYAMLKV(pair)
 		if !ok {
-			return fmt.Errorf("malformed flow pair %q", pair)
+			// Not quoted: the reason goes to the log, and the pair may be a password or a piece of one.
+			return errors.New("malformed flow pair (the colon needs a space after it, and a value with a comma needs quotes)")
 		}
 		dotted := key
 		if prefix != "" {
@@ -539,6 +564,8 @@ func proxyToEndpoint(p proxyMap) (*model.Endpoint, error) {
 		return clashTUIC(p, server, port, name)
 	case "wireguard", "wg":
 		return clashWireGuard(p, server, port, name)
+	case "masque":
+		return nil, errMASQUE
 	default:
 		return nil, fmt.Errorf("unsupported clash proxy type %q", typ)
 	}
@@ -890,7 +917,7 @@ func clashWireGuard(p proxyMap, server string, port int, name string) (*model.En
 	// Every other WG import leg reads it (share-link, .conf, sing-box JSON) and WayHop's own clash
 	// EXPORT emits `persistent-keepalive` — without this read the export→re-import round-trip
 	// silently loses it.
-	if ka := atoiDefault(util.FirstNonEmpty(p["persistent-keepalive"], p["persistent_keepalive"]), 0); ka > 0 && ka <= 65535 {
+	if ka := keepaliveSeconds(util.FirstNonEmpty(p["persistent-keepalive"], p["persistent_keepalive"])); ka > 0 {
 		e.Params["persistent_keepalive"] = ka
 	}
 	return e, nil
@@ -1103,7 +1130,10 @@ func joinListElems(v string) string {
 
 // splitTopLevel splits s on sep, but only at brace/bracket depth 0 and outside
 // quotes — so a nested flow mapping `{a: {b: c}, d: e}` splits into two pairs.
-func splitTopLevel(s string, sep byte) []string {
+func splitTopLevel(s string, sep byte) []string { return splitTopLevelMax(s, sep, 0) }
+
+// splitTopLevelMax is splitTopLevel that stops at max parts and returns the rest as one more (0 = all).
+func splitTopLevelMax(s string, sep byte, max int) []string {
 	var out []string
 	depth := 0
 	var quote byte
@@ -1129,6 +1159,9 @@ func splitTopLevel(s string, sep byte) []string {
 			if depth == 0 {
 				out = append(out, s[start:i])
 				start = i + 1
+				if max > 0 && len(out) >= max {
+					return append(out, s[start:])
+				}
 			}
 		}
 	}

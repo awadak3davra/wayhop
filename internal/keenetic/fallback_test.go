@@ -1,7 +1,6 @@
 package keenetic
 
 import (
-	"strings"
 	"testing"
 
 	"wayhop/internal/generator"
@@ -105,17 +104,22 @@ func TestSingboxFallbackCarriesTheProbeInbound(t *testing.T) {
 		}
 	}
 
-	// A port inside the SOCKS block would be a second listener on it: no probe inbound then.
+	// A port inside the SOCKS block would be a second listener on it: the block steps over it.
 	plan, err = SingboxFallback([]*model.Endpoint{vless, hy2}, FallbackOptions{ProbePort: 11801})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if findByTag(plan.Config["inbounds"].([]map[string]any), generator.ProbeInboundTag) != nil {
-		t.Error("probe inbound on a SOCKS port")
+	ports := map[any]any{}
+	for _, in := range plan.Config["inbounds"].([]map[string]any) {
+		if p := in["listen_port"]; p != nil {
+			if ports[p] != nil {
+				t.Errorf("%v and %v both listen on %v", ports[p], in["tag"], p)
+			}
+			ports[p] = in["tag"]
+		}
 	}
-	// ...and said: silently dropped, every exit read "Apply once" however often it was Applied.
-	if len(plan.Warnings) != 1 || !strings.Contains(plan.Warnings[0], "probe port 11801") {
-		t.Errorf("warnings = %q, want the dropped probe named", plan.Warnings)
+	if len(ports) != 3 || ports[11801] != generator.ProbeInboundTag {
+		t.Errorf("listeners %v, want two SOCKS ports and the probe on 11801", ports)
 	}
 }
 

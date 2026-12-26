@@ -93,6 +93,11 @@ const (
 	feedHoldOffline    = "the router had no connectivity before the update; it is tried again at the next refresh"
 	feedHoldRevertedBy = "connectivity was lost after the update, so the previous list was put back"
 	feedHoldChanged    = "the feed was downloaded again while this update was being decided; it is decided again at the next check"
+	// What one list's update can need beyond the swap (feedOnlyDelta): these hold that list alone.
+	feedHoldCore   = "this update needs a core restart, so it waits for Review & Apply"
+	feedHoldTunnel = "this update needs a tunnel restart, so it waits for Review & Apply"
+	feedHoldNative = "this update changes the router's own tunnels or routes, so it waits for Review & Apply"
+	feedHoldKernel = "the kernel routing plane does not carry this list here, so it waits for Review & Apply"
 	// feedHoldMigrate: the core in service was applied by a build that kept downloaded entries inside
 	// its config; one Apply moves them to the rule-set files, after which updates need no restart.
 	feedHoldMigrate = "this router still carries the list inside the proxy core's config: apply the WayHop update row once " +
@@ -113,6 +118,7 @@ type feedListState struct {
 	Content  string    // feedContentKey of the downloaded content that decision was about
 	Applied  time.Time // the last automatic update that went into service (feedAutoMinGap)
 	ViaWAN   bool      // the last fetch left over the provider although the list downloads through a tunnel
+	Through  string    // the connection the last fetch came through because the source did not open directly
 	Next     time.Time // the refresh loop's next attempt
 	Fetched  time.Time // the last fetch that answered, changed or not
 	Manually bool      // the decision was the user's "Apply source updates only"
@@ -348,15 +354,17 @@ func (s *Server) feedProtected(ctx context.Context, p model.Profile) []netip.Pre
 	// a timeout each, a large subscription on a dead resolver held the refresh loop for minutes.
 	names := map[string]bool{}
 	for _, e := range p.Endpoints {
-		if !e.Enabled || e.Server == "" {
+		if !e.Enabled {
 			continue
 		}
-		if a, err := netip.ParseAddr(e.Server); err == nil {
-			a = a.Unmap()
-			out = append(out, netip.PrefixFrom(a, a.BitLen()))
-			continue
+		for _, server := range e.ServerAddresses() {
+			if a, err := netip.ParseAddr(server); err == nil {
+				a = a.Unmap()
+				out = append(out, netip.PrefixFrom(a, a.BitLen()))
+				continue
+			}
+			names[server] = true
 		}
-		names[e.Server] = true
 	}
 	lctx, cancel := context.WithTimeout(ctx, feedLookupBudget)
 	defer cancel()
@@ -625,18 +633,18 @@ func feedOnlyDelta(prev, next *executionMaterializationV1) string {
 			len(prev.Core.RuleSets) == 0 && len(next.Core.RuleSets) != 0 {
 			return feedHoldMigrate
 		}
-		return "this update needs a core restart, so it waits for Review & Apply"
+		return feedHoldCore
 	}
 	if prev.PluginAction != next.PluginAction || !same(prev.Plugins, next.Plugins) {
-		return "this update needs a tunnel restart, so it waits for Review & Apply"
+		return feedHoldTunnel
 	}
 	if diff := nativeTargetDiff(prev.nativeTarget(), next.nativeTarget()); len(diff) > 0 {
 		log.Printf("feed auto-apply: the native plan differs in %s", strings.Join(diff, ", "))
-		return "this update changes the router's own tunnels or routes, so it waits for Review & Apply"
+		return feedHoldNative
 	}
 	if feedKernelDiffers(prev, next) &&
 		(prev.Kernel.Action != ExecutionEnsurePresent || next.Kernel.Action != ExecutionEnsurePresent) {
-		return "the kernel routing plane does not carry this list here, so it waits for Review & Apply"
+		return feedHoldKernel
 	}
 	return ""
 }
@@ -668,7 +676,9 @@ func feedRuleSetsDiffer(prev, next *executionMaterializationV1) bool {
 // nativeTargetDiff names the top-level fields in which two native plans differ, leaving out what is
 // evidence of the capture rather than something installed: on KeeneticOS the running-config hash
 // changes with any NDM edit (a failover re-point, a change made in the router's own UI) and the
-// read-back `ip global` priorities with the router's state, while the plan installs exactly the same.
+// read-back `ip global` priorities with the router's state, while the plan installs exactly the same. So
+// does the list of interfaces kept from the plan before: the first Apply creates them, every later plan
+// keeps them, and their commands are compared on their own.
 // Comparing them held every feed update on a Keenetic as "changes the router's own tunnels".
 func nativeTargetDiff(a, b *nativeplan.Plan) []string {
 	norm := func(p *nativeplan.Plan) map[string]json.RawMessage {
@@ -678,7 +688,7 @@ func nativeTargetDiff(a, b *nativeplan.Plan) []string {
 		c := *p
 		if c.Keenetic != nil {
 			k := *c.Keenetic
-			k.RunningConfigRev, k.GlobalPriorityWas, k.GlobalPriorityOwn, k.Warnings = "", nil, nil, nil
+			k.RunningConfigRev, k.GlobalPriorityWas, k.GlobalPriorityOwn, k.Warnings, k.KeptInterfaces = "", nil, nil, nil, nil
 			c.Keenetic = &k
 		}
 		raw, err := json.Marshal(c)
@@ -945,6 +955,30 @@ func (s *Server) feedApplyJudged(ctx context.Context, ids []string, judged map[s
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), applyDetachedTimeout)
 	defer cancel()
 	swap, hold, err := s.feedPrepare(ctx, ids)
+	if err == nil && len(ids) > 1 && slices.Contains([]string{feedHoldCore, feedHoldTunnel, feedHoldNative, feedHoldKernel}, hold) {
+		// One of them cannot go in this way; the others still can. Held together, every list's updates
+		// stopped for as long as nobody applied that one by hand.
+		var able, waits []string
+		for _, id := range ids {
+			_, why, perr := s.feedPrepare(ctx, []string{id})
+			if perr == nil && why == "" {
+				able = append(able, id)
+				continue
+			}
+			if perr != nil {
+				why = "the update could not be prepared: " + perr.Error()
+			}
+			res.Held[id] = why
+			waits = append(waits, id)
+		}
+		if len(able) > 0 && len(waits) > 0 {
+			for _, id := range waits {
+				s.noteFeedOutcomes([]string{id}, feedOutcomeHeld, res.Held[id], manual, before, nil)
+			}
+			ids = able
+			swap, hold, err = s.feedPrepare(ctx, ids)
+		}
+	}
 	switch {
 	case err != nil:
 		return holdAll("the update could not be prepared: " + err.Error())
@@ -1139,6 +1173,8 @@ type feedStatusView struct {
 	Error       string `json:"error,omitempty"`
 	Fails       int    `json:"fails,omitempty"`
 	FailSince   int64  `json:"fail_since,omitempty"`
+	Through     string `json:"through,omitempty"` // the connection the last fetch came through: the source did not open directly
+	NoWay       bool   `json:"no_way,omitempty"`  // the last fetch failed directly and through the list's own connection both
 	AutoApply   bool   `json:"auto_apply"`
 	AutoDefault bool   `json:"auto_apply_default"`
 	LastAt      int64  `json:"last_at,omitempty"`
@@ -1178,6 +1214,7 @@ func (s *Server) handleRoutingFeeds(w http.ResponseWriter, _ *http.Request) {
 			v.WrittenAt = at * 1000
 		}
 		st := s.feedState(d.ID)
+		v.Through = st.Through
 		if at := s.cidrCheckedAt(d.ID); at > 0 {
 			v.FetchedAt = at * 1000
 		}
@@ -1193,7 +1230,7 @@ func (s *Server) handleRoutingFeeds(w http.ResponseWriter, _ *http.Request) {
 			v.NextAt = time.Unix(last, 0).Add(time.Duration(cidrIntervalHours(d)) * time.Hour).UnixMilli()
 		}
 		if f, ok := fails[d.ID]; ok && f.feeds == feedsOf(d) {
-			v.Error, v.Fails, v.FailSince = f.err, f.fails, f.since.UnixMilli()
+			v.Error, v.Fails, v.FailSince, v.NoWay = f.err, f.fails, f.since.UnixMilli(), len(f.noWay) != 0
 		}
 		if st.Outcome != "" {
 			v.LastAt, v.LastOutcome, v.LastReason = st.At.UnixMilli(), st.Outcome, st.Reason

@@ -1,6 +1,8 @@
 package changeset
 
 import (
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -290,5 +292,105 @@ func TestDiff_TLSCredentialsNotRendered(t *testing.T) {
 				t.Errorf("TLS credential leaked into the diff: %q in %+v", leak, c)
 			}
 		}
+	}
+}
+
+// A tunnel's own addresses are shown as they are, from the store's form and the importer's; its peers, which
+// carry keys, never are.
+func TestDiff_TunnelAddressesAreShown(t *testing.T) {
+	peers := func(port int) []any {
+		return []any{map[string]any{"server": "192.0.2.1", "port": port, "pre_shared_key": "hidden-psk"}}
+	}
+	prof := func(addr any, port int) model.Profile {
+		return model.Profile{Endpoints: []model.Endpoint{{ID: "wg", Name: "wg", Enabled: true, Engine: model.EngineSingBox,
+			Protocol: model.ProtoWireGuard, Params: map[string]any{"local_address": addr, "peers": peers(port)}}}}
+	}
+	got := map[string]string{}
+	for _, c := range Diff("a", "b", prof([]any{"10.77.0.2/32", "fd00::2/128"}, 1), prof([]string{"10.77.0.4/32"}, 2), config.Config{}, config.Config{}).Changes {
+		got[c.Field] = c.Before + " > " + c.After
+	}
+	if want := "10.77.0.2/32, fd00::2/128 > 10.77.0.4/32"; got["Local address"] != want {
+		t.Errorf("Local address: %q, want %q", got["Local address"], want)
+	}
+	if want := structuredValue + " > " + structuredValue; got["Peers"] != want {
+		t.Errorf("Peers: %q, want %q", got["Peers"], want)
+	}
+	if strings.Contains(fmt.Sprint(got), "hidden-psk") {
+		t.Errorf("a peer's key is shown: %v", got)
+	}
+	for _, v := range []any{[]any{map[string]any{"key": "x"}}, []any{strings.Repeat("a", 300)}, map[string]any{"a": "b"}} {
+		if w := addressesWord(v); w != structuredValue {
+			t.Errorf("addressesWord(%v) = %q", v, w)
+		}
+	}
+}
+
+// A tunnel from a .conf holds its peer twice. A new server and key are rows of their own and not a third for
+// the copy, undoing one of them moves the copy too, and undoing all of them leaves nothing behind.
+func TestUndo_FirstPeerFollows(t *testing.T) {
+	prof := func(server, key, ips string) model.Profile {
+		e := model.Endpoint{ID: "wg", Name: "wg", Enabled: true, Engine: model.EngineSingBox, Protocol: model.ProtoWireGuard,
+			Server: server, Port: 51820, Params: map[string]any{"peer_public_key": key,
+				"peers": []any{map[string]any{"allowed_ips": []any{ips}}}}}
+		model.SettleFirstPeer(&e)
+		return model.Profile{Endpoints: []model.Endpoint{e}}
+	}
+	fields := func(b, d model.Profile) (out []string) {
+		for _, c := range Diff("a", "b", b, d, config.Config{}, config.Config{}).Changes {
+			out = append(out, c.Field)
+		}
+		slices.Sort(out)
+		return out
+	}
+	base, desired := prof("192.0.2.1", "k1", "0.0.0.0/0"), prof("192.0.2.2", "k2", "0.0.0.0/0")
+	if got := fields(base, desired); !slices.Equal(got, []string{"Peer public key", "Server"}) {
+		t.Fatalf("rows: %v", got)
+	}
+	if got := fields(base, prof("192.0.2.1", "k1", "10.0.0.0/8")); !slices.Equal(got, []string{"Peers"}) {
+		t.Fatalf("other allowed addresses: %v", got)
+	}
+	for _, f := range []string{"Server", "Peer public key"} {
+		next, _, err := Undo(base, desired, config.Config{}, config.Config{}, UndoRequest{Scope: "field", ObjectType: "endpoint", ID: "wg", Field: f})
+		if err != nil {
+			t.Fatal(err)
+		}
+		desired = next
+		if f == "Server" && !sameJSON(desired, prof("192.0.2.1", "k2", "0.0.0.0/0")) {
+			t.Errorf("the server alone undone: %v", desired.Endpoints[0].Params["peers"])
+		}
+	}
+	if !sameJSON(desired, base) {
+		t.Errorf("all undone: %v, want %v", desired.Endpoints[0].Params, base.Endpoints[0].Params)
+	}
+}
+
+// The servers of an OpenVPN profile with several remotes follow the same way: the core dials that list only,
+// so an undone Server row left it calling the new one.
+func TestUndo_FirstServerOfOpenVPNFollows(t *testing.T) {
+	prof := func(server string, port int) model.Profile {
+		e := model.Endpoint{ID: "ov", Name: "ov", Enabled: true, Engine: model.EngineSingBox, Protocol: model.ProtoOpenVPN,
+			Server: server, Port: port, Params: map[string]any{"network": "udp", "servers": []any{
+				map[string]any{"server": server, "port": port, "network": "udp"},
+				map[string]any{"server": "192.0.2.99", "port": 443, "network": "tcp"}}}}
+		return model.Profile{Endpoints: []model.Endpoint{e}}
+	}
+	base, desired := prof("192.0.2.1", 1194), prof("192.0.2.2", 1195)
+	var rows []string
+	for _, c := range Diff("a", "b", base, desired, config.Config{}, config.Config{}).Changes {
+		rows = append(rows, c.Field)
+	}
+	slices.Sort(rows)
+	if !slices.Equal(rows, []string{"Port", "Server"}) {
+		t.Fatalf("rows: %v", rows)
+	}
+	for _, f := range rows {
+		next, _, err := Undo(base, desired, config.Config{}, config.Config{}, UndoRequest{Scope: "field", ObjectType: "endpoint", ID: "ov", Field: f})
+		if err != nil {
+			t.Fatal(err)
+		}
+		desired = next
+	}
+	if !sameJSON(desired, base) {
+		t.Errorf("all undone: %v, want %v", desired.Endpoints[0].Params, base.Endpoints[0].Params)
 	}
 }

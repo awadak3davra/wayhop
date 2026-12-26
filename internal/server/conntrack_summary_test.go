@@ -140,6 +140,29 @@ func TestConntrackSummaryCoreTerminatedExit(t *testing.T) {
 	}
 }
 
+// UDP the guard gave a port of its own on the way into the core's TUN is found by the port the core knows,
+// and a flow the provider's NAT gave another port by the client's.
+func TestConntrackFindsTheCoreFlowByThePortTheCoreKnows(t *testing.T) {
+	const line = "ipv4 2 udp 17 27 src=192.168.77.50 dst=198.51.100.70 sport=55509 dport=443 packets=1 bytes=9 " +
+		"src=198.51.100.70 dst=%s sport=443 dport=%d packets=1 bytes=9 mark=8227 zone=0 use=2\n"
+	for _, c := range []struct {
+		dst  string
+		port int
+		want string
+	}{{"192.168.77.50", 16742, "192.168.77.50:16742"}, {"192.168.77.50", 55509, "192.168.77.50:55509"}, {"203.0.113.2", 1024, "192.168.77.50:55509"}} {
+		var got []Conn
+		parseConntrackInto(fmt.Sprintf(line, c.dst, c.port), func(f Conn) { got = append(got, f) })
+		if len(got) != 1 || got[0].coreClient() != c.want || got[0].Sport != 55509 {
+			t.Errorf("reply to %s:%d: %+v, want the core's client %s", c.dst, c.port, got, c.want)
+		}
+		labels := traceLabels{markExit: func(uint32) string { return "direct" }, coreMark: 8227,
+			coreRoute: map[string]string{c.want: "vless-nl"}}
+		if exit := labels.exitOf(&got[0]); exit != "vless-nl" {
+			t.Errorf("reply to %s:%d: exit %q", c.dst, c.port, exit)
+		}
+	}
+}
+
 // Under maxRows, every flow is returned, still bytes-descending; empty input yields a non-nil
 // empty slice (marshals to [] not null).
 func TestConntrackSummaryUnderCapAndEmpty(t *testing.T) {

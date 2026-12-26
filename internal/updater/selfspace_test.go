@@ -71,8 +71,8 @@ func newSelfFixture(t *testing.T) *selfFixture {
 	tgz := updaterinstall_tarGz(t, "wayhop-0.2.0-amd64", "wayhop-amd64", bin)
 	name := "wayhop-0.2.0-amd64-openwrt.tar.gz"
 	url := "https://github.com/awadak3davra/wayhop/releases/download/" + selfTestTag + "/" + name
-	rel := updaterinstall_releaseJSON(t, selfTestTag, []Asset{{Name: name, URL: url, Digest: updaterinstall_sha256(tgz), Size: int64(len(tgz))}})
-	rt := &updaterinstall_rt{relPathSuffix: "/releases/tags/" + selfTestTag, relJSON: rel, assets: map[string][]byte{"/" + name: tgz}}
+	rt := &updaterinstall_rt{relPathSuffix: "/releases/tags/" + selfTestTag, assets: map[string][]byte{"/" + name: tgz}}
+	rt.relJSON = updaterinstall_releaseJSON(t, selfTestTag, signRelease(t, rt, selfTestTag, []Asset{{Name: name, URL: url, Digest: updaterinstall_sha256(tgz), Size: int64(len(tgz))}}))
 	dir := t.TempDir()
 	exe := filepath.Join(dir, "wayhop")
 	if err := os.WriteFile(exe, []byte("OLD-BINARY"), 0o755); err != nil {

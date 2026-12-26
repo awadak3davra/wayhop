@@ -246,7 +246,7 @@ awg_installer() { # tmpdir -> sets AWG_SH to a verified install-awg.sh; 1 when t
 with_awg() { # extra install-awg.sh args... -> 0 done, 1 failed, 2 refused
   hdr "AmneziaWG 3.1 (--with-awg)"
   _ad="$(mktemp -d 2>/dev/null)" || _ad=""
-  [ -n "$_ad" ] || { _ad="/tmp/wayhop-awg.$$"; (umask 077; mkdir -p "$_ad"); }
+  [ -n "$_ad" ] || { _ad="/tmp/wayhop-awg.$$"; (umask 077; mkdir "$_ad") || { warn "AmneziaWG NOT installed: $_ad already exists (WayHop itself is fine)"; return 1; }; }
   if ! awg_installer "$_ad"; then
     rm -rf "$_ad"; warn "AmneziaWG NOT installed: no verified install-awg.sh (WayHop itself is fine)"; return 1
   fi
@@ -287,7 +287,8 @@ ENGINES="sing-box mihomo xray hysteria dnscrypt-proxy amneziawg-go olcrtc"   # t
 UPG="/tmp/wayhop-upgrade.$$"
 LEFT="$UPG/leftovers"
 GZ_STAGED=""
-trap 'rm -rf "$UPG" 2>/dev/null' EXIT
+# Whatever ends this script between the stop and the start (a full flash, Ctrl+C), WayHop is started again.
+trap 'rm -rf "$UPG" 2>/dev/null; [ "${STOPPED:-0}" != 1 ] || "$SVC" start 2>/dev/null || true' EXIT
 # The name is predictable and /tmp world-writable, and this script runs as root and later reads back
 # what it keeps here (the leftovers list, the rollback copy). So an existing $UPG is taken only when it
 # is a real directory of this uid that nobody else can write to: this run made it, a subshell called
@@ -581,8 +582,7 @@ swap_fail() {
   if [ ! -f "$SBIN/wayhop" ]; then
     restore_rollback || warn "could not restore the previous binary -- by hand: gzip -dc $SBIN/wayhop.bak.gz > $SBIN/wayhop && chmod 0755 $SBIN/wayhop"
   fi
-  [ "${STOPPED:-0}" = 1 ] && { "$SVC" start 2>/dev/null || true; }
-  die "$1"
+  die "$1"   # the EXIT trap starts the service again
 }
 wait_stopped() { _i=0; while pidof wayhop >/dev/null 2>&1; do [ "$_i" -ge 10 ] && return 1; sleep 1; _i=$((_i + 1)); done; }
 
@@ -678,13 +678,11 @@ detect_arch() {
     aarch64|arm64)                    echo arm64 ;;
     x86_64|amd64)                     echo amd64 ;;
     mips|mips64)
-      # endianness from the ELF EI_DATA byte (offset 5: 1=LE, 2=BE) of busybox.
-      # busybox has no `od -A`; `od -t u1 | head -n1` keeps the address column,
-      # so field 2 is the byte (same approach as the OpenWrt installer).
+      # ELF byte 5 is the byte order: 1 little-endian, 2 big-endian. Read with tr, not od, which not
+      # every busybox has (same as the OpenWrt installer).
       bb="$(command -v busybox 2>/dev/null || echo /bin/busybox)"
-      d="$(dd if="$bb" bs=1 skip=5 count=1 2>/dev/null | od -t u1 | head -n1 | tr -s ' ' | cut -d' ' -f2)"
-      # d=1 LE, d=2 BE; default to the more common little-endian (mipsle) when busybox is unreadable.
-      [ "$d" = 2 ] && echo mips || echo mipsle ;;
+      d="$(dd if="$bb" bs=1 skip=5 count=1 2>/dev/null | tr '\001\002' 'LB')"
+      if [ "$d" = B ]; then echo mips; else echo mipsle; fi ;;
     *) echo unknown ;;
   esac
 }
@@ -718,7 +716,7 @@ hdr "Router status"
 
 avail_kb="$(df /opt 2>/dev/null | awk 'NR>1{print $4; exit}')"
 if [ -n "$avail_kb" ] && [ "$avail_kb" -gt 0 ] 2>/dev/null; then
-  if [ "$avail_kb" -lt 20000 ]; then warn "free space on /opt: $((avail_kb/1024)) MB -- LOW (need ~20 MB; an upgrade could fail mid-write)"
+  if [ "$avail_kb" -lt 30000 ]; then warn "free space on /opt: $((avail_kb/1024)) MB -- LOW (about 30 MB is needed; checked exactly below)"
   else ok "free space on /opt: $((avail_kb/1024)) MB"; fi
 else info "free space: could not read df /opt"; fi
 
@@ -829,7 +827,8 @@ port_busy() { { netstat -tln 2>/dev/null || ss -ltn 2>/dev/null; } | grep -qE "[
 # upgrade adopts the real port AND the health check probes the address the daemon actually binds
 # (a specific-IP bind won't answer on 127.0.0.1). POSIX/busybox-safe; a missing/absent listen
 # yields empty (callers fall back to :$PORT bind-all / a loopback probe).
-_listen_value() { sed -n 's/.*"listen"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$1" 2>/dev/null | tail -n1; }
+# The first "listen" is the panel's own address: panel_tls has one too, an HTTPS-only port.
+_listen_value() { grep -o '"listen"[[:space:]]*:[[:space:]]*"[^"]*"' "$1" 2>/dev/null | head -n 1 | sed 's/.*"\([^"]*\)"$/\1/'; }
 listen_port() {
   _lv="$(_listen_value "$1")"; [ -n "$_lv" ] || return 1
   _p="${_lv##*:}"; case "$_p" in ''|*[!0-9]*) return 1 ;; esac
@@ -895,7 +894,9 @@ if [ "${PORT_EXPLICIT:-0}" != 1 ] && [ -f "$ETC/config.json" ]; then
 fi
 
 # 4b. UI port occupant
+# A listener netstat cannot name (a kernel service, no right to see it) holds the port all the same.
 listener="$(port_listener "$PORT")"
+[ -n "$listener" ] || ! port_busy "$PORT" || listener="a program without a name"
 case "$listener" in
   *wayhop*|*velinx*|*wakeroute*) info "port :$PORT held by WayHop itself (upgrade) -- will restart it" ;;
   *lighttpd*)
@@ -915,8 +916,9 @@ case "$listener" in
     fi ;;
   ?*)
     # On an upgrade, busybox netstat may fail to NAME the listener, dropping us here even though
-    # it's the running WayHop being replaced -- don't offer to relocate the port then.
-    if [ "$UPGRADE" = 1 ]; then
+    # it's the running WayHop being replaced -- don't offer to relocate the port then. A WayHop that
+    # does not run (an installation cut short left only its start script) holds no port.
+    if [ "$UPGRADE" = 1 ] && pidof wayhop >/dev/null 2>&1; then
       info "port :$PORT in use ($listener) -- assuming it's the WayHop being upgraded; keeping :$PORT"
     else
       UNRESOLVED=$((UNRESOLVED+1))
@@ -929,7 +931,11 @@ esac
 
 # 4c. secondary ports (configurable; warn only, never blocking)
 for p in 9090 5353 7890; do
-  port_busy "$p" && warn "port :$p in use ($(port_listener "$p")) -- adjust \"ports\" in config.json if WayHop needs it"
+  port_busy "$p" || continue
+  _on="$(port_listener "$p")"
+  # On an upgrade these are WayHop's own: its proxy core still runs and holds them.
+  case "$UPGRADE:$_on" in 1:*sing-box*|1:*wayhop*) continue ;; esac
+  warn "port :$p in use ($_on) -- adjust \"ports\" in config.json if WayHop needs it"
 done
 
 # 4d. keen-pbr (selective routing -- can coexist)
@@ -1081,12 +1087,21 @@ HAVE_INIT=0
 if [ -f "$SRC/S99wayhop" ]; then
   say "installing init script -> $SVC"
   if cp "$SRC/S99wayhop" "$SVC.new" && chmod 0755 "$SVC.new" && mv "$SVC.new" "$SVC"; then HAVE_INIT=1; ok "init script installed"
-  else rm -f "$SVC.new"; warn "could not install init script -- service won't auto-start on boot"; fi
+  else
+    rm -f "$SVC.new"
+    # The one an earlier version left still starts, stops and boots WayHop.
+    if [ -x "$SVC" ]; then HAVE_INIT=1; warn "could not replace the init script -- the one that is there stays"
+    else warn "could not install init script -- service won't auto-start on boot"; fi
+  fi
 else
   warn "S99wayhop not found next to the installer (incomplete tarball?) -- no boot auto-start; will start the daemon directly"
 fi
 install_verifier
 
+# From the stop to the start a Ctrl+C or a closed terminal must not end this script: WayHop would stay
+# stopped. A handler and not "ignore", which the daemon started below would inherit; the command that was
+# running does end, and is dealt with like any other failure.
+trap 'warn "finishing first: stopped here, WayHop would not start again"' INT HUP TERM
 STOPPED=0
 if [ "$UPGRADE" = 1 ] && [ -x "$SVC" ]; then
   say "stopping existing service"; "$SVC" stop 2>/dev/null || true; sleep 1; STOPPED=1
@@ -1107,6 +1122,8 @@ if [ -f "$SBIN/wayhop" ]; then
     ok "rollback copy: $SBIN/wayhop.bak.gz ($(mib_of "$(kib_of "$SBIN/wayhop.bak.gz")") MiB, verified)"
   else
     rm -f "$SBIN/wayhop.bak.new"
+    # A run cut short may have linked it already, and mv between two names of one file does nothing.
+    [ "$SBIN/wayhop.bak" -ef "$SBIN/wayhop" ] && rm -f "$SBIN/wayhop.bak"
     # A hard link: when the new binary is renamed over the old name the old inode stays behind under
     # the .bak name, so the rollback copy takes no space. A file system without links gets a copy.
     ln "$SBIN/wayhop" "$SBIN/wayhop.bak.new" 2>/dev/null || cp "$SBIN/wayhop" "$SBIN/wayhop.bak.new" ||
@@ -1136,7 +1153,7 @@ if [ -f "$SRC/uninstall.sh" ]; then
 fi
 
 # config: seed only if absent (never clobber an existing one)
-if [ ! -f "$ETC/config.json" ]; then
+if [ ! -s "$ETC/config.json" ]; then
   say "writing default config -> $ETC/config.json  (UI port :$PORT)"
   cat > "$ETC/config.json" <<JSON
 {
@@ -1150,6 +1167,7 @@ if [ ! -f "$ETC/config.json" ]; then
 }
 JSON
   chmod 0600 "$ETC/config.json" || warn "could not chmod 0600 the config (it may hold secrets later)"
+  sync   # a power cut soon after could keep the name and lose the text
   ok "config written"
 else
   ok "keeping existing config $ETC/config.json"
@@ -1158,7 +1176,8 @@ else
   if [ -n "$cur" ] && [ "$cur" != "$PORT" ]; then
     warn "existing config listens on :$cur but you selected :$PORT"
     if ask "  update the config's listen port to :$PORT?" y; then
-      if sed -i "s|\"listen\"[^,]*|\"listen\": \":$PORT\"|" "$ETC/config.json" && \
+      _ln="$(grep -n '"listen"' "$ETC/config.json" | head -n 1 | cut -d: -f1)"   # only the panel's own, not panel_tls's
+      if sed -i "${_ln:-1}s|\"listen\"[^,]*|\"listen\": \":$PORT\"|" "$ETC/config.json" && \
          grep -q "\"listen\": \":$PORT\"" "$ETC/config.json"; then ok "config now listens on :$PORT"
       else warn "could not update config; change \"listen\" to \":$PORT\" by hand"; PORT="$cur"; fi
     else PORT="$cur"; info "keeping the configured port :$cur"; fi
@@ -1180,6 +1199,7 @@ fi
 # ===========================================================================
 # 6. START + HEALTH CHECK
 # ===========================================================================
+STOPPED=0
 if [ "$NO_START" = 1 ]; then
   tx_done ok "installed by the installer; not started (--no-start), so not judged"
   hdr "Done (not started)"
@@ -1195,7 +1215,7 @@ if [ "$HAVE_INIT" = 1 ]; then
   "$INITD/S99wayhop" start 2>/dev/null || warn "start returned non-zero -- check: $INITD/S99wayhop start"
 else
   warn "no init script -- starting the daemon directly (it will NOT survive a reboot)"
-  ( "$SBIN/wayhop" --config "$ETC/config.json" >/dev/null 2>&1 & )
+  ( trap '' HUP INT QUIT; "$SBIN/wayhop" --config "$ETC/config.json" </dev/null >/dev/null 2>&1 & )
 fi
 sleep 2
 
@@ -1213,8 +1233,11 @@ elif command -v wget >/dev/null 2>&1; then PROBE_TOOL=wget; fi
 HEALTH_CHECKED=0
 [ -n "$PROBE_TOOL" ] && HEALTH_CHECKED=1
 HEALTHY=0
+# On a slow router the first start of a 30 MB program, read from flash or a USB stick, takes longer than a
+# few seconds, and giving up early undoes a good update. Twenty tries, 82 s if each one times out: less than
+# the 90 s after which update-verify.sh would judge the same start.
 i=0
-while [ "$i" -lt 5 ]; do
+while [ "$i" -lt 20 ]; do
   case "$PROBE_TOOL" in
     curl) code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://$PROBE_HOST:$PORT/" 2>/dev/null)"
           [ "$code" = 200 ] && { HEALTHY=1; break; } ;;
@@ -1268,11 +1291,11 @@ if [ "$HEALTHY" != 1 ] && [ "${HEALTH_CHECKED:-0}" = 1 ] && [ "$UPGRADE" = 1 ] &
     ok "restored the previous binary from $RESTORED_FROM"
     tx_done rolled_back "the new build did not answer on :$PORT after the installer started it"
     if [ "$HAVE_INIT" = 1 ]; then "$INITD/S99wayhop" start 2>/dev/null || true
-    else ( "$SBIN/wayhop" --config "$ETC/config.json" >/dev/null 2>&1 & ); fi
+    else ( trap '' HUP INT QUIT; "$SBIN/wayhop" --config "$ETC/config.json" </dev/null >/dev/null 2>&1 & ); fi
     sleep 2
     ROLLED_BACK=1
     i=0
-    while [ "$i" -lt 5 ]; do
+    while [ "$i" -lt 20 ]; do
       case "$PROBE_TOOL" in
         curl) [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://$PROBE_HOST:$PORT/" 2>/dev/null)" = 200 ] && { HEALTHY=1; break; } ;;
         wget) wget -q -O /dev/null --timeout=3 "http://$PROBE_HOST:$PORT/" 2>/dev/null && { HEALTHY=1; break; } ;;
@@ -1289,6 +1312,7 @@ if [ "$HEALTHY" != 1 ] && [ "${HEALTH_CHECKED:-0}" = 1 ] && [ "$UPGRADE" = 1 ] &
     die "ROLLBACK FAILED: could not restore $SBIN/wayhop.bak.gz. Restore by hand: gzip -dc $SBIN/wayhop.bak.gz > $SBIN/wayhop && chmod 0755 $SBIN/wayhop && $SVC restart"
   fi
 fi
+trap - INT HUP TERM
 
 IP="$(guess_lan_ip)"
 [ -z "$IP" ] && IP="$(uname -n 2>/dev/null)"
@@ -1324,7 +1348,8 @@ fi
 
 # Exit status reflects the real outcome so the bootstrap / automation can tell success from failure.
 if [ "${ROLLED_BACK:-0}" = 1 ]; then
-  warn "UPDATE FAILED -- rolled back to the previous version (running on :$PORT). Nothing else changed."
+  if [ "$HEALTHY" = 1 ]; then _on="running on :$PORT"; else _on="it does not answer on :$PORT"; fi
+  warn "UPDATE FAILED -- rolled back to the previous version ($_on). Nothing else changed."
   exit 1
 fi
 # A probed-but-unhealthy UI means the install/upgrade did not actually come up. Fail so the

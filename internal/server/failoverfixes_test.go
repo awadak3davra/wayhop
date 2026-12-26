@@ -212,4 +212,11 @@ func TestFastestMerge_AGroupIsNotJudgedByAListsOldResult(t *testing.T) {
 	if got[shared] != now {
 		t.Errorf("this tick's result for the group's key: %+v, want %+v", got[shared], now)
 	}
+
+	// A backup target is the group's own as well: unmeasured this tick, it stays unmeasured.
+	units := []failover.TableUnit{{Candidates: []string{"a"}, Iface: map[string]string{"a": "nwg1"}, Targets: []string{"192.0.2.1:80"}, Backup: []string{shared.Target}}}
+	got = s.fastestMerge(map[failover.ProbeKey]failover.ProbeResult{}, groupProbeKeys(units))
+	if _, ok := got[shared]; ok {
+		t.Error("a list's old result stands in for the group's backup target")
+	}
 }

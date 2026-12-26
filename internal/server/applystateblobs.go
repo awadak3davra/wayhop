@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -71,6 +72,7 @@ type applyStateDisk struct {
 	RoutingOff          *routingOffRecord    `json:"routing_off,omitempty"`
 	RollbackOutstanding *rollbackOutstanding `json:"rollback_outstanding,omitempty"`
 	LiveFromOff         *liveFromOff         `json:"live_from_off,omitempty"`
+	Previous            *previousRevision    `json:"previous,omitempty"`
 }
 
 // revBlobs memoizes the blob names of one published revision.
@@ -226,6 +228,15 @@ func (s *Server) encodeApplyState() ([]byte, map[string]bool, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	rec := st.rec
+	if rec.InFlight != nil && rec.InFlight.Target != nil {
+		inFlight := *rec.InFlight
+		// Without room for its blobs the marker alone is still worth writing.
+		if inFlight.TargetRef, err = s.refFor(dir, inFlight.Target, memo); err != nil {
+			log.Printf("apply-state: what this Apply installs could not be recorded, so a power loss during it cannot be undone at boot: %v", err)
+		}
+		rec.InFlight = &inFlight
+	}
 	st.blobMemo = memo // only the revisions the record holds now
 	keep := map[string]bool{}
 	for _, b := range memo {
@@ -234,11 +245,13 @@ func (s *Server) encodeApplyState() ([]byte, map[string]bool, error) {
 			keep[b.desired] = true
 		}
 	}
-	rec := st.rec
+	if rec.Previous != nil {
+		keep[rec.Previous.Blob] = true
+	}
 	disk := applyStateDisk{
 		Schema: applyStateSchema, Committed: committed, Live: live, InFlight: rec.InFlight,
 		Acks: rec.Acks, Last: rec.Last, RoutingOff: rec.RoutingOff, RollbackOutstanding: rec.RollbackOutstanding,
-		LiveFromOff: rec.LiveFromOff,
+		LiveFromOff: rec.LiveFromOff, Previous: rec.Previous,
 	}
 	b, err := json.Marshal(disk)
 	return b, keep, err
@@ -311,14 +324,23 @@ func (s *Server) decodeApplyState(raw []byte) (applyStateRecord, error) {
 	rec := applyStateRecord{
 		Schema: applyStateSchema, InFlight: disk.InFlight, Acks: disk.Acks, Last: disk.Last,
 		RoutingOff: disk.RoutingOff, RollbackOutstanding: disk.RollbackOutstanding,
-		LiveFromOff: disk.LiveFromOff,
+		LiveFromOff: disk.LiveFromOff, Previous: disk.Previous,
 	}
 	var err error
 	if rec.Committed, err = load(disk.Committed); err != nil {
 		return applyStateRecord{}, err
 	}
 	if rec.Live, err = load(disk.Live); err != nil {
-		return applyStateRecord{}, err
+		// The unsaved Test alone cannot be read. Failing the whole record for it forgot the committed
+		// configuration too, and the next write swept its blobs.
+		log.Printf("apply-state: the unsaved (Test) state could not be read and is dropped; the saved configuration stays: %v", err)
+		rec.Live, rec.RollbackOutstanding, rec.LiveFromOff = nil, nil, nil
+	}
+	if rec.InFlight != nil && rec.InFlight.TargetRef != nil {
+		if rec.InFlight.Target, err = load(rec.InFlight.TargetRef); err != nil {
+			log.Printf("apply-state: what the unfinished Apply installed could not be read: %v", err)
+		}
+		rec.InFlight.TargetRef = nil
 	}
 	s.applyState.blobMemo = memo
 	return rec, nil

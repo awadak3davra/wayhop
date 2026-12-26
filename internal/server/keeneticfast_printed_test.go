@@ -16,6 +16,8 @@ func TestKeeneticFastRulesMatchPrintedForm(t *testing.T) {
 	}
 	printed := map[keeneticChainRef]string{
 		{tool: "iptables", table: "nat", chain: "PREROUTING"}: "-P PREROUTING ACCEPT\n" +
+			"-A PREROUTING -i br0 -p tcp -m mark --mark 0xff0000/0xff0000 -m tcp --dport 53 -j REDIRECT --to-ports 53\n" +
+			"-A PREROUTING -i br0 -p udp -m mark --mark 0xff0000/0xff0000 -m udp --dport 53 -j REDIRECT --to-ports 53\n" +
 			"-A PREROUTING -i br0 -p udp -m udp --dport 53 -j REDIRECT --to-ports 53\n" +
 			"-A PREROUTING -i br0 -p tcp -m tcp --dport 53 -j REDIRECT --to-ports 53\n",
 		{tool: "iptables", table: "filter", chain: "FORWARD"}: "-P FORWARD ACCEPT\n" +
@@ -26,7 +28,7 @@ func TestKeeneticFastRulesMatchPrintedForm(t *testing.T) {
 			"-A FORWARD -i br0 -p udp -m udp --dport 53 -j REJECT --reject-with icmp6-port-unreachable\n",
 	}
 	rules := keeneticDNSRules(k.Ipset.Script)
-	if len(rules) != 6 {
+	if len(rules) != 8 {
 		t.Fatalf("rules = %+v", rules)
 	}
 	for _, r := range rules {

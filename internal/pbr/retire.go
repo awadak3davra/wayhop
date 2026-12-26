@@ -106,6 +106,9 @@ func retireSpares(line, next string, keepSet map[string]bool) bool {
 	if m := reRetireIptLoop.FindStringSubmatch(line); m != nil {
 		return installs(next, m[1]+m[2]+" -A "+m[3]+" "+m[4]) || installs(next, m[1]+m[2]+" -I "+m[3]+" "+m[4])
 	}
+	if m := reRetireForward.FindStringSubmatch(line); m != nil {
+		return retireSparesForward(m[1], m[2], next)
+	}
 	if m := reRetireRuleDel.FindStringSubmatch(line); m != nil {
 		return installs(next, m[1]+" rule add "+m[2])
 	}

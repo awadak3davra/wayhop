@@ -133,6 +133,56 @@ func TestNftGuardLoadsFirstAndOutlivesARollback(t *testing.T) {
 	}
 }
 
+// The guard goes in ahead of the plane, so for that long the marks are the replaced plane's: 0.6.6 marked a
+// direct list's whole range for the provider, the part a kill-switched list above it holds included, and
+// the new guard let that through until the new rules were loaded.
+func TestNftGuardDoesNotTrustTheReplacedPlanesMarks(t *testing.T) {
+	artifact := killSwitchedArtifact()
+	artifact.Plan.Egresses = append(artifact.Plan.Egresses, pbr.Egress{Tag: "direct", Kind: pbr.EgressWAN, Mark: 0x10000, Table: 0})
+	artifact.Plan.GuardCore = []pbr.Zone{{Name: "wh_core_0", V4: []string{"198.51.100.64/26"}}}
+	artifact.Nft = []byte(artifact.Plan.RenderNft())
+	artifact.IP = artifact.Plan.RenderIP(pbr.Options{})
+	artifact.Offload = []byte(artifact.Plan.RenderOffload())
+	artifact.Teardown = artifact.Plan.RenderTeardown(pbr.Options{})
+	guard := artifact.Plan.RenderNftGuard()
+	const exception = "meta mark & 0x00ff0000 == 0x00010000 accept\n"
+	chain := func(program string) string {
+		_, after, _ := strings.Cut(program, "chain ks_core {")
+		body, _, _ := strings.Cut(after, "\t}\n")
+		return body
+	}
+	if !strings.Contains(chain(guard), exception) {
+		t.Fatalf("setup: the guard has no exception for a direct list's mark:\n%s", guard)
+	}
+	absent := map[string]error{guardChainCommand: errors.New("Error: No such file or directory")}
+	runner := &exactKernelRecordRunner{fail: absent}
+	adapter, _ := newExactKernelAdapter(runner)
+	if err := adapter.apply(context.Background(), artifact); err != nil {
+		t.Fatal(err)
+	}
+	first := runner.stdin[1]
+	if !strings.Contains(chain(first), "counter drop") || strings.Contains(chain(first), exception) || strings.Contains(first, pbr.GuardProofSet(guard)) {
+		t.Fatalf("the guard loaded ahead of the plane trusts the old marks, or reads as complete:\n%s", first)
+	}
+	plane := slices.IndexFunc(runner.stdin, func(in string) bool { return strings.Contains(in, "table inet wayhop_pbr {") })
+	rest := slices.Index(runner.stdin, "insert rule inet wayhop_ks ks_core "+exception+pbr.GuardProofProgram(guard))
+	if plane < 0 || rest < plane {
+		t.Fatalf("the exception and the marker must follow the plane (call %d), got call %d:\n%v", plane, rest, runner.calls)
+	}
+
+	// The plane does not load: the exception is never added.
+	runner = &exactKernelRecordRunner{fail: map[string]error{guardChainCommand: absent[guardChainCommand], "route replace blackhole": errors.New("exit status 2")}}
+	adapter, _ = newExactKernelAdapter(runner)
+	if err := adapter.apply(context.Background(), artifact); err == nil {
+		t.Fatal("setup: the install should have failed")
+	}
+	for _, in := range runner.stdin {
+		if strings.Contains(in, "insert rule") {
+			t.Fatalf("the exception was added without the plane it belongs to: %v", runner.calls)
+		}
+	}
+}
+
 // Reading one nft set is not enough: an `ip rule` or a kill-switch blackhole removed behind
 // WayHop's back would go unnoticed and the marked traffic would leave by the main table. The
 // postcheck reads the rules and the fail-closed routes back, and the guard's own marker; and still never judges which

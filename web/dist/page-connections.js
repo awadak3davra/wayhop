@@ -79,7 +79,7 @@ function ruleSummary(r) {
 function exitPanelFor(item) {
   const panel = el("div", { class: "insp-panel" });
   if (!item) {
-    panel.appendChild(el("div", { class: "insp-empty" }, t("Select an exit to inspect it.")));
+    panel.appendChild(el("div", { class: "insp-empty" }, t("Select a connection to see its details.")));
     return panel;
   }
 
@@ -97,18 +97,24 @@ function exitPanelFor(item) {
       el("span", { class: "badge proto external" }, t("OS tunnel")),
       el("span", { class: "addr" }, "⇄ " + tn.iface)));
     panel.appendChild(el("div", { class: "insp-note" },
-      t("Managed by the router's own VPN client. Add it as an exit to route through it without re-entering credentials.")));
+      t("Managed by the router's own VPN client. WayHop can use it as it is, with no keys to enter again.")));
     panel.appendChild(el("div", { class: "insp-acts" },
       el("button", { class: "btn btn-primary", onclick: async () => {
         try {
-          await api.post("/api/vpn/adopt", { iface: tn.iface });
+          const got = await api.post("/api/vpn/adopt", { iface: tn.iface });
+          if (got && got.id) selectedExitId = got.id;
           // Adopting moves one row from "not an exit yet" to a real exit — a change to this list and
           // nothing else. route() would empty the page to a skeleton and re-fetch for it, which reads
           // as the whole panel reloading; rebuild just the list instead.
           if (!await refreshConnectionsInPlace()) { await loadProfile(); route(); }
-          toast("Added! Enable it in Connections, then add routing lists.", "ok");
+          const ep = got && findEndpoint(got.id);
+          toast(t("Added {0}", tn.name || tn.iface), "ok", ep && !ep.enabled ? { label: t("Turn it on"), onclick: async () => {
+            await toggleEndpoint(ep);
+            if (ep.enabled) { connJustAdded = ep.id; connJustMany = null; } // its next step: the sites
+            await refreshConnectionsInPlace();
+          } } : null);
         } catch (err) { toast(err.message, "err"); }
-      } }, "Add as exit")));
+      } }, t("Use in WayHop"))));
     return panel;
   }
 
@@ -122,7 +128,8 @@ function exitPanelFor(item) {
   panel.appendChild(subMeta(e));
   // Just added: its next step sits here, in its own detail (connectionNextStep). Opening another
   // connection ends it.
-  if (connJustAdded === e.id) panel.appendChild(connectionNextStep(e));
+  // So does a list that goes through it: the step is done.
+  if (connJustAdded === e.id && !dependentsOf(e.id).some(d => d.list)) panel.appendChild(connectionNextStep(e));
   else connJustAdded = null;
   // An adopted tunnel keeps the fact of its adoption visible — it used to live on a second list
   // that no longer exists, and "why does this exit have no server address" is answered by it.
@@ -170,17 +177,32 @@ function exitPanelFor(item) {
   // The cause line carries the fault in the shared words (exitState) and, for a missing engine, the
   // one-click way to Components.
   if (!isExternal) panel.appendChild(causeLine(e));
+  // The usual cure a month later, where the fault is said and not only in "More": the provider replaced
+  // the server, and a second connection in place of this one would carry no list. Live, with the cause.
+  if (!isExternal && e.engine !== "byedpi") {
+    const box = el("div", { "data-live": "1", style: "margin-top:8px" }, el("div", { class: "hint" }, t("If your provider gave you a new file or link, put it here: your lists keep working.")),
+      el("button", { class: "btn btn-sm", type: "button", style: "margin-top:6px", onclick: () => openUpdateFrom(e) }, t("Update from a file or link")));
+    box._live = () => {
+      const st = exitState(e.id), core = (state.health || {}).singbox || {};
+      box.hidden = st.kind !== "down" || !!st.fix || core.running === false && foGroupNeedsCore({ members: [e.id] }, 1);
+    };
+    box._live();
+    panel.appendChild(box);
+  }
 
   const deps = dependentsOf(e.id);
   const depBox = el("div", { class: "insp-deps" },
     el("div", { class: "insp-deps-t" }, t("Depended on by")));
   if (!deps.length) {
     depBox.appendChild(el("div", { class: "insp-deps-none" },
-      t("Nothing routes through this exit yet — switching it off changes nothing.")));
+      t("No list uses this connection yet."), " ", connJustAdded === e.id ? "" : chooseSitesLink("")));
   } else {
     deps.forEach(d => depBox.appendChild(el("div", { class: "insp-dep" + (d.weak ? " weak" : "") },
       el("span", { class: "insp-dep-i", "aria-hidden": "true" }, d.icon),
-      el("span", { class: "insp-dep-l" }, d.label),
+      d.list || d.group
+        ? el("a", { class: "insp-dep-l", href: d.list ? "#routing" : "#failover", title: d.list ? t("Open this list on the Routing page") : t("Open its details"),
+          onclick: ev => { ev.preventDefault(); dashOpenItem(d.list || d.group, !!d.list); } }, d.label)
+        : el("span", { class: "insp-dep-l" }, d.label),
       el("span", { class: "insp-dep-n" }, d.note))));
     // A dependency that can fail over elsewhere is a different risk from one that cannot, and the
     // difference is the whole reason to look before switching an exit off.
@@ -200,9 +222,9 @@ function exitPanelFor(item) {
       sum.style.color = !pending && stuck.length ? "var(--err)" : "";
       sum.textContent = pending && groupIds.length ? t("Checking whether there is somewhere to switch…")
         : stuck.length ? t("Nowhere to switch: the other members of {0} are not working either.", stuck.map(d => "«" + d.label + "»").join(", "))
-          : hard === 0 ? t("All of these can fall back to another exit.")
-            : hard === 1 ? t("One of these has no alternative exit.")
-              : t("{0} of these have no alternative exit.", hard);
+          : hard === 0 ? t("All of these can switch to another connection.")
+            : hard === 1 ? t("One of these has no other connection to switch to.")
+              : t("{0} of these have no other connection to switch to.", hard);
     };
     sum._live();
     depBox.appendChild(sum);
@@ -223,6 +245,8 @@ function exitPanelFor(item) {
     el("button", { class: "btn", "aria-label": t("Edit") + " " + (e.name || e.id), onclick: () => openEditEndpoint(e) }, t("Edit")),
     foMoreMenu(e.name || e.id,
     el("button", { class: "btn", "aria-label": t("Check config {0}", e.name || e.id), title: t("Looks for mistakes in the settings without connecting"), onclick: ev => checkEndpointConfig(e, ev.currentTarget) }, t("Check config")),
+    isExternal || e.engine === "byedpi" ? null
+      : el("button", { class: "btn", "aria-label": t("Update from a file or link") + " " + (e.name || e.id), title: t("The provider gave you a new file or link for this connection"), onclick: () => openUpdateFrom(e) }, t("Update from a file or link")),
     // The download speed through this one tunnel; the row beside its latency shows the result.
     // An exit that cannot run (its engine is missing) has nothing to measure: the button says so
     // instead of measuring nothing.
@@ -230,7 +254,9 @@ function exitPanelFor(item) {
       // The reason is inside the disabled item, with no second "Install" link of its own in the menu
       // (C3-07: a bare "Install" between the items read as "install this connection"); the detail
       // above already carries Install beside the cause.
-      ? disabledWithReason(Object.assign(tpButton("tunnel", e.id, "btn", e.name || e.id), { _tpLive: () => {} }),
+      // title "": the tip tpButton sets ("Downloads up to 100 MB…") would otherwise stay on a button
+      // that cannot measure, since disabledWithReason only fills an empty title with the reason.
+      ? disabledWithReason(Object.assign(tpButton("tunnel", e.id, "btn", e.name || e.id), { _tpLive: () => {}, title: "" }),
         t("Cannot measure: {0}", exitState(e.id).reason))
       : tpButton("tunnel", e.id, "btn", e.name || e.id)) : null,
     isExternal ? replaceTunnelButton(e) : null,
@@ -296,7 +322,7 @@ function exitTrafficBlock(e) {
 // reloaded. They are written here instead, from the same source, and repainted by paintExitsList.
 function paintExitRow(row, item) {
   let dotCls = "muted", note = "";
-  if (item.kind === "native") { dotCls = item.tn.active ? "native" : "native idle"; note = t("not an exit yet"); }
+  if (item.kind === "native") { dotCls = item.tn.active ? "native" : "native idle"; note = t("not used yet"); }
   else {
     // One vocabulary with the detail, the group cards and the Dashboard (exitState). A tunnel the
     // router reports gone is down with that reason; the health feed already says so (notrunning.go),
@@ -358,10 +384,10 @@ function paintExitsList() {
 // replaceState so typing adds no history entries, and read back on every build so Back to the page
 // and an in-place refresh both return to it. The selection is kept by id across in-place refreshes.
 // Every row is in exactly one state chip, so the chips add up to All (wave 7): a connection checked for
-// the first time is "Not checked yet" and a router tunnel that is not an exit is "Not an exit yet".
+// the first time is "Not checked yet" and a router tunnel that is not a connection here is "Not used yet".
 // Those two show only while they hold a row (or are the chosen filter), so a settled list keeps three.
 const CONN_STATES = [["all", "All"], ["ok", "Working"], ["down", "Not working"], ["off", "Switched off by you"],
-  ["checking", L("Not checked yet")], ["native", L("Not an exit yet")]];
+  ["checking", L("Not checked yet")], ["native", L("Not used yet")]];
 const CONN_STATES_OPTIONAL = new Set(["checking", "native"]);
 const connSel = new Set();
 let connCounts = null;   // repaints the chip counts (set by the live list, called by paintExitsList)
@@ -582,9 +608,9 @@ async function connAfterBatch() {
   if (!await refreshConnectionsInPlace()) route();
 }
 // connStopped says where a batch stopped and how far it got before that.
-function connStopped(res, total) {
+function connStopped(res, total, action) {
   const name = nameOf(res.failed) || res.failed;
-  toast(t("Stopped at «{0}»: {1}. Done before it: {2} of {3}.", name, (res.err && res.err.message) || "", res.done, total), "err");
+  toast(t("Stopped at «{0}»: {1}. Done before it: {2} of {3}.", name, (res.err && res.err.message) || "", res.done, total), "err", action);
 }
 function connApplyBusy() {
   if (typeof applyInFlight !== "undefined" && applyInFlight) { toast(t("Apply in progress — finish it first"), "err"); return true; }
@@ -652,8 +678,25 @@ async function connBulkDisable(ids, run) {
   } });
 }
 
-// connBulkDelete deletes after one confirmation that names every connection and what uses them. A
-// deleted connection's keys are gone from the router, so there is no Undo: the confirmation is the guard.
+// exitRefsSnapshotMany is exitRefsSnapshot for several exits at once, each object copied once and
+// before anything changes; a carried connection that is itself being deleted comes back as one.
+function exitRefsSnapshotMany(ids) {
+  const set = new Set(ids), seen = new Set();
+  const out = { groups: [], lists: [], rules: [], carriers: [], dnsServers: [], dnsRules: [] };
+  ids.forEach(id => {
+    const s = exitRefsSnapshot(id);
+    Object.keys(out).forEach(k => (s[k] || []).forEach(o => {
+      const key = k + ":" + (o.id || o.tag);
+      if (seen.has(key) || (k === "carriers" && set.has(o.id))) return;
+      seen.add(key); out[k].push(o);
+    }));
+  });
+  return out;
+}
+
+// connBulkDelete deletes after one confirmation that names every connection and what uses them, and
+// offers Undo like a single delete. It said "This cannot be undone" because a deleted connection's keys
+// were taken to be gone; the profile snapshot holds them, and a single delete's Undo already used it.
 async function connBulkDelete(ids, run) {
   if (connApplyBusy()) return;
   const eps = ids.map(findEndpoint).filter(Boolean);
@@ -683,11 +726,17 @@ async function connBulkDelete(ids, run) {
   const shownNames = names.slice(0, 8).join(", ") + (names.length > 8 ? " " + t("and {0} more", names.length - 8) : "");
   if (!await modalConfirm(shownNames + "\n\n" + (deps.length
     ? t("They are also removed from their groups; lists, rules and resolvers that use them are left without an exit until you give them one.")
-    : t("Nothing else uses them.")) + " " + t("This cannot be undone.") + (keptLines.length ? "\n\n" + keptLines.join("\n") : ""),
+    : t("Nothing else uses them.")) + " " + t("Undo is offered right after.") + (keptLines.length ? "\n\n" + keptLines.join("\n") : ""),
   { danger: true, title: tn("Delete {0} connection?|Delete {0} connections?", doEps.length),
     okLabel: tn("Delete {0} connection|Delete {0} connections", doEps.length),
     dependents: deps, dependentsTitle: t("Also uses them:") })) return;
   const list = doEps.map(e => e.id);
+  // Taken before the first delete: the connections and everything that names them (one snapshot, so a
+  // group holding two of them comes back with both).
+  const snaps = doEps.map(e => JSON.parse(JSON.stringify(e))), before = exitRefsSnapshotMany(list);
+  // Where each one stood: Undo puts them back there (appended, only the order differed from what was
+  // applied, and the panel said "awaiting apply" with nothing to review or discard).
+  const at = new Map((state.profile.endpoints || []).map((e, i) => [e.id, i]));
   const res = await run(t("Deleting"), list, async id => {
     const base = "/api/endpoints/" + encodeURIComponent(id);
     try { await api.del(base); }
@@ -697,9 +746,49 @@ async function connBulkDelete(ids, run) {
     }
   });
   await connAfterBatch();
-  if (res.failed) { connStopped(res, list.length); return; }
-  toast(tn("{0} connection deleted|{0} connections deleted", res.done), "ok");
+  // Undo for the first n of the batch. Each connection is put back on its own: a deleted connection is
+  // new to the daemon, so one stored before a check existed (a Reality link imported without its key)
+  // can be refused, and in one shared try that refusal cost every later connection and all the
+  // references theirs. What names a connection that did not come back stays as the delete left it.
+  const undo = n => ({ label: t("Undo"), onclick: async () => {
+    const mine = snaps.slice(0, n), failed = new Map();
+    // In the order they stood, each into its old place.
+    for (const s of mine.slice().sort((a, b) => at.get(a.id) - at.get(b.id))) {
+      const ep = Object.assign({}, s); delete ep._rev;
+      try { await api.post("/api/endpoints?at=" + at.get(s.id), ep); } catch (err) { failed.set(s.id, err.message); }
+    }
+    let refErr = "";
+    try { await restoreExitRefs(refsWithout(before, new Set(failed.keys()))); } catch (err) { refErr = err.message; }
+    await loadProfile(); route();
+    const nm = s => s.name || s.id, back = mine.filter(s => !failed.has(s.id)).map(nm);
+    if (failed.size || refErr) {
+      toast(t("Could not undo everything for {0}: {1}", (failed.size ? mine.filter(s => failed.has(s.id)).map(nm) : back).join(", "),
+        [...new Set(failed.values())].concat(refErr || []).join("; ")), "err");
+    } else toast(t("{0} is back as it was", back.join(", ")), "ok");
+  } });
+  // A batch that stopped midway has deleted the ones before the stop: they get the Undo the
+  // confirmation promised, on the message that says where it stopped.
+  if (res.failed) { connStopped(res, list.length, res.done ? undo(res.done) : null); return; }
+  toast(tn("{0} connection deleted|{0} connections deleted", res.done), "ok", undo(snaps.length));
   keptLines.forEach(m => toast(m, "info"));
+}
+
+// refsWithout is a references snapshot minus what cannot be put back while the connections in gone
+// (ids) are missing: a group keeps its other members; a list, a rule, a carried path or a resolver
+// that pointed at one of them is left as the delete parked it.
+function refsWithout(before, gone) {
+  if (!gone.size) return before;
+  const keep = id => !gone.has(id);
+  const servers = (before.dnsServers || []).filter(sv => keep(sv.detour) && keep(String(sv.endpoint || "").trim()));
+  const tags = new Set(servers.map(sv => sv.tag));
+  return {
+    groups: before.groups.map(g => Object.assign({}, g, { members: (g.members || []).filter(keep) })).filter(g => g.members.length),
+    lists: before.lists.filter(l => keep(l.outbound) && keep(l.download_via) && (l.candidates || []).every(keep)),
+    rules: before.rules.filter(r => keep(r.outbound)),
+    carriers: (before.carriers || []).filter(o => ((o.carrier && o.carrier.paths) || []).every(keep)),
+    dnsServers: servers,
+    dnsRules: (before.dnsRules || []).filter(r => tags.has(r.server)),
+  };
 }
 
 // connGroupGuess is the group a new connection most likely belongs in: the one whose members share
@@ -743,8 +832,14 @@ async function connAddToGroup(gid, ids) {
   try { await api.post("/api/groups", Object.assign({}, g, { members: had.concat(add) }), ifMatch(g)); }
   catch (err) { toast(err.message, "err"); return false; }
   await loadProfile();
+  // Ticked connections the group already held were left out without a word: "1 connection added" for
+  // two ticked read as one of them lost.
+  const already = ids.filter(id => had.includes(id)).map(id => nameOf(id) || id);
   toast(tn("{0} connection added to «{1}»|{0} connections added to «{1}»", add.length, g.name || g.id)
-    + (off.length ? ". " + t("Left out, switched off: {0}", off.map(e => e.name || e.id).join(", ")) : ""), "ok",
+    + (already.length ? ". " + t("Already in it: {0}", already.join(", ")) : "")
+    + (off.length ? ". " + t("Left out, switched off: {0}", off.map(e => e.name || e.id).join(", ")) : "")
+    // A group's members wait for Apply, as the Undo toasts on Routing say (it read as done).
+    + ". " + t("Saved. Takes effect after «Review and apply»."), "ok",
   { label: t("Undo"), onclick: async () => {
     const cur = findGroup(gid);
     try { if (cur) await api.post("/api/groups", Object.assign({}, cur, { members: had }), ifMatch(cur)); }
@@ -943,7 +1038,7 @@ function askDependentsChoice(name, dependents, replacements, words) {
       el("p", { style: "margin:0 0 6px" }, words.lead || t("{0} still routes traffic for:", name)),
       list,
       words.note ? el("p", { class: "hint", style: "margin:0 0 12px" }, words.note) : null,
-      stuck ? el("p", { class: "hint", role: "status" }, t("No other switched-on connection can take its place in {0}. Delete that group first, or add another connection to it.",
+      stuck ? el("p", { class: "hint full", role: "status" }, t("No other switched-on connection can take its place in {0}. Delete that group first, or add another connection to it.",
         sole.map(d => d.name || d.id).join(", "))) : needs.length ? choice : null);
     const cancel = el("button", { class: "btn", type: "button", onclick: () => done(null) }, t("Cancel"));
     const okBtn = el("button", { class: "btn btn-danger", type: "button", "data-confirm-ok": "1",
@@ -959,36 +1054,65 @@ function askDependentsChoice(name, dependents, replacements, words) {
 }
 
 // connectionNextStep: a new connection carries nothing until something points at it. Its detail opens
-// with a card that says so and offers the one real step: put it in the likely group in one click
-// (connGroupGuess), check it, or close the card. It was a dialog with four equal buttons over the
+// with a card that says so and offers the one real step: choose the sites that go through it. A group is
+// the quiet second one, and only where there is one or two connections could make one: it led there with
+// a single connection, and the person made a group that carried nothing and still had no sites chosen. It was a dialog with four equal buttons over the
 // page plus a toast for the same event, and its "Open…" buttons only navigated (A-07).
 let connJustAdded = null; // the id whose detail shows the card, until it is closed or another is opened
+let connJustMany = null; // {ids, msg} when that was an import of several: the card then speaks of all of them
+// connCouldGroup: a group is useful from two switched-on connections on.
+const connCouldGroup = () => ((state.profile && state.profile.endpoints) || []).filter(e => e.enabled).length > 1;
+const chooseSitesLink = cls => el("a", { class: cls, href: "#routing" }, t("Choose sites"));
+let byedpiPresent = null; // whether the ByeDPI form last found its component installed (null: not checked)
 function connectionNextStep(ep) {
   const name = ep.name || ep.id;
+  const many = connJustMany && connJustMany.ids.includes(ep.id) ? connJustMany : null, ids = many ? many.ids : [ep.id];
   // A connection that cannot run yet (its engine is missing) leads with that fix (C3-08): offering a
   // group first put a connection that cannot work into a group. The group offer comes second, and
   // "Check" is gone (the detail's Test under the card is the same action).
   // A just-added connection has no health yet, so the engine question is answered from what it is:
   // a member that needs the proxy core on a router without one (foGroupNeedsCore, as the group dialog).
-  let st = exitState(ep.id);
-  if (!st.fix && ep.enabled && (state.health && state.health.singbox || {}).available === false
-    && typeof foGroupNeedsCore === "function" && foGroupNeedsCore({ members: [ep.id] }, 1)) {
+  let st = exitState(ep.id), coreMissing = false;
+  if (!st.fix && (state.health && state.health.singbox || {}).available === false
+    && typeof foGroupNeedsCore === "function" && foGroupNeedsCore({ members: ids }, 1)) {
+    coreMissing = true;
     st = { reason: t("the proxy core (sing-box) is not installed"), fix: { label: t("Install sing-box"), href: "#updater", title: t("Install it on Components") } };
   }
+  const broken = !st.fix && !!(state.health && state.health.singbox || {}).start_failed
+    && typeof foGroupNeedsCore === "function" && foGroupNeedsCore({ members: ids }, 1);
+  if (broken) st = { reason: t("sing-box does not start"), fix: { label: t("Open Components"), href: "#updater" } };
+  // QA-238: a ByeDPI connection needs its own component too, which its form just found missing.
+  // Naming sing-box alone sent the user to install it and Apply, only to read that ByeDPI was absent.
+  if (ep.engine === "byedpi" && byedpiPresent === false && (coreMissing || !st.fix)) {
+    st = { reason: coreMissing ? t("sing-box and the ByeDPI component are not installed") : t("the ByeDPI component is not installed"),
+      fix: { label: t("Install"), href: "#updater", title: t("Install it on Components") } };
+  }
+  const off = !st.fix && !many && !ep.enabled; // nothing is missing any more: it only has to be turned on
   const card = el("div", { class: "conn-next", role: "status" },
-    el("div", { class: "conn-next-t" }, t("Connection «{0}» added", name)),
-    el("div", { class: "hint" }, st.fix
-      ? t("It cannot run yet: {0}. Install that first; then add it to an exit group, or point a routing list at it.", st.reason)
-      : t("Nothing goes through it yet: add it to an exit group, or point a routing list at it.")));
+    el("div", { class: "conn-next-t" }, many ? many.msg : t("Connection «{0}» added", name)),
+    el("div", { class: "hint" }, broken ? t("Not working: {0}", st.reason)
+      : off ? t("It is switched off. Turn it on, then choose which sites go through it.")
+      : st.fix && !ep.enabled
+      ? t("Saved switched off: {0}. Install that first, then turn the connection on.", st.reason)
+      : st.fix ? t("Cannot run yet: {0}. Install that first, then choose which sites go through the VPN.", st.reason)
+      : many ? t("Next: choose which sites go through the VPN.") : t("Nothing goes through it yet. Next: choose which sites go through it.")));
   const acts = el("div", { class: "conn-next-acts" });
   const close = () => { connJustAdded = null; card.remove(); };
   if (st.fix) acts.appendChild(el("a", { class: "btn btn-sm btn-primary", href: st.fix.href, title: st.fix.title || null }, st.fix.label));
-  const second = st.fix ? "btn btn-sm" : "btn btn-sm btn-primary";
-  const g = connGroupGuess(ep);
+  if (off) acts.appendChild(el("button", { class: "btn btn-sm btn-primary", type: "button", onclick: async ev => {
+    const b = ev.currentTarget; b.disabled = true;
+    await toggleEndpoint(ep, null); // says itself why it was refused
+    if (!await refreshConnectionsInPlace()) route();
+  } }, t("Turn on")));
+  acts.appendChild(chooseSitesLink(st.fix || off ? "btn btn-sm" : "btn btn-sm btn-primary"));
+  const second = "btn btn-sm";
+  // Files imported into a group of their own are in one already.
+  const grouped = ((state.profile && state.profile.groups) || []).some(x => ids.every(id => (x.members || []).includes(id)));
+  const g = grouped ? null : connGroupGuess(ep);
   if (g && ep.enabled) {
     acts.appendChild(el("button", { class: second, type: "button", onclick: async ev => {
       const b = ev.currentTarget; b.disabled = true;
-      if (await connAddToGroup(g.id, [ep.id])) {
+      if (await connAddToGroup(g.id, ids)) {
         connJustAdded = null;
         if (!await refreshConnectionsInPlace()) route();
       } else b.disabled = false;
@@ -996,7 +1120,7 @@ function connectionNextStep(ep) {
   } else if (g) {
     acts.appendChild(disabledWithReason(el("button", { class: second, type: "button" }, t("Add to group «{0}»", g.name || g.id)),
       t("It is switched off: a group cannot hold it.")));
-  } else {
+  } else if (!grouped && connCouldGroup()) {
     acts.appendChild(el("a", { class: second, href: "#failover" }, t("Open Exit groups")));
   }
   acts.appendChild(el("button", { class: "btn btn-sm btn-ghost", type: "button", onclick: close }, t("Close")));
@@ -1062,7 +1186,7 @@ async function replaceTunnel(e) {
     const list = el("div", { style: "display:flex;flex-direction:column;gap:8px;margin:10px 0" });
     choices.forEach(v => list.appendChild(el("button", { class: "btn", style: "text-align:left;display:block",
       onclick: () => done(v) },
-      (v.name || v.iface) + " · " + v.iface + (v.active ? "" : " · " + t("down"))
+      (v.name && v.name !== v.iface ? v.name + " · " : "") + v.iface + (v.active ? "" : " · " + t("down"))
         + (v.adopted ? " · " + t("already a connection: it will be merged into this one") : ""))));
     const body = el("div", {},
       el("p", { style: "margin:0 0 6px" }, t("Pick the tunnel that now stands in for {0}. Everything that routes through it keeps doing so.", name)),
@@ -1078,6 +1202,251 @@ async function replaceTunnel(e) {
     await loadProfile(); route();
     toast(t("{0} now uses {1}", name, picked.name || picked.iface), "ok");
   } catch (err) { toast(err.message, "err"); }
+}
+
+const IMPORT_FILE_KB = 256; // the daemon's importFileMax
+const IMPORT_ACCEPT = ".conf,.ovpn,.json,.txt,.yaml,.yml";
+const IMPORT_FILES_MAX = 50; // read in one go
+
+// readImportFile is the text of a file to import. A file that cannot be a connection is not read at all.
+async function readImportFile(f) {
+  if (f.size > IMPORT_FILE_KB * 1024) throw new Error(t("The file is larger than {0} KB, more than a connection can be.", IMPORT_FILE_KB));
+  try { return await f.text(); }
+  catch (_) { throw new Error(t("The file could not be read.")); } // a folder, or gone since it was chosen
+}
+
+// fileLabel is a file's name as text to show. It comes from outside: direction marks and line breaks go (they
+// make a name read as another), and a long one keeps its start and its end.
+function fileLabel(name) {
+  const s = [...String(name || "")].filter(c => !/[\p{Cc}\p{Cf}\u2028\u2029]/u.test(c));
+  return s.length > 80 ? s.slice(0, 60).join("") + "…" + s.slice(-16).join("") : s.join("").trim() || "?";
+}
+
+// pickBar is the selection line under a list of data-subpick boxes (T2, A-08): a three-state "all", how many
+// are ticked, and go, which is off while none is. sync brings it up to date with the list.
+function pickBar(list, go) {
+  const picks = () => $$("input[data-subpick]:not(:disabled)", list);
+  const all = el("input", { type: "checkbox", "aria-label": t("Select all") });
+  const count = el("span", { class: "hint" });
+  const sync = () => {
+    const b = picks(), n = b.filter(c => c.checked).length;
+    all.checked = n > 0 && n === b.length;
+    all.indeterminate = n > 0 && n < b.length;
+    count.textContent = t("{0} of {1} selected", n, b.length);
+    if (n) go.removeAttribute("disabled"); else go.setAttribute("disabled", "true");
+  };
+  all.addEventListener("change", () => { picks().forEach(c => { c.checked = all.checked; }); sync(); });
+  return { node: el("div", { class: "sub-go", hidden: "" }, el("label", { class: "check sub-all" }, all, el("span", {}, t("All"))), count, go), sync };
+}
+
+// pickRow is one connection of such a list; note is said after it, and one already here (have) has no tick.
+function pickRow(e, i, sync, have, note) {
+  const cb = el("input", { type: "checkbox", value: String(i), "data-subpick": "" });
+  cb.checked = !have; cb.disabled = !!have;
+  cb.addEventListener("change", sync);
+  return el("label", { class: "check" }, cb, el("span", { translate: "no" }, (e.name || e.id) + "  "), el("span", { class: "badge" }, e.protocol),
+    e.server ? el("span", { class: "sub-host" }, hostPort(e.server, e.port)) : null, note || null);
+}
+
+// bulkAdd saves the chosen connections, and a new group of them when one is asked for, in one save, and says
+// what was not taken as sent. The answer's summary is for the caller to show; ids is where each one is stored
+// (another id than its own when that one was taken).
+async function bulkAdd(chosen, group) {
+  const r = await api.post("/api/endpoints/bulk", group ? { endpoints: chosen, group } : { endpoints: chosen });
+  // The daemon stores what this host cannot carry, or what cannot load, DISABLED and says so in
+  // stored_disabled (QA-028); unreported, that flip read as a silent edit of the import.
+  const off = r.stored_disabled || [];
+  // A link imported again updates its connection and keeps the user's edits (QA-148), so the
+  // count says which: new, updated, or already as the link has it.
+  r.summary = tn("Imported {0} connection|Imported {0} connections", r.added ?? r.saved)
+    + (r.updated ? tn(", {0} updated|, {0} updated", r.updated) : "")
+    + (r.unchanged ? tn(", {0} unchanged|, {0} unchanged", r.unchanged) : "")
+    + (r.duplicates ? tn(", {0} duplicate skipped|, {0} duplicates skipped", r.duplicates) : "") + (r.errors && r.errors.length ? t(", {0} failed", r.errors.length) : "");
+  if (off.length) toast(t("disabled") + ": " + redactSecrets(off.join("; ")), "err");
+  if (r.notes && r.notes.length) toast(redactSecrets(r.notes.join("; ")), "info"); // e.g. an ECH config on a Reality link, not used
+  r.ids = [...new Set(r.ids || chosen.map(x => x.id))].filter(Boolean);
+  return r;
+}
+
+// importFilesView lists what several files hold and adds the ticked ones in one save. The files are read one
+// after the other: a small router should not hold fifty at once. alive is false once the dialog has closed or
+// other files were chosen; done closes the dialog as every other import does.
+function importFilesView(files, done, alive) {
+  const found = [], taken = files.slice(0, IMPORT_FILES_MAX);
+  const status = el("div", { class: "hint", role: "status" });
+  const list = el("div", { class: "checks", style: "margin-top:14px" });
+  const failed = el("div", {});
+  const name = el("input", { type: "text", placeholder: t("e.g. Europe") });
+  const type = el("select", {},
+    el("option", { value: "urltest" }, t("fastest")),
+    el("option", { value: "fallback" }, t("in order")),
+    el("option", { value: "selector" }, t("manual")));
+  const inGroup = el("input", { type: "checkbox" });
+  const groupFields = el("div", { hidden: "", style: "margin-top:12px" }, el("div", { class: "field" }, el("label", {}, t("Group name")), name),
+    el("div", { class: "field" }, el("label", {}, t("Type")), type));
+  inGroup.addEventListener("change", () => { groupFields.hidden = !inGroup.checked; if (inGroup.checked) name.focus(); });
+  const go = el("button", { class: "btn btn-primary", type: "button", disabled: "true", onclick: async () => {
+    const chosen = $$("input[data-subpick]:checked", list).map(c => found[+c.value]);
+    if (!chosen.length || go.disabled) return;
+    if (inGroup.checked && !checkFields([[name, name.value.trim() ? "" : t("Name required")]])) return;
+    // As a new group starts in its own dialog (groupDialog); the daemon gives it its id and members.
+    const group = inGroup.checked ? { name: name.value.trim(), type: type.value, interrupt_on_switch: type.value !== "selector",
+      test: { url: "http://cp.cloudflare.com/generate_204", interval: 60, tolerance: 50 } } : null;
+    go.disabled = true;
+    try {
+      const r = await bulkAdd(chosen, group);
+      if (group && !r.group) toast(t("The group was not created: none of these connections is switched on."), "err");
+      await done(r.summary + (r.group ? ". " + t("Created {0}", group.name) : ""), r.ids, r.added > 0);
+    } catch (err) {
+      go.disabled = false; // nothing was saved: the list stays for another try
+      if (!fieldFromServer(err.message, [[/^A group named /, name]])) toast(redactSecrets(err.message), "err");
+    }
+  } }, t("Add selected"));
+  const bar = pickBar(list, go);
+  const groupBox = el("div", { hidden: "", style: "margin-top:12px" }, el("label", { class: "check" }, inGroup, el("span", {}, t("Put them into one group"))), groupFields);
+  const fail = (f, err) => {
+    // The daemon's own reason is in the importer's English: said as an import's error, the original under it.
+    const said = err.status ? friendlyImportError(err.message, null).querySelector(".ie-msg").textContent : err.message;
+    const line = [el("bdi", { translate: "no" }, fileLabel(f.name)), ": " + said];
+    failed.appendChild(err.status ? el("details", { class: "hint" }, el("summary", { style: "cursor:pointer" }, line), el("div", {}, redactSecrets(err.message)))
+      : el("div", { class: "hint" }, line));
+  };
+  (async () => {
+    let bad = 0;
+    for (const [n, f] of taken.entries()) {
+      status.textContent = t("Reading file {0} of {1}…", n + 1, taken.length);
+      let r = null;
+      try { r = await api.post("/api/import/file", { name: f.name, text: await readImportFile(f) }); }
+      catch (err) { if (!alive()) return; bad++; fail(f, err); continue; }
+      if (!alive()) return;
+      r.endpoints.forEach((e, i) => {
+        const from = fileLabel(f.name);
+        list.appendChild(pickRow(e, found.push(e) - 1, bar.sync, r.have[i], el("span", { class: "hint" },
+          r.have[i] ? t("already here as «{0}»", r.have[i]) : from.startsWith(e.name) ? "" : el("bdi", { translate: "no" }, from))));
+      });
+      if (r.errors.length) failed.appendChild(skippedLines(r.errors, fileLabel(f.name) + ": " + tn("{0} line skipped|{0} lines skipped", r.errors.length)));
+      if (r.notes.length) failed.appendChild(skippedLines(r.notes, fileLabel(f.name) + ": " + tn("{0} note|{0} notes", r.notes.length)));
+    }
+    status.textContent = [found.length ? "" : t("No connections found."),
+      bad ? tn("{0} file could not be imported:|{0} files could not be imported:", bad) : "",
+      files.length > taken.length ? t("At most {0} files are read at once: the last {1} were left out.", taken.length, files.length - taken.length) : ""].filter(Boolean).join(" ");
+    bar.node.hidden = groupBox.hidden = !found.length;
+    bar.sync();
+  })();
+  return el("div", {}, list, groupBox, bar.node, el("div", { style: "margin-top:12px" }, status, failed));
+}
+
+// takeFiles lets files be dropped anywhere on node: left to itself the browser opens a dropped file in
+// place of the panel.
+function takeFiles(node, onFiles) {
+  const files = ev => !!ev.dataTransfer && [...ev.dataTransfer.types].includes("Files");
+  const mark = on => { node.style.boxShadow = on ? "inset 0 0 0 3px var(--accent)" : ""; };
+  node.addEventListener("dragover", ev => { if (files(ev)) { ev.preventDefault(); mark(true); } });
+  node.addEventListener("dragleave", ev => { if (!node.contains(ev.relatedTarget)) mark(false); });
+  node.addEventListener("drop", ev => {
+    if (!files(ev)) return;
+    ev.preventDefault(); mark(false);
+    const got = [...ev.dataTransfer.files];
+    if (got.length) onFiles(got);
+  });
+}
+
+// updatePreview shows what an update from a file changes, from the daemon's dry run: the addresses, whether
+// the keys are new and the other settings by name. No key is in the answer.
+function updatePreview(pre) {
+  const line = (text, err) => el("div", err ? { class: "field-err", role: "alert" } : { class: "hint" }, text);
+  if (pre.unchanged) return line(t("The file has the settings this connection already has: there is nothing to update."));
+  const moved = pre.was.protocol !== pre.now.protocol;
+  const at = a => el("bdi", { translate: "no" }, [moved ? String(a.protocol || "").toUpperCase() : "", hostPort(a.server, a.port)].filter(Boolean).join(" "));
+  const same = !moved && pre.was.server === pre.now.server && pre.was.port === pre.now.port;
+  const kept = { pin: t("The server certificate or key you pinned stays. If the new server has another one, remove the pin in Edit."),
+    host_key: t("The SSH host key you saved stays. If the new server has another one, change it in Edit."),
+    login: t("The login you entered stays: the file has none.") };
+  return el("div", {},
+    el("div", { class: "toast info", style: "margin:0 0 12px" },
+      same ? el("div", {}, t("Address") + ": ", at(pre.now), " (" + t("the same") + ")")
+        : el("div", {}, t("Address") + ": ", at(pre.was), " → ", at(pre.now)),
+      el("div", {}, pre.new_keys ? t("Keys: new") : t("Keys: the same")),
+      pre.changed.length ? el("div", {}, t("Also changes: {0}", pre.changed.map(f => t(f)).join(", "))) : null),
+    pre.problem ? el("div", { class: "field-err", role: "alert" }, errNode(redactSecrets(pre.problem))) : null,
+    ...(pre.findings || []).map(f => line(f, true)),
+    ...pre.kept.map(k => kept[k] ? line(kept[k]) : null),
+    pre.same_server.length ? line(t("The same address is also used by {0}, with other keys. It does not change.", pre.same_server.join(", "))) : null,
+    pre.problem ? null : line(t("The old address and keys are overwritten. Undo is offered right after.")));
+}
+
+// openUpdateFrom puts a new file or link into an existing connection (POST /api/endpoints/{id}/update-from):
+// the daemon merges it and says what changes, and Update saves exactly the text that was previewed, at the
+// revision it was previewed against.
+function openUpdateFrom(e) {
+  const name = e.name || e.id, path = "/api/endpoints/" + encodeURIComponent(e.id) + "/update-from";
+  let gen = 0, timer = 0, shown = null;
+  const out = el("div", { style: "margin-top:14px", role: "status" });
+  const refusal = msg => el("div", { class: "field-err", role: "alert" }, errNode(redactSecrets(msg)));
+  async function preview(text) {
+    const mine = ++gen; // a newer text wins, whichever answer comes first
+    clearTimeout(timer); shown = null; go.disabled = true;
+    if (!text.trim()) return out.replaceChildren();
+    out.replaceChildren(el("div", { class: "hint" }, t("parsing…")));
+    try {
+      const pre = await api.post(path, { link: text, dry_run: true });
+      if (mine !== gen) return;
+      shown = { text, pre };
+      go.disabled = !!(pre.problem || pre.unchanged);
+      out.replaceChildren(updatePreview(pre));
+    } catch (err) {
+      if (mine === gen) out.replaceChildren(err.status === 400 ? friendlyImportError(err.message, null) : refusal(err.message));
+    }
+  }
+  async function save() {
+    if (!shown || go.disabled) return;
+    const { text, pre } = shown;
+    go.disabled = true;
+    try {
+      // Undo puts back what was stored when the preview was made, which this page may not have loaded.
+      if ((findEndpoint(e.id) || {})._rev !== pre.rev) await loadProfile();
+      const cur = findEndpoint(e.id), snap = cur && cur._rev === pre.rev ? JSON.parse(JSON.stringify(cur)) : null;
+      const saved = await api.post(path, { link: text }, { "If-Match": pre.rev });
+      back.remove();
+      await loadProfile(); route();
+      toast(t("Updated {0}", name), "ok", snap ? { label: t("Undo"), onclick: () => undoUpdate(snap, saved.rev) } : null);
+    } catch (err) {
+      toast(redactSecrets(err.message), "err");
+      if (err.status !== 412) preview(text); // saved elsewhere since: the page reloads and closes this (handleAuthAPIError)
+    }
+  }
+  const read = async files => {
+    if (files.length > 1) return toast(t("Choose one file: a connection is updated from one."), "err");
+    try { ta.value = await readImportFile(files[0]); preview(ta.value); }
+    catch (err) { toast(err.message, "err"); }
+  };
+  const ta = el("textarea", { spellcheck: "false", autocomplete: "off", placeholder: t("Paste a vless:// / hysteria2:// / tuic:// link — or a [Interface] WireGuard / AmneziaWG config"),
+    oninput: () => { shown = null; go.disabled = true; gen++; clearTimeout(timer); timer = setTimeout(() => preview(ta.value), 500); } });
+  const file = el("input", { type: "file", accept: IMPORT_ACCEPT, style: "display:none",
+    onchange: ev => { const f = [...ev.target.files]; ev.target.value = ""; if (f.length) read(f); } });
+  const pick = el("button", { class: "btn", type: "button", onclick: () => file.click() }, t("Import file…"));
+  const go = el("button", { class: "btn btn-primary", type: "button", disabled: "true", onclick: save }, t("Update"));
+  const back = modal({ title: t("Update {0}", name), body: el("div", {},
+      el("p", { style: "margin:0 0 10px" }, t("The new file or link gives this connection its server, keys and protocol settings. Its groups, lists, rules and DNS stay, and so does a name you gave it.")),
+      el("div", { class: "field" }, el("label", {}, t("New link or configuration")), ta), pick, file, out),
+    footer: [el("button", { class: "btn btn-ghost", type: "button", onclick: () => back.remove() }, t("Cancel")), go] });
+  takeFiles(back, read);
+  // A connection of a subscription is updated by its refresh: said before a file is looked for.
+  if (e.origin) api.post(path, { link: "", dry_run: true }).catch(err => {
+    if (err.status !== 409) return; // an empty text is what else it answers
+    ta.disabled = pick.disabled = true; out.replaceChildren(refusal(err.message));
+  });
+}
+
+// undoUpdate puts back the connection as it was before an update from a file, unless it was saved again since.
+async function undoUpdate(snap, rev) {
+  const name = snap.name || snap.id;
+  let failed = "";
+  try { await api.post("/api/endpoints", snap, { "If-Match": rev }); }
+  catch (err) { failed = redactSecrets(err.message); }
+  await loadProfile(); route();
+  if (failed) toast(t("Could not undo everything for {0}: {1}", name, failed), "err");
+  else toast(t("{0} is back as it was", name), "ok");
 }
 
 async function delEndpoint(e) {
@@ -1111,12 +1480,13 @@ async function delEndpoint(e) {
   // A snapshot for Undo, taken before anything changes: the connection itself and every group, list
   // and rule that names it (the same restore path as a switch-off's Undo).
   const snap = JSON.parse(JSON.stringify(e)), before = exitRefsSnapshot(e.id);
+  const at = (state.profile.endpoints || []).findIndex(x => x.id === e.id); // Undo puts it back here
   if (!await modalConfirm(msg, { danger: true, title: t("Delete connection {0}?", name), okLabel: t("Delete connection «{0}»", name),
     dependents: lines, dependentsTitle: direct.length ? t("Also uses it (you choose what happens to them next):") : t("Also uses it:") })) return;
   const base = "/api/endpoints/" + encodeURIComponent(e.id);
   const finish = async () => {
     await loadProfile(); route();
-    toast(t("{0} deleted", name), "ok", { label: t("Undo"), onclick: () => undoDelete(snap, before) });
+    toast(t("{0} deleted", name), "ok", { label: t("Undo"), onclick: () => undoDelete(snap, before, at) });
   };
   try { await api.del(base); await finish(); return; }
   catch (err) {
@@ -1132,11 +1502,13 @@ async function delEndpoint(e) {
 
 // undoDelete puts a deleted connection back: the connection as it was, then every group, list, rule,
 // carried connection and DNS resolver it changed (C3-10, U-A7). Same order as undoDisable: a group may only hold a connection that exists.
-async function undoDelete(snap, before) {
+async function undoDelete(snap, before, at) {
   const name = snap.name || snap.id;
   try {
     const ep = Object.assign({}, snap); delete ep._rev;
-    await api.post("/api/endpoints", ep);
+    // Into its old place: appended, only the order differed from what was applied, and the panel said
+    // "awaiting apply" with nothing to review or discard until a needless Apply.
+    await api.post("/api/endpoints" + (at >= 0 ? "?at=" + at : ""), ep);
     await restoreExitRefs(before);
   } catch (err) {
     toast(t("Could not undo everything for {0}: {1}", name, err.message), "err");
@@ -1149,8 +1521,44 @@ async function undoDelete(snap, before) {
 
 function fInput(id, label, value, opts) {
   opts = opts || {};
-  return el("div", { class: "field" }, el("label", {}, label),
-    el("input", { type: opts.type || "text", id, value: value != null ? String(value) : "", placeholder: opts.ph || "" }));
+  const input = el("input", { type: opts.type || "text", id, value: value != null ? String(value) : "", placeholder: opts.ph || "" });
+  if (opts.type !== "password") return el("div", { class: "field" }, el("label", {}, label), input);
+  return el("div", { class: "field" }, el("label", {}, label), el("div", { class: "secret-row" }, input, fReveal(input, label)));
+}
+
+// hopPortsError checks Hysteria2 hop ports as the generator reads them: ports and ranges, by commas.
+function hopPortsError(v) {
+  const ok = v.split(",").every(r => /^\s*\d{1,5}\s*(-\s*\d{1,5}\s*)?$/.test(r) && r.split("-").every(p => +p >= 1 && +p <= 65535));
+  return ok ? "" : t("Enter a range such as 20000-50000, or several separated by commas, with ports from 1 to 65535.");
+}
+// fHopPorts is Hysteria2's port hopping. The core calls the server on these ports and ignores Port, so a new
+// port typed above was saved and did nothing: the field says what it takes the place of.
+function fHopPorts(value) {
+  const field = fInputValidated("f-hop", "Hop ports (20000-50000, optional)", value, "", hopPortsError);
+  const note = el("div", { class: "hint" }, t("The server is called on these ports in turn, and the port above is not used."));
+  const input = field.querySelector("#f-hop"), show = () => { note.style.display = input.value.trim() ? "" : "none"; };
+  input.addEventListener("input", show); show();
+  field.appendChild(note);
+  return field;
+}
+
+// fReveal masks a secret input and returns the Show / Hide button for beside it. QA-255: as Settings'
+// secrets are (a shared screenshot carried the Trojan/Shadowsocks/Hysteria2 passwords in clear), and
+// never offered to the browser's password store as the panel's own.
+function fReveal(input, label) {
+  input.type = "password"; input.autocomplete = "new-password"; input.spellcheck = false;
+  const show = el("button", { class: "btn btn-sm reveal", type: "button" }, t("Show"));
+  const say = () => { show.textContent = input.type === "text" ? t("Hide") : t("Show"); show.setAttribute("aria-label", show.textContent + " " + t(label)); };
+  show.addEventListener("click", () => { input.type = input.type === "password" ? "text" : "password"; say(); });
+  say();
+  return show;
+}
+
+// fSecretValidated is fInputValidated for a key: masked, Show after the input (QA-256).
+function fSecretValidated(id, label, value, ph, validate) {
+  const f = fInputValidated(id, label, value, ph, validate), input = f.querySelector("input");
+  input.after(fReveal(input, label));
+  return f;
 }
 
 // fText is fInput for multi-line values: a private key, or host keys one per line.
@@ -1195,7 +1603,7 @@ function fECH(E, quic) {
   sel.value = modes.some(m => m[0] === mode) ? mode : "config";
   const cfg = fText("f-ech-config", t("ECH config (base64 or PEM)"), E && E.config, "AEX+DQBB…");
   const qsn = fInput("f-ech-qsn", t("Query server name (sing-box 1.13+, optional)"), E && E.query_server_name);
-  const hint = el("div", { class: "hint" }, t("The router's DNS looks the config up and keeps it for the record's TTL. Over plain DNS the name ECH hides goes out in the clear; with no answer, the connection fails."));
+  const hint = el("div", { class: "hint full" }, t("The router's DNS looks the config up and keeps it for the record's TTL. Over plain DNS the name ECH hides goes out in the clear; with no answer, the connection fails."));
   const ta = cfg.querySelector("textarea");
   const box = el("div", { id: "f-ech-box" }, el("div", { class: "field" }, el("label", {}, "ECH"), sel), cfg, qsn, hint);
   box.sync = () => {
@@ -1237,7 +1645,7 @@ function fKeyPins(T) {
   const inp = el("input", { type: "text", id: "f-pinkeys", value: v, readonly: "readonly", style: "font-family:var(--mono);font-size:12px" });
   return el("div", { class: "field", id: "f-pinkeys-box" }, el("label", {}, t("Server public-key pin")),
     el("div", { style: "display:flex;gap:8px" }, inp,
-      el("button", { type: "button", class: "btn", "aria-label": t("Remove") + " " + t("Server public-key pin"), onclick: () => { inp.value = ""; } }, t("Remove"))),
+      el("button", { type: "button", class: "btn", "aria-label": t("Remove") + " " + t("Server public-key pin"), onclick: () => { inp.value = ""; inp.dispatchEvent(new Event("input", { bubbles: true })); } }, t("Remove"))),
     el("div", { class: "hint" }, t("sing-box 1.13 and later accept the server only if its public key matches, even with insecure TLS allowed. If the server's certificate changed, remove it and clear the certificate pin too, or run Set up Server again.")));
 }
 
@@ -1392,11 +1800,37 @@ function realityPubkeyError(v) { return b64Bytes(v) === 32 ? "" : t("not a valid
 
 function shortIdError(v) { return (/^[0-9a-fA-F]+$/.test(v) && v.length % 2 === 0 && v.length <= 16) ? "" : t("must be hex, even length, ≤16 chars"); }
 
+// awgFieldRefused writes the daemon refusal of an AmneziaWG value (writecheck.awgParamProblem: "Jmin 900 is
+// above Jmax 100", "H1: ...") under that field instead of a toast; false when it names none.
+function awgFieldRefused(msg, root) {
+  const m = /^(J(?:c|min|max)|[SH][1-4])\b/.exec(msg || ""), f = m && root && root.querySelector("#f-awg-" + m[1].toLowerCase());
+  return !!f && fieldFromServer(msg, [[/./, f]]);
+}
+
+// gateAdd keeps Add off until the router has answered what it can run: pressed a second after the paste, a
+// good link was refused, with a Retry that could not be pressed yet. say, when given, is the line beside
+// the button that names a real refusal with its way out. One that lacks only sing-box is saved switched
+// off: refused, the link had to be found and pasted a second time after the install.
+function gateAdd(btn, form, say) {
+  form.onSupport(() => {
+    const s = form.support(), why = s.busy ? "" : form.supportError(), off = !s.busy && s.needsCore && !why;
+    btn.disabled = s.busy || !!say && !!why;
+    btn.textContent = s.busy ? t("Checking your router…") : off ? t("Save switched off") : t("Add");
+    if (say) say.replaceChildren(...(off ? [s.note] : !why ? [] : [why, " ",
+      s.verified ? "" : el("button", { class: "btn btn-sm", type: "button", onclick: s.retry }, t("Retry"))]));
+  });
+}
+
 function openEditEndpoint(ep) {
   const external = ep && ep.engine === "external";
   const byedpi = ep && ep.engine === "byedpi";
-  const form = external ? externalForm(ep) : byedpi ? byedpiForm(ep) : manualForm(ep);
-  async function save() {
+  const form = external ? externalForm(ep) : byedpi ? byedpiForm(ep) : manualForm(ep, true);
+  // In-flight guard: Save had none, so a double-click sent two POST /api/endpoints with the same
+  // revision, the second refused as stale ("changed since it was loaded") after the first had saved.
+  let saving = false;
+  async function save(ev) {
+    if (saving) return;
+    const btn = ev && ev.currentTarget;
     if (!external && !byedpi) {
       const unavailable = form.supportError(); if (unavailable) return toast(unavailable, "err");
       if (!checkFields(form.requiredChecks())) return; // written under each missing field, focus on the first
@@ -1406,8 +1840,10 @@ function openEditEndpoint(ep) {
     if (external) { if (!e.params.interface) return toast("Bound interface required", "err"); }
     else if (!byedpi && needsServer(e) && (!e.server || !e.port)) return toast("Server and port required", "err");
     // Refused, nothing saved, if this connection was saved by anything else since it was loaded (QA-152).
+    saving = true; if (btn) btn.disabled = true;
     try { await api.post("/api/endpoints", e, ifMatch(ep)); back.remove(); await loadProfile(); route(); toast(t("Updated {0}", e.name || e.id), "ok"); afterFix("connection"); }
-    catch (err) { if (!(byedpi && byedpiStrategyRefused(err.message, form.el))) toast(redactSecrets(err.message), "err"); } // a validation error can echo a credential (e.g. a malformed TUIC uuid); redact like the paste/subscription paths
+    catch (err) { if (!(byedpi && byedpiStrategyRefused(err.message, form.el)) && !awgFieldRefused(err.message, form.el)) toast(redactSecrets(err.message), "err"); } // a validation error can echo a credential (e.g. a malformed TUIC uuid); redact like the paste/subscription paths
+    finally { saving = false; if (btn) btn.disabled = false; }
   }
   const back = modal({ title: external ? t("Edit external connection") : byedpi ? t("Edit ByeDPI") : t("Edit connection"), body: form.el,
     footer: [el("button", { class: "btn btn-ghost", onclick: () => back.remove() }, t("Cancel")), el("button", { class: "btn btn-primary", onclick: save }, t("Save"))] });
@@ -1424,20 +1860,39 @@ function awgImportErrors(parsed, where, stale) {
   }).catch(() => {});
 }
 
-function friendlyImportError(raw, onRetry) {
+// The importer's own words about a MASQUE connection (internal/importer: errMASQUE, errMASQUEWARP), and
+// what the panel says for each.
+function masqueTexts() {
+  return [
+    ["WayHop cannot use MASQUE connections yet: they need sing-box 1.15 or newer. Ask the provider for another kind, for example VLESS or Hysteria2",
+      t("WayHop cannot use MASQUE connections yet: they need sing-box 1.15 or newer. Ask the provider for another kind, for example VLESS or Hysteria2.")],
+    ["this is a Cloudflare WARP key for MASQUE, which WayHop cannot use yet: make the connection on the Cloudflare WARP tab",
+      t("This is a Cloudflare WARP key for MASQUE, which WayHop cannot use yet. Make the connection on the Cloudflare WARP tab.")],
+  ];
+}
+
+function friendlyImportError(raw, onRetry, onSubscription) {
   raw = String(raw == null ? "" : raw);
   const low = raw.toLowerCase();
+  const masque = masqueTexts().find(([en]) => raw.includes(en));
+  const web = /unsupported scheme "https?"/.test(low);
   let msg;
   // Said first, before the generic decode/format sentences hide them (U-A2): a whole config pasted as a
   // link, and a link cut off on copy.
-  if (/paste it under subscription|clash|mihomo/.test(low) || low.includes("first path segment in url cannot contain colon")) msg = t("This is a whole configuration, not one link: paste it on the Subscription tab.");
+  if (masque) msg = masque[1];
+  else if (/paste it under subscription|clash|mihomo/.test(low) || low.includes("first path segment in url cannot contain colon")) msg = t("This is a whole configuration, not one link: paste it on the Subscription tab.");
   else if (/^[a-z0-9]+: (unexpected end of json input|unexpected eof)/.test(low)) msg = t("The link is cut off: copy it again in full.");
   // Two refusals the importer words itself; the generic "invalid" headline hid both under details.
   else if (low.includes("several links found")) msg = t("Several links found: paste one link, or add them all at once on the Subscription tab.");
   else if (low.includes("ipv6 address in brackets")) msg = t("Put the IPv6 address in square brackets, for example [2001:db8::1]:443.");
+  else if (web) msg = t("This is a web address, not a connection link. If your provider gave it as a subscription, add it on the Subscription tab.");
   else if (low.includes("unsupported scheme") || low.includes("unknown scheme") || (low.includes("unsupported") && low.includes("type"))) msg = t("This connection format is not supported.");
   else if (low.includes("decode") || low.includes("base64")) msg = t("The link could not be decoded.");
-  else if (low.includes("missing") || low.includes("required")) msg = t("Required connection information is missing.");
+  else if (low.includes("missing") || low.includes("required") || /^no \w+ in the link$/.test(low)) {
+    msg = t("Required connection information is missing.");
+    const what = /missing (\[\w+\] \w+|[\w:]+)|^no (\w+) in the link$/i.exec(raw); // which one: "[Peer] Endpoint", "uuid"
+    if (what) msg = msg.replace(/[.。]$/, "") + ": " + (what[1] || what[2]);
+  }
   else if (low.includes("incomplete") || low.includes("no host") || low.includes("no server address") || low.includes("no port") || low.includes("invalid port")) msg = t("The link appears incomplete.");
   else if (!raw.trim()) msg = t("The link is empty — paste a share link or a config.");
   // A subscription URL that could not be fetched is a network fault, not a bad config (A-09).
@@ -1446,6 +1901,7 @@ function friendlyImportError(raw, onRetry) {
   const box = el("div", { class: "import-error", role: "alert" });
   box.appendChild(el("div", { class: "ie-msg" }, msg));
   const acts = el("div", { class: "ie-actions" });
+  if (web && onSubscription) acts.appendChild(el("button", { class: "btn btn-sm btn-primary", type: "button", onclick: onSubscription }, t("Open it on the Subscription tab")));
   if (onRetry) acts.appendChild(el("button", { class: "btn btn-sm", type: "button", onclick: onRetry }, t("Paste another link")));
   acts.appendChild(el("button", { class: "btn btn-sm", type: "button", onclick: () => toast(t("Supported: VLESS · VMess · Trojan · AnyTLS · Shadowsocks · Hysteria2 · TUIC · WireGuard · AmneziaWG · OpenVPN · Snell · OpenConnect · SSH"), "info") }, t("View supported formats")));
   box.appendChild(acts);
@@ -1466,7 +1922,8 @@ function friendlyImportError(raw, onRetry) {
 // option the core cannot carry, a retired engine, a malformed field); a bare count hid all of it.
 function skippedLines(errors, summary) {
   const det = el("details", { class: "hint" }, el("summary", { style: "cursor:pointer" }, summary));
-  errors.forEach(e => det.appendChild(el("div", {}, redactSecrets(String(e)))));
+  const masque = masqueTexts();
+  errors.forEach(e => det.appendChild(el("div", {}, redactSecrets(masque.reduce((s, [en, own]) => s.replace(en, own), String(e))))));
   return det;
 }
 
@@ -1501,15 +1958,16 @@ function openAddConnection() {
   const content = el("div", { id: "addconn-panel", role: "tabpanel", tabindex: "0" }); // the tabs' panel (aria-controls target)
   const tabEls = {};
   let back;
-  // ids: the connection(s) just saved. The first is selected on the page, and a single new one gets
-  // its next step (it routes nothing yet); an import of several says how many and selects the first.
+  // ids: the connection(s) just saved. The first is selected on the page and carries the next step
+  // (nothing goes through them yet); after an import of several the step says how many came.
   const done = async (msg, ids, isNew) => {
     ids = (ids || []).filter(Boolean);
     if (ids.length) selectedExitId = ids[0];
     back.remove();
-    // A single new connection opens with its next step in its detail, which also says it was added:
+    // A new connection opens with its next step in its detail, which also says it was added:
     // no toast on top of it. A filter that would hide it is cleared.
-    connJustAdded = ids.length === 1 && isNew ? ids[0] : null;
+    connJustAdded = ids.length && isNew ? ids[0] : null;
+    connJustMany = connJustAdded && ids.length > 1 ? { ids, msg } : null;
     if (ids.length && /^#connections\?/.test(location.hash)) history.replaceState(null, "", "#connections");
     try { await loadProfile(); route(); } catch (e) { toast(e.message, "err"); return; }
     if (!connJustAdded && msg) toast(msg, "ok");
@@ -1593,7 +2051,9 @@ function openAddConnection() {
             const saved = await api.post("/api/endpoints", e);
             done(replacing ? t("Replaced {0}", replacing.name || replacing.id) : t("Added {0}", e.name || e.id), [(saved && saved.id) || e.id], !replacing);
           } catch (err) { b.disabled = false; adv.open = true; toast(redactSecrets(err.message), "err"); }
-        } }, "Add"); // naming rule: see the comment above modal() in app.js
+        } }, t("Add")); // naming rule: see the comment above modal() in app.js
+        const say = el("div", { class: "hint field-warn", role: "status", style: "margin-top:6px" });
+        gateAdd(saveBtn, form, say);
         const detProto = String(parsed.protocol || "?").toUpperCase();
         const detEng = parsed.engine && parsed.engine !== "singbox" ? parsed.engine : "";
         const where = parsed.server ? hostPort(parsed.server, parsed.port) : "";
@@ -1602,23 +2062,36 @@ function openAddConnection() {
             ? t("Detected {0} · {1} engine. Add it, or open Advanced to check the details.", detProto, detEng)
             : t("Detected {0}. Add it, or open Advanced to check the details.", detProto)),
           (parsed.name || where) ? el("div", { class: "import-what" }, [parsed.name, where].filter(Boolean).join(" · ")) : null));
-        confirm.appendChild(el("div", { style: "margin-bottom:12px" }, saveBtn));
+        confirm.appendChild(el("div", { style: "margin-bottom:12px" }, saveBtn, say));
         confirm.appendChild(adv);
         parseBtn.hidden = true; // parsed: Add is the one action (C3-13)
       } catch (e) {
         if (gen !== parseGen) return; // ...and a superseded parse must not replace a good form with ITS error
         confirm.innerHTML = "";
         parseBtn.hidden = false;
-        confirm.appendChild(friendlyImportError(e.message, () => { ta.value = ""; ta.focus(); confirm.innerHTML = ""; }));
+        confirm.appendChild(friendlyImportError(e.message, () => { ta.value = ""; ta.focus(); confirm.innerHTML = ""; },
+          () => { show("sub"); const url = panels.sub.querySelector("input"); url.value = link; url.dispatchEvent(new Event("input")); url.focus(); }));
       }
     }
     const parseBtn = el("button", { class: "btn btn-primary", onclick: parse }, "Parse");
-    const file = el("input", { type: "file", accept: ".conf,.json,.txt,.yaml,.yml", style: "display:none",
-      onchange: async ev => { const f = ev.target.files && ev.target.files[0]; if (!f) return; ta.value = await f.text(); ev.target.value = ""; parse(); } });
+    // One file goes through the box above, as a pasted text does; several get a list of their own.
+    async function onFiles(files) {
+      if (files.length === 1) { ta.value = await files[0].text(); parse(); return; }
+      clearTimeout(typedTimer);
+      const gen = ++parseGen; // a parse still on its way does not replace the list, and a newer paste does
+      ta.value = lastParsed = "";
+      parseBtn.hidden = true; // back with the next text (the input listener)
+      confirm.replaceChildren(importFilesView(files, done, () => gen === parseGen && back.isConnected));
+      associateLabels(confirm);
+    }
+    const file = el("input", { type: "file", accept: IMPORT_ACCEPT, multiple: "", style: "display:none",
+      onchange: ev => { const files = [...(ev.target.files || [])]; ev.target.value = ""; if (files.length) onFiles(files); } });
     const fileBtn = el("button", { class: "btn", onclick: () => file.click() }, "Import file…");
-    return el("div", {}, el("div", { class: "field" }, el("label", {}, "Paste a share link or config — or import a file"), ta),
-      el("div", { style: "display:flex;gap:10px;flex-wrap:wrap" }, parseBtn, fileBtn), file,
+    const node = el("div", {}, el("div", { class: "field" }, el("label", {}, "Paste a share link or config — or import a file"), ta),
+      el("div", { style: "display:flex;gap:10px;flex-wrap:wrap;align-items:center" }, parseBtn, fileBtn, el("span", { class: "hint" }, t("Several files at once too, or drop them here."))), file,
       el("div", { style: "margin-top:14px" }, confirm));
+    node.onFiles = onFiles;
+    return node;
   }
   function manualTab() {
     const form = manualForm(null);
@@ -1632,8 +2105,9 @@ function openAddConnection() {
       const b = ev.currentTarget; if (b.disabled) return; b.disabled = true; // guard against double-submit firing two POSTs before done() removes the modal
       const { go, replacing } = await confirmEndpointReplace(e);
       if (!go) { b.disabled = false; return; }
-      try { const saved = await api.post("/api/endpoints", e); done(replacing ? t("Replaced {0}", replacing.name || replacing.id) : t("Added {0}", e.name || e.id), [(saved && saved.id) || e.id], !replacing); } catch (err) { b.disabled = false; toast(redactSecrets(err.message), "err"); } // redact: a validation error can echo a credential, like the paste/subscription paths
-    } }, "Add");
+      try { const saved = await api.post("/api/endpoints", e); done(replacing ? t("Replaced {0}", replacing.name || replacing.id) : t("Added {0}", e.name || e.id), [(saved && saved.id) || e.id], !replacing); } catch (err) { b.disabled = false; if (!awgFieldRefused(err.message, form.el)) toast(redactSecrets(err.message), "err"); } // redact: a validation error can echo a credential, like the paste/subscription paths
+    } }, t("Add"));
+    gateAdd(addBtn, form); // a refusal is written under the type, at the top of this form
     return el("div", {}, form.el, el("div", { style: "margin-top:8px" }, addBtn));
   }
   function byedpiTab() {
@@ -1658,7 +2132,8 @@ function openAddConnection() {
     let st = null;
     const createBtn = el("button", { class: "btn btn-primary", onclick: async (ev) => {
       const b = ev.currentTarget; if (b.disabled) return;
-      if (!(st && st.registered) && !terms.checked) return toast(t("Accept Cloudflare's terms first"), "err");
+      // At the box it asks to tick (was a toast away from it).
+      if (!(st && st.registered) && !terms.checked) return checkFields([[terms, t("Accept Cloudflare's terms first")]]);
       b.disabled = true;
       out.replaceChildren(el("div", { class: "hint" }, t("Registering and trying WARP addresses. This can take up to half a minute.")));
       try {
@@ -1701,7 +2176,7 @@ function openAddConnection() {
   }
   function subTab() {
     let found = [];
-    const url = el("input", { type: "text", placeholder: t("{0} (optional)", "https://provider/subscription") });
+    const url = el("input", { type: "text", placeholder: "https://provider/subscription" });
     // Provider panels pick the format by User-Agent and some refuse one they do not know (competitor
     // gap 2). The daemon keeps the one a URL was fetched with, so it is shown again here.
     const ua = el("input", { type: "text", placeholder: "wayhop", maxlength: "256", spellcheck: "false" });
@@ -1722,6 +2197,7 @@ function openAddConnection() {
       const s = stored[target.value];
       if (!uaTouched) ua.value = (s && s.user_agent) || "";
       if (s) hw.show(s); else hw.reset();
+      if (s && (s.user_agent || s.hwid)) adv.open = true; // a setting in force is never folded away
     };
     target.addEventListener("change", showTarget);
     Promise.all([api.get("/api/subscription/info"), api.get("/api/config")]).then(([i, c]) => {
@@ -1734,50 +2210,32 @@ function openAddConnection() {
       if (subs.length) showTarget(); else if (c && c.subscription) hw.load(c.subscription);
     }).catch(() => {});
     const ta = el("textarea", { placeholder: t("…or paste the subscription text / base64 blob here") });
+    // Only the address is asked for; the rest is for a provider that wants more, and opens by itself then.
+    const adv = el("details", { class: "form-adv", style: "margin-bottom:12px" }, el("summary", {}, t("Advanced")),
+      el("div", { class: "field" }, el("label", {}, t("User-Agent (optional)")), ua,
+        el("div", { class: "hint" }, t("Some provider panels choose the format by it, e.g. sing-box or clash.meta."))), hw,
+      el("div", { class: "field" }, el("label", {}, "or paste text / base64"), ta));
     const list = el("div", { class: "checks", style: "margin-top:14px" });
     let fetchedUrl = false; // the list came from a URL, so the daemon keeps it and can refresh it
-    // The selection line (T2) and the import button sit UNDER the list they act on (A-08): "2 of 3
-    // selected" with a three-state "all" box, then "Import selected".
-    const picks = () => $$("input[data-subpick]", list);
-    const selAll = el("input", { type: "checkbox", "aria-label": t("Select all") });
-    const selCount = el("span", { class: "hint" });
-    const selBar = el("label", { class: "check sub-all" }, selAll, el("span", {}, t("All")));
-    const syncSel = () => {
-      const b = picks(), n = b.filter(c => c.checked).length;
-      selAll.checked = n > 0 && n === b.length;
-      selAll.indeterminate = n > 0 && n < b.length;
-      selCount.textContent = t("{0} of {1} selected", n, b.length);
-      if (n) importBtn.removeAttribute("disabled"); else importBtn.setAttribute("disabled", "true");
-    };
-    selAll.addEventListener("change", () => { picks().forEach(c => { c.checked = selAll.checked; }); syncSel(); });
     const importBtn = el("button", { class: "btn btn-primary", disabled: "true", onclick: async (ev) => {
       const chosen = $$("input[data-subpick]:checked", list).map(c => found[+c.value]);
       if (!chosen.length) return toast("Nothing selected", "err");
       const b = ev.currentTarget; if (b.disabled) return; b.disabled = true; // guard against double-submit firing two bulk POSTs
       try {
-        const r = await api.post("/api/endpoints/bulk", { endpoints: chosen });
-        // The daemon stores what this host cannot carry, or what cannot load, DISABLED and says so in
-        // stored_disabled (QA-028); unreported, that flip read as a silent edit of the import.
-        const off = r.stored_disabled || [];
-        // A link imported again updates its connection and keeps the user's edits (QA-148), so the
-        // count says which: new, updated, or already as the link has it.
-        const summary = tn("Imported {0} connection|Imported {0} connections", r.added ?? r.saved)
-          + (r.updated ? tn(", {0} updated|, {0} updated", r.updated) : "")
-          + (r.unchanged ? tn(", {0} unchanged|, {0} unchanged", r.unchanged) : "")
-          + (r.duplicates ? tn(", {0} duplicate skipped|, {0} duplicates skipped", r.duplicates) : "") + (r.errors && r.errors.length ? t(", {0} failed", r.errors.length) : "");
-        if (off.length) toast(t("disabled") + ": " + redactSecrets(off.join("; ")), "err");
-        if (r.notes && r.notes.length) toast(redactSecrets(r.notes.join("; ")), "info"); // e.g. an ECH config on a Reality link, not used
-        await subImported(summary, chosen.map(x => x.id));
+        const r = await bulkAdd(chosen);
+        await subImported(r.summary, r.ids);
       } catch (e) { b.disabled = false; toast(redactSecrets(e.message), "err"); }
     } }, "Add selected");
-    const goBar = el("div", { class: "sub-go", hidden: "" }, selBar, selCount, importBtn);
-    // subImported replaces the tab with what to do next (A-08): the summary, "add them to a group" with
-    // the likely group preselected, and the auto-update interval when the list came from a URL. The
+    // The selection line and the import button sit UNDER the list they act on (A-08).
+    const { node: goBar, sync: syncSel } = pickBar(list, importBtn);
+    // subImported replaces the tab with what to do next (A-08): the summary, the way to choosing the sites,
+    // "add them to a group" with the likely group preselected (where groups make sense), and the auto-update interval when the list came from a URL. The
     // page behind is brought up to date now; "Done" closes and opens the first imported connection.
     async function subImported(summary, ids) {
       try { await loadProfile(); await refreshConnectionsInPlace(); } catch (_) { /* Done reloads */ }
       const finish = () => done("", ids); // the summary is already on screen: no toast after it
-      const steps = el("div", { class: "sub-done", role: "status" }, el("div", { class: "conn-next-t" }, summary));
+      const steps = el("div", { class: "sub-done", role: "status" }, el("div", { class: "conn-next-t" }, summary),
+        el("div", { class: "hint" }, t("Next: choose which sites go through the VPN.")));
       const groups = (state.profile && state.profile.groups) || [];
       const grp = el("div", { class: "sub-step" }, el("div", {}, t("Add the imported connections to an exit group")));
       if (groups.length) {
@@ -1814,16 +2272,16 @@ function openAddConnection() {
         grp.appendChild(el("div", { class: "sub-step-row" }, el("span", { class: "hint" }, t("There is no exit group yet.")),
           el("a", { class: "btn btn-sm", href: "#failover" }, t("Open Exit groups"))));
       }
-      steps.appendChild(grp);
+      if (groups.length || connCouldGroup()) steps.appendChild(grp);
       if (fetchedUrl) {
         let info = null;
         try { info = await api.get("/api/subscription/info" + (subId ? "?sub=" + encodeURIComponent(subId) : "")); } catch (_) { /* the step is left out */ }
         if (info && info.configured) steps.appendChild(subAutoUpdateStep(info.refresh_hours || 0, subId));
       }
-      steps.appendChild(el("div", {}, el("button", { class: "btn btn-primary", type: "button", onclick: finish }, t("Done"))));
+      steps.appendChild(el("div", { class: "conn-next-acts" }, chooseSitesLink("btn btn-primary"), el("button", { class: "btn", type: "button", onclick: finish }, t("Done"))));
       root.replaceChildren(steps);
     }
-    const fetchBtn = el("button", { class: "btn", onclick: async (ev) => {
+    const fetchBtn = el("button", { class: "btn btn-primary", onclick: async (ev) => {
       const b = ev.currentTarget; if (b.disabled) return; b.disabled = true; // guard against a double-click firing two overlapping fetches that each clear `list` and reassign `found`, desyncing the checkbox indices
       list.innerHTML = ""; importBtn.setAttribute("disabled", "true"); goBar.hidden = true;
       fetchedUrl = !!url.value.trim();
@@ -1856,12 +2314,7 @@ function openAddConnection() {
         }
         if (!found.length) { list.appendChild(r.errors && r.errors.length ? skippedLines(r.errors, t("No connections found ({0} line errors).", r.errors.length)) : el("div", { class: "hint" }, t("No connections found."))); return; }
         if (r.name) list.appendChild(el("div", { class: "hint", style: "color:var(--ink-2);margin-bottom:8px" }, t("From: {0}", r.name)));
-        found.forEach((e, i) => {
-          const cb = el("input", { type: "checkbox", value: String(i), checked: "true", "data-subpick": "" });
-          cb.addEventListener("change", syncSel);
-          list.appendChild(el("label", { class: "check" }, cb, el("span", {}, (e.name || e.id) + "  "), el("span", { class: "badge" }, e.protocol),
-            e.server ? el("span", { class: "sub-host" }, hostPort(e.server, e.port)) : null));
-        });
+        found.forEach((e, i) => list.appendChild(pickRow(e, i, syncSel)));
         if (r.errors && r.errors.length) list.appendChild(skippedLines(r.errors, tn("{0} line skipped|{0} lines skipped", r.errors.length)));
         if (r.notes && r.notes.length) list.appendChild(skippedLines(r.notes, tn("{0} note|{0} notes", r.notes.length))); // e.g. a Clash smux setting sing-box has no field for
         goBar.hidden = false;
@@ -1873,18 +2326,19 @@ function openAddConnection() {
           fieldError(url, t("Enter the full subscription address: it starts with https:// and has no spaces."));
           url.focus();
         } else list.appendChild(el("div", { class: "hint", style: "color:var(--err)" }, errNode(redactSecrets(e.message)))); // a raw fetch error in words, raw under details (U-A10)
+        // A panel that refuses the request may want its User-Agent or device ID (HWID), which are in there.
+        if (fetchedUrl && /\b40[0134]\b/.test(e.message || "")) adv.open = true;
       }
-      finally { b.disabled = false; }
-    } }, "Fetch / Parse");
-    const root = el("div", {}, el("div", { class: "field" }, el("label", {}, "Subscription URL"), url), targetField,
-      el("div", { class: "field" }, el("label", {}, t("User-Agent (optional)")), ua,
-        el("div", { class: "hint" }, t("Some provider panels choose the format by it, e.g. sing-box or clash.meta."))), hw,
-      el("div", { class: "field" }, el("label", {}, "or paste text / base64"), ta),
+      finally { b.disabled = false; b.classList.toggle("btn-primary", goBar.hidden); } // then "Add selected" is the one primary
+    } }, t("Get the list"));
+    const root = el("div", {}, el("div", { class: "field" }, el("label", {}, "Subscription URL"), url), targetField, adv,
       el("div", { style: "display:flex;gap:10px" }, fetchBtn), list, goBar);
     return root;
   }
 
-  const tabKeys = [["paste", "Paste link"], ["manual", "Manual"], ["sub", "Subscription"], ["warp", "WARP"], ["byedpi", "ByeDPI"]];
+  // What a provider gives comes first and is named by it: a person with a .conf looked for "file", found
+  // "Manual" and met a form with keys and ports.
+  const tabKeys = [["paste", L("Link or file")], ["sub", "Subscription"], ["manual", L("Fill in by hand")], ["warp", L("Cloudflare WARP (free)")], ["byedpi", L("ByeDPI (no VPN)")]];
   const order = tabKeys.map(([k]) => k);
   const panels = {};
   function show(key) {
@@ -1901,7 +2355,8 @@ function openAddConnection() {
     content.replaceChildren(panels[key]);
     associateLabels(content); // the tab's fields are injected AFTER modal()'s one-shot associateLabels ran — re-wire them
   }
-  const tabBar = el("div", { class: "tabs", role: "tablist" }, ...tabKeys.map(([k, label]) => {
+  // Two rows where five names do not fit in one (a phone's tabs are a grid, elsewhere a flex row).
+  const tabBar = el("div", { class: "tabs", role: "tablist", style: "flex-wrap:wrap;row-gap:0;grid-auto-flow:row;grid-template-columns:repeat(auto-fit,minmax(96px,1fr))" }, ...tabKeys.map(([k, label]) => {
     const t = el("div", { class: "tab", id: "addconn-tab-" + k, role: "tab", tabindex: "-1", "aria-controls": "addconn-panel", onclick: () => { show(k); t.focus(); } }, label);
     t.addEventListener("keydown", ev => {
       if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); show(k); }
@@ -1915,6 +2370,7 @@ function openAddConnection() {
   }));
   back = modal({ title: t("Add connection"), body: el("div", {}, tabBar, content) });
   show("paste");
+  takeFiles(back, files => { show("paste"); panels.paste.onFiles(files); });
   // modal() focused what existed when it opened: the panel was still empty, so focus landed on the
   // panel box and a paste right after opening went nowhere (A-11). The link field takes it now.
   const firstField = content.querySelector("textarea, input:not([type=hidden]):not([type=file]), select");
@@ -2035,6 +2491,7 @@ function needsServer(e) { return !(e.protocol === "hysteria2" && e.params && e.p
 // WayHop's AmneziaWG engine runs it instead, "" when a save switched on is refused. "engine" is the
 // daemon's own save check (engine_plugin in /api/native/capabilities, QA-133), not a second rule.
 function connectionProtocolSupport(proto, items, plugins) {
+  if (plugins && plugins[proto] && plugins[proto].core) return "engine"; // sing-box runs it on OpenWrt
   if (connectionProtocolRequirementIDs(proto).every(id => items[id] && items[id].state === "supported")) return "native";
   return plugins && plugins[proto] && plugins[proto].carried ? "engine" : "";
 }
@@ -2044,8 +2501,16 @@ function connectionProtocolSupport(proto, items, plugins) {
 // run it either, why. The daemon's words are shown as sent, like a capability's detail.
 function enginePluginNote(offer) {
   if (!offer) return "";
+  if (offer.core) return t("Runs inside sing-box, not as an interface of the router's own.");
   const sentence = s => s ? s.charAt(0).toUpperCase() + s.slice(1) + (/[.!?]$/.test(s) ? "" : ".") : "";
   if (!offer.carried) return sentence(offer.blocked || "");
+  // KeeneticOS runs AmneziaWG itself; the plugin is for a router that has no such update.
+  const own = offer.component
+    ? t("Install the WireGuard component in KeeneticOS (System settings, Component options): the next Apply then puts this connection on the router's own AmneziaWG.")
+    : !offer.release ? "" : offer.installed
+      ? t("Update KeeneticOS to {0} or newer if there is such an update for this router: the next Apply then puts this connection on the router's own AmneziaWG.", offer.release)
+      : t("Update KeeneticOS to {0} or newer: the next Apply then puts this connection on the router's own AmneziaWG. Only if there is no such update for this router, install amneziawg-go on the Components page.", offer.release);
+  if (own) return (offer.installed ? t("Runs on WayHop's AmneziaWG engine (amneziawg-go), not the router's own.") + " " : "") + own;
   return [t("Runs on WayHop's AmneziaWG engine (amneziawg-go), not the router's own."), sentence(offer.reason || ""),
     offer.installed ? "" : t("Install amneziawg-go on the Components page first."), offer.remedy || ""]
     .filter(Boolean).join(" ");
@@ -2074,7 +2539,8 @@ function fQUIC(P, hy2) {
 }
 
 // manualForm builds the protocol form. Returns {el, collect}. Pass an endpoint to edit.
-function manualForm(ep) {
+// saved: ep is a stored connection being edited, not one just pasted.
+function manualForm(ep, saved) {
   ep = ep || {};
   const P = ep.params || {}, T = ep.tls || {}, R = ep.transport || {};
   const proto0 = ep.protocol || "vless";
@@ -2090,22 +2556,27 @@ function manualForm(ep) {
     const A = x => { if (x && x.dataset) x.dataset.adv = ""; return x; };
     if (proto === "vless") add(fInput("f-uuid", "UUID", P.uuid), fInput("f-flow", "Flow (e.g. xtls-rprx-vision, optional)", P.flow));
     else if (proto === "vmess") add(fInput("f-uuid", "UUID", P.uuid), A(fInput("f-aid", "Alter ID", P.alter_id || 0, { type: "number" })), A(fInput("f-scy", "Security (auto/aes-128-gcm/none)", P.security || "auto")));
-    else if (proto === "trojan") add(fInput("f-password", "Password", P.password));
-    else if (proto === "anytls") add(fInput("f-password", "Password", P.password),
+    else if (proto === "trojan") add(fInput("f-password", "Password", P.password, { type: "password" }));
+    else if (proto === "anytls") add(fInput("f-password", "Password", P.password, { type: "password" }),
       fSniCheck("f-sni", "SNI", T.sni), A(fInput("f-fp", "uTLS fingerprint (chrome…, optional)", T.fingerprint)),
       // Reality uses no pin (and no ECH): their fields are not shown there, and what it carries is kept.
       A(fCheck("f-insecure", "Allow insecure TLS", T.insecure)), T.type !== "reality" && A(fPins(T, P)), T.type !== "reality" && A(fKeyPins(T)), T.type !== "reality" && A(fECH(T.ech, false)));
-    else if (proto === "shadowsocks") add(fSelect("f-method", "Method", SS_METHODS, P.method || SS_METHODS[0]), fInput("f-password", "Password", P.password));
-    else if (proto === "hysteria2") add(fInput("f-password", "Password", P.password),
+    else if (proto === "shadowsocks") add(fSelect("f-method", "Method", SS_METHODS, P.method || SS_METHODS[0]), fInput("f-password", "Password", P.password, { type: "password" }));
+    else if (proto === "hysteria2") add(fInput("f-password", "Password", P.password, { type: "password" }),
+      // Open when set: a server that hops is never called on the Port above.
+      P.hop_ports ? fHopPorts(P.hop_ports) : A(fHopPorts("")),
       fSniCheck("f-sni", "SNI", T.sni),
       // A Realm (needs sing-box 1.14) stands in for server and port: the rendezvous finds the server.
       A(fInput("f-realm", "Realm (realm://token@host/name, optional)", P.realm)),
       A(fInput("f-realm-stun", "Realm STUN servers (optional)", Array.isArray(P.realm_stun) ? P.realm_stun.join(",") : P.realm_stun)),
-      A(fInput("f-obfs", "Obfs (salamander, optional)", P.obfs)), A(fInput("f-obfspw", "Obfs password", P.obfs_password)), A(fCheck("f-insecure", "Allow insecure TLS", T.insecure)), A(fPins(T, P)), A(fKeyPins(T)),
+      A(fInput("f-obfs", "Obfs (salamander, optional)", P.obfs)), A(fInput("f-obfspw", "Obfs password", P.obfs_password, { type: "password" })), A(fCheck("f-insecure", "Allow insecure TLS", T.insecure)), A(fPins(T, P)), A(fKeyPins(T)),
       A(fCheck("f-hy2-noparrot", "No Chrome QUIC fingerprint (Ed25519 servers)", P.disable_chrome_parrot)), A(fECH(T.ech, true)), A(fQUIC(P, true)));
-    else if (proto === "tuic") add(fInput("f-uuid", "UUID", P.uuid), fInput("f-password", "Password", P.password), fSniCheck("f-sni", "SNI", T.sni), A(fInput("f-cc", "Congestion control (bbr/cubic)", P.congestion_control)), A(fCheck("f-insecure", "Allow insecure TLS", T.insecure)), A(fPins(T, P)), A(fKeyPins(T)), A(fECH(T.ech, true)), A(fQUIC(P, false)));
+    else if (proto === "tuic") add(fInput("f-uuid", "UUID", P.uuid), fInput("f-password", "Password", P.password, { type: "password" }), fSniCheck("f-sni", "SNI", T.sni), A(fInput("f-cc", "Congestion control (bbr/cubic)", P.congestion_control)), A(fCheck("f-insecure", "Allow insecure TLS", T.insecure)), A(fPins(T, P)), A(fKeyPins(T)), A(fECH(T.ech, true)), A(fQUIC(P, false)));
     else if (proto === "wireguard" || proto === "amneziawg") {
-      add(fInput("f-pk", "Private key", P.private_key), fInput("f-ppk", "Peer public key", P.peer_public_key), fInput("f-psk", "Pre-shared key (optional)", P.pre_shared_key), fInput("f-addr", "Local address(es), comma-separated", asList(P.local_address).join(",")));
+      // The keys are checked as typed, as the Reality key is: a bad one was refused only at Add, in a
+      // toast in the daemon's English, and the next bad key only after that one was fixed.
+      add(fSecretValidated("f-pk", "Private key", P.private_key, "", realityPubkeyError), fInputValidated("f-ppk", "Peer public key", P.peer_public_key, "", realityPubkeyError),
+        fSecretValidated("f-psk", "Pre-shared key (optional)", P.pre_shared_key, "", realityPubkeyError), fInput("f-addr", "Local address(es), comma-separated", asList(P.local_address).join(",")));
       // Per-tunnel link tuning (optional; blank = unset = current behavior). Read the
       // top-level Endpoint fields first, falling back to the legacy params.{mtu,
       // persistent_keepalive} so configs imported before these were promoted still show.
@@ -2161,7 +2632,7 @@ function manualForm(ep) {
             const lines = (r.findings || []).map((f) => el("div", { class: f.level === "error" ? "field-err" : "field-warn" }, f.text));
             report.replaceChildren(...(lines.length ? lines : [el("div", { class: "hint" }, t("No problems found."))]),
               ...(r.need ? [el("div", { class: "hint" }, t("Needs AmneziaWG {0}.", r.need))] : []));
-          } catch (e) { report.replaceChildren(el("div", { class: "field-err" }, e.message)); } finally { check.disabled = false; }
+          } catch (e) { report.replaceChildren(el("div", { class: "field-err" }, errNode(e.message))); } finally { check.disabled = false; }
         });
         const kind = el("select", { "aria-label": t("Signature shape") },
           el("option", { value: "quic" }, t("QUIC (the start of an HTTP/3 connection)")), el("option", { value: "dns" }, t("DNS query")));
@@ -2194,7 +2665,7 @@ function manualForm(ep) {
     } else if (proto === "snell") {
       // sing-box speaks Snell v4 (optional HTTP obfuscation) and v6 (traffic shaping); each version's
       // own field is the one that applies, the other is ignored on save.
-      add(fInput("f-psk", "Pre-shared key", P.psk), fSelect("f-snell-ver", "Version", ["4", "6"], String(P.version || 4)),
+      add(fInput("f-psk", "Pre-shared key", P.psk, { type: "password" }), fSelect("f-snell-ver", "Version", ["4", "6"], String(P.version || 4)),
         A(fSelect("f-snell-obfs", "HTTP obfuscation (v4)", ["none", "http"], P.obfs_mode || "none")),
         A(fInput("f-snell-host", "Obfs host (v4)", P.obfs_host)),
         A(fSelect("f-snell-mode", "Traffic shaping (v6)", ["default", "unshaped", "unsafe-raw"], P.mode || "default")));
@@ -2219,7 +2690,7 @@ function manualForm(ep) {
         fText("f-ssh-key", "Private key", asList(P.private_key).join("\n"), "-----BEGIN OPENSSH PRIVATE KEY-----"),
         fInput("f-ssh-pass", "Key passphrase (optional)", P.private_key_passphrase, { type: "password" }),
         fText("f-ssh-hostkey", "Host keys (one per line, as ssh-keyscan prints them)", asList(P.host_key).join("\n"), "ssh-ed25519 AAAA…"),
-        el("div", { class: "hint" }, t("TCP only, no UDP (calls, games). Without a host key the router accepts any server, so whoever intercepts the connection can read it.")),
+        el("div", { class: "hint full" }, t("TCP only, no UDP (calls, games). Without a host key the router accepts any server, so whoever intercepts the connection can read it.")),
         A(fInput("f-ssh-ver", "Client version (optional)", P.client_version, { ph: "SSH-2.0-OpenSSH_9.6" })));
     } else if (proto === "openvpn") {
       // The certificates and keys come from the pasted .ovpn; the form edits what an operator changes:
@@ -2230,13 +2701,13 @@ function manualForm(ep) {
         P.mode === "static_key" && t("static key")].filter(Boolean);
       add(el("div", { class: "hint" }, have.length
         ? t("From the OpenVPN profile: {0}.", have.join(", "))
-        : t("Paste the .ovpn profile under Paste link: its certificates and keys come from it. This form edits the server, transport and sign-in.")));
+        : t("Paste the .ovpn profile under «Link or file»: its certificates and keys come from it. This form edits the server, transport and sign-in.")));
       if (Array.isArray(P.servers) && P.servers.length > 1) {
         add(el("div", { class: "hint" }, t("The profile lists {0} servers; the fields above edit the first, the rest come from the profile.", P.servers.length)));
       }
     } else if (proto === "olcrtc") {
       // Saved by an older build: olcRTC was removed, so the form explains instead of editing.
-      add(el("div", { class: "hint" }, t("olcRTC is no longer supported: the project ended and WayHop removed it. Delete this connection, or keep it disabled.")));
+      add(el("div", { class: "hint full" }, t("olcRTC is no longer supported: the project ended and WayHop removed it. Delete this connection, or keep it disabled.")));
     } else if (proto === "socks" || proto === "http") add(fInput("f-user", "Username (optional)", P.username), fInput("f-password", "Password (optional)", P.password));
 
     if (["vless", "vmess", "trojan"].includes(proto)) {
@@ -2350,6 +2821,7 @@ function manualForm(ep) {
 
   let lastProtocolSet = null;
   let protocolCapabilitiesVerified = false;
+  let needsCore = false, onSupport = () => {}; // gateAdd
   function capabilityReason(item) {
     if (!item) return t("Support was not reported by this router.");
     return [item.detail, item.remedy].filter(Boolean).join(" ");
@@ -2362,14 +2834,20 @@ function manualForm(ep) {
     lastProtocolSet = verified ? response : null;
     protocolCapabilitiesVerified = verified;
     const plugins = (verified && response.engine_plugin) || {};
+    // Lacking the core alone, a type can still be filled in: it is saved switched off (gateAdd).
+    const core = verified && items["engine.singbox"];
+    const coreBroken = !!core && core.state !== "unknown" && core.reason_code === "BINARY_NOT_RUNNABLE"; // it is there and cannot start
+    const coreGone = proto => !!core && core.state !== "supported" && (core.reason_code === "MISSING_BINARY" || coreBroken) && proto !== "olcrtc" &&
+      connectionProtocolRequirementIDs(proto).includes("engine.singbox") && !connectionProtocolSupport(proto, items, plugins);
     let enabledCount = 0;
     [...protoSel.options].forEach(option => {
       const supported = verified && ((demo && option.value !== "olcrtc") ||
         connectionProtocolSupport(option.value, items, plugins) !== "");
-      option.disabled = !supported;
-      if (supported) enabledCount++;
+      const needs = !supported && coreGone(option.value);
+      option.disabled = !supported && !needs;
+      if (!option.disabled) enabledCount++;
       const base = option.dataset.baseLabel || option.value;
-      option.textContent = base + (supported ? "" : verified ? t(" — unavailable on this router") : t(" — support not verified"));
+      option.textContent = base + (supported ? "" : needs ? t(" — needs sing-box") : verified ? t(" — unavailable on this router") : t(" — support not verified"));
     });
     if (!ep.protocol && verified && protoSel.selectedOptions[0] && protoSel.selectedOptions[0].disabled) {
       const first = [...protoSel.options].find(option => !option.disabled);
@@ -2381,15 +2859,20 @@ function manualForm(ep) {
     const requirements = connectionProtocolRequirementIDs(protoSel.value);
     const failed = verified ? requirements.map(id => items[id]).find(item => !item || item.state !== "supported") : null;
     protoSupportText.classList.remove("field-warn");
+    needsCore = !demo && coreGone(protoSel.value);
     if (!verified) {
       protoSupportText.textContent = t("WayHop could not verify this router. No new connection type can be selected until the check succeeds.");
       protoRetry.style.display = "inline-flex";
     } else if (demo && selected && !selected.disabled) {
       protoSupportText.textContent = t("Demo mode: this connection is saved for interface preview; no router connection is activated.");
       protoRetry.style.display = "none";
-    } else if (selected && selected.disabled) {
-      protoSupportText.textContent = t("This saved or imported type is retained but cannot be activated on this router. ") +
-        [capabilityReason(failed), enginePluginNote(plugins[protoSel.value])].filter(Boolean).join(" ");
+    } else if (selected && selected.disabled || needsCore) {
+      const why = [capabilityReason(failed), enginePluginNote(plugins[protoSel.value])].filter(Boolean).join(" ");
+      // "Retained" is said of a stored connection only: a link that was just pasted is not saved.
+      protoSupportText.textContent = needsCore && coreBroken ? t("sing-box is installed, but it does not start on this router, so {0} cannot run. Save it switched off; Components says why.", protoSel.value.toUpperCase())
+        : saved ? t("This saved or imported type is retained but cannot be activated on this router. ") + why
+        : needsCore ? t("{0} needs sing-box, which is not installed. The connection is saved switched off: install sing-box, then turn it on.", protoSel.value.toUpperCase())
+          : t("This router cannot run {0}: {1}", protoSel.value, why);
       protoRetry.style.display = "none";
     } else if (connectionProtocolSupport(protoSel.value, items, plugins) === "engine") {
       protoSupportText.textContent = enginePluginNote(plugins[protoSel.value]);
@@ -2406,6 +2889,7 @@ function manualForm(ep) {
       protoSupportText.classList.toggle("field-warn", sb.available === false);
       protoRetry.style.display = "none";
     }
+    onSupport();
   }
   let protocolCheckBusy = false;
   async function loadProtocolCapabilities() {
@@ -2413,19 +2897,21 @@ function manualForm(ep) {
     protocolCheckBusy = true;
     protoRetry.disabled = true;
     protoSupportText.textContent = t("Checking router support…");
+    onSupport();
     try { paintProtocolCapabilities(await api.get("/api/native/capabilities"), null); }
     catch (e) { paintProtocolCapabilities(null, e); }
-    finally { protocolCheckBusy = false; protoRetry.disabled = false; }
+    finally { protocolCheckBusy = false; protoRetry.disabled = false; onSupport(); }
   }
   protoRetry.addEventListener("click", loadProtocolCapabilities);
   function supportError() {
     const option = protoSel.selectedOptions[0];
-    if (!protocolCapabilitiesVerified) return t("Router support is not verified yet. Retry the capability check.");
+    if (!protocolCapabilitiesVerified) return t("WayHop could not check what this router can run. Try again.");
     if (!option || option.disabled) return protoSupportText.textContent || t("This connection type is unavailable on this router.");
+    if (needsCore && saved && ep.enabled !== false) return protoSupportText.textContent; // switched on, the daemon refuses it
     // An OpenVPN connection's certificates exist only in a pasted profile; saved without one it is a
     // connection the next Apply refuses ("missing required ca"), so say where it starts instead.
     if (option.value === "openvpn" && !P.ca && !P.static_key) {
-      return t("Paste the .ovpn profile under Paste link: its certificates and keys come from it. This form edits the server, transport and sign-in.");
+      return t("Paste the .ovpn profile under «Link or file»: its certificates and keys come from it. This form edits the server, transport and sign-in.");
     }
     return "";
   }
@@ -2436,7 +2922,7 @@ function manualForm(ep) {
     const g = id => { const e = document.getElementById(id); return e ? e.value.trim() : ""; };
     const gc = id => { const e = document.getElementById(id); return e ? e.checked : false; };
     const proto = g("f-proto");
-    const out = { id: ep.id || "", name: g("f-name"), protocol: proto, engine: proto === "amneziawg" ? "amneziawg" : proto === "olcrtc" ? "olcrtc" : "singbox", server: g("f-server"), port: parseInt(g("f-port"), 10) || (proto === "openconnect" ? 443 : proto === "ssh" ? 22 : 0), enabled: ep.enabled !== false, params: {} };
+    const out = { id: ep.id || "", name: g("f-name"), protocol: proto, engine: proto === "amneziawg" ? "amneziawg" : proto === "olcrtc" ? "olcrtc" : "singbox", server: g("f-server"), port: parseInt(g("f-port"), 10) || (proto === "openconnect" ? 443 : proto === "ssh" ? 22 : 0), enabled: ep.enabled !== false && !needsCore, params: {} };
     if (!out.id) out.id = (proto + "-" + out.server + "-" + out.port).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
     const p = out.params;
     if (["vless", "vmess", "tuic"].includes(proto)) p.uuid = g("f-uuid");
@@ -2446,6 +2932,7 @@ function manualForm(ep) {
     if (proto === "shadowsocks") p.method = g("f-method");
     if (proto === "hysteria2" && g("f-obfs")) { p.obfs = g("f-obfs"); if (g("f-obfspw")) p.obfs_password = g("f-obfspw"); }
     if (proto === "hysteria2" && gc("f-hy2-noparrot")) p.disable_chrome_parrot = true;
+    if (proto === "hysteria2" && g("f-hop")) p.hop_ports = g("f-hop");
     if (proto === "hysteria2" && g("f-realm")) {
       p.realm = g("f-realm"); if (g("f-realm-stun")) p.realm_stun = g("f-realm-stun");
       // No server to name it by, and one rendezvous serves many realms (QA-058): host, made unique.
@@ -2610,7 +3097,7 @@ function manualForm(ep) {
     // input must be preserved here or an unrelated edit (rename, port change) — and even
     // the first save after a paste-import — breaks the tunnel. AmneziaWG junk/header
     // params (jc…h4/i1-i5) MUST match the server; WG/AWG mtu + persistent_keepalive,
-    // vless packet_encoding, ss udp_over_tcp/plugin(_opts), hy2 hop_ports, and tuic
+    // vless packet_encoding, ss udp_over_tcp/plugin(_opts), hy2 hop_interval, and tuic
     // udp_relay_mode/zero_rtt_handshake/udp_over_stream/heartbeat are all round-tripped
     // by the generator and otherwise lost. (New endpoints have empty P → no-op.)
     const keep = {
@@ -2621,7 +3108,7 @@ function manualForm(ep) {
       trojan: ["vcn", "fm"],
       anytls: ["vcn", "fm"],
       shadowsocks: ["udp_over_tcp", "plugin", "plugin_opts", "fm"],
-      hysteria2: ["hop_ports", "up_mbps", "down_mbps", "hop_interval", "hop_interval_max", "bbr_profile",
+      hysteria2: ["up_mbps", "down_mbps", "hop_interval", "hop_interval_max", "bbr_profile",
         "obfs_min_packet_size", "obfs_max_packet_size", "vcn", "fm"],
       tuic: ["udp_relay_mode", "zero_rtt_handshake", "udp_over_stream", "heartbeat", "vcn", "fm"],
       snell: ["userkey", "reuse", "network"],
@@ -2664,16 +3151,47 @@ function manualForm(ep) {
     // failed only at the core; one stored before is left to edit as it is (as the server checks).
     const srv = v("f-server"), srvBad = srv && srv !== String(ep.server || "").trim() && /[\s/?#@\\]/.test(srv);
     if (q("f-server")) out.push([q("f-server"), !srvNeeded ? "" : !srv ? t("Enter the server address.") : srvBad ? t("Enter a host name or an IP address, with no options or spaces.") : ""]);
+    // A name typed here that another connection has (case and outer spaces ignored) was saved: two
+    // "AmneziaWG NL" then stood in every group, list and rule picker. A name the connection already
+    // had (a pasted link's, an older twin) is left as it is.
+    const nm = v("f-name"), nmKey = nm.toLowerCase();
+    const twin = nm && nmKey !== String(ep.name || "").trim().toLowerCase()
+      && ((state.profile && state.profile.endpoints) || []).find(x => x.id !== (e.id || ep.id) && String(x.name || "").trim().toLowerCase() === nmKey);
+    if (q("f-name")) out.push([q("f-name"), twin ? t("Another connection is already named {0}.", twin.name) : ""]);
     if (q("f-port")) {
       const raw = v("f-port"), n = Number(raw);
       out.push([q("f-port"), raw ? (Number.isInteger(n) && n >= 1 && n <= 65535 ? "" : t("Enter a port between 1 and 65535."))
         : srvNeeded && !e.port ? t("Enter the server port.") : ""]);
     }
+    // WireGuard link tuning: an MTU of 50 was refused at Add in a toast in the daemon's English, and a
+    // keepalive of -5 was dropped without a word. An MTU stored before is left as it is (as the daemon).
+    const num = (id, lo, hi) => { const raw = v(id), n = Number(raw); return !raw || (Number.isInteger(n) && n >= lo && n <= hi); };
+    if (q("f-mtu")) out.push([q("f-mtu"), num("f-mtu", 576, 9200) || v("f-mtu") === String(ep.mtu || (ep.params || {}).mtu || "") ? "" : t("Enter an MTU from 576 to 9200, or leave it blank.")]);
+    if (q("f-keepalive")) out.push([q("f-keepalive"), num("f-keepalive", 0, 65535) ? "" : t("Enter the keepalive in seconds, from 0 to 65535, or leave it blank.")]);
+    // So was a local address that is not an IP or a prefix ("10.0.0.2/33"); one stored before stays.
+    const ipOk = a => { const [ip, len, x] = a.split("/"); if (x != null || (len != null && !/^\d{1,3}$/.test(len))) return false;
+      if (/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) return ip.split(".").every(o => +o <= 255) && !(+len > 32);
+      return ip.includes(":") && /^[0-9a-f:.]+$/i.test(ip) && !(+len > 128); };
+    const badAddr = v("f-addr") !== asList((ep.params || {}).local_address).join(",") && v("f-addr").split(",").map(s => s.trim()).find(a => a && !ipOk(a));
+    if (q("f-addr")) out.push([q("f-addr"), badAddr ? t("{0} is not an IP address or prefix: use a form such as 10.0.0.2/32 or fd00::2/128, several separated by commas.", badAddr) : ""]);
+    // Reality chosen with no public key was saved, and the generator then renders plain TLS: a
+    // connection that cannot reach a Reality server, with nothing saying why.
+    // Pushed whatever the TLS type, so switching away from Reality clears the mark it left.
+    if (q("f-pbk")) out.push([q("f-pbk"), v("f-sec") === "reality" && !v("f-pbk") ? t("Enter the Reality public key from your provider.") : ""]);
     if (["vless", "vmess", "tuic"].includes(proto) && q("f-uuid")) out.push([q("f-uuid"), v("f-uuid") ? "" : t("Enter the UUID from your provider.")]);
+    // An SSH exit with neither a password nor a key was refused at Add in the daemon's English
+    // ("missing required password or private_key").
+    if (proto === "ssh" && q("f-password")) out.push([q("f-password"), v("f-password") || v("f-ssh-key") ? "" : t("Enter the password or paste the private key.")]);
+    // So was a WireGuard/AmneziaWG one with no private key ("missing required private_key").
+    if (["wireguard", "amneziawg"].includes(proto) && q("f-pk")) out.push([q("f-pk"), v("f-pk") ? "" : t("Enter the private key of this tunnel.")]);
+    // And a Snell one with no pre-shared key ("missing required psk").
+    if (proto === "snell" && q("f-psk")) out.push([q("f-psk"), v("f-psk") ? "" : t("Enter the pre-shared key from your provider.")]);
     if (["trojan", "shadowsocks", "hysteria2", "tuic", "anytls"].includes(proto) && q("f-password")) out.push([q("f-password"), v("f-password") ? "" : t("Enter the password.")]);
     return out;
   }
-  return { el: wrap, collect, supportError, requiredChecks };
+  return { el: wrap, collect, supportError, requiredChecks,
+    support: () => ({ busy: protocolCheckBusy, verified: protocolCapabilitiesVerified, needsCore, note: protoSupportText.textContent, retry: loadProtocolCapabilities }),
+    onSupport: fn => { onSupport = fn; fn(); } };
 }
 
 // byedpiForm edits a ByeDPI connection (engine "byedpi", competitor gap 4): ciadpi runs on the router
@@ -2698,6 +3216,7 @@ function byedpiForm(ep) {
   api.get("/api/updater/engines").then(d => {
     const e = ((d && d.engines) || []).find(x => x.id === "byedpi");
     const present = !!(e && e.installed && e.installed.present);
+    byedpiPresent = present;
     comp.replaceChildren(present ? t("The ByeDPI component is installed.") : t("The ByeDPI component is not installed: this connection cannot run until it is."),
       present ? "" : " ", present ? "" : el("a", { href: "#updater" }, t("Install")));
     comp.style.color = present ? "" : "var(--warn)";
@@ -2724,14 +3243,38 @@ function byedpiForm(ep) {
   return { el: wrap, collect };
 }
 
+// byedpiRefusalText says the daemon's refusal (model/byedpi.go ValidateByeDPIStrategy) in the panel's
+// language. QA-239: it stayed English under a translated lead ("ciadpi не примет такую стратегию:
+// strategy word "reboot" is not a ciadpi flag"). The word or flag the user typed stays as typed; a
+// shape not listed here is shown as sent.
+function byedpiRefusalText(s) {
+  const why = {
+    "the daemon sets where it listens": t("the daemon sets where it listens"),
+    "the daemon supervises it": t("the daemon supervises it"),
+    "it runs as a SOCKS proxy here": t("it runs as a SOCKS proxy here"),
+    "it writes a file": t("it writes a file"),
+  };
+  // The word comes Go-quoted (%q): «\"1\"» for the "1" the user typed.
+  const unq = q => { try { return JSON.parse("\"" + q + "\""); } catch (_) { return q; } };
+  let m;
+  if ((m = /^strategy word "(.*)" is not a ciadpi flag$/.exec(s))) return t("\"{0}\" is not a ciadpi flag", unq(m[1]));
+  if ((m = /^strategy word "(.*)" has a quote: /.exec(s))) return t("\"{0}\" has a quote: each word goes to ciadpi as it is, so leave quotes out", unq(m[1]));
+  if ((m = /^strategy word "(.*)" has a character ciadpi flags never use$/.exec(s))) return t("\"{0}\" has a character that ciadpi flags never use", unq(m[1]));
+  if ((m = /^strategy flag --(\S+) is not allowed: (.+)$/.exec(s))) return t("--{0} is not allowed: {1}", m[1], why[m[2]] || m[2]);
+  if ((m = /^strategy flag --(\S+) takes no value$/.exec(s))) return t("--{0} takes no value", m[1]);
+  if ((m = /^strategy flag --(\S+) needs a value$/.exec(s))) return t("--{0} needs a value", m[1]);
+  if ((m = /^strategy flag --(\S+) takes inline data only/.exec(s))) return t("--{0} takes inline data only (\":...\"), not a file", m[1]);
+  return s;
+}
+
 // byedpiStrategyRefused puts the daemon's refusal of a ByeDPI strategy (model/byedpi.go) under the
-// form's Strategy field with a translated lead; the detail names a ciadpi flag, so it stays as said.
-// It was an English toast ending in a hint about drafts. False for any other refusal.
+// form's Strategy field with a translated lead and detail (byedpiRefusalText). It was an English toast
+// ending in a hint about drafts. False for any other refusal.
 function byedpiStrategyRefused(msg, root) {
   const m = /(strategy (?:word|flag|has)\b.*?)(?:\. Save it disabled.*)?$/.exec(String(msg || ""));
   const input = root && root.querySelector("#f-strategy");
   if (!m || !input) return false;
-  fieldError(input, t("ciadpi does not take this strategy: {0}", m[1]));
+  fieldError(input, t("ciadpi does not take this strategy: {0}", byedpiRefusalText(m[1])));
   input.focus();
   return true;
 }
@@ -2901,7 +3444,9 @@ function ufPathLine(e, u, act) {
   }
   const isDown = st === "down", isDirect = st === "direct";
   const active = u ? paths.find(p => p.id === u.active) : null;
-  const alts = el("div", { class: "uf-alts", role: "group", "aria-label": t("Via connections") });
+  // A path lists either tunnels or provider channels (model.validateCarriers), and the line says which.
+  const wanPath = String(paths[0].id).startsWith("wan:");
+  const alts = el("div", { class: "uf-alts", role: "group", "aria-label": wanPath ? t("Provider channels") : t("Via connections") });
   paths.forEach(p => {
     const on = active && p.id === active.id;
     const cls = on ? "on" : (p.state === "failed" || p.state === "down") ? "bad" : p.state === "quarantine" ? "q" : "";
@@ -2926,7 +3471,7 @@ function ufPathLine(e, u, act) {
   }
   const title = active ? ufShort(active.name) : isDirect ? t("Direct through the provider") : u ? t("none answers") : ufShort(paths[0].name);
   const hop = el("div", { class: "uf-hop " + (active ? "active" : isDirect ? "warn" : isDown ? "fail" : "") },
-    el("div", { class: "uf-k" }, t("Via connection")),
+    el("div", { class: "uf-k" }, wanPath ? t("Provider channel") : t("Via connection")),
     el("div", { class: "uf-t" }, el("b", { title: active ? active.name : null }, title), active ? ufLat(active.rtt_ms) : null),
     alts);
   const tunOk = !u || u.tunnel_ms > 0;
@@ -2977,7 +3522,6 @@ function ufPathSection(e) {
   };
   const base = "/api/underlay/" + encodeURIComponent(e.id);
   async function select(pathId, label) {
-    if (!await modalConfirm(t("Send {0} through {1}? This holds until the next failure.", ufShort(e.name || e.id), label), { okLabel: t("Switch") })) return;
     try { draw(await api.post(base + "/select", { path: pathId })); ufLiveForget(); toast(t("{0} now goes through {1}", ufShort(e.name || e.id), label), "ok"); }
     catch (err) { toast(err.message, "err"); }
   }
@@ -2997,7 +3541,7 @@ function ufPathSection(e) {
       const r = await ufDiagRun(e.id);
       const act = live && (live.paths || []).find(p => p.id === live.active);
       out.replaceChildren(ufDiagView(r, { carrierName: act ? act.name : "" }));
-    } catch (err) { out.replaceChildren(el("div", { class: "uf-diag hint uf-diag-err" }, err.message)); }
+    } catch (err) { out.replaceChildren(el("div", { class: "uf-diag hint uf-diag-err" }, errNode(err.message))); }
     testing = false;
   };
   draw(null);
@@ -3058,8 +3602,12 @@ function ufPathForm(ep, live, wan) {
   const nowLine = el("div", { class: "uf-ed-now", hidden: "" });
   const viaBox = el("div", { class: "uf-ed-via" });
   const empty = el("div", { class: "hint" }, t("Add at least one connection to go through."));
+  const retryL = el("label"), quarL = el("label"), advHint = el("div", { class: "hint" }); // worded per mode in sync()
   const noMore = el("div", { class: "hint" }, t("No other WireGuard / AmneziaWG tunnel to add"));
-  const addRow = el("div", { class: "uf-ed-add" }, addSel, addBtn);
+  // The hops as a field: moving, adding or removing one changes no other input, so Escape closed the
+  // dialog and dropped a new order without "Close without saving?". The dialog compares fields.
+  const order = el("input", { type: "hidden", value: "" });
+  const addRow = el("div", { class: "uf-ed-add" }, addSel, addBtn, order);
   const ndmOf = {}; // endpoint id -> the router's interface name (observe), for the dropdown
   let dragRow = null;
   // No other WireGuard / AmneziaWG connection and no saved path: "Through other connections" cannot
@@ -3069,12 +3617,22 @@ function ufPathForm(ep, live, wan) {
   const ids = () => [...list.children].map(r => r.getAttribute("data-id"));
   const sync = () => {
     const rows = [...list.children];
+    const o = ids().join(",");
+    if (order.value !== o) { order.value = o; order.dispatchEvent(new Event("input", { bubbles: true })); }
     rows.forEach((r, i) => {
       r._up.disabled = i === 0;
       r._dn.disabled = i === rows.length - 1;
       r._n.textContent = String(i + 1);
     });
     ufShow(empty, rows.length === 0);
+    // One list serves both modes; in "a chosen provider channel" it holds channels, not connections.
+    empty.textContent = rWan.checked ? t("Add at least one provider channel to use.") : t("Add at least one connection to go through.");
+    addBtn.textContent = rWan.checked ? t("+ Add channel") : t("+ Add via connection");
+    addSel.setAttribute("aria-label", rWan.checked ? t("Provider channel to add") : t("Via connection to add"));
+    retryL.textContent = rWan.checked ? t("Try the first channel again every (s)") : t("Try the first connection again every (s)");
+    quarL.textContent = rWan.checked ? t("Keep a failed channel out for (s)") : t("Keep a failed connection out for (s)");
+    advHint.textContent = rWan.checked ? t("Blank = 1800 s and 900 s. Two missed probes in a row (about 60 s) move the tunnel to the next channel.")
+      : t("Blank = 1800 s and 900 s. Two missed probes in a row (about 60 s) move the tunnel to the next connection.");
     ufShow(viaBox, rVia.checked || rWan.checked);
     ufShow(wanHint, rWan.checked);
     [rDirect, rVia, rWan].forEach(r => { const l = r.closest("label"); if (l) l.classList.toggle("on", r.checked); });
@@ -3150,10 +3708,17 @@ function ufPathForm(ep, live, wan) {
   }));
   ((c0 && c0.paths) || []).forEach(id => list.appendChild(rowFor(id)));
 
-  const num = (label, input) => el("div", { class: "field uf-ed-num" }, el("label", {}, label), input);
   const wanHint = el("div", { class: "hint" }, t("Only the tunnel's own packets to its server change channel; everything else follows the router's default route. Without a working channel the tunnel uses that default route too, if allowed below."));
   const ksHint = el("div", { class: "hint" }, t("Not available: the kill switch forbids leaving through the provider."));
   ufShow(ksHint, ks);
+  const adv = el("details", { class: "uf-ed-adv" },
+    el("summary", {}, t("Advanced")),
+    el("div", { class: "field" }, el("label", {}, t("Address inside the tunnel, e.g. the server's tunnel IP")), probe,
+      el("div", { class: "hint" }, t("Not the health-check target: this address must answer through the tunnel itself. Blank = taken from the tunnel's allowed IPs."))),
+    el("div", { class: "uf-ed-nums" },
+      el("div", { class: "field uf-ed-num" }, retryL, retry),
+      el("div", { class: "field uf-ed-num" }, quarL, quarantine)),
+    advHint);
   viaBox.append(
     wanHint,
     el("div", { class: "hint" }, t("Order matters: the first working one is used. Drag a row or use the arrows to change it.")),
@@ -3161,14 +3726,19 @@ function ufPathForm(ep, live, wan) {
     el("label", { class: "check" + (ks ? " disabled" : "") }, direct,
       el("span", {}, t("If none of them answers, go directly through the provider"))),
     ksHint,
-    el("details", { class: "uf-ed-adv" },
-      el("summary", {}, t("Advanced")),
-      el("div", { class: "field" }, el("label", {}, t("Address inside the tunnel, e.g. the server's tunnel IP")), probe,
-        el("div", { class: "hint" }, t("Not the health-check target: this address must answer through the tunnel itself. Blank = taken from the tunnel's allowed IPs."))),
-      el("div", { class: "uf-ed-nums" },
-        num(t("Try the first connection again every (s)"), retry),
-        num(t("Keep a failed connection out for (s)"), quarantine)),
-      el("div", { class: "hint" }, t("Blank = 1800 s and 900 s. Two missed probes in a row (about 60 s) move the tunnel to the next connection."))));
+    adv);
+  // The probe and the timers, checked as model.CarrierSettingsProblem does: they used to be saved as
+  // typed ("abc", retry 10) and refused only at Apply. A wrong one opens Advanced to show it.
+  const checks = () => {
+    const pv = probe.value.trim(), rv = retry.value.trim(), qv = quarantine.value.trim(), rn = Number(rv), qn = Number(qv);
+    const ip = /^(\d{1,3}\.){3}\d{1,3}$/.test(pv) ? pv.split(".").every(o => +o <= 255) : /^[0-9a-f:.]+$/i.test(pv) && pv.includes(":");
+    const rErr = rv && !(Number.isInteger(rn) && rn >= 60 && rn <= 86400) ? t("Enter 60 to 86400 seconds, or leave it empty for 1800.") : "";
+    const qErr = qv && !(Number.isInteger(qn) && qn >= 30 && qn <= 86400) ? t("Enter 30 to 86400 seconds, or leave it empty for 900.") : "";
+    const order = !rErr && !qErr && (rv ? rn : 1800) < (qv ? qn : 900) ? t("The retry has to be at least as long as the quarantine.") : "";
+    const out = [[probe, pv && !ip ? t("Enter an IP address, e.g. the server's address inside the tunnel.") : ""], [retry, rErr || order], [quarantine, qErr]];
+    if (out.some(x => x[1])) adv.open = true;
+    return out;
+  };
 
   const node = el("div", { class: "uf-ed" },
     el("div", { class: "hint", style: "margin:0 0 10px" },
@@ -3228,7 +3798,8 @@ function ufPathForm(ep, live, wan) {
     if (qv > 0) out.quarantine = qv; else delete out.quarantine;
     return out;
   };
-  return { node, read, via: () => (rVia.checked || rWan.checked) && ids().length > 0, wantsVia: () => rVia.checked || rWan.checked, noCarriers: noCarriers && !ups.length };
+  return { node, read, via: () => (rVia.checked || rWan.checked) && ids().length > 0, wantsVia: () => rVia.checked || rWan.checked, wanMode: () => rWan.checked, checks, probe, retry, quarantine,
+    addSel: () => (addRow.style.display !== "none" && addSel.options.length ? addSel : null), noCarriers: noCarriers && !ups.length };
 }
 
 // openPathEditor is the focused "Path to server" dialog. It saves through the ordinary endpoint
@@ -3247,7 +3818,14 @@ async function openPathEditor(e) {
     footer: [el("button", { class: "btn btn-ghost", type: "button", onclick: () => back.remove() }, t("Cancel")), saveSlot] });
   saveBtn.addEventListener("click", async () => {
     if (saveBtn.disabled) return;
-    if (f.wantsVia() && !f.via()) return toast(t("Add at least one connection to go through, or choose Direct through the provider."), "err");
+    if (f.wantsVia() && !f.via()) {
+      // Said at the picker the channel or connection is added from (was a toast away from it).
+      const msg = f.wanMode() ? t("Add at least one provider channel, or choose Direct through the provider.")
+        : t("Add at least one connection to go through, or choose Direct through the provider.");
+      const sel = f.addSel();
+      return sel ? checkFields([[sel, msg]]) : toast(msg, "err");
+    }
+    if (f.wantsVia() && !checkFields(f.checks())) return;
     const carrier = f.read();
     const out = { ...e };
     if (carrier) out.carrier = carrier; else delete out.carrier;
@@ -3258,6 +3836,11 @@ async function openPathEditor(e) {
       ufLiveForget();
       if (!await refreshConnectionsInPlace()) { await loadProfile(); route(); }
       toast(t("Path saved for {0}", short), "ok");
-    } catch (err) { saveBtn.disabled = false; toast(redactSecrets(err.message), "err"); }
+    } catch (err) {
+      saveBtn.disabled = false;
+      // The daemon's refusal of the probe or a timer goes under that field (model.CarrierSettingsProblem).
+      if (!fieldFromServer(err.message, [[/carrier probe/, f.probe], [/carrier retry/, f.retry], [/carrier quarantine/, f.quarantine]]))
+        toast(redactSecrets(err.message), "err");
+    }
   });
 }

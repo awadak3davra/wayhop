@@ -48,6 +48,34 @@ func TestComputeUIETag(t *testing.T) {
 	}
 }
 
+// A page left open while WayHop was updated asks for a page's code with the build it runs, or as 0.6.6
+// did with "v": it is told to load itself again, not given code its app.js cannot run.
+func TestPageCodeForAnotherBuildReloadsThePage(t *testing.T) {
+	s := servererrorpaths_server(t)
+	s.ui = fstest.MapFS{"app.js": {Data: []byte("app")}, "page-x.js": {Data: []byte("chunk")}, "page-x.css": {Data: []byte("css")}, "i18n/ru/page-x.js": {Data: []byte("words")}}
+	h := s.staticHandler()
+	id := strings.TrimSuffix(strings.TrimPrefix(s.uiETag(), `W/"`), `"`)
+	for path, want := range map[string]string{
+		"/page-x.js": "chunk", "/page-x.js?b=" + id: "chunk", "/page-x.js?b=wr-1": "reload", "/page-x.js?v=" + id: "reload",
+		"/page-x.js?b=": "reload", "/page-x.css?b=wr-1": "css", "/i18n/ru/page-x.js?v=1": "words", "/app.js?v=1": "app",
+	} {
+		r := httptest.NewRequest(http.MethodGet, path, nil)
+		r.Header.Set("If-None-Match", "x")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		got := w.Body.String()
+		if strings.Contains(got, "location.reload()") {
+			got = "reload"
+			if w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("ETag") != "" || !strings.HasPrefix(w.Header().Get("Content-Type"), "text/javascript") {
+				t.Errorf("%s: %v", path, w.Header())
+			}
+		}
+		if w.Code != http.StatusOK || got != want {
+			t.Errorf("%s = %d %q, want %q", path, w.Code, got, want)
+		}
+	}
+}
+
 // TestHealthCarriesTheUIBuild: /api/health names the embedded panel's content hash, and it is the
 // static ETag's hash. The panel appends it to every route chunk it loads (loadChunk), so a chunk of
 // an earlier build is a different URL and cannot be paired with this build's app.js.

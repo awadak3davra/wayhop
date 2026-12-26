@@ -1,12 +1,15 @@
 package server
 
 import (
+	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"wayhop/internal/pbr"
+	"wayhop/internal/platform"
 )
 
 func remoteKSPlan(source string) *pbr.Plan {
@@ -97,5 +100,43 @@ func TestGuardRemoteBounded(t *testing.T) {
 	}
 	if n := s.guardRemoteCount(plan); n != ksGuardRemoteMax+1 {
 		t.Fatalf("Review must count the remote prefixes: %d", n)
+	}
+}
+
+// Two lists that fit one by one and not together: the guard leaves the second out, and Review refuses
+// that list instead of saying the kill switch holds a copy of both.
+func TestReviewRefusesARemoteListTheGuardLeavesOut(t *testing.T) {
+	bootGuardPaths(t)
+	const a, b = "https://example.com/a.srs", "https://example.com/b.srs"
+	plan := remoteKSPlan(a)
+	plan.Zones = append(plan.Zones, pbr.Zone{Name: "list_second", EgressTag: "wg1", Mark: 0x20000, RemoteList: "second", RemoteSource: b})
+	s, _ := openwrtServer(t, refrouterProfile(), &fakeTables{})
+	load := func(n int) {
+		cidrs := make([]string, n)
+		for i := range cidrs {
+			cidrs[i] = "10.0.0.1/32"
+		}
+		s.fastDNS.mu.Lock()
+		s.fastDNS.remote = map[string]fastRemoteEntry{
+			"feed":   {set: pbr.RemoteSet{Source: a, CIDRs: cidrs}, fetched: time.Now()},
+			"second": {set: pbr.RemoteSet{Source: b, CIDRs: cidrs}, fetched: time.Now()}}
+		s.fastDNS.mu.Unlock()
+		s.refreshGuardRemote(plan)
+	}
+	refused := func() (ids []string) {
+		for _, f := range guardRemoteOverFindings(s.guardRemoteOver(plan)) {
+			if _, _, detail, _ := findingTemplate(f); f.Blocks == platform.BlocksApply && strings.Contains(detail, fmt.Sprintf(" %d addresses", ksGuardRemoteMax)) {
+				ids = append(ids, f.Item)
+			}
+		}
+		return ids
+	}
+	load(ksGuardRemoteMax / 2)
+	if h := s.guardRemoteHold(plan); len(h) != 2 || len(refused()) != 0 {
+		t.Fatalf("both lists fit: the guard holds %d, refused %v", len(h), refused())
+	}
+	load(ksGuardRemoteMax/2 + 1)
+	if _, ok := s.guardRemoteHold(plan)["second"]; ok || !slices.Equal(refused(), []string{"second"}) {
+		t.Fatalf("the guard leaves %q out: refused %v", "second", refused())
 	}
 }

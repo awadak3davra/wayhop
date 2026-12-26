@@ -2,6 +2,7 @@ package server
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -68,6 +69,20 @@ func runHostCommandBounded(
 	name string,
 	args ...string,
 ) (string, error) {
+	return runHostCommandKeeping(ctx, timeout, outputLimit, waitDelay, nil, name, args...)
+}
+
+// runHostCommandKeeping is runHostCommandBounded that keeps only the output lines keep takes (nil:
+// all of them); what it drops does not count toward the limit.
+func runHostCommandKeeping(
+	ctx context.Context,
+	timeout time.Duration,
+	outputLimit int,
+	waitDelay time.Duration,
+	keep func([]byte) bool,
+	name string,
+	args ...string,
+) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -85,10 +100,14 @@ func runHostCommandBounded(
 	defer cancel()
 	output := newApplyHostCommandOutput(outputLimit, cancel)
 	cmd := exec.CommandContext(runCtx, name, args...)
-	cmd.Stdout = applyHostCommandWriter{output: output, retain: true}
+	stdout := &lineKeeper{next: applyHostCommandWriter{output: output, retain: true}, keep: keep}
+	cmd.Stdout = stdout
 	cmd.Stderr = applyHostCommandWriter{output: output}
 	cmd.WaitDelay = waitDelay
 	err := cmd.Run()
+	if !errors.Is(err, exec.ErrWaitDelay) {
+		stdout.flush() // with the pipes still open the copy may still be writing
+	}
 
 	// Classify from facts, never from err.Error(). Output overflow wins over the cancellation it
 	// deliberately triggered, and ErrWaitDelay is kept distinct from ordinary non-zero exit.
@@ -169,6 +188,58 @@ func (o *applyHostCommandOutput) stdoutString() string {
 	defer o.mu.Unlock()
 	return string(o.stdout)
 }
+
+// lineKeeper hands on only the whole lines keep takes (nil: everything as it comes), so a listing that
+// is large because of lines nobody reads is neither held in RAM nor charged to the output limit.
+type lineKeeper struct {
+	next io.Writer
+	keep func([]byte) bool
+	part []byte
+}
+
+// lineKeeperPart bounds a line that never ends: longer, it is handed on and counted.
+const lineKeeperPart = 4 << 10
+
+func (k *lineKeeper) Write(p []byte) (int, error) {
+	if k.keep == nil {
+		return k.next.Write(p)
+	}
+	n := len(p)
+	for {
+		i := bytes.IndexByte(p, '\n')
+		if i < 0 {
+			break
+		}
+		line := p[:i+1]
+		if len(k.part) > 0 {
+			k.part = append(k.part, line...)
+			line = k.part
+		}
+		if k.keep(line) {
+			_, _ = k.next.Write(line)
+		}
+		k.part, p = k.part[:0], p[i+1:]
+	}
+	if k.part = append(k.part, p...); len(k.part) > lineKeeperPart {
+		_, _ = k.next.Write(k.part)
+		k.part = k.part[:0]
+	}
+	return n, nil
+}
+
+// flush hands on a last line without its newline.
+func (k *lineKeeper) flush() {
+	if len(k.part) > 0 && k.keep(k.part) {
+		_, _ = k.next.Write(k.part)
+	}
+	k.part = nil
+}
+
+// defaultRouteLine keeps the default routes of an `ip route show table all` dump, all its readers ask
+// of it. The rest is WayHop's own and has no small bound: KeeneticOS's backstop table holds a route per
+// kill-switched prefix and OpenWrt's fast mode one per prefix of a large list, a megabyte and more, and
+// a dump over the limit read as no answer: no tunnel was elected and no lost route put back.
+func defaultRouteLine(line []byte) bool { return bytes.Contains(line, []byte("default")) }
 
 type applyHostCommandFunc func(context.Context, string, ...string) (string, error)
 

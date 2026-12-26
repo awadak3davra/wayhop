@@ -26,6 +26,11 @@ const (
 // have one share of their own outside the total, so whatever the LAN holds, the way in through SSH
 // stays open.
 //
+// A device can hold several IPv4 addresses too, and eight of them are the whole total. So when the total
+// is taken, a client that holds less than another gets a place at the cost of the client that holds the
+// most: its oldest connection is closed. The same inside a /64 whose share is taken, where four
+// addresses of one device were enough to keep the rest of the LAN out over IPv6.
+//
 // The server had timeouts for slow headers and idle connections but no count. A client on the LAN
 // could open thousands, each a goroutine and a descriptor of the daemon, until the daemon's own
 // opens failed: saving the config, an Apply. The per-client bound is what keeps one client from
@@ -38,8 +43,10 @@ type connLimiter struct {
 	net.Listener
 	mu           sync.Mutex
 	perClient    map[string]int
-	perPrefix    map[string]int // IPv6 /64 -> connections, made on first use
-	total        int            // connections counted against maxTotal: all but the router's own
+	perPrefix    map[string]int          // IPv6 /64 -> connections, made on first use
+	total        int                     // connections counted against maxTotal: all but the router's own
+	open         map[*limitedConn]uint64 // those connections, by the order they came in
+	seq          uint64
 	maxPerClient int
 	maxPerPrefix int // 0: half of maxTotal
 	maxTotal     int
@@ -91,15 +98,32 @@ func (l *connLimiter) Accept() (net.Conn, error) {
 			key = connClient
 		}
 		client, prefix, own := key(c.RemoteAddr())
+		lc := &limitedConn{Conn: c, limiter: l, client: client, prefix: prefix, own: own}
 		l.mu.Lock()
-		if !own && l.total >= l.maxTotal || l.perClient[client] >= l.maxPerClient ||
-			prefix != "" && l.perPrefix[prefix] >= l.prefixShare() {
+		refused := l.perClient[client] >= l.maxPerClient
+		within := "" // the /64 the place has to come from, when its share is what is taken
+		if prefix != "" && l.perPrefix[prefix] >= l.prefixShare() {
+			within = prefix
+		}
+		var out *limitedConn
+		if !refused && !own && (within != "" || l.total >= l.maxTotal) {
+			if out = l.victimLocked(client, within); out != nil {
+				l.releaseLocked(out)
+			}
+			refused = out == nil
+		}
+		if refused {
 			l.mu.Unlock()
 			_ = c.Close()
 			continue
 		}
 		if !own {
 			l.total++
+			if l.open == nil {
+				l.open = map[*limitedConn]uint64{}
+			}
+			l.seq++
+			l.open[lc] = l.seq
 		}
 		l.perClient[client]++
 		if prefix != "" {
@@ -109,33 +133,57 @@ func (l *connLimiter) Accept() (net.Conn, error) {
 			l.perPrefix[prefix]++
 		}
 		l.mu.Unlock()
-		return &limitedConn{Conn: c, limiter: l, client: client, prefix: prefix, own: own}, nil
+		if out != nil {
+			_ = out.Conn.Close()
+		}
+		return lc, nil
 	}
 }
 
-func (l *connLimiter) release(client, prefix string, own bool) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if !own {
+// victimLocked is the oldest connection of the client that holds the most, when that is more than
+// client would hold with one more; nil otherwise, so two clients never take a place from each other in
+// turns. within, when set, looks only at that /64.
+func (l *connLimiter) victimLocked(client, within string) *limitedConn {
+	var out *limitedConn
+	most := l.perClient[client] + 1
+	for c, seq := range l.open {
+		if within != "" && c.prefix != within {
+			continue
+		}
+		if n := l.perClient[c.client]; n > most || out != nil && n == most && seq < l.open[out] {
+			out, most = c, n
+		}
+	}
+	return out
+}
+
+// releaseLocked takes c out of the counts, once.
+func (l *connLimiter) releaseLocked(c *limitedConn) {
+	if c.released {
+		return
+	}
+	c.released = true
+	if !c.own {
 		l.total--
+		delete(l.open, c)
 	}
-	if l.perClient[client]--; l.perClient[client] <= 0 {
-		delete(l.perClient, client)
+	if l.perClient[c.client]--; l.perClient[c.client] <= 0 {
+		delete(l.perClient, c.client)
 	}
-	if prefix != "" {
-		if l.perPrefix[prefix]--; l.perPrefix[prefix] <= 0 {
-			delete(l.perPrefix, prefix)
+	if c.prefix != "" {
+		if l.perPrefix[c.prefix]--; l.perPrefix[c.prefix] <= 0 {
+			delete(l.perPrefix, c.prefix)
 		}
 	}
 }
 
 type limitedConn struct {
 	net.Conn
-	limiter *connLimiter
-	client  string
-	prefix  string
-	own     bool
-	once    sync.Once
+	limiter  *connLimiter
+	client   string
+	prefix   string
+	own      bool
+	released bool // under limiter.mu
 }
 
 // CloseWrite and ReadFrom pass through to the TCP connection. net/http asks a connection for them
@@ -156,6 +204,8 @@ func (c *limitedConn) ReadFrom(r io.Reader) (int64, error) {
 }
 
 func (c *limitedConn) Close() error {
-	c.once.Do(func() { c.limiter.release(c.client, c.prefix, c.own) })
+	c.limiter.mu.Lock()
+	c.limiter.releaseLocked(c)
+	c.limiter.mu.Unlock()
 	return c.Conn.Close()
 }

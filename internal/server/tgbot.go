@@ -332,7 +332,7 @@ func (b tgBackend) changes() tgbot.Changes {
 		return tgbot.Changes{}
 	}
 	view := s.pendingView(desired)
-	c := tgbot.Changes{Known: true, Pending: view.Pending}
+	c := tgbot.Changes{Known: true, Pending: view.Pending, Never: view.AppliedRev == "" && !view.WindowOpen}
 	if view.Pending {
 		if plan := s.planChanges(desired, s.appliedBaseline()); plan.BaselineAvailable {
 			c.Count = plan.Count
@@ -481,16 +481,46 @@ func (s *Server) handleTelegramGet(w http.ResponseWriter, r *http.Request) {
 
 // telegramSettingsIn is the PUT body. Token: omitted, "" or the redaction mark keeps the saved one;
 // ClearToken removes it.
-type telegramSettingsIn struct {
-	Enabled    bool     `json:"enabled"`
+// telegramSettingsBody is what a save or a check sends. What it leaves out stays as saved: a script
+// that sent only {"enabled":true} also wiped the bot's path, its quiet hours, the daily summary and
+// which alerts are off, and the bot that had gone through a tunnel went out by the provider.
+type telegramSettingsBody struct {
+	Enabled    *bool    `json:"enabled"`
 	Token      string   `json:"token"`
 	ClearToken bool     `json:"clear_token"`
-	APIBase    string   `json:"api_base"`
-	Via        string   `json:"via"`
-	AlertsOff  []string `json:"alerts_off"`
-	QuietFrom  string   `json:"quiet_from"`
-	QuietTo    string   `json:"quiet_to"`
-	Digest     string   `json:"digest"`
+	APIBase    *string  `json:"api_base"`
+	Via        *string  `json:"via"`
+	AlertsOff  []string `json:"alerts_off"` // null: as saved; []: every alert on
+	QuietFrom  *string  `json:"quiet_from"`
+	QuietTo    *string  `json:"quiet_to"`
+	Digest     *string  `json:"digest"`
+}
+
+func (b telegramSettingsBody) over(saved config.Telegram) telegramSettingsIn {
+	in := telegramSettingsIn{Enabled: sentOr(b.Enabled, saved.Enabled), Token: b.Token, ClearToken: b.ClearToken,
+		APIBase: sentOr(b.APIBase, saved.APIBase), Via: sentOr(b.Via, saved.Via), AlertsOff: b.AlertsOff,
+		QuietFrom: sentOr(b.QuietFrom, saved.QuietFrom), QuietTo: sentOr(b.QuietTo, saved.QuietTo), Digest: sentOr(b.Digest, saved.Digest)}
+	if in.AlertsOff == nil {
+		in.AlertsOff = saved.AlertsOff
+	}
+	return in
+}
+
+// sentOr is the value a request sent, or the saved one where it sent none.
+func sentOr[T any](sent *T, saved T) T {
+	if sent == nil {
+		return saved
+	}
+	return *sent
+}
+
+type telegramSettingsIn struct {
+	Enabled                    bool
+	Token                      string
+	ClearToken                 bool
+	APIBase, Via               string
+	AlertsOff                  []string
+	QuietFrom, QuietTo, Digest string
 }
 
 func (in telegramSettingsIn) apply(t *config.Telegram) {
@@ -549,26 +579,44 @@ func apiServer(base string) string {
 	return base
 }
 
+var errTokenChangesBot = errors.New("an API token may not change which bot has access to the panel (its token, its server, switching it on): do it on the Telegram page, signed in")
+
+// changesBotAccess reports a save after which another bot, or one that was off, takes commands for this
+// router. Its chats would keep their access after the API token that saved it is deleted.
+func changesBotAccess(old, next config.Telegram) bool {
+	return next.Token != "" && next.Token != old.Token || apiServer(next.APIBase) != apiServer(old.APIBase) || next.Enabled && !old.Enabled
+}
+
 func (s *Server) handleTelegramPut(w http.ResponseWriter, r *http.Request) {
-	var in telegramSettingsIn
-	if err := decodeJSONBody(r.Body, &in); err != nil {
+	var body telegramSettingsBody
+	if err := decodeJSONBody(r.Body, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	if msg := s.checkTelegramVia(strings.TrimSpace(in.Via), s.Telegram().Via); msg != "" {
-		writeErr(w, http.StatusBadRequest, msg)
-		return
+	if body.Via != nil {
+		if msg := s.checkTelegramVia(strings.TrimSpace(*body.Via), s.Telegram().Via); msg != "" {
+			writeErr(w, http.StatusBadRequest, msg)
+			return
+		}
 	}
 	if err := s.UpdateTelegram(func(t *config.Telegram) error {
+		in := body.over(*t)
 		if err := in.tokenFollowsServer(*t); err != nil {
 			return err
 		}
 		if err := in.quietHoursChange(*t); err != nil {
 			return err
 		}
+		old := *t
 		in.apply(t)
+		if byAPIToken(r) && changesBotAccess(old, *t) {
+			return errTokenChangesBot
+		}
 		return nil
-	}); err != nil {
+	}); errors.Is(err, errTokenChangesBot) {
+		writeAuthError(w, http.StatusForbidden, AuthCodeTokenScope, err.Error())
+		return
+	} else if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -619,12 +667,13 @@ func (s *Server) checkTelegramVia(via, saved string) string {
 // handleTelegramCheck tries a token (the typed one, or the saved one) with getMe, through the path
 // the body describes, without saving anything.
 func (s *Server) handleTelegramCheck(w http.ResponseWriter, r *http.Request) {
-	var in telegramSettingsIn
-	if err := decodeJSONBody(r.Body, &in); err != nil {
+	var body telegramSettingsBody
+	if err := decodeJSONBody(r.Body, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
 	t := s.Telegram()
+	in := body.over(t)
 	if err := in.tokenFollowsServer(t); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -739,6 +788,7 @@ func (s *Server) handleTelegramChatPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	found := false
+	var raised config.TelegramChat
 	err := s.UpdateTelegram(func(t *config.Telegram) error {
 		for i := range t.Chats {
 			if t.Chats[i].ID != id {
@@ -758,6 +808,10 @@ func (s *Server) handleTelegramChatPut(w http.ResponseWriter, r *http.Request) {
 				if in.Role == config.TelegramAlerts {
 					menuGoes(t, t.Chats[i])
 				}
+				if chatRank(in.Role) > chatRank(t.Chats[i].Role) {
+					raised = t.Chats[i]
+					raised.Role = in.Role
+				}
 				t.Chats[i].Role = in.Role
 			}
 			if in.Lang != "" {
@@ -774,7 +828,15 @@ func (s *Server) handleTelegramChatPut(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "no such chat")
 		return
 	}
+	if raised.ID != 0 {
+		s.telegram().Announce(raised)
+	}
 	s.handleTelegramGet(w, r)
+}
+
+// chatRank orders the roles by how much a chat may do.
+func chatRank(role string) int {
+	return slices.Index([]string{config.TelegramAlerts, config.TelegramViewer, config.TelegramOwner}, role)
 }
 
 // menuGoes lists a chat that stops being an owner or a viewer in StaleMenus, so the bot takes back
@@ -874,6 +936,7 @@ func (s *Server) handleTelegramStrangerAllow(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	s.telegram().Gate().Forget(id)
+	s.telegram().Announce(rec)
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	_ = s.telegram().Welcome(ctx, rec)
 	cancel()
@@ -927,6 +990,7 @@ func (b tgBackend) Pulse(ctx context.Context) tgbot.Pulse {
 			p.Mem = tgbot.MemPulse{Known: true, UsedPct: float64(total-avail) / float64(total) * 100}
 		}
 	}
+	p.Update = b.updateNews(time.Now())
 	// One statfs of the filesystem the Diagnostics battery's storage check reads; never in the demo,
 	// whose disk is a development machine's.
 	if !s.config().Demo {
@@ -957,6 +1021,25 @@ func applyWindow(live *appliedRevision) string {
 	return hex.EncodeToString(sum[:5])
 }
 
+// updateNewsFor is how long, in seconds, the end of an update is told by the bot unasked.
+const updateNewsFor = 15 * 60
+
+// sayIn is the panel's translation of an update's result.
+func (b tgBackend) sayIn(w updatetx.Words) func(lang string) string {
+	return func(lang string) string { return w.In(func(s string) string { return b.Say(lang, s) }) }
+}
+
+// updateNews is an update that ended since this daemon started. The supervisor writes the result once it
+// has seen this daemon answer, or the package manager fail with this daemon still running: after the boot
+// alert either way, so the watcher tells it.
+func (b tgBackend) updateNews(now time.Time) tgbot.UpdatePulse {
+	r, w := b.s.lastUpdate(now)
+	if w == nil || r.At < b.s.startedAt.Unix() || now.Unix()-r.At >= updateNewsFor {
+		return tgbot.UpdatePulse{}
+	}
+	return tgbot.UpdatePulse{At: r.At, Say: b.sayIn(w)}
+}
+
 // Boot describes this daemon start for the "back online" alert.
 func (b tgBackend) Boot() tgbot.BootInfo {
 	s := b.s
@@ -968,12 +1051,9 @@ func (b tgBackend) Boot() tgbot.BootInfo {
 // heartbeat overwrites it.
 func (s *Server) readBootInfo() tgbot.BootInfo {
 	bi := tgbot.BootInfo{DaemonStart: s.startedAt, Version: version.Version}
-	// An update the supervisor rolled back (or failed) just before this start is the reason for it.
-	if etc := s.updateDir(); etc != "" {
-		if r, ok := updatetx.ReadResult(etc); ok && (r.Result == "rolled_back" || r.Result == "failed") &&
-			s.startedAt.Sub(time.Unix(r.At, 0)) < 15*time.Minute && s.startedAt.Sub(time.Unix(r.At, 0)) > -15*time.Minute {
-			bi.UpdateNote = r.Note(s.startedAt.In(s.updateZone()))
-		}
+	// An update that ended just before this start. Most end after it, and Pulse has those.
+	if r, w := s.lastUpdate(s.startedAt); w != nil && r.At < s.startedAt.Unix() && s.startedAt.Unix()-r.At < updateNewsFor {
+		bi.UpdateNote = tgBackend{s}.sayIn(w)
 	}
 	if raw, err := os.ReadFile("/proc/uptime"); err == nil {
 		if f := strings.Fields(string(raw)); len(f) > 0 {
@@ -1603,35 +1683,34 @@ func (b tgBackend) ApplyPreview(ctx context.Context) (tgbot.ApplyPreview, error)
 	}
 	p := tgbot.ApplyPreview{Pending: plan.Pending, Rev: plan.Rev, Count: plan.Changes.Count, MayInterrupt: plan.Changes.MayInterrupt}
 	for _, f := range plan.blockers() {
-		p.Blockers = append(p.Blockers, f.Title)
+		if !containsString(p.Blockers, f.Title) {
+			p.Blockers = append(p.Blockers, f.Title)
+		}
 	}
 	for _, f := range plan.unacked() {
 		p.Confirms = append(p.Confirms, f.Title)
+		p.Acks = append(p.Acks, f.ID)
 	}
 	return p, nil
 }
 
-// ApplyTest is "Test safely" for exactly the reviewed revision: the findings that review listed as
-// needing a confirmation are acknowledged, nothing else. A revision that moved on since the review
-// is refused by the Apply pipeline itself.
-func (b tgBackend) ApplyTest(ctx context.Context, rev string) error {
-	plan, err := b.s.buildPlan(ctx, false)
-	if err != nil {
-		return err
+// ApplyTest is "Test safely" for exactly the reviewed revision: acks, the findings the owner was shown,
+// are acknowledged, nothing else. The Apply pipeline refuses a revision that moved on since, and a
+// finding that appeared since. The findings used to be listed again here: one nobody had been shown was
+// acknowledged, and stayed so in the panel.
+func (b tgBackend) ApplyTest(ctx context.Context, rev string, acks []string) error {
+	_, aerr := b.s.runApply(ctx, applyRequest{Save: false, Rev: rev, Ack: acks})
+	switch {
+	case aerr == nil:
+		return nil
+	case aerr.Code == applyCodeRevStale || aerr.Code == applyCodeAckRequired:
+		return tgbot.ErrReviewChanged
 	}
-	var acks []string
-	for _, f := range plan.unacked() {
-		acks = append(acks, f.ID)
-	}
-	if _, aerr := b.s.runApply(ctx, applyRequest{Save: false, Rev: rev, Ack: acks}); aerr != nil {
-		msg := aerr.Message
-		if aerr.Remedy != "" {
-			msg += ". " + aerr.Remedy
-		}
-		return errors.New(msg)
-	}
-	return nil
+	return &tgbot.DaemonError{Message: aerr.Message, Remedy: aerr.Remedy}
 }
+
+// Say is the panel's translation of one of the daemon's sentences.
+func (b tgBackend) Say(lang, sentence string) string { return panelWords(b.s.ui, lang, sentence) }
 
 // Backup is the full backup the panel downloads.
 func (b tgBackend) Backup(ctx context.Context) (string, []byte, error) {
@@ -1658,7 +1737,10 @@ func (b tgBackend) UpdateCheck(ctx context.Context) tgbot.UpdateInfo {
 		// Latest is the release tag exactly as published: it is what the install asks for.
 		Current: str("current"), Latest: str("latest"),
 		Available: flag("update_available"), Decided: flag("version_comparable"),
-		NoChannel: flag("no_channel"), Auto: flag("auto_update"), Note: str("last_update_note"),
+		NoChannel: flag("no_channel"), Auto: flag("auto_update"), Busy: flag("update_pending"),
+	}
+	if w, _ := out["last_update_words"].(updatetx.Words); w != nil {
+		info.Note = b.sayIn(w)
 	}
 	if flag("native_managed") {
 		info.Managed = str("package_manager")

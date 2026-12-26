@@ -288,7 +288,7 @@ func TestBackstopFillIsBounded(t *testing.T) {
 // The hold's shared-space throws go with the hold, by the fill and by the daemon.
 func TestHoldThrowsGoWithTheHold(t *testing.T) {
 	static := filepath.Join(t.TempDir(), "policy.ipset")
-	_ = os.WriteFile(static, []byte("add wr_list_tg_4 100.64.0.0/10 -exist\n"), 0o644)
+	_ = os.WriteFile(static, []byte("create wr_list_tg_4 hash:net\nadd wr_list_tg_4 100.64.0.0/10 -exist\n"), 0o644)
 	table := &fakeRouteTable{routes: map[netip.Prefix]bool{netip.MustParsePrefix("0.0.0.0/0"): true}}
 	if code := runBackstopFill(table, filepath.Join(t.TempDir(), "ready"), gatherFill(static, "", []string{"wr_list_tg_4"}, nil), io.Discard); code != 0 {
 		t.Fatalf("fill: %d", code)

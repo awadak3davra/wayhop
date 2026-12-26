@@ -64,6 +64,23 @@ func TestKernelPlaneFindings_HybridReportsOnceWithTheCount(t *testing.T) {
 	}
 }
 
+// A list that leaves through a proxy connection runs in the core because nothing else can carry it: that
+// is not a fallback, and the note about one was the first thing a new user with one link read. Fast mode
+// has no core underneath, so there it is still said.
+func TestKernelPlaneFindings_AProxyExitIsNoFallback(t *testing.T) {
+	s := dnsSeed(t)
+	prof := kernelPlaneProfile()
+	prof.Rules = nil
+	prof.RoutingLists = []model.RoutingList{{ID: "mine", Name: "Mine", Enabled: true, Outbound: "vless1",
+		Manual: []string{"example.com", "198.51.100.70"}}}
+	if got := s.kernelPlaneFindings(modeCfg("hybrid"), &prof, nil); len(got) != 0 {
+		t.Errorf("hybrid: %+v", got)
+	}
+	if got := s.kernelPlaneFindings(modeCfg("fast"), &prof, nil); len(got) == 0 {
+		t.Error("fast mode says nothing about a list it cannot carry")
+	}
+}
+
 // fast is hybrid WITHOUT the capture-all TUN. What the kernel will not route is carried by nothing,
 // so the shared wording — "sing-box still carries this traffic" — was a false reassurance in exactly
 // the mode where the rule is dead.

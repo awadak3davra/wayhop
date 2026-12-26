@@ -8,12 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 	"unicode"
 
 	"wayhop/internal/config"
@@ -36,6 +37,8 @@ func (s *Server) handleGetDNS(w http.ResponseWriter, r *http.Request) {
 	// tun: whether the core this plane is generated into keeps fakeip servers, so the page names the
 	// resolver that really answers what no rule matches (model.DNSSettings.DefaultServer).
 	tun := s.runningDNSPlaneTUN()
+	// ipv6: whether this router has an IPv6 address of the internet, for the line under "IPv6 only".
+	ipv6 := hasRoutableIPv6()
 	// ?template=1 always returns a freshly-computed secure-default template (detour pointed at the
 	// current primary route), regardless of what is configured — this is what the panel's "Apply
 	// secure defaults" button loads so it can re-seed even a profile that already has DNS.
@@ -44,10 +47,12 @@ func (s *Server) handleGetDNS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if p.DNS != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"dns": p.DNS, "configured": true, "rev": rev, "tun": tun})
+		writeJSON(w, http.StatusOK, map[string]any{"dns": p.DNS, "configured": true, "rev": rev, "tun": tun, "ipv6": ipv6,
+			"lists": s.listDNSViews(r.Context(), &p), "list_exits": s.dnsListExits(r.Context(), &p)})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"dns": secureDNSTemplate(&p), "configured": false, "rev": rev, "tun": tun})
+	writeJSON(w, http.StatusOK, map[string]any{"dns": secureDNSTemplate(&p), "configured": false, "rev": rev, "tun": tun, "ipv6": ipv6,
+		"list_exits": s.dnsListExits(r.Context(), &p)})
 }
 
 // dnsPlaneTUN reports whether the core is generated with its TUN inbound, the only plane that keeps
@@ -120,6 +125,10 @@ func (s *Server) handleSetDNS(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, msg)
 		return
 	}
+	if msg := dnsReservedTagProblem(cand.DNS, dns); msg != "" {
+		writeErr(w, http.StatusBadRequest, msg)
+		return
+	}
 	cand.DNS = dns
 	if err := cand.ValidateDNS(); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -145,6 +154,30 @@ func (s *Server) handleSetDNS(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"dns": dns, "configured": dns != nil, "rev": newGen})
 }
 
+// dnsReservedTagProblem refuses a new resolver tagged "reject". A rule's Server holds a resolver's tag
+// or "reject" (Block), so a resolver with that tag could not be told from blocking: a rule sent
+// through it was rendered as a block. A plane that already stores such a resolver keeps saving, as
+// with every other check at this boundary; model.Validate does not refuse it either, or every Apply
+// of that profile would fail.
+func dnsReservedTagProblem(stored, next *model.DNSSettings) string {
+	const reserved = "reject"
+	has := func(d *model.DNSSettings) bool {
+		if d == nil {
+			return false
+		}
+		for i := range d.Servers {
+			if d.Servers[i].Tag == reserved {
+				return true
+			}
+		}
+		return false
+	}
+	if has(next) && !has(stored) {
+		return `dns server tag "reject" is reserved: it means Block in the rules`
+	}
+	return ""
+}
+
 // dnsServerPathProblem refuses a DoH path that is not a URL path ("dns query", "dns-query"): it was
 // stored, and the resolver then asked a URL its server cannot answer. Only a path the stored server of
 // the same tag does not already hold is examined, so a plane saved before this check stays editable.
@@ -167,6 +200,20 @@ func dnsServerPathProblem(stored, next *model.DNSSettings) string {
 		}
 	}
 	return ""
+}
+
+// blocksEveryName reports a rule that refuses the IPv4 address (type A) of every name: no site opens over
+// IPv4. AAAA or HTTPS alone is a normal thing to block. A rule with no condition at all is
+// ValidateDNS's to refuse.
+func blocksEveryName(r *model.DNSRule) bool {
+	some := func(v []string) bool {
+		return slices.ContainsFunc(v, func(s string) bool { return strings.TrimSpace(s) != "" })
+	}
+	return r.Server == "reject" && !some(r.RuleSets) && !some(r.DomainSuffix) && !some(r.Domain) && !some(r.GeoSite) &&
+		slices.ContainsFunc(r.QueryType, func(q string) bool {
+			norm, _ := model.DNSQueryType(q)
+			return norm == "A" || norm == "1"
+		})
 }
 
 // dnsRuleEntryProblem refuses, in a rule of next, a query type that is no record type and a domain or
@@ -194,6 +241,9 @@ func dnsRuleEntryProblem(stored, next *model.DNSSettings) string {
 	}
 	for i := range next.Rules {
 		r := &next.Rules[i]
+		if blocksEveryName(r) && (had[r.ID] == nil || !blocksEveryName(had[r.ID])) {
+			return "This DNS rule would block every site. Add a site or a list to it."
+		}
 		var prev model.DNSRule
 		if p := had[r.ID]; p != nil {
 			prev = *p
@@ -263,47 +313,7 @@ func (s *Server) serveClientsFact(ctx context.Context, probe func(context.Contex
 		fact.Listening = true
 		return fact
 	}
-	if run := s.dnsRunner(); run != nil {
-		if out, err := run("netstat", "-lnup"); err == nil {
-			targetPort := ":" + strconv.Itoa(fact.Port)
-			for _, ln := range strings.Split(out, "\n") {
-				f := strings.Fields(ln)
-				if len(f) < 4 {
-					continue
-				}
-				proto := strings.ToLower(f[0])
-				if !strings.HasPrefix(proto, "udp") {
-					continue
-				}
-				var hasPort bool
-				var proc string
-				for _, tok := range f {
-					if strings.HasSuffix(tok, targetPort) {
-						hasPort = true
-					}
-					if i := strings.Index(tok, "/"); i > 0 && proc == "" {
-						proc = tok[i+1:]
-					}
-				}
-				if hasPort && proc != "" {
-					// Ours and listening, even if its resolver cannot be reached this moment: a probe
-					// would call that "not running" and tell the person to Apply again.
-					// The core's DNS inbound, or WayHop's own forwarder on a plan without a core.
-					fact.Listening = strings.HasPrefix(proc, "sing-box") || strings.HasPrefix(proc, "wayhop")
-					if !fact.Listening {
-						fact.HeldBy = proc
-					}
-					return fact
-				}
-			}
-		}
-	}
-	if probe == nil {
-		probe = nativedns.ProbeResolver
-	}
-	probeCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-	defer cancel()
-	fact.Listening = probe(probeCtx, "127.0.0.1:"+strconv.Itoa(fact.Port)) == nil
+	fact.Listening, fact.HeldBy = s.dnsPortListener(ctx, fact.Port, probe)
 	return fact
 }
 
@@ -397,6 +407,29 @@ func (s *Server) dnsPlaneFindings(cfg config.Config, prof model.Profile) []PlanF
 		out = append(out, PlanFinding{ID: "dns.serve_clients.not_wired", Setting: "dns.serve_clients",
 			Item: "127.0.0.1#" + strconv.Itoa(port), Requested: "on", Effective: "not used by dnsmasq",
 			Severity: platform.SeverityDegraded, Reason: platform.ReasonBackendNotWired, Blocks: platform.BlocksNothing})
+	} else if port > 0 && plat == platform.OpenWrt {
+		if others := dnsmasqAlsoAsks(s.dnsRunner(), port); len(others) > 0 {
+			out = append(out, PlanFinding{ID: "dns.serve_clients.other_upstreams", Setting: "dns.serve_clients",
+				Item: strings.Join(shortList(others, 3), ", "), Requested: "WayHop alone", Effective: "other servers are asked too",
+				Severity: platform.SeverityPrivacy, Reason: platform.ReasonModeConflict, Blocks: platform.BlocksNothing})
+		}
+	}
+	return out
+}
+
+// dnsmasqAlsoAsks is the servers a dnsmasq that forwards to WayHop's port asks for any name besides it: a
+// server of its own, or the WAN's when "ignore resolv file" was left off. dnsmasq sends a name to one of
+// its servers, and now and then to all of them, so part of the home's questions passes WayHop by.
+func dnsmasqAlsoAsks(run nativedns.Runner, port int) []string {
+	var out []string
+	for _, u := range nativedns.ForwarderUpstreams(run) {
+		host, p, _ := strings.Cut(u, "#")
+		if a, err := netip.ParseAddr(host); err == nil && a.IsLoopback() && p == strconv.Itoa(port) {
+			continue
+		}
+		if !slices.Contains(out, u) {
+			out = append(out, u)
+		}
 	}
 	return out
 }

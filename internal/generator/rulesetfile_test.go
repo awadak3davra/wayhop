@@ -124,7 +124,7 @@ func TestRuleSetDirWithoutFeedsIsByteIdentical(t *testing.T) {
 	}
 }
 
-// DNS rules name every set the list emits (list tags OR'd in one field), and keep a geosite ANDed.
+// DNS rules name every set with names the list emits (list tags OR'd in one field), and keep a geosite ANDed.
 func TestRuleSetDirDNSReferences(t *testing.T) {
 	dir := t.TempDir()
 	p := hybridProfile()
@@ -146,7 +146,7 @@ func TestRuleSetDirDNSReferences(t *testing.T) {
 			plain = r
 		}
 	}
-	if got, _ := plain["rule_set"].([]string); !slices.Equal(got, []string{"rsm-feed-dom", "rsf-feed-dom", "rsf-feed-cidr"}) {
+	if got, _ := plain["rule_set"].([]string); !slices.Equal(got, []string{"rsm-feed-dom", "rsf-feed-dom"}) {
 		t.Errorf("plain DNS rule names %v", got)
 	}
 	sub, _ := logical["rules"].([]map[string]any)
@@ -159,7 +159,7 @@ func TestRuleSetDirDNSReferences(t *testing.T) {
 	for _, s := range res.Config["route"].(map[string]any)["rule_set"].([]map[string]any) {
 		have[s["tag"].(string)] = true
 	}
-	for _, tag := range []string{"rsm-feed-dom", "rsf-feed-dom", "rsf-feed-cidr"} {
+	for _, tag := range []string{"rsm-feed-dom", "rsf-feed-dom"} {
 		if !have[tag] {
 			t.Errorf("DNS names %s, which the route does not define", tag)
 		}

@@ -58,6 +58,10 @@ func TestHandlePutConfig_ListenFollowsUIPort(t *testing.T) {
 	prevAddrs := localAddrs
 	localAddrs = func() map[string]struct{} { return map[string]struct{}{host: {}} }
 	defer func() { localAddrs = prevAddrs }()
+	// The host running the test does not hold it, so opening it is not asked of that host.
+	prevListen := panelListen
+	panelListen = func(string, string) (net.Listener, error) { return net.Listen("tcp", "127.0.0.1:0") }
+	defer func() { panelListen = prevListen }()
 	cfg, err := config.Load(filepath.Join(t.TempDir(), "config.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -89,9 +93,9 @@ func TestHandlePutConfig(t *testing.T) {
 	}
 	s := &Server{cfg: cfg}
 
-	// Missing listen -> 400.
-	if w := putConfig(t, s, `{"ports":{"ui":8088,"clash":9090,"dns":5353,"mixed":7890}}`); w.Code != http.StatusBadRequest {
-		t.Fatalf("missing listen: got %d, want 400", w.Code)
+	// Emptied listen -> 400. (One left out stays as saved: TestPartialSettingsSaveKeepsTheRest.)
+	if w := putConfig(t, s, `{"listen":"","ports":{"ui":8088,"clash":9090,"dns":5353,"mixed":7890}}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("empty listen: got %d, want 400", w.Code)
 	}
 	// Duplicate ports -> 400.
 	if w := putConfig(t, s, `{"listen":":8088","ports":{"ui":8088,"clash":8088,"dns":5353,"mixed":7890}}`); w.Code != http.StatusBadRequest {

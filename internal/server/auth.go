@@ -14,9 +14,12 @@ import (
 	"net"
 	"net/http"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/argon2"
 
@@ -25,6 +28,7 @@ import (
 
 const (
 	authSessionCookie         = "wayhop_session"
+	authHostSessionCookie     = "__Host-wayhop_session" // over HTTPS: sessionCookieName
 	authCSRFHeader            = "X-WayHop-CSRF"
 	authLocalDemoPrincipal    = "local-demo"
 	authPasswordlessPrincipal = "no-password"
@@ -37,6 +41,7 @@ const (
 	authGlobalMaxFailures     = 20
 	authGlobalDelay           = 2 * time.Second
 	authIPv6KeyBits           = 64
+	authKnownMax              = 256 // sources remembered as known
 	authSetupWindow           = 30 * time.Minute
 	authTokenBytes            = 32
 	authSaltBytes             = 16
@@ -44,7 +49,7 @@ const (
 	authArgonMemoryKiB        = 16 * 1024
 	authArgonIterations       = 2
 	authArgonParallelism      = 1
-	authPasswordMinBytes      = 12
+	authPasswordMinChars      = 12 // characters: six Cyrillic letters are twelve bytes
 	authPasswordMaxBytes      = 256
 	authCredentialMaxBytes    = 8 << 10
 )
@@ -84,6 +89,8 @@ type authSession struct {
 	CSRF      string
 	CreatedAt time.Time
 	LastSeen  time.Time
+	// Remember is the remembered browser (authremember.go) the session belongs to, "" for none.
+	Remember string
 }
 
 type authFailure struct {
@@ -102,6 +109,13 @@ type authManager struct {
 	save        func(config.Auth) error
 	sessions    map[[sha256.Size]byte]authSession
 	failures    map[string]authFailure // keyed by authFailureKey
+	// known is the sources (authFailureKey) a right password or a remembered browser came from since
+	// this start: they do not wait behind other people's failures (admit). waiting is the sources with
+	// an attempt in that wait, and turn is held by the one whose authGlobalDelay runs. An IPv6 source is
+	// known as its /64 and as its address (failureKeyLocked).
+	known   map[string]bool
+	waiting map[string]bool
+	turn    chan struct{}
 	// global counts failed password checks from every source in one window (see throttle).
 	global    authFailure
 	lastSweep time.Time
@@ -113,6 +127,8 @@ type authManager struct {
 	// without an RTC that boots in 2000 and is set by NTP a minute later neither closes the window
 	// early nor reopens it.
 	started time.Time
+	// remember is the browsers that get a session without the password.
+	remember *rememberStore
 }
 
 type authPrincipalContextKey struct{}
@@ -122,8 +138,12 @@ func newAuthManager(s *Server) *authManager {
 		now: time.Now, random: rand.Reader, pause: sleepContext,
 		sessions: make(map[[sha256.Size]byte]authSession),
 		failures: make(map[string]authFailure),
+		known:    make(map[string]bool),
+		waiting:  make(map[string]bool),
+		turn:     make(chan struct{}, 1),
 	}
 	manager.started = manager.now()
+	manager.remember = newRememberStore(s.rememberPath, func() time.Time { return manager.now() }, manager.randomToken)
 	if s != nil {
 		manager.credentials = s.authCredentials
 		manager.save = s.saveAuthCredentials
@@ -216,6 +236,10 @@ func (s *Server) SetDevNoAuth(enabled bool) {
 	}
 }
 
+// openWithoutPassword reports a panel that lets a request in with no credential: no password is stored,
+// or --dev-no-auth.
+func (s *Server) openWithoutPassword() bool { return s.devNoAuth || !s.auth.configured() }
+
 // authBypass is the single question both the middleware and the status endpoint ask, so the two can
 // never disagree about whether this request is authenticated.
 func (s *Server) authBypass(r *http.Request) bool {
@@ -253,7 +277,7 @@ func (s *Server) requireAuth(class authRouteClass, next http.HandlerFunc) http.H
 				writeAuthError(w, http.StatusForbidden, AuthCodeTokenScope, "this API token may not use this route")
 				return
 			}
-			ctx := context.WithValue(r.Context(), authPrincipalContextKey{}, "token:"+token.Name)
+			ctx := context.WithValue(r.Context(), authPrincipalContextKey{}, apiTokenPrincipal+token.Name)
 			next(w, r.WithContext(ctx))
 			return
 		}
@@ -269,6 +293,20 @@ func (s *Server) requireAuth(class authRouteClass, next http.HandlerFunc) http.H
 		ctx := context.WithValue(r.Context(), authPrincipalContextKey{}, session.Principal)
 		next(w, r.WithContext(ctx))
 	}
+}
+
+// stillAllowed is requireAuth's question asked again, for a protected request that stays open. It moves
+// no idle limit: an open stream is not someone using the panel.
+func (s *Server) stillAllowed(r *http.Request) bool {
+	if s.authBypass(r) || s.auth == nil || s.auth.passwordless() {
+		return true
+	}
+	if raw, present := bearerToken(r); present {
+		token, ok := s.auth.tokenFor(raw)
+		return ok && token.Scope == apiScopeWrite
+	}
+	_, ok := s.auth.sessionForRequest(r, false)
+	return ok
 }
 
 // localDemoAuthBypass keeps the isolated browser/fault harness usable without shipping a password.
@@ -321,7 +359,7 @@ func (manager *authManager) sessionForRequest(r *http.Request, touch bool) (auth
 	if manager == nil || r == nil {
 		return authSession{}, false
 	}
-	cookie, err := r.Cookie(authSessionCookie)
+	cookie, err := r.Cookie(sessionCookieName(r))
 	if err != nil || cookie.Value == "" {
 		return authSession{}, false
 	}
@@ -333,7 +371,7 @@ func (manager *authManager) sessionForRequest(r *http.Request, touch bool) (auth
 	if !ok {
 		return authSession{}, false
 	}
-	if now.Sub(session.LastSeen) >= authSessionIdle || now.Sub(session.CreatedAt) >= authSessionAbsolute {
+	if session.over(now) {
 		delete(manager.sessions, digest)
 		return authSession{}, false
 	}
@@ -344,7 +382,20 @@ func (manager *authManager) sessionForRequest(r *http.Request, touch bool) (auth
 	return session, true
 }
 
+// over reports whether the session has run out. The idle limit is not asked of a remembered browser: it
+// would get the next session without the password anyway, so the limit would protect nothing and only
+// write the browser's record more often.
+func (session authSession) over(now time.Time) bool {
+	return now.Sub(session.CreatedAt) >= authSessionAbsolute ||
+		session.Remember == "" && now.Sub(session.LastSeen) >= authSessionIdle
+}
+
 func (manager *authManager) newSession(w http.ResponseWriter, r *http.Request, principal string) (authSession, error) {
+	return manager.newSessionFor(w, r, principal, "")
+}
+
+// newSessionFor is newSession for a remembered browser (its record's id; "" for none).
+func (manager *authManager) newSessionFor(w http.ResponseWriter, r *http.Request, principal, remember string) (authSession, error) {
 	if manager == nil || w == nil || r == nil || principal == "" {
 		return authSession{}, errors.New("session unavailable")
 	}
@@ -353,18 +404,34 @@ func (manager *authManager) newSession(w http.ResponseWriter, r *http.Request, p
 	if err != nil {
 		return authSession{}, err
 	}
-	csrf, err := manager.randomToken()
+	var csrf string
+	if remember != "" {
+		csrf, err = manager.remember.csrfFor(remember)
+	} else {
+		csrf, err = manager.randomToken()
+	}
 	if err != nil {
 		return authSession{}, err
 	}
 	now := manager.now()
-	session := authSession{Principal: principal, CSRF: csrf, CreatedAt: now, LastSeen: now}
+	session := authSession{Principal: principal, CSRF: csrf, CreatedAt: now, LastSeen: now, Remember: remember}
 	digest := sha256.Sum256([]byte(token))
 	manager.mu.Lock()
+	// Sessions that ran out with nobody asking for them again go here: nothing else sweeps them.
+	for key, old := range manager.sessions {
+		if old.over(now) {
+			delete(manager.sessions, key)
+		}
+	}
 	manager.sessions[digest] = session
 	manager.mu.Unlock()
+	// Forgotten in Settings between its token and this line: the forgetting has to win.
+	if remember != "" && !manager.remember.has(remember) {
+		manager.revokeRemembered(remember)
+		return authSession{}, errors.New("this browser was forgotten")
+	}
 	http.SetCookie(w, &http.Cookie{
-		Name: authSessionCookie, Value: token, Path: "/", HttpOnly: true,
+		Name: sessionCookieName(r), Value: token, Path: "/", HttpOnly: true,
 		Secure: requestHTTPS(r), SameSite: http.SameSiteStrictMode,
 		MaxAge: int(authSessionAbsolute.Seconds()),
 	})
@@ -390,24 +457,60 @@ func (manager *authManager) revokeAllSessions() {
 	manager.sessions = map[[sha256.Size]byte]authSession{}
 }
 
+// revokeRemembered ends the sessions of the remembered browsers ids.
+func (manager *authManager) revokeRemembered(ids ...string) {
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	for key, session := range manager.sessions {
+		if session.Remember != "" && slices.Contains(ids, session.Remember) {
+			delete(manager.sessions, key)
+		}
+	}
+}
+
 func (manager *authManager) revokeRequestSession(r *http.Request) {
 	if manager == nil || r == nil {
 		return
 	}
-	if cookie, err := r.Cookie(authSessionCookie); err == nil && cookie.Value != "" {
-		digest := sha256.Sum256([]byte(cookie.Value))
-		manager.mu.Lock()
-		delete(manager.sessions, digest)
-		manager.mu.Unlock()
+	// Both names, whatever the scheme: a sign-in over HTTPS ends the session the plain page held too
+	// (revoking reads nothing into the request, so it needs none of sessionCookieName's care).
+	for _, name := range []string{authSessionCookie, authHostSessionCookie} {
+		if cookie, err := r.Cookie(name); err == nil && cookie.Value != "" {
+			digest := sha256.Sum256([]byte(cookie.Value))
+			manager.mu.Lock()
+			delete(manager.sessions, digest)
+			manager.mu.Unlock()
+		}
 	}
+}
+
+// sessionCookieName is the cookie a session lives in. Over HTTPS it is the __Host- one: a browser
+// accepts that name only from a secure page, for this exact host, with Path=/ and no Domain. The
+// panel's port answers plain HTTP too (splitlisten.go), and cookies are scoped by host, not by scheme,
+// so without the prefix a page served over plain HTTP under the same name (one an attacker on the LAN
+// rewrote in transit, say) could plant a session cookie the HTTPS page would then read. Over HTTPS
+// only the __Host- cookie is read, never the plain one.
+func sessionCookieName(r *http.Request) string {
+	if requestHTTPS(r) {
+		return authHostSessionCookie
+	}
+	return authSessionCookie
 }
 
 func clearSessionCookie(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, &http.Cookie{
-		Name: authSessionCookie, Value: "", Path: "/", HttpOnly: true,
+		Name: sessionCookieName(r), Value: "", Path: "/", HttpOnly: true,
 		Secure: requestHTTPS(r), SameSite: http.SameSiteStrictMode,
 		MaxAge: -1,
 	})
+}
+
+// clearPlainCookie takes away, over HTTPS, a cookie the plain page of this host left (cookies are
+// scoped by host, not by scheme). It was Clear-Site-Data: "cookies", which browsers apply to the whole
+// registered domain: signing out of a panel at router.example.com signed the owner out of everything
+// else under example.com.
+func clearPlainCookie(w http.ResponseWriter, name, path string) {
+	http.SetCookie(w, &http.Cookie{Name: name, Path: path, HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: -1})
 }
 
 func (manager *authManager) hashPassword(password string) (string, error) {
@@ -502,6 +605,9 @@ func authClientIP(r *http.Request) string {
 // hosts on one LAN segment share a bucket, so one of them failing locks IPv6 sign-in for the segment
 // for authLockout; IPv4 is unaffected.
 func authFailureKey(ip string) string {
+	// A link-local peer arrives with its zone (fe80::1%br-lan), which ParseIP refuses: each of a host's
+	// 2^64 link-local addresses then had a count of its own.
+	ip, _, _ = strings.Cut(ip, "%")
 	parsed := net.ParseIP(ip)
 	if parsed == nil {
 		return ip
@@ -513,20 +619,103 @@ func authFailureKey(ip string) string {
 	return (&net.IPNet{IP: parsed.Mask(mask), Mask: mask}).String()
 }
 
-// throttle is asked before a password is checked, by login and by password change, with loginMu held.
+// authSourceAddress is ip as failureKeyLocked knows it: one spelling, without a link-local zone.
+func authSourceAddress(ip string) string {
+	ip, _, _ = strings.Cut(ip, "%")
+	if parsed := net.ParseIP(ip); parsed != nil {
+		return parsed.String()
+	}
+	return ip
+}
+
+// failureKeyLocked is the bucket ip's failures count in: authFailureKey, except for an address its
+// owner has signed in from since this start, which has one of its own. A LAN is one /64, so a device
+// that kept guessing kept everyone's IPv6 sign-in locked, the owner's included. It gives a guesser
+// nothing: only the right password makes an address known.
+func (manager *authManager) failureKeyLocked(ip string) string {
+	if address := authSourceAddress(ip); manager.known[address] {
+		return address
+	}
+	return authFailureKey(ip)
+}
+
+// admit is asked before a password is checked: by login, password change and a new API token. On 0 the
+// caller holds loginMu and checks the password; otherwise it refuses and names the wait.
+//
 // A source that failed authMaxFailures times in a window is refused. Past authGlobalMaxFailures
-// failures from all sources together in a window, every attempt first waits authGlobalDelay: the
-// per-source count is reset by a host that changes its address, and a wait taken under loginMu caps
+// failures from all sources together in a window, an attempt first waits its turn, one authGlobalDelay
+// after another: the per-source count is reset by a host that changes its address, and the turns cap
 // guesses router-wide however many addresses they come from. The operator is slowed with everyone
 // else rather than shut out, because a global lockout would let any LAN host keep the operator out.
-func (manager *authManager) throttle(ctx context.Context, ip string) bool {
-	if manager.locked(ip) {
+//
+// The turns were taken under loginMu by every attempt sent, so a host with a few dozen addresses and
+// a few hundred connections had the operator wait behind all of them, many minutes, for as long as
+// it went on. A source now has one attempt in the wait, and a known one (its owner gave the right
+// password from there) does not wait: authMaxFailures alone bounds it.
+func (manager *authManager) admit(ctx context.Context, ip string) time.Duration {
+	for waited := false; ; waited = true {
+		manager.loginMu.Lock()
+		wait := manager.lockedFor(ip)
+		if wait == 0 && (waited || !manager.mustWait(ip)) {
+			return 0
+		}
+		manager.loginMu.Unlock()
+		if wait == 0 && !manager.waitTurn(ctx, ip) {
+			wait = authGlobalDelay
+		}
+		if wait > 0 {
+			return wait
+		}
+	}
+}
+
+// waitTurn waits until the attempts before this one have had their authGlobalDelay, and then its own.
+// It reports false for a source that waits already and for a client that went away.
+func (manager *authManager) waitTurn(ctx context.Context, ip string) bool {
+	key := authFailureKey(ip)
+	manager.mu.Lock()
+	busy := manager.waiting[key]
+	manager.waiting[key] = true
+	manager.mu.Unlock()
+	if busy {
 		return false
 	}
-	if manager.overGlobalBudget() {
-		return manager.pause(ctx, authGlobalDelay) == nil
+	defer func() {
+		manager.mu.Lock()
+		delete(manager.waiting, key)
+		manager.mu.Unlock()
+	}()
+	select {
+	case manager.turn <- struct{}{}:
+	case <-ctx.Done():
+		return false
 	}
-	return true
+	defer func() { <-manager.turn }()
+	return manager.pause(ctx, authGlobalDelay) == nil
+}
+
+func (manager *authManager) mustWait(ip string) bool {
+	return manager.overGlobalBudget() && !manager.isKnown(ip)
+}
+
+func (manager *authManager) isKnown(ip string) bool {
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	return manager.known[authFailureKey(ip)]
+}
+
+// noteKnown remembers a source its owner signed in from.
+func (manager *authManager) noteKnown(ip string) {
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	manager.noteKnownLocked(ip)
+}
+
+func (manager *authManager) noteKnownLocked(ip string) {
+	if len(manager.known) >= authKnownMax {
+		clear(manager.known)
+	}
+	manager.known[authFailureKey(ip)], manager.known[authSourceAddress(ip)] = true, true
 }
 
 func (manager *authManager) overGlobalBudget() bool {
@@ -547,30 +736,32 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func (manager *authManager) locked(ip string) bool {
-	key := authFailureKey(ip)
+// lockedFor is how long ip's source stays refused, 0 when it is not.
+func (manager *authManager) lockedFor(ip string) time.Duration {
 	now := manager.now()
 	manager.mu.Lock()
 	defer manager.mu.Unlock()
+	key := manager.failureKeyLocked(ip)
 	manager.sweepLocked(now)
 	failure := manager.failures[key]
 	if failure.LockedUntil.After(now) {
-		return true
+		return failure.LockedUntil.Sub(now)
 	}
 	if !failure.LockedUntil.IsZero() || now.Sub(failure.WindowStart) > authFailureWindow {
 		delete(manager.failures, key)
 	}
-	return false
+	return 0
 }
 
 func (manager *authManager) recordLogin(ip string, success bool) {
-	key := authFailureKey(ip)
 	now := manager.now()
 	manager.mu.Lock()
 	defer manager.mu.Unlock()
+	key := manager.failureKeyLocked(ip)
 	manager.sweepLocked(now)
 	if success {
 		delete(manager.failures, key)
+		manager.noteKnownLocked(ip)
 		return
 	}
 	if manager.global.WindowStart.IsZero() || now.Sub(manager.global.WindowStart) > authFailureWindow {
@@ -609,6 +800,8 @@ type authCredentialRequest struct {
 	// Skip is the setup form's "run without a password" answer. Only handleAuthSetup reads it; login
 	// ignores it, and the decoder rejects unknown fields, so it cannot be smuggled anywhere else.
 	Skip bool `json:"skip,omitempty"`
+	// Remember asks the router to remember this browser (authremember.go).
+	Remember bool `json:"remember,omitempty"`
 }
 
 // bufferAuthBody reads the request's body into memory, up to the size a credential may have, before
@@ -643,7 +836,7 @@ func decodeAuthCredential(r *http.Request) (authCredentialRequest, error) {
 
 func validNewCredential(request authCredentialRequest) bool {
 	return authUsernamePattern.MatchString(request.Username) &&
-		len(request.Password) >= authPasswordMinBytes && len(request.Password) <= authPasswordMaxBytes &&
+		utf8.RuneCountInString(request.Password) >= authPasswordMinChars && len(request.Password) <= authPasswordMaxBytes &&
 		strings.TrimSpace(request.Password) == request.Password &&
 		!strings.ContainsAny(request.Password, "\x00\r\n")
 }
@@ -726,6 +919,11 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 	// survives a restart and can be read back and shown; it is NOT the same as leaving setup unfinished,
 	// which keeps blocking. Reachable only while no password exists and the setup window is open — this
 	// handler already refused above otherwise.
+	if err == nil && request.Skip && s.config().TrustProxyHeaders {
+		// The way in through KeenDNS outlives a removed account (config.json edited by hand).
+		writeAuthError(w, http.StatusBadRequest, AuthCodeInvalidRequest, "this panel can be opened from the internet through a proxy on this router (KeenDNS), so it needs a password")
+		return
+	}
 	if err == nil && request.Skip {
 		if saveErr := s.auth.save(config.Auth{Disabled: true, Tokens: s.auth.credentials().Tokens}); saveErr != nil {
 			writeAuthError(w, http.StatusServiceUnavailable, AuthCodeUnavailable, "the choice could not be persisted")
@@ -756,7 +954,7 @@ func (s *Server) completeAuthSetup(w http.ResponseWriter, r *http.Request, reque
 		writeAuthError(w, http.StatusServiceUnavailable, AuthCodeUnavailable, "credentials could not be persisted")
 		return
 	}
-	session, err := s.auth.newSession(w, r, request.Username)
+	session, err := s.signIn(w, r, request.Username, request.Remember)
 	if err != nil {
 		writeAuthError(w, http.StatusServiceUnavailable, AuthCodeUnavailable, "session could not be created")
 		return
@@ -774,13 +972,12 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	bufferAuthBody(r)
-	s.auth.loginMu.Lock()
-	defer s.auth.loginMu.Unlock()
 	ip := s.authClientIP(r)
-	if !s.auth.throttle(r.Context(), ip) {
-		writeAuthError(w, http.StatusTooManyRequests, AuthCodeRateLimited, "too many login attempts; try again later")
+	if wait := s.auth.admit(r.Context(), ip); wait > 0 {
+		writeRateLimited(w, wait)
 		return
 	}
+	defer s.auth.loginMu.Unlock()
 	request, decodeErr := decodeAuthCredential(r)
 	credentials := s.auth.credentials()
 	record := credentials.PasswordHash
@@ -795,7 +992,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		writeAuthError(w, http.StatusUnauthorized, AuthCodeInvalidCredential, "invalid credentials")
 		return
 	}
-	session, err := s.auth.newSession(w, r, credentials.Username)
+	session, err := s.signIn(w, r, credentials.Username, request.Remember)
 	if err != nil {
 		writeAuthError(w, http.StatusServiceUnavailable, AuthCodeUnavailable, "session could not be created")
 		return
@@ -836,17 +1033,16 @@ func (s *Server) handleAuthPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	bufferAuthBody(r)
-	s.auth.loginMu.Lock()
-	defer s.auth.loginMu.Unlock()
 	if !s.auth.configured() {
 		writeAuthError(w, http.StatusForbidden, AuthCodeSetupRequired, "no operator credentials are configured yet")
 		return
 	}
 	ip := s.authClientIP(r)
-	if !s.auth.throttle(r.Context(), ip) {
-		writeAuthError(w, http.StatusTooManyRequests, AuthCodeRateLimited, "too many attempts; try again later")
+	if wait := s.auth.admit(r.Context(), ip); wait > 0 {
+		writeRateLimited(w, wait)
 		return
 	}
+	defer s.auth.loginMu.Unlock()
 	var request authPasswordChangeRequest
 	decoder := json.NewDecoder(io.LimitReader(r.Body, authCredentialMaxBytes+1))
 	decoder.DisallowUnknownFields()
@@ -889,8 +1085,12 @@ func (s *Server) handleAuthPassword(w http.ResponseWriter, r *http.Request) {
 		writeAuthError(w, http.StatusServiceUnavailable, AuthCodeUnavailable, "credentials could not be persisted")
 		return
 	}
+	// The remembered browsers go with the password too; this one is remembered again if it was.
+	current, _ := s.auth.sessionForRequest(r, false)
+	s.auth.remember.forget(func(rememberedBrowser) bool { return true })
 	s.auth.revokeAllSessions()
-	session, err := s.auth.newSession(w, r, principal)
+	s.telegram().Gate().RevokeCodes()
+	session, err := s.signIn(w, r, principal, current.Remember != "")
 	if err != nil {
 		// The credential IS changed; only the new session failed. Say so rather than reporting a
 		// failure that would send the operator to change it again.
@@ -906,10 +1106,28 @@ func (s *Server) handleAuthPassword(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 	if s != nil && s.auth != nil {
+		// Signing out ends the remembering as well: the next visit asks for the password.
+		if session, ok := s.auth.sessionForRequest(r, false); ok && session.Remember != "" {
+			s.auth.remember.forget(func(b rememberedBrowser) bool { return b.ID == session.Remember })
+			s.auth.revokeRemembered(session.Remember)
+		}
 		s.auth.revokeRequestSession(r)
 	}
+	setRememberCookie(w, r, "")
 	clearSessionCookie(w, r)
+	if requestHTTPS(r) { // its remembered sign-in goes in handleForgetThisBrowser, which gets that cookie
+		clearPlainCookie(w, authSessionCookie, "/")
+	}
 	writeJSON(w, http.StatusOK, map[string]bool{"authenticated": false})
+}
+
+// writeRateLimited refuses an attempt and says how long to wait, for a script and for the sign-in form.
+func writeRateLimited(w http.ResponseWriter, wait time.Duration) {
+	seconds := int((wait + time.Second - 1) / time.Second)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Retry-After", strconv.Itoa(seconds))
+	writeJSON(w, http.StatusTooManyRequests, map[string]any{"code": AuthCodeRateLimited,
+		"error": fmt.Sprintf("too many attempts; try again in %d s", seconds), "retry_after": seconds})
 }
 
 func writeAuthError(w http.ResponseWriter, status int, code, message string) {

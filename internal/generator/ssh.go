@@ -103,7 +103,7 @@ func SSHExitGetsUDP(p *model.Profile, id string) bool {
 			targets = append(targets, l.Outbound)
 		}
 	}
-	if p.DNS != nil && p.DNS.Enabled {
+	if p = p.WithListDNS(); p.DNS != nil && p.DNS.Enabled {
 		for _, s := range p.DNS.Servers {
 			if s.Enabled && (s.Type == "udp" || s.Type == "quic" || s.Type == "h3") {
 				targets = append(targets, s.Detour)

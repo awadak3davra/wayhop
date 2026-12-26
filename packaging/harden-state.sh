@@ -48,6 +48,7 @@ for _file in \
   "$STATE_ROOT/singbox.json.good" \
   "$STATE_ROOT/singbox-unused.json" \
   "$STATE_ROOT/cache.db" \
+  "$STATE_ROOT/tunnel-names" \
   "$DATA_ROOT/profile.json" \
   "$DATA_ROOT/profile.json.bak"
 do

@@ -248,13 +248,19 @@ func TestServererrorpaths_SubscriptionFetchUnreachableBadGateway(t *testing.T) {
 	url := dead.URL
 	dead.Close() // nothing listening on that port now
 
-	body, _ := json.Marshal(map[string]string{"url": url})
+	body, _ := json.Marshal(map[string]string{"url": url + "/sub/topsecret?token=topsecret"})
 	w := servererrorpaths_post(s.handleSubscription, "/api/subscription", string(body))
 	if w.Code != http.StatusBadGateway {
 		t.Fatalf("unreachable fetch: got %d, want 502 (%s)", w.Code, w.Body.String())
 	}
-	if msg := servererrorpaths_errMsg(t, w); !strings.Contains(msg, "fetch failed") {
-		t.Errorf("error = %q, want 'fetch failed'", msg)
+	// The link is the account's credential, and people paste the page's error into a chat.
+	if msg := servererrorpaths_errMsg(t, w); !strings.Contains(msg, "fetch failed") || strings.Contains(msg, "topsecret") {
+		t.Errorf("error = %q, want 'fetch failed' without the link", msg)
+	}
+	body, _ = json.Marshal(map[string]string{"url": "https://provider.example/%zz/topsecret"})
+	w = servererrorpaths_post(s.handleSubscription, "/api/subscription", string(body))
+	if msg := servererrorpaths_errMsg(t, w); w.Code != http.StatusBadRequest || strings.Contains(msg, "topsecret") {
+		t.Errorf("a link that does not parse: %d %q", w.Code, msg)
 	}
 }
 

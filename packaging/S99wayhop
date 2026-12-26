@@ -21,8 +21,19 @@ CALLER=${2:-}
 FROM=${CALLER:+ from $CALLER}
 PATH=${WAYHOP_PATH:-/opt/sbin:/opt/bin:/usr/sbin:/usr/bin:/sbin:/bin}
 
+# is_running: the daemon, not every process of its binary. After a boot the kill switch's firewall
+# hook runs `wayhop backstop-fill` for up to 20 seconds; taken for the daemon, it left the router
+# without one ("already running"). The shell's read drops the NULs of cmdline, so its words are joined.
 is_running() {
-	pidof "$NAME" >/dev/null 2>&1
+	for _p in $(pidof "$NAME" 2>/dev/null); do
+		_c=
+		{ IFS= read -r _c <"/proc/$_p/cmdline"; } 2>/dev/null
+		case $_c in
+			''|*backstop-fill-table*) ;;
+			*) return 0 ;;
+		esac
+	done
+	return 1
 }
 
 # recover_binary: the binary is missing only when the power failed inside an upgrade's
@@ -70,7 +81,7 @@ start() {
 	if [ -f "$_etc/update.pending" ] && [ -f "$_etc/update-verify.sh" ]; then
 		_vp=$(cat /tmp/wayhop-update-verify.pid 2>/dev/null)
 		if [ -z "$_vp" ] || ! kill -0 "$_vp" 2>/dev/null; then
-			sh "$_etc/update-verify.sh" boot </dev/null >>/tmp/wayhop-update.log 2>&1 &
+			( trap '' HUP INT QUIT; exec sh "$_etc/update-verify.sh" boot ) </dev/null >>/tmp/wayhop-update.log 2>&1 &
 		fi
 	fi
 
@@ -95,7 +106,13 @@ start() {
 	# lines start with YYYY/MM/DD; child engine logs use another shape and already
 	# live in the bounded Diagnostics buffer. Dropping routine successful polling
 	# keeps Keenetic's bounded native log useful instead of flooding it.
-	"$PROG" --config "$CONFIG" 2>&1 | while IFS= read -r line; do
+	#
+	# Nothing here may belong to the terminal that asked for the start. Closing the SSH window, or
+	# Ctrl+C in an installer that waits for the panel, reached the daemon and its core, or the loop
+	# that reads their log, and WayHop was gone without a word in the log. So the signals of a
+	# terminal are ignored from here down (the daemon then also takes a session of its own), and
+	# none of the caller's own output is held open, which kept "ssh router ... restart" from ending.
+	( trap '' HUP INT QUIT; "$PROG" --config "$CONFIG" 2>&1 | while IFS= read -r line; do
 		case $line in
 			[0-9][0-9][0-9][0-9]/*) ;;
 			*) continue ;;
@@ -107,7 +124,7 @@ start() {
 		# duplicate fixed-width prefix preserves the actionable part of the line.
 		line=${line#????/??/?? ??:??:?? }
 		logger -t "$NAME" "$line"
-	done &
+	done ) </dev/null >/dev/null 2>&1 &
 
 	counter=0
 	limit=10

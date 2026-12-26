@@ -29,8 +29,10 @@ type fakeNDM struct {
 	routes []string
 	calls  []string // every command ndmc was asked to run, in order
 	saved  bool
-	refuse func(line string) bool
-	ignore func(line string) bool
+	// startup is what the last save wrote, which a reboot brings back; nil when nothing was saved.
+	startup *fakeNDM
+	refuse  func(line string) bool
+	ignore  func(line string) bool
 	// unreadableConfig / unreadableListing make `show running-config` / `show interface` fail.
 	unreadableConfig, unreadableListing bool
 }
@@ -124,6 +126,7 @@ func (ndm *fakeNDM) apply(line string) bool {
 	switch {
 	case line == exactKeeneticSaveCommand:
 		ndm.saved = true
+		ndm.startup = ndm.snapshot()
 		return true
 	case len(tokens) >= 3 && tokens[0] == "no" && tokens[1] == "interface":
 		delete(ndm.ifaces, tokens[2])
@@ -204,6 +207,24 @@ func fakeNDMMerge(lines []string, setting string) []string {
 // edit lets a test stand in for the operator changing an interface in KeeneticOS.
 func (ndm *fakeNDM) edit(name string, change func(lines []string) []string) {
 	ndm.ifaces[name].lines = change(ndm.ifaces[name].lines)
+}
+
+// snapshot copies the interfaces and routes, and load replaces them with a copy.
+func (ndm *fakeNDM) snapshot() *fakeNDM {
+	out := &fakeNDM{}
+	out.load(ndm)
+	return out
+}
+
+func (ndm *fakeNDM) load(from *fakeNDM) {
+	ndm.order, ndm.routes, ndm.ifaces = slices.Clone(from.order), slices.Clone(from.routes), map[string]*fakeNDMIface{}
+	for name, iface := range from.ifaces {
+		copied := &fakeNDMIface{lines: slices.Clone(iface.lines), peers: map[string][]string{}}
+		for peer, settings := range iface.peers {
+			copied.peers[peer] = slices.Clone(settings)
+		}
+		ndm.ifaces[name] = copied
+	}
 }
 
 func (ndm *fakeNDM) has(name string) bool { return ndm.ifaces[name] != nil }

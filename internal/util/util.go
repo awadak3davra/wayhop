@@ -34,6 +34,18 @@ func LocalAddr(p map[string]any) string {
 	return ""
 }
 
+// ConfLine is a value as it may stand on one line of a client's configuration file: it ends at the
+// first control character. Values come from subscriptions, and wg-quick runs a "PostUp =" line as root
+// wherever the file is brought up.
+func ConfLine(s string) string {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 {
+			return s[:i]
+		}
+	}
+	return s
+}
+
 // LocalAddrs returns the WireGuard/AmneziaWG interface addresses as a slice — the
 // un-joined form of LocalAddr. Callers that add addresses one syscall at a time
 // (`ip addr add`, which rejects a comma-joined argument) must use this so a

@@ -70,21 +70,35 @@ func (s *Server) coreRestartLoop(ctx context.Context) {
 	}
 }
 
-// restartCoreOnSchedule restarts the core WayHop runs, unless that would be wrong now: in the demo,
-// with no core of its own running, with routing switched off, or while an Apply holds the plane.
+// restartCoreOnSchedule is one restart of the schedule.
 func (s *Server) restartCoreOnSchedule() {
+	if s.restartCore("scheduled restart", nil) {
+		log.Printf("core: restarted on schedule (%s)", s.config().CoreRestart)
+	}
+}
+
+// restartCore restarts the core WayHop runs, after before, and reports whether it did. It does not where
+// that would be wrong now: in the demo, with no core of its own running, with routing switched off, or
+// while an Apply holds the plane.
+func (s *Server) restartCore(what string, before func() error) bool {
 	if s.config().Demo || s.singbox == nil || !s.singbox.Running() || s.routingIsOff() {
-		return
+		return false
 	}
 	if !s.applyMu.TryLock() {
-		log.Printf("core: scheduled restart skipped - an Apply is in progress")
-		return
+		log.Printf("core: %s skipped - an Apply is in progress", what)
+		return false
 	}
 	defer s.applyMu.Unlock()
-	if err := s.singbox.Reload(); err != nil {
-		log.Printf("core: scheduled restart failed: %v (the watchdog keeps trying to bring it up)", err)
-		s.alert("⚠️ WayHop: the scheduled restart of the proxy core failed: " + outputTail(err.Error(), 300))
-		return
+	if before != nil {
+		if err := before(); err != nil {
+			log.Printf("core: %s skipped: %v", what, err)
+			return false
+		}
 	}
-	log.Printf("core: restarted on schedule (%s)", s.config().CoreRestart)
+	if err := s.singbox.Reload(); err != nil {
+		log.Printf("core: %s failed: %v (the watchdog keeps trying to bring it up)", what, err)
+		s.alert("⚠️ WayHop: the " + what + " of the proxy core failed: " + outputTail(err.Error(), 300))
+		return false
+	}
+	return true
 }

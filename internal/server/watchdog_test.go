@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
-	"time"
 
 	"wayhop/internal/watchdog"
 )
@@ -39,26 +38,5 @@ func TestHandleWatchdog(t *testing.T) {
 	_ = json.Unmarshal(w.Body.Bytes(), &st)
 	if st.Supervised || st.Alive || st.Restarts != 0 {
 		t.Fatalf("unexpected demo stats: %+v", st)
-	}
-}
-
-func TestWebhookNotifier(t *testing.T) {
-	got := make(chan map[string]string, 1)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var m map[string]string
-		_ = json.NewDecoder(r.Body).Decode(&m)
-		got <- m
-	}))
-	defer srv.Close()
-
-	makeWebhookNotifier(srv.URL, srv.Client())("sing-box crashed — restart #1")
-
-	select {
-	case m := <-got:
-		if m["text"] != "sing-box crashed — restart #1" {
-			t.Fatalf("unexpected webhook payload: %v", m)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("webhook was not delivered")
 	}
 }

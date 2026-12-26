@@ -272,7 +272,7 @@ func TestCauseForPicksNewestMatch(t *testing.T) {
 		"error: connection refused by server", // older -> "Connection refused"
 		"error: no such host: relay.example",  // newest -> "DNS resolution failed"
 	}}}
-	id, title, fix := m.causeFor()
+	id, title, fix := m.causeFor("x", true)
 	if !strings.Contains(title, "DNS resolution failed") || id == "" || id == causeNoResponse {
 		t.Fatalf("id=%q title=%q want the DNS entry (newest line wins)", id, title)
 	}
@@ -281,10 +281,31 @@ func TestCauseForPicksNewestMatch(t *testing.T) {
 	}
 }
 
+// A log line that names another exit is not this exit's cause, and what the core says of nobody in
+// particular is not the cause of a tunnel the core does not carry.
+func TestCauseIsTheExitsOwn(t *testing.T) {
+	m := &Monitor{logs: health_logs{lines: []string{
+		"ERROR [1 2ms] connection: open connection to 198.51.100.7:443 using outbound/vless[de]: reality verification failed",
+		"ERROR dns: exchange failed: no such host: relay.example",
+		"ERROR [2 5.0s] connection: open connection to 198.51.100.8:443 using outbound/trojan[nl]: dial tcp 192.0.2.1:443: connect: connection refused",
+	}}}
+	for _, c := range []struct {
+		exit   string
+		inCore bool
+		want   string
+	}{
+		{"de", true, "Reality key / SNI"}, {"nl", true, "refused"}, {"jp", true, "DNS resolution failed"}, {"awg", false, "No response"},
+	} {
+		if _, title, fix := m.causeFor(c.exit, c.inCore); !strings.Contains(strings.ToLower(title), strings.ToLower(c.want)) || fix == "" {
+			t.Errorf("%s: %q, want %q", c.exit, title, c.want)
+		}
+	}
+}
+
 // TestCauseForFallback verifies the generic fallback when no log source is set.
 func TestCauseForFallback(t *testing.T) {
 	m := &Monitor{logs: nil}
-	id, title, fix := m.causeFor()
+	id, title, fix := m.causeFor("x", true)
 	if !strings.Contains(title, "timed out") || id != causeNoResponse {
 		t.Fatalf("fallback title=%q want a timeout explanation", title)
 	}
@@ -448,5 +469,18 @@ func writeJSON(t *testing.T, w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(v); err != nil {
 		t.Fatalf("encode: %v", err)
+	}
+}
+
+// The core is given an address that stands in for a server whose name is not found, so its log says nothing
+// of the name: the reason is the daemon's to give, not "timed out or blocked" with advice about filtering.
+func TestCauseForAServerNameNotFound(t *testing.T) {
+	m := NewMonitor(nil, nil, nil, false)
+	m.SetNameNotFound(func(id string) bool { return id == "home" })
+	if id, _, fix := m.causeFor("home", true); id != "gen-no-host" || fix == "" {
+		t.Errorf("cause %q, %q", id, fix)
+	}
+	if id, _, _ := m.causeFor("other", true); id != causeNoResponse {
+		t.Errorf("another exit's cause is %q", id)
 	}
 }

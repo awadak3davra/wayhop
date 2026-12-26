@@ -218,7 +218,7 @@ func TestHardenLockdownDisablesPasswordAuth(t *testing.T) {
 		"PasswordAuthentication no",
 		"PubkeyAuthentication yes",
 		"/etc/ssh/sshd_config",
-		"sshd -t",        // validates before reload
+		`"$BIN" -t`,      // validates before reload
 		"WR_HARDEN_OK=1", // success signal LockdownConfirmed looks for
 	} {
 		if !strings.Contains(s, want) {

@@ -30,6 +30,8 @@ const (
 	awgStartTimeout = 5 * time.Second
 	// awgResolveTimeout bounds resolving the peer's name, which UAPI cannot take.
 	awgResolveTimeout = 5 * time.Second
+	// awgLookPause keeps the second sync of one Apply from asking again for names the first just did not find.
+	awgLookPause = 10 * time.Second
 	// awgStaleWait bounds the wait for an orphaned amneziawg-go to let go of its socket.
 	awgStaleWait = 2 * time.Second
 	// awgAssumedPathMTU is the path MTU taken when the route to the server cannot be read: Ethernet's.
@@ -222,8 +224,8 @@ func (m *Manager) UserspaceAWGProcesses() []int {
 //
 // Fresh, because a UAPI set keeps every key it does not mention (measured against the pinned build):
 // Sync restarts a proc whose config changed, so one process only ever carries one config. The config
-// is translated and the peer resolved before anything starts, so a config that cannot run leaves no
-// process behind. setup is kept on the proc because a crash takes the TUN device and every setting
+// is translated and the servers looked up before anything starts, so a config that cannot run leaves no
+// process behind; one whose server is not found does start (awgLookAgain). setup is kept on the proc because a crash takes the TUN device and every setting
 // with it: Supervise's relaunch runs it again.
 func (m *Manager) awgUserspaceUp(p *proc, e model.Endpoint) error {
 	bin, ok := m.resolve("amneziawg-go")
@@ -236,33 +238,28 @@ func (m *Manager) awgUserspaceUp(p *proc, e model.Endpoint) error {
 	}
 	iface := util.AWGIface(e.ID)
 
-	ctx, cancel := context.WithTimeout(context.Background(), awgResolveTimeout)
-	peer, err := awgEndpoint(ctx, m.awgLookup, e.Server, e.Port)
-	cancel()
+	if e.Port <= 0 || e.Port > 65535 {
+		return fmt.Errorf("peer port %d is out of range", e.Port)
+	}
+	peers := awgPeers(e)
+	awgSettle(peers, m.awgAsk(awgUnfound(peers)))
+	s, err := m.awgSettings(ipBin, e, peers)
 	if err != nil {
 		return err
 	}
-	lines, warnings, err := awgUAPI(e, peer)
-	if err != nil {
-		return err
-	}
-	mtu, note, err := awgUserspaceMTU(e, lines, peer.Addr(), m.awgPathMTU(ipBin, peer.Addr()))
-	if err != nil {
-		return err
-	}
-	for _, w := range warnings {
+	for _, w := range s.warnings {
 		log.Printf("wayhop: awg %s: %s", iface, w)
 	}
-	if note != "" {
-		log.Printf("wayhop: awg %s: %s", iface, note)
+	if s.note != "" {
+		log.Printf("wayhop: awg %s: %s", iface, s.note)
 	}
 
-	p.iface, p.note = iface, note
+	p.iface, p.note, p.mtu, p.endpoint, p.peers, p.lookedAt = iface, s.note, strconv.Itoa(s.mtu), e, peers, time.Now()
 	m.awgClearStale(ipBin, p)
 	mem := awgMemTotalKiB()
 	p.binName, p.runArgs, p.runEnv = "amneziawg-go", []string{"-f", iface}, awgRuntimeEnv(os.Environ(), mem)
 	log.Printf("wayhop: awg %s: amneziawg-go runs with the %s settings (MemTotal %d KiB)", iface, awgTierFor(mem).name, mem)
-	p.setup = func(p *proc) error { return m.awgUserspaceSetup(p, ipBin, e, lines, strconv.Itoa(mtu)) }
+	p.setup = func(p *proc) error { return m.awgUserspaceSetup(p, ipBin) }
 	if err := launchProc(p, bin); err != nil {
 		return fmt.Errorf("start amneziawg-go: %w", err)
 	}
@@ -273,10 +270,45 @@ func (m *Manager) awgUserspaceUp(p *proc, e model.Endpoint) error {
 	return nil
 }
 
+// awgSettings is what an amneziawg-go tunnel is configured with, for the servers found so far.
+type awgSettings struct {
+	lines    []awg.KV
+	mtu      int
+	note     string
+	warnings []string
+}
+
+func (m *Manager) awgSettings(ipBin string, e model.Endpoint, peers []awgPeer) (s awgSettings, err error) {
+	if s.lines, s.warnings, err = awgUAPI(e, peers); err != nil {
+		return s, err
+	}
+	// The device has one MTU: the path that carries least decides.
+	for _, p := range peers {
+		if !p.addr.IsValid() {
+			continue
+		}
+		mtu, note, err := awgUserspaceMTU(e, s.lines, p.addr.Addr(), m.awgPathMTU(ipBin, p.addr.Addr()))
+		if err != nil {
+			return s, err
+		}
+		if s.mtu == 0 || mtu < s.mtu {
+			s.mtu, s.note = mtu, note
+		}
+	}
+	if s.mtu == 0 { // no server is found yet, so there is no path to ask about
+		s.mtu, s.note, err = awgUserspaceMTU(e, s.lines, netip.IPv4Unspecified(), 0)
+	}
+	return s, err
+}
+
 // awgUserspaceSetup configures a just-started amneziawg-go: wait for its socket, send the whole
 // config, then the ip-layer half the kernel path shares. A process that dies before it serves the
 // socket - no access to /dev/net/tun, the name taken - is reported as that rather than as a timeout.
-func (m *Manager) awgUserspaceSetup(p *proc, ipBin string, e model.Endpoint, lines []awg.KV, mtu string) error {
+func (m *Manager) awgUserspaceSetup(p *proc, ipBin string) error {
+	lines, _, err := awgUAPI(p.endpoint, p.peers)
+	if err != nil {
+		return err
+	}
 	sock, err := m.awgDial(p)
 	if err != nil {
 		return err
@@ -299,7 +331,7 @@ func (m *Manager) awgUserspaceSetup(p *proc, ipBin string, e model.Endpoint, lin
 	if err := sock.Set(ctx, lines); err != nil {
 		return fmt.Errorf("configure: %w", err)
 	}
-	return awgLinkUp(ipBin, p.iface, e, mtu)
+	return awgLinkUp(ipBin, p.iface, p.endpoint, p.mtu)
 }
 
 // awgUserspaceMTU is the MTU amneziawg-go's device is given: the configured one (awgMTU's 1280 when
@@ -428,34 +460,30 @@ func (m *Manager) awgClearStale(ipBin string, p *proc) {
 	log.Printf("wayhop: awg %s: an earlier amneziawg-go still holds the socket; starting anyway", p.iface)
 }
 
-// awgEndpoint resolves the peer for UAPI, which takes an address only. The kernel path hands the name
-// to `awg setconf`, which resolves it itself; here IPv4 is preferred, which is what a router without
-// IPv6 transit can reach, and IPv6 is used when the name has nothing else.
-func awgEndpoint(ctx context.Context, lookup func(context.Context, string) ([]netip.Addr, error), host string, port int) (netip.AddrPort, error) {
-	if port <= 0 || port > 65535 {
-		return netip.AddrPort{}, fmt.Errorf("peer port %d is out of range", port)
-	}
+// awgAddress is where host is. IPv4 is preferred, which is what a router without IPv6 transit can reach, and
+// IPv6 is used when the name has nothing else.
+func awgAddress(ctx context.Context, lookup func(context.Context, string) ([]netip.Addr, error), host string) (netip.Addr, error) {
 	if a, err := netip.ParseAddr(strings.Trim(host, "[]")); err == nil {
-		return netip.AddrPortFrom(a.Unmap(), uint16(port)), nil
+		return a.Unmap(), nil
 	}
 	addrs, err := lookup(ctx, host)
 	if err != nil {
-		return netip.AddrPort{}, fmt.Errorf("resolve %s: %v", host, err)
+		return netip.Addr{}, fmt.Errorf("resolve %s: %v", host, err)
 	}
 	var v6 netip.Addr
 	for _, a := range addrs {
 		a = a.Unmap()
 		if a.Is4() {
-			return netip.AddrPortFrom(a, uint16(port)), nil
+			return a, nil
 		}
 		if !v6.IsValid() {
 			v6 = a
 		}
 	}
 	if v6.IsValid() {
-		return netip.AddrPortFrom(v6, uint16(port)), nil
+		return v6, nil
 	}
-	return netip.AddrPort{}, fmt.Errorf("resolve %s: no address", host)
+	return netip.Addr{}, fmt.Errorf("resolve %s: no address", host)
 }
 
 // killProc ends a proc's process and waits for its exit, leaving it not running. The TUN device of an

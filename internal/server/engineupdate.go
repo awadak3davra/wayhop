@@ -13,7 +13,10 @@ import (
 	"time"
 
 	"wayhop/internal/changeset"
+	"wayhop/internal/model"
+	"wayhop/internal/nativeplan"
 	"wayhop/internal/pbr"
+	"wayhop/internal/platform"
 	"wayhop/internal/version"
 )
 
@@ -37,6 +40,8 @@ const (
 	// engineUpdateRowID is the synthetic row's id; also its UndoBlocked code and its Source.
 	engineUpdateRowID  = "wayhop_update"
 	engineUpdateImpact = "The new version generates a different configuration; applying it starts using it."
+	// The same row after a KeeneticOS update (or its WireGuard component): keeneticTakeover.
+	keeneticTakeoverImpact = "The router's own AmneziaWG can now run connections that run on amneziawg-go; applying moves them to it."
 	// engineCheckDelay lets boot settle (converge, core start, the first health round) before the one
 	// capture the check costs.
 	engineCheckDelay = 45 * time.Second
@@ -76,6 +81,8 @@ type engineUpdateView struct {
 	MayInterrupt bool     `json:"may_interrupt"`
 	Restarts     []string `json:"restarts,omitempty"`
 	Version      string   `json:"version"`
+	// Firmware: not a new WayHop but a newer KeeneticOS, which now runs these connections itself.
+	Firmware []string `json:"firmware,omitempty"`
 }
 
 // engineUpdateBox is the cached verdict and its test hooks (nil in production).
@@ -83,7 +90,8 @@ type engineUpdateBox struct {
 	mu      sync.Mutex
 	key     string // engineKey of the committed revision the verdict is about
 	planes  []string
-	known   bool // the verdict for key was computed (planes empty = no update)
+	known   bool     // the verdict for key was computed (planes empty = no update)
+	moved   []string // ids KeeneticOS itself can run now, when that is why the check ran (keeneticTakeover)
 	running bool
 	enabled bool // set by StartApply: the background check only runs in a started daemon
 	ctx     context.Context
@@ -144,16 +152,64 @@ func (s *Server) engineUpdate() *engineUpdateView {
 		return nil // a Test runs this build's output already; its Keep or rollback re-judges
 	}
 	c := s.committedRevision()
-	if !engineCommittedKnown(c) || c.Build == s.engineBuild() {
+	if !engineCommittedKnown(c) {
 		return nil
 	}
-	key := s.engineKey(c)
+	key, sameBuild := s.engineKey(c), c.Build == s.engineBuild()
 	s.engineUpd.mu.Lock()
 	defer s.engineUpd.mu.Unlock()
 	if !s.engineUpd.known || s.engineUpd.key != key || len(s.engineUpd.planes) == 0 {
 		return nil
 	}
-	return engineView(s.engineUpd.planes)
+	v := engineView(s.engineUpd.planes)
+	if sameBuild {
+		if v.Firmware = pluginConnections(c, s.engineUpd.moved); len(v.Firmware) == 0 {
+			return nil
+		}
+	}
+	return v
+}
+
+// pluginConnections is those of ids that c's record runs on amneziawg-go (all of them for nil).
+func pluginConnections(c *appliedRevision, ids []string) []string {
+	target := c.Materialization.nativeTarget()
+	if target == nil {
+		return nil
+	}
+	var out []string
+	for _, d := range target.Decisions {
+		if d.Path == nativeplan.PathEnginePlugin && (ids == nil || containsString(ids, d.EndpointID)) {
+			out = append(out, d.EndpointID)
+		}
+	}
+	return out
+}
+
+// keeneticTakeover is the connections c's record runs on amneziawg-go that this KeeneticOS runs itself:
+// it was updated, or its WireGuard component installed, after that Apply. Either restarts the router and
+// with it this daemon, so the check after a start sees it. Without it nothing was pending after the
+// update the review had asked for, and the connections stayed on the plugin until some other edit.
+func (s *Server) keeneticTakeover(c *appliedRevision) []string {
+	if s.detectedPlatform() != platform.Keenetic || !engineCommittedKnown(c) {
+		return nil
+	}
+	was := pluginConnections(c, nil)
+	if len(was) == 0 {
+		return nil
+	}
+	capset := s.capabilitySet(context.Background(), false)
+	lane := nativeplan.KeeneticUserspace(&c.Desired.Profile, capset)
+	var out []string
+	for _, e := range c.Desired.Profile.Endpoints {
+		// A probe that failed also leaves a connection out of the lane; only a router that answered counts.
+		if _, plugin := lane[e.ID]; plugin || !containsString(was, e.ID) ||
+			!capset.Usable(platform.NativeOperationCapabilityID(string(e.Protocol), platform.NativeCreate)) ||
+			!capset.Usable(platform.NativeOperationCapabilityID(string(e.Protocol), platform.NativeRemove)) {
+			continue
+		}
+		out = append(out, e.ID)
+	}
+	return out
 }
 
 // engineView describes a verdict that found planes differing.
@@ -184,6 +240,9 @@ func engineChange(v *engineUpdateView) changeset.Change {
 		Source: engineUpdateRowID, Subsystem: changeset.SubEngine,
 		Impact: engineUpdateImpact, RequiresApply: true, MayInterrupt: v.MayInterrupt, Rollbackable: true,
 		UndoBlocked: engineUpdateRowID,
+	}
+	if len(v.Firmware) > 0 {
+		c.ObjectName, c.Impact = "KeeneticOS", keeneticTakeoverImpact
 	}
 	if len(v.Restarts) > 0 {
 		c.RequiresServiceRestart, c.Restarts = true, v.Restarts[0]
@@ -266,7 +325,7 @@ func (s *Server) engineCheck(ctx context.Context) (retry bool) {
 		return false
 	}
 	c := s.committedRevision()
-	if !engineCommittedKnown(c) || c.Build == s.engineBuild() {
+	if !engineCommittedKnown(c) || (c.Build == s.engineBuild() && len(s.keeneticTakeover(c)) == 0) {
 		return false
 	}
 	key := s.engineKey(c)
@@ -289,8 +348,14 @@ func (s *Server) engineCheck(ctx context.Context) (retry bool) {
 	}
 	defer s.applyMu.Unlock()
 	c = s.committedRevision() // re-read under the lock: an Apply may have landed meanwhile
-	if !engineCommittedKnown(c) || c.Build == s.engineBuild() || s.liveRevision() != nil {
+	if !engineCommittedKnown(c) || s.liveRevision() != nil {
 		return false
+	}
+	var moved []string
+	if c.Build == s.engineBuild() {
+		if moved = s.keeneticTakeover(c); len(moved) == 0 {
+			return false
+		}
 	}
 	key = s.engineKey(c)
 	started := time.Now()
@@ -319,9 +384,13 @@ func (s *Server) engineCheck(ctx context.Context) (retry bool) {
 		return true
 	}
 	s.engineUpd.mu.Lock()
-	s.engineUpd.key, s.engineUpd.planes, s.engineUpd.known = key, planes, true
+	s.engineUpd.key, s.engineUpd.planes, s.engineUpd.known, s.engineUpd.moved = key, planes, true, moved
 	s.engineUpd.failKey, s.engineUpd.fails = "", 0
 	s.engineUpd.mu.Unlock()
+	if len(planes) > 0 && len(moved) > 0 {
+		log.Printf("engine update: KeeneticOS now runs %s itself, without amneziawg-go; one Apply moves them", strings.Join(moved, ", "))
+		return false
+	}
 	if len(planes) > 0 {
 		log.Printf("engine update: WayHop %s generates another configuration (%s) than the one applied; one Apply puts it in service (%d ms)",
 			version.Version, strings.Join(planes, ", "), time.Since(started).Milliseconds())
@@ -383,20 +452,21 @@ func (s *Server) engineDiff(ctx context.Context, c *appliedRevision) ([]string, 
 		_, detail, _ := materializeFailure(err)
 		return nil, fmt.Errorf("the configuration cannot be built: %s", detail)
 	}
-	return materializationPlanesDiffer(previous, &m), nil
+	return materializationPlanesDiffer(previous, &m, &snap.Profile), nil
 }
 
 // materializationPlanesDiffer names the planes next installs differently from prev, leaving out what
 // is evidence of the capture or of the build rather than something installed: tool identities, the
-// kernel rendering (re-rendered from its plan at start, rerenderKernelArtifact) and its retire list,
-// the device the elector currently holds a group's table on, and the native capture evidence
-// (nativeTargetDiff).
-func materializationPlanesDiffer(prev, next *executionMaterializationV1) []string {
+// kernel rendering where a start brings it up to date by itself (rerenderKernelArtifact) and its
+// retire list, the device the elector currently holds a group's table on, and the native capture
+// evidence (nativeTargetDiff). profile is the one both were made from.
+func materializationPlanesDiffer(prev, next *executionMaterializationV1, profile *model.Profile) []string {
 	var out []string
 	if prev.Core.Action != next.Core.Action || !bytes.Equal(prev.Core.Config, next.Core.Config) || feedRuleSetsDiffer(prev, next) {
 		out = append(out, enginePlaneCore)
 	}
-	if prev.Kernel.Action != next.Kernel.Action || !sameJSON(kernelPlanForCompare(prev.Kernel.Plan), kernelPlanForCompare(next.Kernel.Plan)) {
+	if prev.Kernel.Action != next.Kernel.Action || !sameJSON(kernelPlanForCompare(prev.Kernel.Plan), kernelPlanForCompare(next.Kernel.Plan)) ||
+		kernelProgramOutdated(prev, profile) {
 		out = append(out, enginePlaneKernel)
 	}
 	if prev.PluginAction != next.PluginAction || !sameJSON(prev.Plugins, next.Plugins) {
@@ -407,6 +477,27 @@ func materializationPlanesDiffer(prev, next *executionMaterializationV1) []strin
 		out = append(out, enginePlaneNative)
 	}
 	return out
+}
+
+// kernelProgramOutdated reports a kernel plane whose plan is still right and whose program is not: this
+// build renders another one from it, and no start puts that one in. A KeeneticOS plane runs the stored
+// program until an Apply, and so does the fast DNS plane on OpenWrt (staleFastPlan). Judged by the plan
+// alone, a fix in the program was announced nowhere, and with nothing pending there was no Apply to press.
+func kernelProgramOutdated(m *executionMaterializationV1, profile *model.Profile) bool {
+	if m.Kernel.Action != ExecutionEnsurePresent || m.Kernel.Plan == nil {
+		return false
+	}
+	if m.Kernel.Ipset == nil {
+		return staleFastPlan(m.Kernel)
+	}
+	stored := *m.Kernel.Ipset
+	// What the record does not keep of the options comes from where the Apply took it.
+	io := keeneticStoredPBROptions(stored)
+	of := keeneticPBROptionsFor(stored.WANIface, profile)
+	io.DNSIntercept, io.DNSRejectEncrypted = of.DNSIntercept, of.DNSRejectEncrypted
+	io.MasqDevices = keeneticUserspaceDevices(m.Native)
+	now, err := buildKeeneticKernelIpsetArtifact(m.Kernel.Plan, exactKernelOptions(), io, stored)
+	return err == nil && !sameKeeneticProgram(&stored, now)
 }
 
 // kernelPlanForCompare is p without the elector's current choice: an egress whose table may sit on

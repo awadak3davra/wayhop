@@ -127,6 +127,28 @@ func AdoptRoutes(plan, previous *Plan, present func(identity string) bool) {
 	}
 }
 
+// ReclaimRoutes is plan without the adopted routes that stopped being the operator's: one present no
+// longer reports was deleted in KeeneticOS and is WayHop's to write again, and one that reads exactly as
+// WayHop writes it, comment and all, is what it wrote then. present answers for a route's identity and
+// for its whole line. Pure.
+func ReclaimRoutes(plan *Plan, present func(string) bool) *Plan {
+	if plan == nil || len(plan.AdoptedRoutes) == 0 || present == nil {
+		return plan
+	}
+	lines := make(map[string]string, len(plan.Routes))
+	for _, r := range plan.Routes {
+		lines[routeKey(r)] = CanonicalRouteLine(r)
+	}
+	out := *plan
+	out.AdoptedRoutes = nil
+	for _, key := range plan.AdoptedRoutes {
+		if line := lines[key]; present(key) && !(strings.Contains(line, " !") && present(line)) {
+			out.AdoptedRoutes = append(out.AdoptedRoutes, key)
+		}
+	}
+	return &out
+}
+
 // RouteKey is the identity of a rendered route line (see routeKey): the tokens `show
 // running-config` prints first for that route, so a caller can tell whether it is still in force.
 func RouteKey(line string) string { return routeKey(line) }

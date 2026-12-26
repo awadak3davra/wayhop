@@ -11,6 +11,7 @@ import (
 	"wayhop/internal/keenetic"
 	"wayhop/internal/model"
 	"wayhop/internal/netvpn"
+	"wayhop/internal/platform"
 )
 
 // handleVPNDiscover lists native VPN tunnels (WireGuard / AmneziaWG) already configured on
@@ -94,10 +95,20 @@ func (s *Server) handleVPNDiscover(w http.ResponseWriter, r *http.Request) {
 
 // discoverNative is one full look at the router's native tunnels (netvpn.DiscoverAll).
 func (s *Server) discoverNative(ctx context.Context) netvpn.Discovery {
-	if s.discoverOf != nil {
-		return s.discoverOf(ctx)
+	read := s.discoverOf
+	if read == nil {
+		read = netvpn.DiscoverAll
 	}
-	return netvpn.DiscoverAll(ctx)
+	d := read(ctx)
+	// The other system's listing is known too: this router has none. Without that, a tunnel that came
+	// with a backup from a KeeneticOS router was never called gone on OpenWrt, nor the other way round.
+	switch s.detectedPlatform() {
+	case platform.OpenWrt:
+		d.NDM = true
+	case platform.Keenetic:
+		d.UCI = true
+	}
+	return d
 }
 
 // wayhopNDMInterfaces names the NDM interfaces ("Wireguard10") WayHop's own Keenetic backend created

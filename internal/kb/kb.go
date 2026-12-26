@@ -124,9 +124,9 @@ var entries = []Entry{
 	{
 		ID: "xr-reality-verify", Engine: "xray", Pattern: `reality verification failed|REALITY: failed to verify|reality: processed invalid`,
 		Title:       "Reality key / SNI verification failed",
-		Explanation: "The Reality handshake passed TLS but failed Reality's own verification — a wrong public key (pbk), a short id (sid) the server doesn't know, or an SNI/server_name that isn't on the server's Reality dest list.",
-		Fix:         "Re-check the Reality public key (pbk), short id (sid) and SNI all match the server exactly. Reality also embeds a timestamp, so sync the router clock (NTP) if everything else looks right.",
-		Sources:     []string{"https://github.com/XTLS/Xray-core/issues/2728", "https://github.com/XTLS/Xray-core/discussions/1697"},
+		Explanation: "The server answered, but Reality's own check failed. Common causes: the server runs Xray 26.9.8 or newer and refuses older clients (sing-box before 1.14.5, or a uTLS fingerprint other than chrome, firefox or safari); a wrong public key (pbk) or short id (sid); an SNI the server does not list.",
+		Fix:         "Update sing-box to 1.14.5 or newer in Components and set the connection's uTLS fingerprint to chrome or firefox. If that does not help, compare the public key (pbk), short id (sid) and SNI with the server's and check the router's clock (NTP).",
+		Sources:     []string{"https://github.com/SagerNet/sing-box/issues/4520", "https://github.com/XTLS/Xray-core/issues/7259", "https://github.com/XTLS/Xray-core/discussions/1697"},
 	},
 	{
 		ID: "xr-deadline", Engine: "xray", Pattern: `context deadline exceeded`,
@@ -148,7 +148,7 @@ var entries = []Entry{
 		ID: "wg-handshake-timeout", Engine: "wireguard", Pattern: `handshake did not complete`,
 		Title:       "WireGuard handshake never completed",
 		Explanation: "The client sent handshake initiations but got no reply. This is almost always an unreachable UDP port: a blocked/filtered network, wrong endpoint host:port, NAT, or a firewall dropping UDP. (A wrong peer public key is also silent.)",
-		Fix:         "Confirm UDP reaches the server port (tcpdump on server / nc on client), verify endpoint+port+AllowedIPs and the peer public key. On censored networks WireGuard/UDP is often throttled — switch to AmneziaWG or a TCP/QUIC-camouflaged protocol.",
+		Fix:         "Confirm UDP reaches the server port (tcpdump on server / nc on client), verify endpoint+port+AllowedIPs and the peer public key. On filtered networks WireGuard/UDP is often throttled — switch to AmneziaWG or a TCP/QUIC-camouflaged protocol.",
 		Sources:     []string{"https://forum.opnsense.org/index.php?topic=30540.0", "https://discourse.nixos.org/t/wireguard-problems-handshake-did-not-complete/26237", "https://github.com/pivpn/pivpn/discussions/1532"},
 	},
 	{
@@ -220,7 +220,7 @@ var entries = []Entry{
 		ID: "inbound-port-in-use", Engine: "sing-box", Pattern: `listen.*:(8443|8444|8388|8445|8446).*address already in use|bind.*:(8443|8444|8388|8445|8446).*address already in use|start inbound.*(8443|8444|8388|8445|8446).*address already in use`,
 		Title:       "Provisioned inbound port already in use",
 		Explanation: "sing-box could not bind to one of the provisioned inbound ports (8443/8444/8388/8445/8446) because another process already holds it — a stale sing-box instance, a system service (e.g. Apache on 8443), or a previous crash that left the socket open.",
-		Fix:         "Run `ss -tlunp | grep -E '8443|8444|8388|8445|8446'` to find the owner, stop it, then restart sing-box (or choose a different port in the WayHop Init-Server settings).",
+		Fix:         "Run `ss -tlunp | grep -E '8443|8444|8388|8445|8446'` to find the owner, stop it, then restart sing-box (or choose a different port in the WayHop Set up Server settings).",
 		Sources:     []string{"https://github.com/SagerNet/sing-box/issues/3411", "https://sing-box.sagernet.org/configuration/inbound/"},
 	},
 
@@ -229,7 +229,7 @@ var entries = []Entry{
 		ID: "inbound-vmess-auth", Engine: "sing-box", Pattern: `inbound/vmess.*failed to handle|vmess.*invalid user|vmess.*failed to (decode|read) (request|header)|inbound.*vmess.*authentication`,
 		Title:       "VMess inbound: client UUID rejected",
 		Explanation: "The provisioned VMess inbound (port 8443) could not authenticate the client — the UUID in the client config does not match the server, or the client is not using WebSocket transport / the correct path.",
-		Fix:         "Re-import the share link from Init-Server to ensure the UUID, WS path and SNI are exact. Set allow_insecure=true on the client (self-signed cert); verify the client uses WebSocket transport.",
+		Fix:         "Re-import the share link from Set up Server to ensure the UUID, WS path and SNI are exact. Set allow_insecure=true on the client (self-signed cert); verify the client uses WebSocket transport.",
 		Sources:     []string{"https://github.com/SagerNet/sing-box/issues/1056", "https://sing-box.sagernet.org/configuration/inbound/vmess/"},
 	},
 
@@ -238,7 +238,7 @@ var entries = []Entry{
 		ID: "inbound-trojan-auth", Engine: "sing-box", Pattern: `inbound/trojan.*failed to handle|trojan.*inbound.*(invalid password|password mismatch|authentication failed)|inbound.*trojan.*fallback`,
 		Title:       "Trojan inbound: client password rejected",
 		Explanation: "The provisioned Trojan inbound (port 8444) rejected the client — the password doesn't match, or the client connected without TLS / with the wrong SNI, causing Trojan to fall back to the fallback handler instead of proxying.",
-		Fix:         "Re-import the trojan:// link from Init-Server to get the exact password and SNI. Ensure the client uses TLS with SNI matching the server cert; set insecure=1 for the self-signed cert.",
+		Fix:         "Re-import the trojan:// link from Set up Server to get the exact password and SNI. Ensure the client uses TLS with SNI matching the server cert; set insecure=1 for the self-signed cert.",
 		Sources:     []string{"https://github.com/SagerNet/sing-box/issues/1056", "https://sing-box.sagernet.org/configuration/inbound/trojan/"},
 	},
 
@@ -247,7 +247,7 @@ var entries = []Entry{
 		ID: "inbound-ss-psk", Engine: "sing-box", Pattern: `inbound/shadowsocks.*failed to handle|shadowsocks.*inbound.*(bad header|salt not unique|invalid GCM tag|psk|pre-shared key)|inbound.*shadowsocks.*(decrypt|authentication)`,
 		Title:       "Shadowsocks inbound: PSK/password mismatch",
 		Explanation: "The provisioned Shadowsocks inbound (port 8388, 2022-blake3-aes-256-gcm) could not decrypt the client's stream — the pre-shared key (PSK) or cipher doesn't match. The 2022 cipher requires a base64 key of exactly 32 bytes.",
-		Fix:         "Re-import the ss:// link from Init-Server — the base64 PSK must match the server exactly. Ensure the client also uses 2022-blake3-aes-256-gcm; mixing with older ciphers silently fails.",
+		Fix:         "Re-import the ss:// link from Set up Server — the base64 PSK must match the server exactly. Ensure the client also uses 2022-blake3-aes-256-gcm; mixing with older ciphers silently fails.",
 		Sources:     []string{"https://github.com/SagerNet/sing-box/issues/1056", "https://sing-box.sagernet.org/configuration/inbound/shadowsocks/"},
 	},
 
@@ -256,7 +256,7 @@ var entries = []Entry{
 		ID: "inbound-hy2-auth", Engine: "sing-box", Pattern: `inbound/hysteria2.*failed to handle|hysteria2.*inbound.*(authentication failed|invalid password|auth error)|inbound.*hy2.*(auth|password)`,
 		Title:       "Hysteria2 inbound: client authentication failed",
 		Explanation: "The provisioned Hysteria2 inbound (port 8445) rejected the client — wrong password, wrong ALPN (must be h3), or the UDP/QUIC port is blocked so the handshake never completes.",
-		Fix:         "Re-import the hysteria2:// link from Init-Server. Confirm UDP port 8445 is open (check iptables on the server). The client must set insecure=1 for the self-signed cert and ALPN h3.",
+		Fix:         "Re-import the hysteria2:// link from Set up Server. Confirm UDP port 8445 is open (check iptables on the server). The client must set insecure=1 for the self-signed cert and ALPN h3.",
 		Sources:     []string{"https://v2.hysteria.network/docs/advanced/Troubleshooting/", "https://sing-box.sagernet.org/configuration/inbound/hysteria2/"},
 	},
 
@@ -265,7 +265,7 @@ var entries = []Entry{
 		ID: "inbound-tuic-auth", Engine: "sing-box", Pattern: `inbound/tuic.*failed to handle|tuic.*inbound.*(authentication failed|authentication timeout|invalid uuid|invalid password|auth timeout)|inbound.*tuic.*(auth|uuid|password)`,
 		Title:       "TUIC v5 inbound: UUID/password rejected",
 		Explanation: "The provisioned TUIC inbound (port 8446) rejected the client — wrong UUID or password, wrong ALPN (must be h3), or the UDP/QUIC port is firewalled so the QUIC handshake never arrives.",
-		Fix:         "Re-import the tuic:// link from Init-Server (both UUID and password must match). Confirm UDP port 8446 is open; set insecure=1 for the self-signed cert. ALPN must be h3 and congestion_control bbr.",
+		Fix:         "Re-import the tuic:// link from Set up Server (both UUID and password must match). Confirm UDP port 8446 is open; set insecure=1 for the self-signed cert. ALPN must be h3 and congestion_control bbr.",
 		Sources:     []string{"https://github.com/EAimTY/tuic/issues/204", "https://sing-box.sagernet.org/configuration/inbound/tuic/"},
 	},
 
@@ -274,7 +274,7 @@ var entries = []Entry{
 		ID: "inbound-tls-bad-cert", Engine: "sing-box", Pattern: `tls: bad certificate|tls: unknown certificate authority|remote error: tls:.*certificate|inbound.*tls.*(bad cert|unknown ca|certificate unknown)`,
 		Title:       "Client rejected the server's self-signed TLS certificate",
 		Explanation: "A client connected to a provisioned TLS inbound (VMess :8443, Trojan :8444, Hysteria2 :8445, TUIC :8446) but refused the self-signed certificate. The TLS alert 'bad certificate' or 'unknown certificate authority' is sent back to the server.",
-		Fix:         "Enable 'allow_insecure' / 'insecure=1' on the client (wayhop's Init-Server share links include this flag). Alternatively, replace the self-signed cert with a Let's Encrypt cert matching the SNI domain.",
+		Fix:         "Enable 'allow_insecure' / 'insecure=1' on the client (wayhop's Set up Server share links include this flag). Alternatively, replace the self-signed cert with a Let's Encrypt cert matching the SNI domain.",
 		Sources:     []string{"https://sing-box.sagernet.org/configuration/shared/tls/", "https://github.com/SagerNet/sing-box/issues/1844"},
 	},
 
@@ -313,7 +313,7 @@ var entries = []Entry{
 		ID: "gen-io-timeout", Engine: "any", Pattern: `i/o timeout|dial tcp.*timeout`,
 		Title:       "Connection timed out",
 		Explanation: "The connection attempt timed out with no response — the server is unreachable or the path is being silently dropped (common with DPI blocking).",
-		Fix:         "Check reachability and firewall. On censored networks try a camouflaged transport (Reality, WebSocket-over-CDN) or AmneziaWG.",
+		Fix:         "Check reachability and firewall. On filtered networks try a camouflaged transport (Reality, WebSocket-over-CDN) or AmneziaWG.",
 		Sources:     []string{"https://github.com/XTLS/Xray-core/issues/5332"},
 	},
 	{
@@ -340,8 +340,8 @@ var entries = []Entry{
 	{
 		ID: "sb-conn-reset", Engine: "sing-box", Pattern: `open outbound connection:.*\b(connection )?reset by peer\b`,
 		Title:       "Connection reset by peer (likely DPI / blocking)",
-		Explanation: "A proxied connection was forcibly reset mid-stream. On censored networks this is the classic DPI signature — the firewall injects an RST once it fingerprints the proxy (especially Reality/VLESS on :443). It can also be the upstream server or an overloaded CDN dropping the connection.",
-		Fix:         "If intermittent under censorship: move the endpoint off :443 to a random high port, use a different/empty SNI, or switch to a more camouflaged transport (Reality+uTLS, WS-over-CDN, AmneziaWG). If constant, the server may be down or rate-limiting — verify it.",
+		Explanation: "A proxied connection was forcibly reset mid-stream. On filtered networks this is the classic DPI signature — the firewall injects an RST once it fingerprints the proxy (especially Reality/VLESS on :443). It can also be the upstream server or an overloaded CDN dropping the connection.",
+		Fix:         "If intermittent on a filtered network: move the endpoint off :443 to a random high port, use a different/empty SNI, or switch to a more camouflaged transport (Reality+uTLS, WS-over-CDN, AmneziaWG). If constant, the server may be down or rate-limiting — verify it.",
 		Sources:     []string{"https://github.com/SagerNet/sing-box/issues/539"},
 	},
 	{
@@ -355,7 +355,7 @@ var entries = []Entry{
 		ID: "sb-tls-handshake-fail", Engine: "sing-box", Pattern: `TLS handshake:.*(context deadline exceeded|timeout|EOF|reset by peer)`,
 		Title:       "TLS handshake timed out or was dropped",
 		Explanation: "The TLS/Reality handshake started but never finished — the peer stopped responding or the connection was cut during negotiation. This is a transport/blocking problem (DPI dropping the ClientHello, packet loss, or a filtered SNI), NOT a certificate-trust problem.",
-		Fix:         "Check reachability + packet loss to the server port; verify the SNI/server_name is one the server (or its front) serves. On censored paths try a different SNI or move off :443.",
+		Fix:         "Check reachability + packet loss to the server port; verify the SNI/server_name is one the server (or its front) serves. On filtered paths try a different SNI or move off :443.",
 		Sources:     []string{"https://github.com/SagerNet/sing-box/issues/2620"},
 	},
 	{

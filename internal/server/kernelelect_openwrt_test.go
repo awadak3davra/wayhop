@@ -391,7 +391,7 @@ func TestOpenWrtFastestSupportAndFindings(t *testing.T) {
 	for mode, want := range map[string]bool{"hybrid": true, "fast": true, "tun": false, "mixed": false} {
 		s.cfg.RoutingMode = mode
 		ok, why := s.fastestSupported()
-		if ok != want || (!ok && !strings.Contains(why, "hybrid or fast")) {
+		if ok != want || (!ok && !strings.Contains(why, "hybrid and fast")) {
 			t.Errorf("mode %s: supported=%v (%q), want %v", mode, ok, why, want)
 		}
 	}

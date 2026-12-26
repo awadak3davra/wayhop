@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"wayhop/internal/model"
+	"wayhop/internal/util"
 )
 
 // ovpnConf renders an OpenVPN connection back into the .ovpn client profile it was imported from
@@ -18,9 +19,14 @@ func ovpnConf(e model.Endpoint) (string, bool) {
 		return "", false
 	}
 	var b strings.Builder
-	line := func(parts ...string) { b.WriteString(strings.Join(parts, " ") + "\n") }
+	line := func(parts ...string) {
+		for i, part := range parts {
+			parts[i] = util.ConfLine(part)
+		}
+		b.WriteString(strings.Join(parts, " ") + "\n")
+	}
 	block := func(tag, body string) {
-		if body = strings.TrimSpace(body); body != "" {
+		if body = strings.TrimSpace(untilTag(body)); body != "" {
 			b.WriteString("<" + tag + ">\n" + body + "\n</" + tag + ">\n")
 		}
 	}
@@ -115,6 +121,19 @@ func ovpnConf(e model.Endpoint) (string, bool) {
 		block("tls-crypt-v2", str("control_key"))
 	}
 	return b.String(), true
+}
+
+// untilTag is the start of an inline block's text up to a line that closes a block: what follows such
+// a line would be read as directives of the profile, "up" among them.
+func untilTag(body string) string {
+	at := 0
+	for _, l := range strings.SplitAfter(body, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(l), "</") {
+			return body[:at]
+		}
+		at += len(l)
+	}
+	return body
 }
 
 func ovpnInt(v any) int {

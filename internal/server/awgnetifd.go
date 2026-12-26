@@ -77,14 +77,15 @@ func netifdStartTime(proc string) (time.Time, bool) {
 	if err != nil {
 		return time.Time{}, false
 	}
-	stat, err := os.ReadFile(filepath.Join(proc, "stat"))
+	raw, err := os.ReadFile(filepath.Join(proc, "uptime"))
 	if err != nil {
 		return time.Time{}, false
 	}
-	boot, ok := parseBootTime(string(stat))
+	uptime, ok := parseUptime(string(raw))
 	if !ok {
 		return time.Time{}, false
 	}
+	boot := time.Now().Add(-uptime)
 	for _, e := range entries {
 		if _, err := strconv.Atoi(e.Name()); err != nil || !e.IsDir() {
 			continue
@@ -99,21 +100,22 @@ func netifdStartTime(proc string) (time.Time, bool) {
 		}
 		if ticks, ok := parseProcStartTicks(string(pstat)); ok {
 			// USER_HZ is 100 on every Linux the router builds target; /proc reports in it.
-			return time.Unix(boot, 0).Add(time.Duration(ticks) * (time.Second / 100)), true
+			return boot.Add(time.Duration(ticks) * (time.Second / 100)), true
 		}
 	}
 	return time.Time{}, false
 }
 
-// parseBootTime reads "btime <unix seconds>" from /proc/stat.
-func parseBootTime(stat string) (int64, bool) {
-	for _, line := range strings.Split(stat, "\n") {
-		if f := strings.Fields(line); len(f) == 2 && f[0] == "btime" {
-			v, err := strconv.ParseInt(f[1], 10, 64)
-			return v, err == nil && v > 0
-		}
+// parseUptime reads the first field of /proc/uptime, seconds since boot in hundredths. Not btime from
+// /proc/stat: that is cut to whole seconds, and a network restart right after the handler was written then
+// read as one before it, asking for another.
+func parseUptime(raw string) (time.Duration, bool) {
+	f := strings.Fields(raw)
+	if len(f) == 0 {
+		return 0, false
 	}
-	return 0, false
+	v, err := strconv.ParseFloat(f[0], 64)
+	return time.Duration(v * float64(time.Second)), err == nil && v > 0
 }
 
 // parseProcStartTicks reads starttime, field 22 of /proc/<pid>/stat, in clock ticks since boot. The

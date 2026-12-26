@@ -358,16 +358,14 @@ func Compile(p *model.Profile, opt CompileOptions) (*Plan, error) {
 		}
 		// An XHTTP connection with downloadSettings dials a second server for the download leg; it
 		// loops into the tunnel the same way (generator.endpointBypass lists it for the core too).
-		for _, server := range []string{e.ServerAddress(), e.XHTTPDownloadAddress()} { // "" when there is none
+		for _, server := range e.ServerAddresses() {
 			if ip, err := netip.ParseAddr(server); err == nil {
 				bypass = append(bypass, ip.String())
 				continue
 			}
-			if server != "" {
-				plan.Warnings = append(plan.Warnings, fmt.Sprintf(
-					"endpoint %q: server %q is a hostname, so its anti-loop bypass route cannot be planned; make sure the peer stays reachable outside the tunnel",
-					e.ID, server))
-			}
+			plan.Warnings = append(plan.Warnings, fmt.Sprintf(
+				"endpoint %q: server %q is a hostname, so its anti-loop bypass route cannot be planned; make sure the peer stays reachable outside the tunnel",
+				e.ID, server))
 		}
 	}
 	var nonNative []*model.Endpoint
@@ -450,11 +448,6 @@ func Compile(p *model.Profile, opt CompileOptions) (*Plan, error) {
 			idx++
 			metric += 25
 		}
-		if AWGObfuscationDropped(*e) {
-			plan.Warnings = append(plan.Warnings, fmt.Sprintf(
-				"endpoint %q: the AmneziaWG obfuscation set is incomplete (jc, jmin, jmax, s1, s2 and h1-h4 are all required), so this interface is configured as PLAIN WireGuard - an AmneziaWG peer will not answer it",
-				e.ID))
-		}
 		plan.IfaceFor[e.ID] = strings.TrimPrefix(cmds[0], "interface ")
 		if kept {
 			plan.KeptInterfaces = append(plan.KeptInterfaces, plan.IfaceFor[e.ID])
@@ -496,7 +489,7 @@ func Compile(p *model.Profile, opt CompileOptions) (*Plan, error) {
 			// connection goes, and an ISP route to it sent LAN traffic for that address out of the
 			// tunnel a list chose (the generator's own bypass already read it this way).
 			// The download leg of an XHTTP connection with downloadSettings dials its own server.
-			for _, server := range []string{e.ServerAddress(), e.XHTTPDownloadAddress()} {
+			for _, server := range e.ServerAddresses() {
 				if ip, err := netip.ParseAddr(server); err == nil {
 					bypass = append(bypass, ip.String())
 				}
@@ -666,6 +659,25 @@ const MaxNativeRouteCommands = 3500
 // One function, so the sentence the panel shows can never drift from the branch Apply takes.
 func needsCompatibilityRouting(p *model.Profile, planes RoutePlanes) bool {
 	return len(compatibilityReasons(p, planes)) > 0
+}
+
+// ListsMissDevices reports that p sends something past the router's own routes and no kernel plane is
+// there to carry it: then every list and rule goes with the core's TUN, which NDM routes nothing into, or
+// one names a proxy connection, which NDM has no interface for. planes.ListsViaIpset must be false.
+func ListsMissDevices(p *model.Profile, planes RoutePlanes) bool {
+	if p == nil {
+		return false
+	}
+	all := needsCompatibilityRouting(p, planes)
+	misses := func(outbound string) bool {
+		if outbound == "" || outbound == model.OutboundDirect {
+			return false
+		}
+		e := p.EndpointByID(outbound)
+		return all || e != nil && !e.IsExternal() && !planes.deviceOnly(e.ID) && !nativeIface(e)
+	}
+	return slices.ContainsFunc(p.RoutingLists, func(l model.RoutingList) bool { return l.Enabled && misses(l.Outbound) }) ||
+		slices.ContainsFunc(p.Rules, func(r model.Rule) bool { return !r.Disabled && misses(r.Outbound) })
 }
 
 func compatibilityReasons(p *model.Profile, planes RoutePlanes) []string {
@@ -1080,6 +1092,9 @@ func dnsPlaneCoreReasons(p *model.Profile, planes RoutePlanes) []string {
 			reasons = append(reasons, "a per-name DNS rule is resolver policy the core owns")
 			break
 		}
+	}
+	if len(p.WithListDNS().DNS.ListDNS()) > 0 {
+		reasons = append(reasons, "a routing list looks up its names through its own exit, which only the core does")
 	}
 	return reasons
 }

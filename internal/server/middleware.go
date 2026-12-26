@@ -49,6 +49,12 @@ func (s *Server) staticHandler() http.Handler {
 			r.URL.Path = "/favicon.svg"
 		}
 		etag := s.uiETag()
+		if stalePageChunk(r, etag) {
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+			_, _ = io.WriteString(w, reloadPageJS)
+			return
+		}
 		w.Header().Set("Cache-Control", "no-cache") // always revalidate
 		w.Header().Set("ETag", etag)
 		if gzCache.variesByEncoding(r) {
@@ -67,6 +73,23 @@ func (s *Server) staticHandler() http.Handler {
 		fileServer.ServeHTTP(w, r)
 	})
 }
+
+// stalePageChunk reports a page's code asked for by a panel page of another build: one left open in a
+// browser while WayHop was updated. Its app.js would run this build's code and stop at the first name it
+// does not know ("byHand is not defined"). The page says its build in "b"; panels up to 0.6.6 sent "v",
+// which they may have read from this daemon, so that one always means an older page.
+func stalePageChunk(r *http.Request, etag string) bool {
+	if name := strings.TrimPrefix(r.URL.Path, "/"); !strings.HasPrefix(name, "page-") || !strings.HasSuffix(name, ".js") {
+		return false
+	}
+	q := r.URL.Query()
+	return q.Has("v") || q.Has("b") && !strings.Contains(etag, `"`+q.Get("b")+`"`)
+}
+
+// reloadPageJS loads the page again, at the address it is at; once a minute at most, so that a browser
+// that keeps its old app.js shows the page's own error instead of reloading for ever.
+const reloadPageJS = `(() => { try { const k = "wr-reloaded", n = Date.now(); if (n - (Number(sessionStorage.getItem(k)) || 0) > 60000) { sessionStorage.setItem(k, n); location.reload(); } } catch (e) {} })();
+`
 
 // uiETag is a content hash of the embedded UI assets, computed once. Weak ETag
 // (W/) because gzip changes the on-the-wire bytes per representation.
@@ -106,6 +129,9 @@ func computeUIETag(ui fs.FS) string {
 // the router's log whole.
 const logPathMax = 256
 
+// logMethodMax is the same for the method: any token is one to net/http, of any length.
+const logMethodMax = 16
+
 // logRequests logs only mutating requests and errors — never the high-frequency
 // GET polls (traffic/health), which would otherwise flood the router's logread.
 //
@@ -123,7 +149,11 @@ func logRequests(next http.Handler) http.Handler {
 			if len(logged) > logPathMax {
 				logged = logged[:logPathMax] + "..."
 			}
-			log.Printf("%s %s %d (%s)", r.Method, logged, sw.status, time.Since(start).Round(time.Millisecond))
+			method := r.Method
+			if len(method) > logMethodMax {
+				method = method[:logMethodMax] + "..."
+			}
+			log.Printf("%s %s %d (%s)", method, logged, sw.status, time.Since(start).Round(time.Millisecond))
 		}
 	})
 }
@@ -300,14 +330,14 @@ func sameOriginGuard(next http.Handler) http.Handler {
 			return
 		}
 		if origin := r.Header.Get("Origin"); origin != "" {
-			if !originMatchesHost(origin, r.Host) {
+			if !originMatchesHost(origin, r.Host) || !originSchemeMatches(origin, r) {
 				w.Header().Set("Cache-Control", "no-store")
 				http.Error(w, "cross-origin request blocked", http.StatusForbidden)
 				return
 			}
 		} else if ref := r.Header.Get("Referer"); ref != "" {
 			// Older browsers may omit Origin on form POSTs but still send Referer.
-			if !originMatchesHost(ref, r.Host) {
+			if !originMatchesHost(ref, r.Host) || !originSchemeMatches(ref, r) {
 				w.Header().Set("Cache-Control", "no-store")
 				http.Error(w, "cross-origin request blocked", http.StatusForbidden)
 				return
@@ -325,6 +355,26 @@ func originMatchesHost(originOrReferer, host string) bool {
 		return false
 	}
 	return u.Host == host
+}
+
+// originSchemeMatches reports whether an Origin or Referer has the scheme of the connection it came
+// on. The panel's port answers plain HTTP and TLS alike (splitlisten.go), so the same host:port names
+// two origins, and the authority alone no longer tells the plain page from the secure one: a request
+// over TLS must come from an https page, a plain one from an http page. Through a proxy on the router
+// (KeenDNS) the browser's scheme is the proxy's, which this connection does not show: not checked there.
+func originSchemeMatches(originOrReferer string, r *http.Request) bool {
+	u, err := url.Parse(originOrReferer)
+	if err != nil {
+		return false
+	}
+	switch {
+	case r.TLS != nil:
+		return u.Scheme == "https"
+	case viaRouterProxy(r):
+		return true
+	default:
+		return u.Scheme == "http"
+	}
 }
 
 // ---- request body size cap ----
@@ -388,7 +438,11 @@ func writeBodyTooLarge(w http.ResponseWriter, err error, what string) bool {
 	if !errors.As(err, &tooBig) {
 		return false
 	}
-	writeErr(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("%s is larger than the %d MiB upload limit", what, tooBig.Limit>>20))
+	limit := fmt.Sprintf("%d MiB", tooBig.Limit>>20)
+	if tooBig.Limit < 1<<20 {
+		limit = fmt.Sprintf("%d KiB", tooBig.Limit>>10)
+	}
+	writeErr(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("%s is larger than the %s upload limit", what, limit))
 	return true
 }
 
@@ -408,11 +462,14 @@ func writeBodyTooLarge(w http.ResponseWriter, err error, what string) bool {
 // takes effect without a restart.
 func hostAllowGuard(d *hostDecider, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !d.allow(r.Host) {
+		if !d.allowConn(r.Host, r.TLS != nil) {
 			// The Host is echoed back to nobody: the body is fixed text, so a rejected attacker
 			// hostname is never reflected into a response. The rejection is live security state,
 			// not reusable content; prevent a shared/proxy cache from retaining it.
 			w.Header().Set("Cache-Control", "no-store")
+			if d.refused != nil && d.refused(w, r) {
+				return
+			}
 			http.Error(w, "host not allowed", http.StatusForbidden)
 			return
 		}
@@ -466,6 +523,11 @@ func securityHeaders(next http.Handler) http.Handler {
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "no-referrer")
 		h.Set("Content-Security-Policy", "script-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'")
+		// No answer of the panel's API is for a browser's disk cache: some carry keys and private addresses.
+		// A handler that answers with an ETag sets its own value over this.
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			h.Set("Cache-Control", "no-store")
+		}
 		next.ServeHTTP(w, r)
 	})
 }

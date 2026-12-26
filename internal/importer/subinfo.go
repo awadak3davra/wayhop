@@ -199,6 +199,9 @@ type SubInfoLine struct {
 // which sees its entries as parsed endpoints.
 func SubscriptionInfoLines(text string) []SubInfoLine {
 	text = strings.TrimSpace(strings.TrimPrefix(text, utf8BOM))
+	if docTooLong(text) != "" {
+		return nil // ParseSubscription does not read it either
+	}
 	if looksLikeClash(text) || looksLikeSingbox(text) || looksLikeSurge(text) {
 		return nil
 	}
@@ -207,10 +210,20 @@ func SubscriptionInfoLines(text string) []SubInfoLine {
 			text = dec
 		}
 	}
+	if docTooLong(text) != "" {
+		return nil
+	}
 	var out []SubInfoLine
+	n := 0
 	for i, line := range strings.Split(text, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if n++; n > maxEntries {
+			return nil
+		}
+		if len(line) > maxEntrySize {
 			continue
 		}
 		if name, ok := infoLineName(line); ok {

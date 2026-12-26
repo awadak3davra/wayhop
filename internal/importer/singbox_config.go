@@ -58,17 +58,16 @@ func isJSONArray(raw *json.RawMessage) bool {
 	if raw == nil {
 		return false
 	}
-	var arr []json.RawMessage
-	return json.Unmarshal(*raw, &arr) == nil
+	return len(*raw) > 0 && (*raw)[0] == '[' // the document is valid JSON, and a RawMessage starts at its value
 }
 
 // singboxConfig is the minimal shape we read: the outbounds list and the top-level
 // endpoints list (sing-box 1.12+ carries native WireGuard as an endpoints entry —
-// see generator.endpointFor). Each entry is left as a generic map so the per-type
-// mappers can pull only the fields they need.
+// see generator.endpointFor). Each list is walked entry by entry (singboxEntries), each entry a generic
+// map so the per-type mappers can pull only the fields they need.
 type singboxConfig struct {
-	Outbounds []map[string]any `json:"outbounds"`
-	Endpoints []map[string]any `json:"endpoints"`
+	Outbounds json.RawMessage `json:"outbounds"`
+	Endpoints json.RawMessage `json:"endpoints"`
 }
 
 // builtinOutboundTypes are the non-proxy outbound/inbound types a sing-box config
@@ -118,7 +117,7 @@ func parseSingbox(text string) (eps []model.Endpoint, errs, notes []string) {
 	if err := json.Unmarshal([]byte(text), &cfg); err != nil {
 		return nil, []string{fmt.Sprintf("singbox: parse config: %v", err)}, nil
 	}
-	seen := map[string]bool{}
+	seen := map[string]int{}
 	// Bound the typed numeric fields at the import boundary (mirrors model/validate.go). The store
 	// persist path does NOT re-validate, so an out-of-range value would be durably persisted and then
 	// FATAL every future Apply. Returns a non-nil error to skip the endpoint with a per-entry message.
@@ -143,14 +142,19 @@ func parseSingbox(text string) (eps []model.Endpoint, errs, notes []string) {
 			e.ID = genID(e)
 		}
 		e.ID = uniqueID(e.ID, seen)
-		if e.Name == "" {
+		if e.Name = cleanName(e.Name); e.Name == "" {
 			e.Name = strings.ToUpper(string(e.Protocol)) + " " + e.Server
 		}
 		e.Enabled = true
 		eps = append(eps, *e)
 	}
 
-	for i, ob := range cfg.Outbounds {
+	n, i := 0, -1 // entries of the document, and the place in the list at hand
+	for ob, err := range singboxEntries(cfg.Outbounds, &n) {
+		if i++; err != nil {
+			errs = append(errs, fmt.Sprintf("singbox: outbound #%d: %v", i+1, err))
+			continue
+		}
 		typ := sbStr(ob, "type")
 		if typ == "" {
 			errs = append(errs, fmt.Sprintf("singbox: outbound #%d: missing type", i+1))
@@ -181,12 +185,16 @@ func parseSingbox(text string) (eps []model.Endpoint, errs, notes []string) {
 		add(e)
 	}
 
-	for i, ep := range cfg.Endpoints {
+	i = -1
+	for ep, err := range singboxEntries(cfg.Endpoints, &n) {
+		if i++; err != nil {
+			errs = append(errs, fmt.Sprintf("singbox: endpoint #%d: %v", i+1, err))
+			continue
+		}
 		typ := sbStr(ep, "type")
 		// The generator emits wireguard, openvpn-client and openconnect endpoints; an empty type
 		// is wireguard, the form older configs used. Any other endpoint type is an error.
 		var e *model.Endpoint
-		var err error
 		switch typ {
 		case "", "wireguard":
 			e, err = singboxWireGuardEndpoint(ep)
@@ -194,6 +202,8 @@ func parseSingbox(text string) (eps []model.Endpoint, errs, notes []string) {
 			e, err = singboxOpenVPNEndpoint(ep)
 		case "openconnect":
 			e, err = singboxOpenConnectEndpoint(ep)
+		case "masque", "masque-client":
+			err = errMASQUE
 		default:
 			errs = append(errs, fmt.Sprintf("singbox: endpoint %q: unsupported endpoint type %q", outboundLabel(ep, i), typ))
 			continue
@@ -207,6 +217,9 @@ func parseSingbox(text string) (eps []model.Endpoint, errs, notes []string) {
 			continue
 		}
 		add(e)
+	}
+	if n > maxEntries {
+		return nil, []string{"singbox: " + errTooManyEntries.Error()}, nil
 	}
 
 	return eps, errs, notes
@@ -434,6 +447,8 @@ func singboxOutboundFields(typ string, ob map[string]any) (*model.Endpoint, erro
 		if err := fillSSHFromSingbox(e, ob); err != nil {
 			return nil, err
 		}
+	case "masque", "masque-client":
+		return nil, errMASQUE
 	default:
 		return nil, fmt.Errorf("unsupported outbound type %q", typ)
 	}

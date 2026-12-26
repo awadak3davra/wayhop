@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
+	"time"
+
+	"wayhop/internal/ndmrci"
 )
 
 // KeeneticOS has no `wg`/`awg` CLI of its own; the runtime is owned by NDM (the management daemon)
@@ -114,11 +117,46 @@ func DiscoverNDM(ctx context.Context) ([]DiscoveredVPN, error) {
 // discoverNDM is DiscoverNDM that also says whether ndmc exists on this host.
 func discoverNDM(ctx context.Context) ([]DiscoveredVPN, bool, error) {
 	out, err := exec.CommandContext(ctx, "ndmc", "-c", "show interface").Output()
-	if err != nil {
-		if errors.Is(err, exec.ErrNotFound) {
-			return nil, false, nil // not a KeeneticOS host — no tunnels, not a failure
-		}
-		return nil, true, fmt.Errorf("ndmc show interface: %w", err)
+	if errors.Is(err, exec.ErrNotFound) {
+		return nil, false, nil // not a KeeneticOS host — no tunnels, not a failure
 	}
-	return parseNDMInterfaces(string(out)), true, nil
+	if err == nil && ndmListsInterfaces(string(out)) {
+		return parseNDMInterfaces(string(out)), true, nil
+	}
+	// On recent KeeneticOS an ndmc started from Entware can fail before it reaches NDM; the
+	// router's own RCI still answers, in ndmc's layout once rendered (ndmrci).
+	if text, ok := ndmViaRCI(ctx, "show interface"); ok && ndmListsInterfaces(text) {
+		return parseNDMInterfaces(text), true, nil
+	}
+	if err == nil {
+		err = errors.New("the answer names no interface")
+	}
+	return nil, true, fmt.Errorf("ndmc show interface: %w", err)
+}
+
+// ndmListsInterfaces tells NDM's interface list from an answer that is not one. The router always has
+// its own ports and bridge, so a list with no interface at all (an ndmc that exits 0 having run
+// nothing, an empty RCI object) says nothing about its tunnels: read as "none", every adopted
+// tunnel was reported deleted on the router, and the unused ones were taken out of the profile.
+func ndmListsInterfaces(out string) bool { return len(ParseNDMInterfaceStatus(out)) > 0 }
+
+// ndmRCIURL is where ndmViaRCI reads; a variable so a test can stand in for the router's RCI.
+var ndmRCIURL = ndmrci.ParseURL
+
+// ndmViaRCI reads one `show ...` from the router's local RCI, rendered as ndmc prints it.
+func ndmViaRCI(ctx context.Context, command string) (string, bool) {
+	if ctx == nil || ctx.Err() != nil {
+		return "", false
+	}
+	rciCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	raw, err := ndmrci.Parse(rciCtx, ndmRCIURL, command, 8<<20)
+	if err != nil {
+		return "", false
+	}
+	text, refused, err := ndmrci.Text(raw)
+	if err != nil || refused {
+		return "", false
+	}
+	return text, true
 }

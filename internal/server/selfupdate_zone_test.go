@@ -37,7 +37,7 @@ func TestTheRollbackNoteNamesTheRoutersTime(t *testing.T) {
 	}
 
 	s.startedAt = at.Add(30 * time.Second)
-	if bi := s.readBootInfo(); !strings.Contains(bi.UpdateNote, want) {
-		t.Errorf("boot alert note = %q; want it to say %q", bi.UpdateNote, want)
+	if bi := s.readBootInfo(); bi.UpdateNote == nil || !strings.Contains(bi.UpdateNote("en"), want) {
+		t.Errorf("the boot alert's note does not say %q", want)
 	}
 }

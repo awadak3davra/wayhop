@@ -185,7 +185,7 @@ func awg3Endpoint(id string) model.Endpoint {
 }
 
 // KeeneticOS hands an AmneziaWG 3 connection to WayHop's userspace engine, and the review says what
-// that needs (amneziawg-go) and what it costs (it is not native); a connection NDM carries gets
+// that needs (KeeneticOS 5.2, or amneziawg-go without it) and what it costs (it is not native); a connection NDM carries gets
 // neither note.
 func TestReviewKeeneticRunsAWG3OnTheUserspaceEngine(t *testing.T) {
 	capset := keeneticAWGCapabilities()
@@ -201,7 +201,7 @@ func TestReviewKeeneticRunsAWG3OnTheUserspaceEngine(t *testing.T) {
 	}
 	missing := findings(false, awg3Endpoint("a3"))["endpoint.engine.amneziawg_go"]
 	if missing.Blocks != platform.BlocksFeature || missing.Reason != platform.ReasonMissingBinary ||
-		!strings.Contains(missing.Detail, "header_protection_key") {
+		!strings.Contains(missing.Detail, "from KeeneticOS 5.2 on") {
 		t.Errorf("amneziawg-go missing: %+v", missing)
 	}
 	got := findings(true, awg3Endpoint("a3"))

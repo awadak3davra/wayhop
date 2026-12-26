@@ -332,3 +332,28 @@ func TestUpsertRequiresID(t *testing.T) {
 		t.Fatal("upsert without id should error")
 	}
 }
+
+func TestUpsertAllIsOneWriteAllOrNone(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "servers.json")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Upsert(Server{ID: "a", Name: "old"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertAll([]Server{{ID: "b"}, {Name: "no id"}}); err == nil || len(s.List()) != 1 {
+		t.Fatalf("a batch with a bad record: err %v, list %+v", err, s.List())
+	}
+	if err := s.UpsertAll([]Server{{ID: "a", Name: "new"}, {ID: "b"}, {ID: "b", Name: "last"}}); err != nil {
+		t.Fatal(err)
+	}
+	again, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := again.List()
+	if len(got) != 2 || got[0].Name != "new" || got[1].Name != "last" {
+		t.Errorf("on disk: %+v", got)
+	}
+}

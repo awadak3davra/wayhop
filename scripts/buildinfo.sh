@@ -17,6 +17,16 @@ set -eu
 
 pkg=wayhop/internal/version
 
+# The panel's name service (nameservice/, docs/PANEL_HTTPS.md): a build that knows its address offers
+# "Get a name automatically" in Settings; one without it does not. Set WAYHOP_NAMESERVICE (the CI's
+# repository variable of that name) to https://host only once the service runs. A malformed value is
+# refused before anything is printed, so no half-stamped flag line reaches a build.
+if [ -n "${WAYHOP_NAMESERVICE:-}" ] &&
+  ! printf '%s' "$WAYHOP_NAMESERVICE" | grep -Eq '^https://[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?(:[0-9]{1,5})?$'; then
+  echo "buildinfo.sh: WAYHOP_NAMESERVICE must be https://host[:port] with no path" >&2
+  exit 1
+fi
+
 version="${1:-}"
 if [ -z "$version" ]; then
   version=$(sed -n 's/^[[:space:]]*Version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
@@ -41,3 +51,7 @@ fi
 
 printf -- '-X %s.Version=%s -X %s.Commit=%s -X %s.Date=%s -X %s.Dirty=%s' \
   "$pkg" "$version" "$pkg" "$commit" "$pkg" "$date" "$pkg" "$dirty"
+
+if [ -n "${WAYHOP_NAMESERVICE:-}" ]; then
+  printf -- ' -X wayhop/internal/panelacme.DefaultNameService=%s' "$WAYHOP_NAMESERVICE"
+fi

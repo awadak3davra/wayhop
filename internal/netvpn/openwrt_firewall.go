@@ -82,9 +82,9 @@ func ParseFirewallZones(out string) []Zone {
 		case "name":
 			z.Name = first(splitUCIValues(rhs))
 		case "network":
-			z.Networks = splitUCIValues(rhs)
+			z.Networks = zoneMembers(rhs)
 		case "device":
-			z.Devices = splitUCIValues(rhs)
+			z.Devices = zoneMembers(rhs)
 		}
 	}
 	out2 := make([]Zone, 0, len(order))
@@ -119,6 +119,59 @@ func FindZone(zones []Zone, name string) (Zone, bool) {
 		}
 	}
 	return Zone{}, false
+}
+
+// zoneMembers splits a zone's network or device value as the firewall reads it. A configuration
+// carried over from an older OpenWrt has `option network 'wan wan6'`: one value, split on spaces. The
+// elements of a list are names as they are.
+func zoneMembers(rhs string) []string {
+	v := splitUCIValues(rhs)
+	if len(v) == 1 {
+		return strings.Fields(v[0])
+	}
+	return v
+}
+
+// asListEdits rewrites the zone edits among commands that uci would get wrong because the members are
+// one `option` and not a list (zoneMembers), against a fresh `uci show firewall`. `uci add_list` makes
+// a list of the option's whole text and the new name: 'wan wan6' 'awg0'. No network is called
+// "wan wan6", so the reload took the WAN out of its zone. `uci del_list` leaves an option as it is, so
+// the member stayed. Such an option is written out as a list of the same names first. `uci show` does
+// not tell a one-name option from a one-name list; del_list is rewritten for both.
+func asListEdits(uciFirewall string, commands []string) []string {
+	out := make([]string, 0, len(commands))
+	written := map[string]bool{}
+	for _, c := range commands {
+		edit, del := strings.CutPrefix(c, "uci del_list firewall.")
+		add := false
+		if !del {
+			edit, add = strings.CutPrefix(c, "uci add_list firewall.")
+		}
+		key, val, _ := strings.Cut(edit, "=")
+		var held []string
+		if (add || del) && !written[key] {
+			for _, ln := range strings.Split(uciFirewall, "\n") {
+				if rhs, ok := strings.CutPrefix(strings.TrimSpace(ln), "firewall."+key+"="); ok {
+					held = splitUCIValues(rhs)
+				}
+			}
+		}
+		if len(held) != 1 || (add && !strings.ContainsAny(held[0], " \t")) {
+			out = append(out, c)
+			continue
+		}
+		written[key] = true
+		out = append(out, "uci -q delete firewall."+key)
+		for _, m := range strings.Fields(held[0]) {
+			if !del || m != first(splitUCIValues(val)) {
+				out = append(out, "uci add_list firewall."+key+"="+q(m))
+			}
+		}
+		if add {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 // ZoneAttachCmds adds iface to the zone's network list, or returns nothing when it is already there.

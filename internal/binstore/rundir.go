@@ -3,6 +3,7 @@ package binstore
 import (
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 )
@@ -34,4 +35,25 @@ func EnsureRunDir(dir string) error {
 		return fmt.Errorf("%s %s; WayHop runs binaries from it as root, so it refuses it (remove it and retry)", dir, p)
 	}
 	return nil
+}
+
+// ClaimRunDir is EnsureRunDir for the daemon's start: a directory it refuses is moved aside and a new
+// one made. Several parts read files back from the run directory (an unpacked binary, saved list
+// contents, rules to restore), so it has to be WayHop's before the first of them looks, and refusing
+// alone left the router without them until someone removed the directory by hand. Moved, not deleted:
+// what was planted there is worth a look, and it is RAM, gone with the next reboot.
+func ClaimRunDir(dir string) error {
+	refused := EnsureRunDir(dir)
+	if refused == nil {
+		return nil
+	}
+	if _, err := os.Lstat(dir); err != nil {
+		return refused
+	}
+	aside := fmt.Sprintf("%s.refused-%d", dir, os.Getpid())
+	if err := os.Rename(dir, aside); err != nil {
+		return fmt.Errorf("%w; moving it aside: %v", refused, err)
+	}
+	log.Printf("wayhop: %v: moved to %s, a new one is used", refused, aside)
+	return EnsureRunDir(dir)
 }

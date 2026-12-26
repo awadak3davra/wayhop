@@ -81,24 +81,36 @@ func TestPruneBackups_AlwaysKeepsTheFileJustWritten(t *testing.T) {
 	}
 }
 
-// A name the pattern does not recognise must still sort sanely rather than being pruned first.
-func TestPruneBackups_UnparseableNameFallsBackToMtime(t *testing.T) {
+// A file the scheduled writer did not name is the operator's: it is neither removed nor counted, so it
+// does not push a scheduled backup out either.
+func TestPruneBackups_LeavesOtherFilesAlone(t *testing.T) {
 	dir := t.TempDir()
 	old := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	fresh := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
-
-	odd := filepath.Join(dir, "wayhop-backup-custom.json")
-	if err := os.WriteFile(odd, []byte("{}"), 0o644); err != nil {
-		t.Fatal(err)
+	var theirs []string
+	for _, name := range []string{"wayhop-backup-custom.json", "wayhop-backup-20260101-2130.json", "wayhop-backup-before-20260101T000000Z.json"} {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, old, old); err != nil {
+			t.Fatal(err)
+		}
+		theirs = append(theirs, p)
 	}
-	if err := os.Chtimes(odd, fresh, fresh); err != nil {
-		t.Fatal(err)
+	oldest := writeBackup(t, dir, "20260102T030405Z", old)
+	kept := []string{writeBackup(t, dir, "20260103T030405Z", old), writeBackup(t, dir, "20260104T030405Z", old)}
+
+	pruneBackups(dir, 2, "")
+
+	for _, p := range append(theirs, kept...) {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("%s should have been kept: %v", filepath.Base(p), err)
+		}
 	}
-	writeBackup(t, dir, "20260102T030405Z", old)
-
-	pruneBackups(dir, 1, "")
-
-	if _, err := os.Stat(odd); err != nil {
-		t.Errorf("an unrecognised name with the freshest mtime should have been kept: %v", err)
+	if _, err := os.Stat(oldest); !os.IsNotExist(err) {
+		t.Errorf("the oldest scheduled backup should have been removed, stat err = %v", err)
+	}
+	if got := newestBackup(dir); got != kept[1] {
+		t.Errorf("the newest scheduled backup is %q, want %q", got, kept[1])
 	}
 }

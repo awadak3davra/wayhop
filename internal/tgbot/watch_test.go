@@ -570,14 +570,34 @@ func TestBootAlert(t *testing.T) {
 		{"reboot, no record", BootInfo{DaemonStart: start, RouterUp: time.Minute}, "The router restarted</b> at 14:30", SevInfo},
 		{"daemon only", BootInfo{DaemonStart: start, RouterUp: 40 * 24 * time.Hour, Version: "0.5.7"}, "WayHop restarted (0.5.7)", SevInfo},
 		{"stale record", BootInfo{DaemonStart: start, RouterUp: time.Minute, LastSeen: testNow.Add(-30 * 24 * time.Hour)}, "The router restarted", SevInfo},
-		{"rolled back", BootInfo{DaemonStart: start, RouterUp: 40 * 24 * time.Hour, Version: "0.5.7", UpdateNote: "The update to v0.5.8 was rolled back at 2026-10-17 14:28: it crashes on start."},
-			"WayHop restarted (0.5.7).\n⚠️ Last update: The update to v0.5.8 was rolled back", SevWarning},
+		{"rolled back", BootInfo{DaemonStart: start, RouterUp: 40 * 24 * time.Hour, Version: "0.5.7", UpdateNote: noted("The update to v0.5.8 was rolled back.")},
+			"WayHop restarted (0.5.7).\n⚠️ en: The update to v0.5.8 was rolled back", SevWarning},
 	}
 	for _, c := range cases {
 		a := bootAlert(c.bi, testNow)
 		text, _ := a.Render("en", roleOwner)
 		if !strings.Contains(text, c.want) || a.Sev != c.sev || a.Kind != KindBoot {
 			t.Errorf("%s: sev %d\n%s", c.name, a.Sev, text)
+		}
+	}
+}
+
+// The result of an update lands seconds after the start, before the bot's first look or after it: it is told
+// either way, once.
+func TestWatcherTellsAFailedUpdateOnce(t *testing.T) {
+	news := Pulse{Update: UpdatePulse{At: 100, Say: noted("The update to v0.5.8 failed.")}}
+	for _, first := range []Pulse{{}, news} {
+		w, told := newWatcher(), 0
+		for _, p := range []Pulse{first, news, news, {}} {
+			for _, a := range w.step(testNow, p, EventLog{}, sampleStatus) {
+				if text, _ := a.Render("uk", roleOwner); a.Kind != KindUpdates || a.Sev != SevWarning || text != "⚠️ uk: The update to v0.5.8 failed." {
+					t.Errorf("sev %d %s: %s", a.Sev, a.Kind, text)
+				}
+				told++
+			}
+		}
+		if told != 1 {
+			t.Errorf("told %d times", told)
 		}
 	}
 }

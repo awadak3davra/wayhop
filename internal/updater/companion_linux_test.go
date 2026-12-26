@@ -32,9 +32,9 @@ func TestCompanionInstallReportsTheReleaseNotTheBinary(t *testing.T) {
 		Digest: updaterinstall_sha256(gz.Bytes()), Size: int64(gz.Len()),
 	}}}})
 	u := New(t.TempDir(), runtime.GOARCH, nil)
-	u.hc = &http.Client{Transport: &updaterinstall_rt{
+	u.hc = &http.Client{Transport: signListing(t, &updaterinstall_rt{
 		relPathSuffix: "/releases?per_page=15", relJSON: listing, assets: map[string][]byte{"/" + name: gz.Bytes()},
-	}}
+	})}
 	got, err := u.Install(context.Background(), e, "v3.1.20260828")
 	if err != nil || got != "v3.1.20260828" {
 		t.Fatalf("Install = %q, %v; want the release's version, not the binary's 0.0.20250522", got, err)
@@ -70,9 +70,9 @@ func TestCompanionCompressedInstallRunsTheProbe(t *testing.T) {
 		u := New(t.TempDir(), runtime.GOARCH, nil)
 		u.RunDir = t.TempDir()
 		u.WithAvail(func(string) (uint64, bool) { return compressedNeed(int64(gz.Len())), true })
-		u.hc = &http.Client{Transport: &updaterinstall_rt{
+		u.hc = &http.Client{Transport: signListing(t, &updaterinstall_rt{
 			relPathSuffix: "/releases?per_page=15", relJSON: listing, assets: map[string][]byte{"/" + name: gz.Bytes()},
-		}}
+		})}
 		got, err := u.Install(context.Background(), *EngineByID("amneziawg-go"), "v3.1.20260828")
 		stored := fileExists(filepath.Join(u.BinDir, "amneziawg-go.gz"))
 		if c.ok && (err != nil || got != "v3.1.20260828" || !stored || !fileExists(probed)) {

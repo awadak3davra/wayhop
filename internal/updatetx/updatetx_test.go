@@ -42,7 +42,7 @@ func TestMarkerIsOneKeyPerLineAndRefusesLineBreaks(t *testing.T) {
 func TestResultNoteSaysWhatHappenedOnlyWhenItIsNews(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	at := now.Add(-time.Hour).Unix()
-	if n := (Result{Result: "rolled_back", Reason: "the new build does not stay running", To: "v0.5.8", At: at}).Note(now); !strings.Contains(n, "rolled back") || !strings.Contains(n, "does not stay running") {
+	if n := (Result{Result: "rolled_back", Reason: "the new build does not stay running", To: "v0.5.8", At: at}).Note(now); !strings.Contains(n, "rolled back") || !strings.Contains(n, "does not start") {
 		t.Errorf("rollback note = %q", n)
 	}
 	if n := (Result{Result: "failed", Reason: "apk exited 1", To: "0.5.8-r1", At: at}).Note(now); !strings.Contains(n, "failed") {

@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
+	"strings"
 
 	"wayhop/internal/pbr"
 )
@@ -24,7 +26,8 @@ import (
 //     and the static prefixes again, which is also what puts them back after a reboot (boot re-asserts
 //     the off state through the same removal). The addresses already learned for kill-switched names
 //     stay in the table. The teardown writes them to the learned file first and keeps that file, so
-//     the install after a reboot puts them back as well.
+//     the install after a reboot puts them back as well. Before WayHop starts, a hook with only the
+//     backstop in it (syncOffHoldHook) holds the same from NDM's first firewall build.
 //   - OpenWrt: the guard (pbr/guard_nft.go), a table of its own. The teardown leaves it, and the
 //     install replaces it in one transaction with its off form: the kill-switched zones only (an
 //     ordinary block list is released like any other list) and no broad names hold, which nothing
@@ -148,6 +151,12 @@ func (s *Server) killSwitchOffHoldFor(kernel executionKernelArtifactV1) *killSwi
 				if err := s.ksb.sync(ctx, plan, io, s.learnedFileMembers(), ksBackstopMax(s.config()), true, true); err != nil {
 					return fmt.Errorf("the kill switch backstop's routes: %w", err)
 				}
+				// A policy or an interface NDM has added since the Apply, then the same on flash for
+				// the next boot. The hold stands already, so a failed write is only said.
+				s.keepOffHoldRules(ctx, plan, artifact)
+				if err := s.syncOffHoldHook(plan, artifact); err != nil {
+					log.Printf("routing off: the kill switch hold is in place, but its boot hook was not written, so a reboot holds only once WayHop has started: %v", err)
+				}
 				return nil
 			},
 		}
@@ -159,6 +168,76 @@ func (s *Server) killSwitchOffHoldFor(kernel executionKernelArtifactV1) *killSwi
 	return &killSwitchOffHold{
 		teardown: s.kernelTeardownHolding,
 		install:  func(ctx context.Context) error { return s.loadOffGuard(ctx, kernel, off) },
+	}
+}
+
+// offHoldHookMark is the line that tells the hold's hook from a plane's.
+const offHoldHookMark = "# WayHop kill switch hold: routing is switched off, only the backstop is kept."
+
+// isOffHoldHook reports whether the hook at path is the hold's.
+func isOffHoldHook(path string) bool {
+	b, err := os.ReadFile(path)
+	return err == nil && strings.Contains(string(b), "\n"+offHoldHookMark+"\n")
+}
+
+// offHoldFiles is where the hold's hook and the restore file its boot fill reads are (tests: beside
+// ksb.hookPath).
+func (s *Server) offHoldFiles() (hook, restore string) {
+	if s.ksb.hookPath != "" {
+		return s.ksb.hookPath, s.ksb.hookPath + ".ipset"
+	}
+	return keeneticPBRHookPath, keeneticPBRRestorePath
+}
+
+// keepOffHoldRules is what the mirror does for the backstop's rules while routing is on
+// (killswitchbackstop.go), for the hold: they stay ahead of a policy NDM adds and cover an interface that
+// comes up. true when they changed. Caller holds applyMu.
+func (s *Server) keepOffHoldRules(ctx context.Context, plan *pbr.Plan, artifact executionKernelIpsetArtifactV1) bool {
+	pref, extra := s.ksb.pref, len(s.ksb.extra)
+	s.keepBackstopAhead(ctx, plan, artifact)
+	s.coverNewIfaces(ctx, plan, artifact)
+	return s.ksb.pref != pref || len(s.ksb.extra) != extra
+}
+
+// syncOffHoldHook writes the hook that holds the kill-switched destinations from NDM's first firewall
+// build after a reboot with routing off, and the restore file its boot fill reads the static ones from.
+// Written only when changed. Caller holds applyMu.
+func (s *Server) syncOffHoldHook(plan *pbr.Plan, artifact executionKernelIpsetArtifactV1) error {
+	io := keeneticKillSwitchOptions(artifact)
+	if s.ksb.pref != 0 {
+		io.BackstopPref = s.ksb.pref
+	}
+	io.LANIfaces = append(append([]string(nil), artifact.LANIfaces...), s.ksb.extra...)
+	body := plan.RenderKeeneticOffHold(exactKernelOptions(), io)
+	if body == "" {
+		return nil
+	}
+	preamble, err := keeneticPBRPreamble(artifact)
+	if err != nil {
+		return err
+	}
+	hook, err := renderKeeneticPBRHook([]byte(offHoldHookMark + "\n" + preamble + body))
+	if err != nil {
+		return err
+	}
+	hookPath, restorePath := s.offHoldFiles()
+	if _, err := replaceFileIfChanged(restorePath, keeneticBootRestoreFile(artifact), keeneticPBRConfPerm); err != nil {
+		return err
+	}
+	_, err = replaceFileIfChanged(hookPath, []byte(hook), keeneticPBRHookPerm)
+	return err
+}
+
+// removeOffHoldHook takes the hold's hook and its restore file away; a plane's hook is not touched.
+func (s *Server) removeOffHoldHook() {
+	hookPath, restorePath := s.offHoldFiles()
+	if !isOffHoldHook(hookPath) {
+		return
+	}
+	for _, p := range []string{hookPath, restorePath} {
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			log.Printf("routing: switched on; the kill switch hold's file was not removed: %v", err)
+		}
 	}
 }
 
@@ -197,16 +276,25 @@ func (s *Server) loadOffGuard(ctx context.Context, kernel executionKernelArtifac
 // do); on OpenWrt its load replaced the guard, or dropped it when it guards nothing. Without such a
 // plane the table is emptied and the rules go (KeeneticOS), or the guard and its boot copy go
 // (OpenWrt). Failures are logged: routing is on either way.
+//
+// A record that says "not held" is not proof: a hold that stood and could not be put in again at a later
+// start is recorded so, with its hook, rules and routes (or its guard and the boot copy) still there.
 func (s *Server) releaseKillSwitchOffHold(ctx context.Context, off *routingOffRecord, committed *appliedRevision) {
-	if s == nil || off == nil || !off.KillSwitchHeld || s.config().Demo {
+	if s == nil || off == nil || s.config().Demo {
 		return
 	}
-	source := killSwitchOffHoldSource(off.Leftover, committed)
+	source := killSwitchOffHoldSource(off.runRevs(committed)...)
+	if !off.KillSwitchHeld && (source == nil || s.killSwitchOffHoldFor(*source) == nil) {
+		return
+	}
 	var running *executionKernelArtifactV1
 	if base := s.supervisedBaseline(); base != nil && base.Materialization.known() &&
 		base.Materialization.Kernel.Action == ExecutionEnsurePresent {
 		k := base.Materialization.Kernel
 		running = &k
+	}
+	if running == nil || running.Ipset == nil {
+		s.removeOffHoldHook() // a KeeneticOS plane has written its own over it
 	}
 	switch {
 	case source == nil:

@@ -20,6 +20,7 @@ import (
 // fakeRouteTable is a backstop table in memory that counts its operations.
 type fakeRouteTable struct {
 	routes     map[netip.Prefix]bool
+	throws     map[netip.Prefix]bool // the boot hold's, as the hook left them
 	adds, dels int
 	lists      int
 	throwDels  []netip.Prefix
@@ -48,9 +49,13 @@ func (f *fakeRouteTable) Add(p netip.Prefix) error {
 	if f.addErr != nil {
 		return f.addErr
 	}
+	delete(f.throws, p) // a replace, whatever the route's type was
 	f.routes[p] = true
 	return nil
 }
+
+// Del and DelThrow name a type. The kernel's IPv4 delete compares it; its IPv6 delete
+// (ip6_route_del) does not, and takes the route of either type.
 func (f *fakeRouteTable) Del(p netip.Prefix) error {
 	f.dels++
 	f.ops = append(f.ops, "del "+p.String())
@@ -61,10 +66,17 @@ func (f *fakeRouteTable) Del(p netip.Prefix) error {
 		return f.delErr
 	}
 	delete(f.routes, p)
+	if p.Addr().Is6() {
+		delete(f.throws, p)
+	}
 	return nil
 }
 func (f *fakeRouteTable) DelThrow(p netip.Prefix) error {
 	f.throwDels = append(f.throwDels, p)
+	delete(f.throws, p)
+	if p.Addr().Is6() {
+		delete(f.routes, p)
+	}
 	return nil
 }
 func (f *fakeRouteTable) Close() error { return nil }
@@ -191,7 +203,7 @@ func TestKeeneticKillSwitchPreflight(t *testing.T) {
 		},
 		DeviceGroups: []model.DeviceGroup{{ID: "g", Members: []model.DeviceMember{{MAC: "aa:bb:cc:dd:ee:01"}}}},
 	}
-	if got := keeneticKillSwitchPreflight(config.Config{}, prof, false); got != nil {
+	if got := keeneticKillSwitchPreflight(config.Config{}, prof, false, nil); got != nil {
 		t.Fatalf("off the kernel plane: %v", got)
 	}
 	settings := func(us []platform.Unsupported) []string {
@@ -201,7 +213,7 @@ func TestKeeneticKillSwitchPreflight(t *testing.T) {
 		}
 		return s
 	}
-	got := settings(keeneticKillSwitchPreflight(config.Config{}, prof, true))
+	got := settings(keeneticKillSwitchPreflight(config.Config{}, prof, true, nil))
 	if !slices.Contains(got, "dns_path:killswitch:dom") || !slices.Contains(got, findingBackstopScoped+":kids") || slices.Contains(got, "dns_path:killswitch:tg") {
 		t.Fatalf("findings = %v", got)
 	}
@@ -209,25 +221,25 @@ func TestKeeneticKillSwitchPreflight(t *testing.T) {
 	if !slices.Contains(got, findingKillSwitchNeedsOpt) {
 		t.Fatalf("no /opt finding: %v", got)
 	}
-	for _, f := range keeneticKillSwitchPreflight(config.Config{}, prof, true) {
+	for _, f := range keeneticKillSwitchPreflight(config.Config{}, prof, true, nil) {
 		if f.Setting == findingBackstopScoped+":kids" && (f.Severity != platform.SeverityBlocked || !strings.Contains(f.Reason, "provider")) {
 			t.Fatalf("scoped finding: %+v", f)
 		}
 	}
 	served := config.Config{Ports: config.Ports{DNS: 5353}}
 	prof.DNS = &model.DNSSettings{Enabled: true, ServeClients: true}
-	if got := settings(keeneticKillSwitchPreflight(served, prof, true)); slices.Contains(got, "dns_path:killswitch:dom") {
+	if got := settings(keeneticKillSwitchPreflight(served, prof, true, nil)); slices.Contains(got, "dns_path:killswitch:dom") {
 		t.Fatalf("listener on, still refused: %v", got)
 	}
 	served.KillSwitchBackstopMax = 1
-	if got := settings(keeneticKillSwitchPreflight(served, prof, true)); !slices.Contains(got, findingBackstopCap) {
+	if got := settings(keeneticKillSwitchPreflight(served, prof, true, nil)); !slices.Contains(got, findingBackstopCap) {
 		t.Fatalf("over the cap not refused: %v", got)
 	}
 	served.KillSwitchBackstopMax = 2
-	if got := settings(keeneticKillSwitchPreflight(served, prof, true)); !slices.Contains(got, findingBackstopNear) {
+	if got := settings(keeneticKillSwitchPreflight(served, prof, true, nil)); !slices.Contains(got, findingBackstopNear) {
 		t.Fatalf("near the cap not reported: %v", got)
 	}
-	findings := evaluatePlanFindings(platform.CapabilitySet{}, keeneticKillSwitchPreflight(config.Config{KillSwitchBackstopMax: 1}, prof, true))
+	findings := evaluatePlanFindings(platform.CapabilitySet{}, keeneticKillSwitchPreflight(config.Config{KillSwitchBackstopMax: 1}, prof, true, nil))
 	for _, f := range findings {
 		want := platform.BlocksNothing
 		// A device-scoped kill-switched list has no backstop on this plane: refused.
@@ -377,7 +389,7 @@ func TestKeeneticKillSwitchPreflightDNSAndBypass(t *testing.T) {
 		{"interception, encrypted refused", &model.DNSSettings{Enabled: true, ServeClients: true, Intercept: true, InterceptRejectEncrypted: true}, false},
 	} {
 		prof.DNS = c.dns
-		got := keeneticKillSwitchPreflight(served, prof, true)
+		got := keeneticKillSwitchPreflight(served, prof, true, nil)
 		f := find(got, findingKillSwitchIntercept+":dom")
 		if (f != nil) != c.wantBlocked || (f != nil && f.Severity != platform.SeverityBlocked) {
 			t.Errorf("%s: finding %+v", c.name, f)
@@ -392,5 +404,30 @@ func TestKeeneticKillSwitchPreflightDNSAndBypass(t *testing.T) {
 		if b == nil || !strings.Contains(b.Value, "203.0.113.1") || b.Severity != platform.SeverityDegraded {
 			t.Errorf("%s: bypass overlap %+v", c.name, b)
 		}
+	}
+}
+
+// A name under a kill-switched one can be answered with an address of the home's own. The plane never
+// sends that to a tunnel, and a blackhole for it dropped what other segments answer to that device.
+func TestKillSwitchBackstopLeavesPrivateAnswersOut(t *testing.T) {
+	pl := ksPlan(t, nil)
+	table := &fakeRouteTable{routes: map[netip.Prefix]bool{}}
+	b := &ksBackstop{open: func(int) (rtblackhole.Table, error) { return table, nil }}
+	private := []string{"10.77.0.50/32", "192.168.77.10/32", "172.20.0.4/32", "169.254.1.1/32", "127.0.0.1/32", "fd00::5/128", "fe80::1/128"}
+	members := []netip.Prefix{netip.MustParsePrefix("198.51.100.1/32")}
+	for _, p := range private {
+		members = append(members, netip.MustParsePrefix(p))
+	}
+	read := func(context.Context, string) ([]netip.Prefix, error) { return members, nil }
+	if err := b.sync(context.Background(), pl, pbr.IpsetOptions{}, read, 100, false, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range private {
+		if table.routes[netip.MustParsePrefix(p)] {
+			t.Errorf("%s is blackholed", p)
+		}
+	}
+	if !table.routes[members[0]] {
+		t.Fatal("the public answer is not held")
 	}
 }

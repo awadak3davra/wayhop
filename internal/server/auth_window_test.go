@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -197,5 +199,110 @@ func TestAuthFailureEntriesArePruned(t *testing.T) {
 	}
 	if _, ok := manager.failures["192.0.2.2"]; !ok {
 		t.Fatalf("the new source is missing: %v", manager.failures)
+	}
+}
+
+// SEC-05: link-local peers carry a zone, and one host has as many such addresses as it likes.
+func TestAuthLockoutCountsLinkLocalPeersTogether(t *testing.T) {
+	s, handler, _ := authTestServer(t)
+	pinAuthClock(s, 0)
+	setupAuth(t, handler, false, nil)
+	bad := `{"username":"` + authTestUser + `","password":"definitely-wrong"}`
+	for attempt := 1; attempt <= authMaxFailures; attempt++ {
+		authRequestFrom(t, handler, fmt.Sprintf("[fe80::%x%%br-lan]:4242", attempt), http.MethodPost, "/api/auth/login", bad)
+	}
+	locked := authRequestFrom(t, handler, "[fe80::ffff%br-lan]:4242", http.MethodPost, "/api/auth/login", bad)
+	if locked.Code != http.StatusTooManyRequests {
+		t.Fatalf("a fresh link-local address = %d, want 429", locked.Code)
+	}
+	// The refusal says how long: the form shows it, a script reads the header.
+	if after := authResponse(t, locked)["retry_after"]; after != authLockout.Seconds() || locked.Header().Get("Retry-After") != "300" {
+		t.Fatalf("retry_after = %v, header %q", after, locked.Header().Get("Retry-After"))
+	}
+}
+
+// Past the global budget a stranger with many addresses fills the wait. The owner's own devices do not
+// stand in it, one source has one place in it, and it holds up nothing that asks for no password.
+func TestAuthFloodDoesNotKeepTheOwnerOut(t *testing.T) {
+	s, handler, _ := authTestServer(t)
+	pinAuthClock(s, 0)
+	setupAuth(t, handler, false, nil)
+	bad := `{"username":"` + authTestUser + `","password":"definitely-wrong"}`
+	good := `{"username":"` + authTestUser + `","password":"` + authTestPassword + `"}`
+	login := func(peer, body string) int {
+		return authRequestFrom(t, handler, peer+":4242", http.MethodPost, "/api/auth/login", body).Code
+	}
+	if code := login("192.0.2.77", good); code != http.StatusOK { // the owner's laptop, before
+		t.Fatalf("login = %d", code)
+	}
+	for i := range authGlobalMaxFailures {
+		login(fmt.Sprintf("198.51.100.%d", i+1), bad)
+	}
+	started, release := make(chan struct{}, 8), make(chan struct{})
+	var held, most atomic.Int32
+	s.auth.pause = func(context.Context, time.Duration) error {
+		most.Store(max(most.Load(), held.Add(1)))
+		started <- struct{}{}
+		<-release
+		held.Add(-1)
+		return nil
+	}
+	var flood sync.WaitGroup
+	codes := make(chan int, 8)
+	for i := range 4 {
+		flood.Add(1)
+		go func() { defer flood.Done(); codes <- login(fmt.Sprintf("203.0.113.%d", i+1), bad) }()
+	}
+	<-started
+	waitFor(t, "four sources in the wait", func() bool { s.auth.mu.Lock(); defer s.auth.mu.Unlock(); return len(s.auth.waiting) == 4 })
+	if code := login("203.0.113.1", bad); code != http.StatusTooManyRequests {
+		t.Fatalf("a second attempt of a waiting source = %d, want 429", code)
+	}
+	if code := login("192.0.2.77", good); code != http.StatusOK { // hung here before
+		t.Fatalf("the owner during the flood = %d", code)
+	}
+	close(release)
+	flood.Wait()
+	for range 4 {
+		if code := <-codes; code != http.StatusUnauthorized {
+			t.Fatalf("a waiting attempt = %d, want 401", code)
+		}
+	}
+	if most.Load() != 1 {
+		t.Fatalf("%d delays ran at once, want one after another", most.Load())
+	}
+	if len(s.auth.waiting) != 0 {
+		t.Fatalf("left waiting: %v", s.auth.waiting)
+	}
+}
+
+// A LAN is one IPv6 /64, so one device's wrong passwords locked everybody's IPv6 sign-in. An address the
+// owner signed in from has a count of its own; an address nobody signed in from still shares the /64's.
+func TestIPv6NeighbourCannotLockOutAKnownAddress(t *testing.T) {
+	s, handler, _ := authTestServer(t)
+	pinAuthClock(s, 0)
+	setupAuth(t, handler, false, nil)
+	body := func(password string) string {
+		return `{"username":"` + authTestUser + `","password":"` + password + `"}`
+	}
+	const owner = "[2001:db8:1:2::1]:4242"
+	if got := authRequestFrom(t, handler, owner, http.MethodPost, "/api/auth/login", body(authTestPassword)); got.Code != http.StatusOK {
+		t.Fatalf("the owner's first sign-in = %d %s", got.Code, got.Body)
+	}
+	for i := 0; i <= authMaxFailures; i++ {
+		authRequestFrom(t, handler, fmt.Sprintf("[2001:db8:1:2::bad:%x]:4242", i), http.MethodPost, "/api/auth/login", body("definitely-wrong"))
+	}
+	if got := authRequestFrom(t, handler, "[2001:db8:1:2::77]:4242", http.MethodPost, "/api/auth/login", body(authTestPassword)); got.Code != http.StatusTooManyRequests {
+		t.Fatalf("a fresh address of the locked /64 = %d, want 429", got.Code)
+	}
+	if got := authRequestFrom(t, handler, owner, http.MethodPost, "/api/auth/login", body(authTestPassword)); got.Code != http.StatusOK {
+		t.Fatalf("the owner behind a neighbour's lockout = %d %s", got.Code, got.Body)
+	}
+	// Its own failures still lock it.
+	for range authMaxFailures {
+		authRequestFrom(t, handler, owner, http.MethodPost, "/api/auth/login", body("definitely-wrong"))
+	}
+	if got := authRequestFrom(t, handler, owner, http.MethodPost, "/api/auth/login", body(authTestPassword)); got.Code != http.StatusTooManyRequests {
+		t.Fatalf("a known address after %d failures = %d, want 429", authMaxFailures, got.Code)
 	}
 }

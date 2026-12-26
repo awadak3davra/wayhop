@@ -131,7 +131,7 @@ func TestFastDNSRender(t *testing.T) {
 		"\tchain wr_dns {\n\t\ttype nat hook prerouting priority dstnat - 2; policy accept;\n" +
 			"\t\tiifname { \"br-lan\" } fib daddr type != local meta l4proto { tcp, udp } th dport 53 redirect to :53\n\t}\n",
 		"\t\tiifname { \"br-lan\" } tcp dport 853 reject with tcp reset\n",
-		"type filter hook prerouting priority dstnat + 4; policy accept;\n",
+		"type filter hook prerouting priority dstnat + 9; policy accept;\n",
 	} {
 		if !strings.Contains(pbrPart, want) {
 			t.Errorf("plan table lacks %q\n%s", want, pbrPart)
@@ -146,7 +146,7 @@ func TestFastDNSRender(t *testing.T) {
 		"\t\tip daddr @dlist_list_ai_4 update @dlist_list_ai_4 { ip daddr } meta mark set meta mark & 0xff00ffff | 0x00020000\n",
 		"\t\tip6 daddr @dlist_list_media_6 update @dlist_list_media_6 { ip6 daddr } meta mark set",
 		"\t\tip daddr @dlist_core_yt_4 update @dlist_core_yt_4 { ip daddr } meta mark set meta mark & 0xff00ffff | 0x00ff0000\n",
-		"\tchain wd_mark_late {\n\t\ttype filter hook prerouting priority dstnat + 3; policy accept;\n\t\tmeta l4proto != { icmp, udp, ipv6-icmp } return\n",
+		"\tchain wd_mark_late {\n\t\ttype filter hook prerouting priority dstnat + 8; policy accept;\n\t\tmeta l4proto != { icmp, udp, ipv6-icmp } return\n",
 	} {
 		if !strings.Contains(dnsPart, want) {
 			t.Errorf("DNS table lacks %q\n%s", want, dnsPart)

@@ -171,9 +171,14 @@ func daemonIn(lang, s string) string {
 }
 
 // errorText is an error for the chat: the ones the bot knows by kind in the chat's language, the
-// rest in the words they came with.
+// rest in the panel's words for them, or as they came.
 func errorText(v view, err error) string {
+	var de *DaemonError
 	switch {
+	case errors.Is(err, ErrReviewChanged):
+		return v.t("mt.apply.changed")
+	case errors.As(err, &de) && de.Remedy != "":
+		return v.daemon(de.Message) + ". " + v.daemon(de.Remedy)
 	case errors.Is(err, ErrUnavailable):
 		return v.t("mt.unavailable")
 	case errors.Is(err, ErrBusy):
@@ -181,5 +186,5 @@ func errorText(v view, err error) string {
 	case errors.Is(err, context.DeadlineExceeded):
 		return v.t("err.timeout")
 	}
-	return fmt.Sprint(err)
+	return v.daemon(fmt.Sprint(err))
 }

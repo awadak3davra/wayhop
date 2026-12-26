@@ -114,7 +114,15 @@ func (s *Server) listFailoverTick(ctx context.Context) {
 	if s.applyInProgress.Load() || !s.applyMu.TryLock() {
 		return
 	}
+	// After the lock is given back: it asks the core, which may take its time (listdns.go).
+	var follow func()
+	defer func() {
+		if follow != nil {
+			follow()
+		}
+	}()
 	defer s.applyMu.Unlock()
+	outer := ctx
 	// One deadline for the whole locked pass, well under applyLockWait: each ip read or write may take
 	// several seconds on a wedged router, and two v6 group tables kept the lock long enough for an Apply
 	// from the panel or the bot to give up with "another Apply is still running".
@@ -145,6 +153,7 @@ func (s *Server) listFailoverTick(ctx context.Context) {
 		return
 	}
 	live := map[bool]map[int]string{false: live4}
+	follow = func() { s.followListExits(outer, plan, profile, live[false]) }
 	if plan.HasV6() {
 		if live6, ok := s.liveTableDefaults(ctx, true); ok {
 			live[true] = live6
@@ -168,8 +177,9 @@ func (s *Server) listFailoverTick(ctx context.Context) {
 	}
 	ifaceOf := kernelIfaceByEndpoint(profile, s.appliedKernelDevices())
 	units := kernelUnitsFrom(plan, profile, ifaceOf)
+	s.markNoData(units, profile)
 	markDownLinks(units, io.up) // a group incumbent whose link is down dies at once, any other after two cycles
-	groupKeys := failover.ProbeKeys(units)
+	groupKeys := groupProbeKeys(units)
 	// A fastest list's unit is handed in on every tick (the elector forgets a unit it is not given)
 	// but decides only on its own measurement cycle (fresh).
 	now := time.Now().UnixMilli()
@@ -206,6 +216,16 @@ func (s *Server) listFailoverTick(ctx context.Context) {
 			}
 		}
 		s.monitor.RecordSwitch(u.Group, u.Name, from, to)
+	}
+	// A table whose device went away and came back is empty, and nobody was electable: seeded as an Apply
+	// seeds it (failover.TableElector.Reseed). The large lists' routes went with the device too.
+	if back := elector.Reseed(units, routes, io.up); len(back) > 0 {
+		for _, u := range back {
+			log.Printf("list failover: %s (table %d) held no route (its tunnel's device went away or down); %s put back", u.Name, u.Key.Table, routes.live[false][u.Key.Table])
+		}
+		if err := s.syncRoutedTables(ctx, plan); err != nil {
+			log.Printf("fast path: %v", err)
+		}
 	}
 	// Both families follow one election. Moving only v4 left marked v6 on the dead member: into the
 	// dead tunnel while its device was up, out the WAN once the kernel flushed the route, and still out
@@ -257,6 +277,9 @@ func (s *Server) restoreLostTableRoutes(ctx context.Context, plan *pbr.Plan, pro
 			continue
 		}
 		for _, lost := range lostTableRoutes(plan, profile, tables, io.up) {
+			if v6 && pbr.IsCoreTunIface(lost.Iface) {
+				continue // refused by coreTunKeeper
+			}
 			if v6 && !io.carriesIPv6(lost.Iface) {
 				s.noteTableV6Refused(lost, io.refuseV6(ctx, lost.Table))
 				continue
@@ -289,11 +312,14 @@ func lostTableRoutes(plan *pbr.Plan, profile *model.Profile, live map[int]string
 		if egress.Kind != pbr.EgressInterface || egress.Table == 0 || egress.Iface == "" {
 			continue
 		}
-		if profile.GroupByID(egress.Tag) != nil {
+		// A TUN of the core's is the only way of its egress, a group's or a list's too: nothing elects it.
+		if profile.GroupByID(egress.Tag) != nil && !egress.Core {
 			continue // re-pointed from health by the loop above
 		}
-		if _, ok := model.ListEgressID(egress.Tag); ok {
-			continue // a fastest list's table: the elector owns it, and may have emptied it on purpose
+		if id, ok := model.ListEgressID(egress.Tag); ok && !egress.Core {
+			if rl := profile.RoutingListByID(id); rl == nil || rl.Fastest != nil && rl.Fastest.Enabled {
+				continue // a fastest list's table: the elector owns it, and may have emptied it on purpose
+			}
 		}
 		if live[egress.Table] != "" {
 			continue // there, or pointing where someone else put it
@@ -418,10 +444,34 @@ func linkCarriesIPv6(name string) bool {
 		return true
 	}
 	b, err := os.ReadFile(filepath.Join(ipv6ConfDir, name, "disable_ipv6"))
-	if err != nil {
+	if err != nil || strings.TrimSpace(string(b)) == "1" {
 		return false
 	}
-	return strings.TrimSpace(string(b)) != "1"
+	return linkHasIPv6Address(name)
+}
+
+// ipv6AddrFile lists the kernel's IPv6 addresses, tunFlagsDir its devices; variables for tests.
+var ipv6AddrFile, tunFlagsDir = "/proc/net/if_inet6", "/sys/class/net"
+
+// linkHasIPv6Address is false for a kernel tunnel whose configuration gives it no IPv6 address: its
+// provider carries IPv4 only, and IPv6 sent into it is dropped with no answer, so every connection to an
+// IPv6 address of the list hung until the client gave up. A TUN device is a program's, which may take
+// IPv6 without an address of its own; an address list that cannot be read says nothing.
+func linkHasIPv6Address(name string) bool {
+	if _, err := os.Stat(filepath.Join(tunFlagsDir, name, "tun_flags")); err == nil {
+		return true
+	}
+	b, err := os.ReadFile(ipv6AddrFile)
+	if err != nil {
+		return true
+	}
+	// addr ifindex prefixlen scope flags devname; scope 20 is link-local
+	for _, ln := range strings.Split(string(b), "\n") {
+		if f := strings.Fields(ln); len(f) == 6 && f[5] == name && f[3] != "20" {
+			return true
+		}
+	}
+	return false
 }
 
 // writeTableUnreachableV6 makes a table answer IPv6 with "no route", so a client gives up on IPv6 at
@@ -439,8 +489,8 @@ func writeTableUnreachableV6(ctx context.Context, table int) error {
 func readTableRoutes(ctx context.Context, v6 bool) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, listFailoverTimeout)
 	defer cancel()
-	return runHostCommandBounded(ctx, listFailoverTimeout, kernelCounterOutputLimit,
-		applyHostCommandWaitDelay, "ip", familyArgs(v6, "route", "show", "table", "all")...)
+	return runHostCommandKeeping(ctx, listFailoverTimeout, kernelCounterOutputLimit,
+		applyHostCommandWaitDelay, defaultRouteLine, "ip", familyArgs(v6, "route", "show", "table", "all")...)
 }
 
 func writeTableDefault(ctx context.Context, v6 bool, iface string, table int) error {
@@ -499,7 +549,7 @@ func (s *Server) kernelElectableMembers() map[string][]string {
 	ifaceOf := kernelIfaceByEndpoint(&profile, s.appliedKernelDevices())
 	out := map[string][]string{}
 	for _, egress := range plan.Egresses {
-		if egress.Kind != pbr.EgressInterface || egress.Table == 0 {
+		if egress.Kind != pbr.EgressInterface || egress.Table == 0 || egress.Core { // the core chooses there
 			continue
 		}
 		group := profile.GroupByID(egress.Tag)
@@ -801,4 +851,9 @@ func orNone(s string) string {
 		return "(none)"
 	}
 	return s
+}
+
+// groupProbeKeys is every measurement the units can be judged by, their backup targets included.
+func groupProbeKeys(units []failover.TableUnit) []failover.ProbeKey {
+	return append(failover.ProbeKeys(units), failover.BackupKeys(units, nil)...)
 }

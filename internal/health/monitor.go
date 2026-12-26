@@ -11,6 +11,7 @@ import (
 	"errors"
 	"net/netip"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -147,6 +148,8 @@ type View struct {
 	// CauseID names the cause for a reader that words it itself: causeEngineMissing, causeNoResponse,
 	// or the kb entry's id.
 	CauseID string `json:"cause_id,omitempty"`
+	// NoAnswer: the last tick got no answer from this endpoint, and the local-fault gate kept its State.
+	NoAnswer bool `json:"no_answer,omitempty"`
 }
 
 // Monitor probes targets and accumulates their stats.
@@ -155,19 +158,23 @@ type Monitor struct {
 	// startedAt is when Run began (unix ms), 0 before; see stat.atStart.
 	startedAt  int64
 	stats      map[string]*stat
-	localFault bool // last tick saw EVERY endpoint down at once ⇒ likely local uplink, not N exits
+	localFault bool            // last tick saw EVERY endpoint down at once ⇒ likely local uplink, not N exits
+	held       map[string]bool // endpoints whose failed probe that gate held back in the last tick (View.NoAnswer)
 	// probeFails counts each endpoint's consecutive Down probes, leaving out those the local-fault
 	// gate held back. coldAfter of them make the endpoint cold (see pickProbes); coldCursor is where
 	// the next tick's share of the cold ones starts.
 	probeFails map[string]int
 	coldCursor int
-	clash      *clash.Client
-	store      *store.Store
-	logs       LogSource
-	demo       bool
-	testURL    string
-	interval   time.Duration
-	timeoutMS  int
+	// onBackup holds the endpoints asked by the backup of the default address (probeTarget), with how
+	// many times in a row it answered.
+	onBackup  map[string]int
+	clash     *clash.Client
+	store     *store.Store
+	logs      LogSource
+	demo      bool
+	testURL   string
+	interval  time.Duration
+	timeoutMS int
 	// probeHeadroom is what one probe gets on top of timeoutMS: the HTTP round trip to the Clash API.
 	probeHeadroom time.Duration
 	// ifaceBytesFn reads a kernel iface's cumulative rx/tx byte counters (injectable for tests;
@@ -196,12 +203,12 @@ type Monitor struct {
 	// log-derived cause rather than guessing.
 	coreMu        sync.RWMutex
 	coreAvailable func() bool
+	nameNotFound  func(id string) bool
 
 	causeMu      sync.Mutex
-	causeID      string
-	causeTitle   string
-	causeFix     string
-	causeExpires int64 // unix ms; cache valid while nowMS() < causeExpires
+	causeOwn     map[string]failureCause // by the exit the log line names
+	causeGeneral *failureCause           // from the newest line that names no exit; nil = none
+	causeExpires int64                   // unix ms; cache valid while nowMS() < causeExpires
 
 	// Failover log (see events.go). Guarded by mu, because an event must never describe a
 	// transition that was not also committed under the same lock.
@@ -229,6 +236,14 @@ func (m *Monitor) SetCoreAvailable(fn func() bool) {
 	m.coreMu.Unlock()
 }
 
+// SetNameNotFound installs what knows the exits whose server's name was not found, where the core cannot say
+// so in its log: it was given an address that stands in for the server.
+func (m *Monitor) SetNameNotFound(fn func(id string) bool) {
+	m.coreMu.Lock()
+	m.nameNotFound = fn
+	m.coreMu.Unlock()
+}
+
 func (m *Monitor) coreState() (available, known bool) {
 	m.coreMu.RLock()
 	fn := m.coreAvailable
@@ -252,7 +267,7 @@ func NewMonitor(cl *clash.Client, st *store.Store, logs LogSource, demo bool) *M
 		store:         st,
 		logs:          logs,
 		demo:          demo,
-		testURL:       "http://cp.cloudflare.com/generate_204",
+		testURL:       model.DefaultHealthURL,
 		interval:      10 * time.Second,
 		timeoutMS:     5000,
 		probeHeadroom: 5 * time.Second,
@@ -420,13 +435,62 @@ func eventKindFor(from, to State) string {
 	return ""
 }
 
+// backupStay is how many answers in a row the backup address gives before the default one is asked again.
+const backupStay = 30
+
+// probeTarget is probe with a second address behind the default one: an endpoint the default address
+// did not answer through is asked by another operator's next time, and stays with it while it answers.
+// One operator's outage is then a single failed probe (flapThreshold needs two in a row), and a dead
+// exit costs what it did: one probe, never two. An address the operator chose is asked alone.
+//
+// The default address is asked again after backupStay answers. When it still fails, that probe says
+// nothing about an exit the backup has just answered through for minutes: it is Unknown, which holds
+// the state and counts for nobody. Counted, it made a group with "failed checks before switching" at 1
+// leave a working exit every five minutes.
+func (m *Monitor) probeTarget(ctx context.Context, tg target) (State, int) {
+	def, backup := tg.testURL == "" || tg.testURL == model.DefaultHealthURL, (*model.Health)(nil).BackupURLs()[0]
+	if tg.iface != "" {
+		def, backup = ifaceProbeHost(tg.testURL) == defaultIfaceProbeHost, backupIfaceProbeHost
+	}
+	if !def {
+		return m.probe(ctx, tg.id, tg.testURL, tg.iface)
+	}
+	m.mu.Lock()
+	stayed, second := m.onBackup[tg.id]
+	again := second && stayed >= backupStay
+	second = second && !again
+	m.mu.Unlock()
+	testURL := tg.testURL
+	if second {
+		testURL = backup
+	}
+	st, ms := m.probe(ctx, tg.id, testURL, tg.iface)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	switch {
+	case st == Down && !second:
+		if m.onBackup == nil {
+			m.onBackup = map[string]int{}
+		}
+		m.onBackup[tg.id] = 0
+		if again {
+			return Unknown, 0
+		}
+	case st == Down, st == Alive && again:
+		delete(m.onBackup, tg.id)
+	case st == Alive && second:
+		m.onBackup[tg.id]++
+	}
+	return st, ms
+}
+
 // probe checks a target's reachability. A native interface-backed endpoint
 // (AmneziaWG/WireGuard nwgN — iface set) is NOT a Clash proxy, so it is probed by
 // pinging through that kernel interface; everything else uses the Clash delay test
 // through proxy id (testURL = the per-tunnel health target, else the default).
 func (m *Monitor) probe(ctx context.Context, id, testURL, iface string) (State, int) {
 	if iface != "" {
-		alive, ms, ran := netdiag.ReachableViaIfaceProbe(ctx, iface, ifaceProbeHost(testURL), 3)
+		alive, ms, ran := pingViaIface(ctx, iface, ifaceProbeHost(testURL), 3)
 		if !ran {
 			// The probe never executed (no ping on this PATH, the interface is gone, the context
 			// was cancelled). Reporting Down here would mark every native tunnel dead on such a
@@ -459,6 +523,12 @@ func (m *Monitor) probe(ctx context.Context, id, testURL, iface string) (State, 
 // defaultIfaceProbeHost is what a kernel interface-backed exit is pinged at when its health-check
 // target names no address.
 const defaultIfaceProbeHost = "1.1.1.1"
+
+// backupIfaceProbeHost is asked when that one does not answer (probeTarget): another operator's.
+const backupIfaceProbeHost = "8.8.8.8"
+
+// pingViaIface is a var for tests.
+var pingViaIface = netdiag.ReachableViaIfaceProbe
 
 // ifaceProbeHost is the address a kernel interface-backed exit is pinged at: its own health-check
 // target when that names an address (a bare IP, or a URL whose host is one), else
@@ -595,7 +665,7 @@ func (m *Monitor) tick(ctx context.Context) {
 			// The budget starts when the probe does, not while it waits for its turn.
 			pctx, cancel := context.WithTimeout(ctx, probeBudget)
 			defer cancel()
-			states[i], lats[i] = m.probe(pctx, tg.id, tg.testURL, tg.iface)
+			states[i], lats[i] = m.probeTarget(pctx, tg)
 		}(i, tg)
 	}
 	wg.Wait()
@@ -697,6 +767,15 @@ func (m *Monitor) applyResultsWithGroups(tgs []target, groups []model.Group, sta
 	m.mu.Lock()
 	localFault := m.localFaultLocked(tgs, states)
 	m.localFault = localFault
+	m.held = nil
+	for i, tg := range tgs {
+		if localFault && tg.kind == "endpoint" && states[i] == Down {
+			if m.held == nil {
+				m.held = make(map[string]bool, len(tgs))
+			}
+			m.held[tg.id] = true
+		}
+	}
 	m.mu.Unlock()
 	for i, tg := range tgs {
 		if tg.kind != "endpoint" {
@@ -864,6 +943,11 @@ func (m *Monitor) pruneStats(tgs []target) {
 	for id := range m.stats {
 		if _, ok := live[id]; !ok {
 			delete(m.stats, id)
+		}
+	}
+	for id := range m.onBackup {
+		if _, ok := live[id]; !ok {
+			delete(m.onBackup, id)
 		}
 	}
 	m.mu.Unlock()
@@ -1063,7 +1147,7 @@ func (m *Monitor) ProbeOne(ctx context.Context, id string) View {
 	}
 	tctx, cancel := context.WithTimeout(ctx, time.Duration(m.timeoutMS)*time.Millisecond+m.probeHeadroom)
 	defer cancel()
-	st, lat := m.probe(tctx, id, tgt.testURL, tgt.iface)
+	st, lat := m.probeTarget(tctx, tgt)
 	if st == Alive {
 		// An exit that answers a test asked for by hand is probed on every tick again.
 		m.mu.Lock()
@@ -1095,6 +1179,7 @@ func (m *Monitor) Snapshot() []View {
 	views := make([]View, 0, len(tgs))
 	for _, tg := range tgs {
 		v := toView(tg.id, m.stats[tg.id], now)
+		v.NoAnswer = m.held[tg.id]
 		if v.Name == "" {
 			v.Name = tg.name
 		}
@@ -1125,7 +1210,8 @@ func (m *Monitor) Snapshot() []View {
 	}
 	for i := range views {
 		if views[i].CauseID != causeTunnelNotRunning {
-			applyCannotRun(&views[i], engines[views[i].ID], ifaceOf[views[i].ID], coreKnown, coreAvail)
+			applyCannotRun(&views[i], engines[views[i].ID], ifaceOf[views[i].ID], coreKnown, coreAvail,
+				m.pluginBinaryMissing(views[i].ID, engines[views[i].ID]))
 		}
 	}
 	// A group selector can't be Clash-delay-probed, so derive its health from its members:
@@ -1248,10 +1334,6 @@ func (m *Monitor) Snapshot() []View {
 			break
 		}
 	}
-	// causeFor scans the whole engine log and is identical for every down target,
-	// so compute it once per snapshot rather than re-scanning per down endpoint.
-	var id, cause, fix string
-	var computed bool
 	// Endpoints the applied plane carries natively (a WireGuard compiled to a kernel tunnel) do not need
 	// the core even though their engine reads sing-box: a down one is not "install sing-box".
 	m.interfaceMu.Lock()
@@ -1274,11 +1356,8 @@ func (m *Monitor) Snapshot() []View {
 				views[i].CauseID, views[i].Cause, views[i].CauseFix = causeEngineMissing, t, f
 				continue
 			}
-			if !computed {
-				id, cause, fix = m.causeFor()
-				computed = true
-			}
-			views[i].CauseID, views[i].Cause, views[i].CauseFix = id, cause, fix
+			views[i].CauseID, views[i].Cause, views[i].CauseFix = m.causeFor(views[i].ID,
+				engines[views[i].ID] == model.EngineSingBox && native[views[i].ID] == "")
 		}
 	}
 	return views
@@ -1287,6 +1366,7 @@ func (m *Monitor) Snapshot() []View {
 func (m *Monitor) viewWithCause(id string) View {
 	m.mu.Lock()
 	v := toView(id, m.stats[id], nowMS())
+	v.NoAnswer = m.held[id]
 	m.mu.Unlock()
 	if m.applyNotRunning(&v, nowMS()) {
 		return v
@@ -1310,7 +1390,7 @@ func (m *Monitor) viewWithCause(id string) View {
 			break
 		}
 	}
-	if applyCannotRun(&v, engine, iface, coreKnown, coreAvail) || v.State != "down" {
+	if applyCannotRun(&v, engine, iface, coreKnown, coreAvail, m.pluginBinaryMissing(id, engine)) || v.State != "down" {
 		return v
 	}
 	st, known := m.pluginState(id)
@@ -1322,23 +1402,41 @@ func (m *Monitor) viewWithCause(id string) View {
 		v.CauseID, v.Cause, v.CauseFix = causeEngineMissing, t, f
 		return v
 	}
-	v.CauseID, v.Cause, v.CauseFix = m.causeFor()
+	v.CauseID, v.Cause, v.CauseFix = m.causeFor(id, engine == model.EngineSingBox && iface == "")
 	return v
 }
 
-// causeFor returns the probable failure cause, reusing a recently-derived result
-// within causeTTLms so a persistently-down target does not re-scan the engine log
-// on every tick/snapshot. The cause is global (not per-target) so one entry suffices.
-func (m *Monitor) causeFor() (id, title, fix string) {
+type failureCause struct{ id, title, fix string }
+
+// causeFor returns the probable cause of exit's failure: what the engine log says of that exit, else,
+// for an exit the core itself carries (inCore), its newest line that names no exit, else a generic
+// timeout explanation. A line about another exit is never used: a WireGuard tunnel that went quiet was
+// shown with the Reality error of the connection beside it. The log is scanned once per causeTTLms for
+// all of them, so persistently-down targets do not re-scan it on every tick and snapshot.
+func (m *Monitor) causeFor(exit string, inCore bool) (id, title, fix string) {
+	m.coreMu.RLock()
+	notFound := m.nameNotFound
+	m.coreMu.RUnlock()
+	if notFound != nil && notFound(exit) {
+		if mm := kb.Match("no such host"); len(mm) != 0 {
+			return mm[0].ID, mm[0].Title, mm[0].Fix
+		}
+	}
 	now := nowMS()
 	m.causeMu.Lock()
 	defer m.causeMu.Unlock()
-	if now < m.causeExpires {
-		return m.causeID, m.causeTitle, m.causeFix
+	if now >= m.causeExpires {
+		m.causeOwn, m.causeGeneral = m.loggedCauses()
+		m.causeExpires = now + causeTTLms
 	}
-	id, title, fix = m.deriveCause()
-	m.causeID, m.causeTitle, m.causeFix, m.causeExpires = id, title, fix, now+causeTTLms
-	return id, title, fix
+	if c, ok := m.causeOwn[exit]; ok {
+		return c.id, c.title, c.fix
+	}
+	if c := m.causeGeneral; c != nil && inCore {
+		return c.id, c.title, c.fix
+	}
+	return causeNoResponse, "No response (timed out or blocked)",
+		"Run Diagnostics (ping/traceroute) to the server. If the path is filtered (DPI/TSPU), try a camouflaged transport (Reality/WS-CDN) or AmneziaWG."
 }
 
 // The causes the monitor words itself, as CauseID names them; a kb match is named by its entry.
@@ -1380,14 +1478,13 @@ func coreMissingCause(engine model.Engine, coreKnown, coreAvailable bool) (title
 // the carrier exists is a fact about the router; a probe cannot outvote it. An exit with a kernel
 // interface of its own (iface) does not need the core whatever its engine reads, so it is left to its
 // probe. Only stated when core availability is KNOWN, for the reason coreMissingCause gives.
-func applyCannotRun(v *View, engine model.Engine, iface string, coreKnown, coreAvailable bool) bool {
+func applyCannotRun(v *View, engine model.Engine, iface string, coreKnown, coreAvailable, pluginMissing bool) bool {
 	if iface != "" || !coreKnown || coreAvailable {
 		return false
 	}
 	title, fix := coreMissingCause(engine, coreKnown, coreAvailable)
 	if engine == model.EngineByeDPI {
-		title, fix = "The engine this exit needs is not installed",
-			"Install sing-box on the Components page: it is what sends a routing list to ByeDPI."
+		title, fix = "The engine this exit needs is not installed", byedpiCoreMissingFix(pluginMissing)
 	}
 	if title == "" {
 		return false
@@ -1400,19 +1497,47 @@ func applyCannotRun(v *View, engine model.Engine, iface string, coreKnown, coreA
 	return true
 }
 
-// deriveCause scans recent engine log lines (newest first) for a known error and
-// returns its title + fix; falls back to a generic timeout explanation.
-func (m *Monitor) deriveCause() (id, title, fix string) {
-	if m.logs != nil {
-		lines := m.logs.LogLines()
-		for i := len(lines) - 1; i >= 0; i-- {
-			if mm := kb.Match(lines[i]); len(mm) > 0 {
-				return mm[0].ID, mm[0].Title, mm[0].Fix
+// logExit is how sing-box names the exit a log line is about ("... using outbound/vless[de]: ...").
+// The tag is the connection's ID (generator).
+var logExit = regexp.MustCompile(`\b(?:outbound|endpoint)/[a-z0-9_-]+\[([^\]]+)\]`)
+
+// loggedCauses scans the recent engine log lines, newest first, for known errors: the newest one of each
+// exit, and the newest that names none.
+func (m *Monitor) loggedCauses() (own map[string]failureCause, general *failureCause) {
+	if m.logs == nil {
+		return nil, nil
+	}
+	own = map[string]failureCause{}
+	lines := m.logs.LogLines()
+	for i := len(lines) - 1; i >= 0; i-- {
+		exits := logExit.FindAllStringSubmatch(lines[i], -1)
+		if len(exits) == 0 && general != nil {
+			continue
+		}
+		wanted := len(exits) == 0
+		for _, x := range exits {
+			if _, seen := own[x[1]]; !seen {
+				wanted = true
+			}
+		}
+		if !wanted {
+			continue
+		}
+		mm := kb.Match(lines[i])
+		if len(mm) == 0 {
+			continue
+		}
+		c := failureCause{mm[0].ID, mm[0].Title, mm[0].Fix}
+		if len(exits) == 0 {
+			general = &c
+		}
+		for _, x := range exits {
+			if _, seen := own[x[1]]; !seen {
+				own[x[1]] = c
 			}
 		}
 	}
-	return causeNoResponse, "No response (timed out or blocked)",
-		"Run Diagnostics (ping/traceroute) to the server. If the path is filtered (DPI/TSPU), try a camouflaged transport (Reality/WS-CDN) or AmneziaWG."
+	return own, general
 }
 
 func toView(id string, s *stat, now int64) View {

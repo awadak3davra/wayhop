@@ -6,5 +6,5 @@
 window.WR_DICTS = window.WR_DICTS || {};
 window.WR_LANGS = [{"code":"auto","name":"Auto (browser)"},{"code":"en","name":"English"},{"code":"ru","name":"Русский"},{"code":"fa","name":"فارسی"},{"code":"tr","name":"Türkçe"},{"code":"es","name":"Español"},{"code":"fr","name":"Français"},{"code":"de","name":"Deutsch"},{"code":"pt","name":"Português"},{"code":"uk","name":"Українська"},{"code":"be","name":"Беларуская"},{"code":"zh-CN","name":"简体中文"}];
 window.WR_RTL = ["fa"];
-window.WR_I18N_VERSION = "dfe96ea838984647167ce7e5c7f08217847cf4a60c7e9884e46741f816dcb353";
-window.WR_I18N_PAGES = ["page-api","page-connections","page-diagnostics","page-dns","page-failover","page-routing","page-server","page-telegram","page-updater"];
+window.WR_I18N_VERSION = "1512c642164a1518c4c9ef7c5da6fe86a569a8fa962bcc0c6ab2442c7da718f1";
+window.WR_I18N_PAGES = ["page-api","page-connections","page-dashboard","page-diagnostics","page-dns","page-errors","page-failover","page-routing","page-server","page-telegram","page-updater","review"];

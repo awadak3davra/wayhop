@@ -67,6 +67,9 @@ func TestAnEventAppendedLateIsStillNews(t *testing.T) {
 // shows it on one line, so no line of a message opens a tag it does not close, and the summary after
 // quiet hours, built from first lines, stays valid HTML.
 func TestNamesStayOnOneLine(t *testing.T) {
+	if got := esc("a\u202eb\u2066c\u2069\u2028d"); got != "abc d" {
+		t.Errorf("direction marks and line separators stayed: %q", got)
+	}
 	if got := esc("NL\nAmsterdam\r\t<b>\x00"); got != "NL Amsterdam  &lt;b&gt;" {
 		t.Fatalf("esc %q", got)
 	}

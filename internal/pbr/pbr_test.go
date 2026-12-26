@@ -384,7 +384,8 @@ func TestRenderNft_OffloadSoftware(t *testing.T) {
 	for _, want := range []string{
 		"add flowtable inet wayhop_pbr ft {", "hook ingress priority filter - 1;", "devices = { br-lan, eth1 };",
 		"add chain inet wayhop_pbr wr_offload {", "type filter hook forward priority filter - 1; policy accept;",
-		"meta mark & 0x00ff0000 != 0x0 return", "meta l4proto { tcp, udp } flow add @ft",
+		"meta mark & 0x00ff0000 != 0x0 return\nadd rule inet wayhop_pbr wr_offload ct mark & 0x00ff0000 != 0x0 return\n",
+		"meta l4proto { tcp, udp } flow add @ft",
 	} {
 		if !strings.Contains(off, want) {
 			t.Errorf("RenderOffload missing %q\n---\n%s", want, off)

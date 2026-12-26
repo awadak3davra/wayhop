@@ -112,13 +112,18 @@ func isDefaultDevRoute(c string) bool {
 	return strings.Contains(c, "route replace default dev ")
 }
 
-// isMissingDeviceErr reports whether err is iproute2's "device is absent" failure. ExecRunner wraps
-// the command's stderr into the error (`%w: %s`), so a down tunnel surfaces as "... Cannot find
-// device \"awgN\"" / "No such device"; a generic error (e.g. a real apply fault) does not match and
-// stays fatal.
-func isMissingDeviceErr(err error) bool {
-	s := strings.ToLower(err.Error())
-	return strings.Contains(s, "cannot find device") || strings.Contains(s, "no such device")
+// isMissingDeviceErr reports whether err is `ip`'s "device is absent" failure. ExecRunner wraps the
+// command's stderr into the error (`%w: %s`); a generic error (e.g. a real apply fault) does not match
+// and stays fatal.
+func isMissingDeviceErr(err error) bool { return SaysNoDevice(err.Error()) }
+
+// SaysNoDevice reports whether an `ip` answer says that the device it was given is absent: iproute2's
+// 'Cannot find device "awg0"', BusyBox's "can't find device 'awg0'" (the `ip` of a stock OpenWrt), or
+// the kernel's own "No such device".
+func SaysNoDevice(answer string) bool {
+	s := strings.ToLower(answer)
+	return strings.Contains(s, "cannot find device") || strings.Contains(s, "can't find device") ||
+		strings.Contains(s, "no such device")
 }
 
 // TeardownResult is what a teardown actually achieved.

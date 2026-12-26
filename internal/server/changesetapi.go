@@ -48,7 +48,12 @@ func (s *Server) handleChangeSetUndo(w http.ResponseWriter, r *http.Request) {
 		writeErrNoStore(w, http.StatusConflict, "the applied configuration changed since you reviewed it — reload the change list and review again")
 		return
 	}
+	s.undoTo(w, base, body.UndoRequest)
+}
 
+// undoTo takes the saved state back to base, as far as req asks, and answers with what is pending over
+// the applied one then. Caller holds applyMu.
+func (s *Server) undoTo(w http.ResponseWriter, base *appliedRevision, req changeset.UndoRequest) {
 	// applyMu does not stop the other writers: a Settings save takes only cfgMu, and a feed refresh or
 	// a native-tunnel reconcile only the store's lock. So neither write below may start from a copy
 	// read before it waited. The profile undo is computed INSIDE the store's write lock from the
@@ -59,7 +64,7 @@ func (s *Server) handleChangeSetUndo(w http.ResponseWriter, r *http.Request) {
 	var newCfg config.Config
 	var undoErr, invalid error
 	err := s.store.Reconcile(func(p *model.Profile) bool {
-		np, nc, err := changeset.Undo(base.Desired.Profile, *p, base.Desired.Config, curCfg, body.UndoRequest)
+		np, nc, err := changeset.Undo(base.Desired.Profile, *p, base.Desired.Config, curCfg, req)
 		if err != nil {
 			undoErr = err
 			return false
@@ -98,6 +103,9 @@ func (s *Server) handleChangeSetUndo(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErrNoStore(w, http.StatusServiceUnavailable, "the saved configuration is changing — retry")
 		return
+	}
+	if now := s.appliedBaseline(); now != nil && now.Desired != nil {
+		base = now // going back to earlier settings: what waits is the difference to what runs
 	}
 	cs := changeset.Diff(base.Rev, desired.DesiredRev, base.Desired.Profile, desired.Profile, base.Desired.Config, desired.Config)
 	writeJSONNoStore(w, http.StatusOK, map[string]any{

@@ -36,6 +36,12 @@ func TestIptablesInboundGuardOrder(t *testing.T) {
 	}
 	restore := "-j CONNMARK --restore-mark --nfmask 0x00ff0000 --ctmask 0x00ff0000"
 	reply := "-m conntrack --ctdir REPLY -j RETURN"
+	// An IPv6 reply first loses a tunnel's mark: with it the reply went back into the tunnel, as only the
+	// private destinations are looked up in the main table and a LAN's delegated prefix is public.
+	unmark6 := "-m conntrack --ctdir REPLY -m mark ! --mark 0x00ff0000/0x00ff0000 -j MARK --set-xmark 0x00000000/0x00ff0000"
+	if n := strings.Count(mangleRestoreRules(script), unmark6); n != 1 || strings.Contains(script, "\niptables -t mangle -A WR_PREROUTING "+unmark6) {
+		t.Fatalf("the mark is taken from %d families' replies, want IPv6 alone:\n%s", n, script)
+	}
 	wan := "-i ppp0 -j RETURN"
 	rules := strings.Split(strings.TrimSpace(mangleRestoreRules(script)), "\n")
 	blocks := 0
@@ -44,6 +50,12 @@ func TestIptablesInboundGuardOrder(t *testing.T) {
 			continue
 		}
 		blocks++
+		if blocks == 2 {
+			if i+1 >= len(rules) || !strings.HasSuffix(rules[i+1], " "+unmark6) {
+				t.Fatalf("IPv6: want the replies' mark taken after the restore:\n%s", strings.Join(rules, "\n"))
+			}
+			i++
+		}
 		if i+3 >= len(rules) || !strings.HasSuffix(rules[i+1], " "+reply) || !strings.HasSuffix(rules[i+2], " "+wan) ||
 			!strings.Contains(rules[i+3], "--match-set wr_list_") {
 			t.Fatalf("want restore, reply return, WAN return, zones:\n%s", strings.Join(rules, "\n"))
@@ -54,8 +66,11 @@ func TestIptablesInboundGuardOrder(t *testing.T) {
 	}
 	for _, ipt := range []string{"iptables", "ip6tables"} {
 		for _, ch := range []string{"WR_PREROUTING", "WR_PREROUTING_S"} {
-			want := ipt + " -t mangle -A " + ch + " " + restore + "\n" +
-				ipt + " -t mangle -A " + ch + " " + reply + "\n" +
+			want := ipt + " -t mangle -A " + ch + " " + restore + "\n"
+			if ipt == "ip6tables" {
+				want += ipt + " -t mangle -A " + ch + " " + unmark6 + "\n"
+			}
+			want += ipt + " -t mangle -A " + ch + " " + reply + "\n" +
 				ipt + " -t mangle -A " + ch + " " + wan + "\n"
 			if !strings.Contains(script, want) {
 				t.Fatalf("fallback of %s %s lacks the guard after the restore:\n%s", ipt, ch, script)

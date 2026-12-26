@@ -111,7 +111,7 @@ func (b DeviceBinding) Apply(r Runner) (ApplyResult, error) {
 	if len(b.Commands) == 0 {
 		return res, fmt.Errorf("bind %s: the zone no longer lists the device and this plan adds nothing; the plan is stale", b.Device)
 	}
-	return res, stageVerifyCommit(sh, &res, "bind "+b.Device, b.Commands, b.Commit, b.VerifyAgainst)
+	return res, stageVerifyCommit(sh, &res, "bind "+b.Device, asListEdits(before, b.Commands), b.Commit, b.VerifyAgainst)
 }
 
 // DeviceUnbinding is the plan that takes Device out of every zone that lists it.
@@ -178,7 +178,7 @@ func (u DeviceUnbinding) Apply(r Runner) (ApplyResult, error) {
 			return res, fmt.Errorf("unbind %s: the firewall changed after this plan was built (%s)", u.Device, res.Preflight[0])
 		}
 	}
-	return res, stageVerifyCommit(sh, &res, "unbind "+u.Device, u.Commands, u.Commit, u.VerifyRemoved)
+	return res, stageVerifyCommit(sh, &res, "unbind "+u.Device, asListEdits(before, u.Commands), u.Commit, u.VerifyRemoved)
 }
 
 // firewallUnstaged returns `uci show firewall`, refusing when something else is staged for the

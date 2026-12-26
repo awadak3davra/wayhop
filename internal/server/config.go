@@ -15,9 +15,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"wayhop/internal/binstore"
 	"wayhop/internal/config"
+	"wayhop/internal/generator"
 )
 
 // config returns a value snapshot of the live config taken under cfgMu. ALL
@@ -69,10 +71,27 @@ func (s *Server) config() config.Config {
 func (s *Server) allowedHosts() []string {
 	s.cfgMu.Lock()
 	defer s.cfgMu.Unlock()
-	if len(s.cfg.AllowedHosts) == 0 {
+	// wayhop.lan, which the router's own DNS answers while WayHop keeps the panel's certificate, or
+	// while the certificate in service carries that name or cannot be used (panelhosts.go): a name the
+	// docs tell people to open must not be refused at the door. The certificate's own names are panelCertHosts, allowed
+	// over TLS only.
+	var names []string
+	if t := s.cfg.PanelTLS; t != nil && (t.ACME != nil || s.panelCert == nil || slices.Contains(s.panelCert.Names(), panelLocalName)) {
+		names = append(names, panelLocalName)
+	}
+	if len(s.cfg.AllowedHosts) == 0 && len(names) == 0 {
 		return nil
 	}
-	return append([]string(nil), s.cfg.AllowedHosts...)
+	return append(append([]string(nil), s.cfg.AllowedHosts...), names...)
+}
+
+// panelCertHosts is the HTTPS certificate's own names (paneltls.go), the operator's domain or the
+// name service's wildcard, which they would otherwise have to repeat in allowed_hosts. The Host guard
+// lets them in over TLS only (hostDecider.allowConn).
+func (s *Server) panelCertHosts() []string {
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+	return append(s.panelCert.Names(), s.panelCert.Wildcards()...)
 }
 
 // allowAnyHost reports the explicit compatibility opt-out from the Host allow-list. It is read per
@@ -113,6 +132,9 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 	cfg.Telegram = cfg.Telegram.Redacted()
 	// GET /api/telegram-bridge is where the secret is shown, inside the link a client needs.
 	cfg.TelegramBridge = cfg.TelegramBridge.Redacted()
+	// GET /api/panel/tls shows the panel's certificate settings, without the DNS provider token. Not
+	// masked but left out: a Settings save never writes panel_tls back (applyConfigFields).
+	cfg.PanelTLS, cfg.PanelTLSKept = nil, false
 	writeJSON(w, http.StatusOK, configWithRev{Config: cfg, Rev: rev})
 }
 
@@ -226,12 +248,20 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if name := widensPanelAccess(old, *in); name != "" && byAPIToken(r) {
+		writeAuthError(w, http.StatusForbidden, AuthCodeTokenScope, "an API token may not change who can reach the panel ("+name+"): do it in Settings, signed in")
+		return
+	}
+	if name := choosesRootProgram(old, *in); name != "" && byAPIToken(r) {
+		writeAuthError(w, http.StatusForbidden, AuthCodeTokenScope, "an API token may not choose the programs this router runs ("+name+"): do it in Settings, signed in")
+		return
+	}
 	if code, msg := s.gateRoutingMode(r.Context(), old, *in); code != 0 {
 		writeErr(w, code, msg)
 		return
 	}
-	// A body that leaves a path out (a script's partial save, an older page) keeps the stored one:
-	// an empty core path is no setting, and it used to be stored as one.
+	// An emptied path keeps the stored one: an empty core path is no setting, and it used to be stored
+	// as one.
 	if in.SingBox.Bin == "" {
 		in.SingBox.Bin = old.SingBox.Bin
 	}
@@ -247,11 +277,26 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "this page is open through a proxy on the router (KeenDNS), and switching that access off would cut this session; switch it off from the local network")
 		return
 	}
+	// Nor on while the panel asks nobody for a password: KeenDNS would then hand every visitor from the
+	// internet the whole router. A router that has both already keeps them (its proxy may ask for a
+	// sign-in of its own) and is warned instead, in Settings and in the full check (openPanelRows).
+	if in.TrustProxyHeaders && !old.TrustProxyHeaders && s.openWithoutPassword() {
+		writeErr(w, http.StatusBadRequest, "this panel has no password: set one first, or anyone on the internet could control your router")
+		return
+	}
 	if why := changedPathProblem(old, *in); why != "" {
 		writeErr(w, http.StatusBadRequest, why)
 		return
 	}
 	if why := changedListenProblem(old, *in); why != "" {
+		writeErr(w, http.StatusBadRequest, why)
+		return
+	}
+	if why := loopbackListenProblem(old, *in, r); why != "" {
+		writeErr(w, http.StatusBadRequest, why)
+		return
+	}
+	if why := s.takenListenProblem(old, *in); why != "" {
 		writeErr(w, http.StatusBadRequest, why)
 		return
 	}
@@ -262,12 +307,31 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "failsafe target: enter a valid host or IP address")
 		return
 	}
+	silent := false
+	if t := in.FailSafe.Target; t != old.FailSafe.Target && t != "" {
+		if s.homeTarget(r.Context(), t) {
+			writeErr(w, http.StatusBadRequest, "failsafe target: "+t+" is inside your home, so it cannot show whether the internet works. Use 1.1.1.1")
+			return
+		}
+		silent = !in.Demo && s.silentTarget(r.Context(), t)
+	}
 	// Validate asks the webhook only for its scheme, so "https://" or "https://hook .test/h" was
 	// saved and every crash alert then failed unseen. A change must name a host; a stored one is left
 	// alone, as above.
 	if u := in.Watchdog.NotifyURL; u != old.Watchdog.NotifyURL && u != "" && !config.HTTPURLWithHost(u) {
 		writeErr(w, http.StatusBadRequest, "watchdog notify_url: enter a full address such as https://hook.example.com/path, with no spaces")
 		return
+	}
+	if u := in.Watchdog.NotifyURL; u != old.Watchdog.NotifyURL && u != "" {
+		if err := webhookProblem(u); err != nil {
+			writeErr(w, http.StatusBadRequest, "watchdog notify_url: "+err.Error())
+			return
+		}
+	}
+	// A save without If-Match is held to the settings it was read over: the fail-safe's checks above take
+	// seconds, and what another save changed meanwhile would be put back by a body that never named it.
+	if want == "" {
+		want = configRev(&old)
 	}
 	rev, err := s.persistConfigAt(in, want, nil)
 	if err != nil {
@@ -279,7 +343,44 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// rev is what the page's next save sends: its own save moved the revision on.
-	writeJSON(w, http.StatusOK, map[string]any{"saved": true, "restart_needed": restartNeeded(old, *in), "rev": rev})
+	resp := map[string]any{"saved": true, "restart_needed": restartNeeded(old, *in), "rev": rev}
+	if silent {
+		resp["failsafe_silent"] = true
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// widensPanelAccess names the setting by which a save lets in more than the saved settings do, or "".
+// An API token may not do that, as it may not touch the panel's certificate or its account: the way in
+// it opened (any Host, KeenDNS, another address) would stay open after the token is deleted.
+func widensPanelAccess(old, in config.Config) string {
+	_ = reconcileListen(&old) // as in was: the port written in one place only is not a change
+	switch {
+	case in.Listen != old.Listen:
+		return "listen"
+	case in.AllowAnyHost && !old.AllowAnyHost:
+		return "allow_any_host"
+	case in.TrustProxyHeaders && !old.TrustProxyHeaders:
+		return "trust_proxy_headers"
+	case slices.ContainsFunc(in.AllowedHosts, func(h string) bool { return !slices.Contains(old.AllowedHosts, h) }):
+		return "allowed_hosts"
+	}
+	return ""
+}
+
+// choosesRootProgram names the setting by which a save decides what runs on this router as root, or "": whose
+// builds WayHop installs as itself, which file it starts as sing-box, a core override that has the core
+// write files or start a program. Like the way in above, it would outlive the API token that set it.
+func choosesRootProgram(old, in config.Config) string {
+	switch {
+	case in.Updater.SelfRepo != old.Updater.SelfRepo && in.Updater.SelfRepo != "":
+		return "updater.self_repo"
+	case in.SingBox.Bin != old.SingBox.Bin:
+		return "singbox.bin"
+	case in.CoreOverride != old.CoreOverride && len(generator.OverrideWrites(in.CoreOverride)) > 0:
+		return "core_override"
+	}
+	return ""
 }
 
 // changedPathProblem says why a path a Settings save CHANGES cannot be taken, or "". The daemon
@@ -380,6 +481,53 @@ func changedListenProblem(old, in config.Config) string {
 	return ""
 }
 
+// loopbackListenProblem refuses to move the panel to 127.0.0.1 or ::1 for a request that did not come
+// over loopback itself. Copied from a guide "for safety", it left the panel answering the router alone,
+// and the way back was SSH. Over an SSH tunnel or a proxy on the router that address keeps working.
+func loopbackListenProblem(old, in config.Config, r *http.Request) string {
+	host, _, _ := net.SplitHostPort(in.Listen)
+	was, _, _ := net.SplitHostPort(old.Listen)
+	if ip := net.ParseIP(host); host == was || ip == nil || !ip.IsLoopback() {
+		return ""
+	}
+	if peer := peerIP(r); peer != nil && peer.IsLoopback() {
+		return ""
+	}
+	return "the panel address must be one your computer can open, and " + host + " opens on the router only: leave it empty"
+}
+
+// panelListen opens the panel's new address for takenListenProblem; a test seam.
+var panelListen = net.Listen
+
+// takenListenProblem says why the daemon could not open the panel's new address at its next start, or
+// "". It exits when it cannot, so a port another program holds took the panel away until someone edited
+// config.json over SSH. Asked by opening the address and closing it at once. Only a change is examined:
+// with -listen the page sends the file's port back with every save. The port the daemon answers on now
+// is its own, whatever has been saved since.
+func (s *Server) takenListenProblem(old, in config.Config) string {
+	host, _, _ := net.SplitHostPort(in.Listen)
+	was, _, _ := net.SplitHostPort(old.Listen)
+	if host == was && in.Ports.UI == old.Ports.UI {
+		return ""
+	}
+	bound := s.boundListen
+	if bound == "" {
+		bound = old.Listen
+	}
+	if _, port, err := net.SplitHostPort(bound); err == nil && port == strconv.Itoa(in.Ports.UI) {
+		return ""
+	}
+	ln, err := panelListen("tcp", in.Listen)
+	if err == nil {
+		ln.Close()
+		return ""
+	}
+	if errors.Is(err, syscall.EADDRINUSE) {
+		return fmt.Sprintf("ports.ui: port %d is already in use on this router, choose another one", in.Ports.UI)
+	}
+	return fmt.Sprintf("ports.ui: WayHop could not open port %d on this router, choose another one", in.Ports.UI)
+}
+
 // gateRoutingMode refuses a SWITCH to a routing mode this host cannot run. The mode decides which
 // planes Apply builds, and nothing on the server consulted the capability for it: a PUT (or a curl)
 // naming hybrid on a box with no kernel PBR was stored 200, and the panel then showed a mode the
@@ -424,13 +572,36 @@ func (s *Server) gateRoutingMode(ctx context.Context, old, next config.Config) (
 
 // decodeConfigBody decodes, reconciles, and validates a config request body,
 // returning a 400-worthy error for malformed JSON, a bad listen, or any value
-// that would not start (config.Validate). old is the saved config (see keepSavedBridge).
+// that would not start (config.Validate). old is the saved config (see keepSavedBlocks).
+//
+// A body that carries the revision it was read at ("rev", as GET /api/config gives it, or If-Match) is
+// the whole of the settings: what it lacks was taken out. Any other is read over a copy of the saved
+// ones, so what it leaves out stays as it is. Read over an empty config, a script that sent the one
+// setting it knows (with listen and ports, which a save refused to be without) also switched the gateway
+// off and wiped the webhook, the fail-safe's address, the core's controller and the download mirrors,
+// with a 200.
 func decodeConfigBody(r *http.Request, old config.Config) (*config.Config, error) {
 	var in config.Config
-	if err := decodeJSONBody(r.Body, &in); err != nil {
+	var body json.RawMessage
+	var read struct {
+		Rev string `json:"rev"`
+	}
+	if decodeJSONBody(r.Body, &body) != nil || json.Unmarshal(body, &read) != nil {
 		return nil, fmt.Errorf("invalid JSON body")
 	}
-	keepSavedBridge(&in, old)
+	if read.Rev == "" && ifMatchValue(r) == "" {
+		saved, err := json.Marshal(old) // through JSON: a decode must not write into slices and maps old shares
+		if err == nil {
+			err = json.Unmarshal(saved, &in)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("the saved settings could not be read: %w", err)
+		}
+	}
+	if json.Unmarshal(body, &in) != nil {
+		return nil, fmt.Errorf("invalid JSON body")
+	}
+	keepSavedBlocks(&in, old)
 	if err := reconcileListen(&in); err != nil {
 		return nil, err
 	}
@@ -592,20 +763,23 @@ func applyConfigFields(dst, in *config.Config) {
 	// NOT copied: Auth (credential setup/rotation only) + Subscription (managed by its import settings endpoint) + Features (per-plugin
 	// toggles/settings persisted via PUT /api/features/{id}, never the bulk Settings PUT)
 	// + Flash (flash-wear tuning, hand-edited in config.json and read at start; the page never sends it)
+	// + PanelTLS (the panel's HTTPS listener, the same: hand-edited, read at start)
 	// + IgnoredDrift (dismissed drift warnings, written by setIgnoredDrift). The Settings page
 	// never sends `ignored_drift`, so copying it here would silently wipe every dismissal on the
 	// next save of an unrelated setting — the same silent-drop class from the other direction.
 }
 
-// keepSavedBridge puts the saved Telegram bridge into a Settings save or an import before it is
+// keepSavedBlocks puts the saved Telegram bridge, bot and panel HTTPS into a Settings save or an import before it is
 // validated. The body's own telegram_bridge is never saved (applyConfigFields does not copy it), so
 // validating it checked something that would not exist: the page's copy, loaded whenever the page
 // was and possibly stale, with a masked secret. A stale copy refused saves for a bridge setting that
 // was no longer saved, and missed a new WayHop port landing on the bridge that was. With the saved
 // block in place, Validate's port check (config.TelegramBridgePortConflict) is the saved bridge
-// against the new ports.
-func keepSavedBridge(in *config.Config, old config.Config) {
-	in.TelegramBridge = old.TelegramBridge
+// against the new ports. The bot's block and panel_tls are the same case: not copied either, and a
+// settings file was refused whole over the other router's HTTPS port or bot.
+func keepSavedBlocks(in *config.Config, old config.Config) {
+	in.TelegramBridge, in.Telegram = old.TelegramBridge, old.Telegram
+	in.PanelTLS, in.PanelTLSKept = old.PanelTLS, old.PanelTLSKept
 }
 
 // restartNeeded reports whether moving old->nw requires a daemon restart to take
@@ -633,6 +807,10 @@ func (s *Server) handleConfigExport(w http.ResponseWriter, r *http.Request) {
 	cfg := s.config()
 	if r.URL.Query().Get("secrets") != "1" {
 		cfg = cfg.Redacted()
+	} else {
+		// Never the account's: an import does not take them, so in the file they serve only whoever
+		// finds it, to guess the password from its hash with no lockout in the way.
+		cfg.Auth = cfg.Redacted().Auth
 	}
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
@@ -663,14 +841,14 @@ func (s *Server) handleConfigImport(w http.ResponseWriter, r *http.Request) {
 	// Subscription is never applied (see applyConfigFields), so its sentinel is moot - except the
 	// two HWIDs, which the provider knows this router by: a router restored after a reflash with a
 	// new one would take another device slot. Checked here, before anything is saved. Nor is the
-	// backup's telegram_bridge applied: the saved one is what gets checked (keepSavedBridge).
+	// backup's telegram, telegram_bridge or panel_tls applied: the saved ones get checked (keepSavedBlocks).
 	hwid, genHWID, herr := restoredHWIDs(in.Subscription.HWID, in.Subscription.GeneratedHWID, old.Subscription)
 	if herr != nil {
 		writeErr(w, http.StatusBadRequest, herr.Error())
 		return
 	}
-	keepSavedBridge(&in, old)
 	kept := keepThisRouters(&in, old)
+	keepSavedBlocks(&in, old)
 	if err := reconcileListen(&in); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -696,7 +874,7 @@ func (s *Server) handleConfigImport(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(kept) > 0 {
 		out["kept"] = kept
-		out["kept_note"] = "The file's " + strings.Join(kept, ", ") + " differ from this router's and were not imported: they say where this router's panel listens and where its files are."
+		out["kept_note"] = "The file's " + strings.Join(kept, ", ") + " differ from this router's and were not imported: they say where this router's panel listens, where its files are and where its updates come from."
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -709,6 +887,14 @@ func unredactImport(in *config.Config, old config.Config) []string {
 	if in.Clash.Secret == config.RedactedMark {
 		in.Clash.Secret = old.Clash.Secret
 		kept = append(kept, "clash.secret")
+	}
+	if in.Throughput.CustomURL == config.RedactedMark {
+		in.Throughput.CustomURL = old.Throughput.CustomURL
+		kept = append(kept, "throughput.custom_url")
+	}
+	if slices.Contains(in.Throughput.Sources, config.RedactedMark) {
+		in.Throughput.Sources = cloneStrings(old.Throughput.Sources)
+		kept = append(kept, "throughput.sources")
 	}
 	if in.Watchdog.NotifyURL == config.RedactedMark {
 		in.Watchdog.NotifyURL = old.Watchdog.NotifyURL
@@ -756,11 +942,25 @@ func keepThisRouters(in *config.Config, old config.Config) []string {
 	in.Backup.Dir = old.Backup.Dir
 	note("demo", in.Demo != old.Demo)
 	in.Demo = old.Demo
+	// Not in an import at all (keepSavedBlocks), and said when the file has one and this router none: a
+	// new router's owner took the bot and the panel's HTTPS for restored with the rest.
+	note("telegram", in.Telegram.Token != "" && old.Telegram.Token == "")
+	note("panel_tls", in.PanelTLS != nil && old.PanelTLS == nil)
+	// Whose builds this router installs as itself, as root: a file from someone else, with automatic
+	// updates on, replaced WayHop with their program the same night, without an Apply.
+	note("updater.self_repo", in.Updater.SelfRepo != old.Updater.SelfRepo)
+	in.Updater.SelfRepo = old.Updater.SelfRepo
+	// A core override that names files for the core to write, or a program for it to start (as root), stays out of an import. Typed in
+	// Settings it is the operator's own; the rest of an imported override is shown by Review.
+	if in.CoreOverride != old.CoreOverride && len(generator.OverrideWrites(in.CoreOverride)) > 0 {
+		note("core_override", true)
+		in.CoreOverride = old.CoreOverride
+	}
 	return kept
 }
 
 // handleConfigReset restores default settings while PRESERVING the fields that
-// keep the operator reachable: the bind (Listen + Ports.UI) and Host allow-list.
+// keep the operator reachable: the bind (Listen + Ports.UI) and Host allow-list, and the routing mode.
 // Without that carve-out a reset could move the UI port or strand the user with
 // no way back into the panel. Most changes need a restart.
 func (s *Server) handleConfigReset(w http.ResponseWriter, r *http.Request) {
@@ -773,6 +973,13 @@ func (s *Server) handleConfigReset(w http.ResponseWriter, r *http.Request) {
 	// Kept like the Host allow-list: a reset made through KeenDNS would otherwise lock out the page
 	// that asked for it.
 	def.TrustProxyHeaders = old.TrustProxyHeaders
+	// The routing mode and the gateway stay: their default is "local proxy only" on OpenWrt, so a reset
+	// made to fix something else left every device at home without its lists and tunnels at the next
+	// Apply. A mode only a hand-edited file could hold is not kept: the reset must give a valid config.
+	def.Gateway = old.Gateway
+	if probe := (config.Config{RoutingMode: old.RoutingMode}); probe.RoutingModeKnown() {
+		def.RoutingMode = old.RoutingMode
+	}
 	def.Subscription = old.Subscription // moot (Subscription not copied) but explicit
 	// A process started with -demo stays a demo: the reset turned demo off in memory, /api/config
 	// then offered a Restart the demo cannot do (503). config.json keeps its own value either way.

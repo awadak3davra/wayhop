@@ -280,10 +280,12 @@ have "$PM_CMD" || finish 2 refused "package manager '$PM_CMD' not found"
 if [ "$PMK" = apk ]; then
   PKGARCH="$(head -n1 "$(rp /etc/apk/arch)" 2>/dev/null | tr -d ' \r')"
 else
-  PKGARCH="$(pm print-architecture 2>/dev/null |
-    awk '$1 == "arch" && $2 != "all" && $2 != "noarch" { print $2; exit }')"
+  # The one opkg prefers, not the first it names: Entware on little-endian MIPS lists mipsel-3x before
+  # mipsel-3.4, and its packages, the feed's folder too, are mipsel-3.4.
+  best_arch='$1 == "arch" && $2 != "all" && $2 != "noarch" && $3 + 0 >= m { m = $3 + 0; a = $2 } END { if (a != "") print a }'
+  PKGARCH="$(pm print-architecture 2>/dev/null | awk "$best_arch")"
   if [ -z "$PKGARCH" ] && [ "$PLATFORM" = entware ]; then
-    PKGARCH="$(awk '$1 == "arch" && $2 != "all" && $2 != "noarch" { print $2; exit }' "$(rp /opt/etc/opkg.conf)" 2>/dev/null)"
+    PKGARCH="$(awk "$best_arch" "$(rp /opt/etc/opkg.conf)" 2>/dev/null)"
     [ -n "$PKGARCH" ] || PKGARCH="$(awk '$1 == "src/gz" && $3 ~ /entware/ { n = split($3, a, "/"); print a[n]; exit }' "$(rp /opt/etc/opkg.conf)" 2>/dev/null)"
   fi
 fi
@@ -990,6 +992,14 @@ rollback() { # reason
   APPLYING=0
   msg "rolling back: $1"
   pm_snapshot "$TMPD/after_now"
+  # apk writes the names into /etc/apk/world before it has the packages. One left there, with the feed line
+  # gone, makes every later "apk add" on the router fail. In one call: apk fetches a name that is still there.
+  if [ "$PMK" = apk ]; then
+    rb_names=""
+    for rb_p in $PLAN_PKGS; do awk -v n="$rb_p" '$1 == n { f = 1 } END { exit !f }' "$TMPD/before" || rb_names="$rb_names $rb_p"; done
+    # shellcheck disable=SC2086
+    [ -z "$rb_names" ] || pm_remove $rb_names
+  fi
   remove_new_packages
   [ -n "$rnp_list" ] && msg "removed what this run installed: $(printf '%s' "$rnp_list" | tr '\n' ' ')"
   if grep -q "^mod$TAB" "$JOURNAL" 2>/dev/null; then

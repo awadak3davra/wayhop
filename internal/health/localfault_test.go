@@ -69,3 +69,17 @@ func TestLocalFaultSuppressesDownFlips(t *testing.T) {
 		t.Errorf("endpoint a should be down after a genuine single-exit failure, got %s", v.State)
 	}
 }
+
+// What the gate holds back is still told: the panel words a connection that never answered from it.
+func TestHeldProbesAreMarked(t *testing.T) {
+	m := &Monitor{stats: map[string]*stat{}}
+	tgs := []target{{id: "a", kind: "endpoint"}, {id: "b", kind: "endpoint"}, {id: "c", kind: "endpoint"}}
+	m.applyResults(tgs, []State{Down, Down, Unknown}, []int{0, 0, 0}, 1000)
+	if !m.held["a"] || !m.held["b"] || m.held["c"] {
+		t.Fatalf("held = %v, want a and b: c was not measured", m.held)
+	}
+	m.applyResults(tgs, []State{Alive, Down, Unknown}, []int{5, 0, 0}, 2000)
+	if len(m.held) != 0 {
+		t.Fatalf("held = %v after one of them answered", m.held)
+	}
+}

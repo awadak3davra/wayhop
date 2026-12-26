@@ -47,6 +47,25 @@ const (
 	causePluginNoAnswer   = "plugin-no-answer"
 )
 
+// byedpiCoreMissingFix is the remedy for a ByeDPI exit on a router without sing-box. When ciadpi is
+// known to be missing as well it names both: naming sing-box alone sent the operator to install it
+// and Apply, only to read next that ByeDPI was not on the router either.
+func byedpiCoreMissingFix(binaryMissing bool) string {
+	if binaryMissing {
+		return "Install sing-box and the ByeDPI component on the Components page: sing-box is what sends a routing list to ByeDPI."
+	}
+	return "Install sing-box on the Components page: it is what sends a routing list to ByeDPI."
+}
+
+// pluginBinaryMissing says whether the process a ByeDPI exit needs is known to be absent.
+func (m *Monitor) pluginBinaryMissing(id string, engine model.Engine) bool {
+	if engine != model.EngineByeDPI {
+		return false
+	}
+	st, known := m.pluginState(id)
+	return known && st.NeedsBinary
+}
+
 // localProxyCause explains a down exit that a process on the router carries. The generic cause asks
 // the operator to trace the route to "the server" and change transports; a ByeDPI exit has neither,
 // and its process state already says what is wrong. ok is false for every other engine, and for a
@@ -57,8 +76,7 @@ func localProxyCause(engine model.Engine, st PluginState, known, coreKnown, core
 	}
 	switch {
 	case coreKnown && !coreAvailable:
-		return causeEngineMissing, "The engine this exit needs is not installed",
-			"Install sing-box on the Components page: it is what sends a routing list to ByeDPI.", true
+		return causeEngineMissing, "The engine this exit needs is not installed", byedpiCoreMissingFix(known && st.NeedsBinary), true
 	case !known:
 		return causePluginNotRunning, "ByeDPI has not been started",
 			"Apply to start it.", true

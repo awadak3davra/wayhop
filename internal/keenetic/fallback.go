@@ -76,6 +76,9 @@ func SingboxFallback(endpoints []*model.Endpoint, opt FallbackOptions) (*Fallbac
 		tunTag := "tun-" + e.ID
 		socksTag := "socks-" + e.ID
 		socksPort := opt.BaseSocks + i
+		if opt.ProbePort >= opt.BaseSocks && socksPort >= opt.ProbePort {
+			socksPort++ // the probe inbound's: two listeners on one port stop the core
+		}
 		addr, err := tunHostAddr(opt.BaseTunNet, i)
 		if err != nil {
 			return nil, fmt.Errorf("fallback %q: %w", e.ID, err)
@@ -109,17 +112,8 @@ func SingboxFallback(endpoints []*model.Endpoint, opt FallbackOptions) (*Fallbac
 		rules = append([]map[string]any{quic}, rules...)
 	}
 
-	// One probe user per outbound, its rules first like the generator's. Not when the port lands in
-	// the SOCKS block above: two listeners on one port stop the core - and then said, because the
-	// service check would otherwise ask the operator to Apply again, which changes nothing.
-	probeIn, probeRules := generator.ProbeFor(opt.ProbePort, opt.ClashSecret, outbounds, nil)
-	switch {
-	case probeIn == nil:
-	case opt.ProbePort >= opt.BaseSocks && opt.ProbePort < opt.BaseSocks+len(endpoints):
-		plan.Warnings = append(plan.Warnings, fmt.Sprintf("the service check's probe port %d falls among the "+
-			"connections' local SOCKS ports (%d-%d), so the check cannot ask through these connections; "+
-			"change the mixed port in Settings", opt.ProbePort, opt.BaseSocks, opt.BaseSocks+len(endpoints)-1))
-	default:
+	// One probe user per outbound, its rules first like the generator's.
+	if probeIn, probeRules := generator.ProbeFor(opt.ProbePort, opt.ClashSecret, outbounds, nil); probeIn != nil {
 		inbounds = append(inbounds, probeIn)
 		rules = append(probeRules, rules...)
 	}

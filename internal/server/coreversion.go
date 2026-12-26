@@ -3,13 +3,17 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"wayhop/internal/atomicfile"
@@ -55,6 +59,9 @@ type coreVersionCache struct {
 	loaded        bool
 	// retrying: a background retry of a binary that failed is running (coreVersion).
 	retrying bool
+	// startErr is why the binary does not start here, nil when it does or that is not certain. Read
+	// without mu: a health request must not wait for a probe.
+	startErr atomic.Pointer[string]
 }
 
 // coreVersionRecord is coreVersionFile's content.
@@ -76,11 +83,13 @@ func (s *Server) coreVersion(c config.Config) string {
 	if bin == "" {
 		return ""
 	}
+	bin = core.Located(bin)
 	if found, err := exec.LookPath(bin); err == nil {
 		bin = found
 	}
 	st, err := os.Stat(bin)
 	if err != nil || st.IsDir() {
+		s.coreVer.startErr.Store(nil)
 		return ""
 	}
 	key := fmt.Sprintf("%s|%d|%d", bin, st.Size(), st.ModTime().UnixNano())
@@ -151,10 +160,17 @@ func (s *Server) recordCoreVersion(c config.Config, key, out string, err error) 
 		// different core. Retried after coreVersionRetry all the same.
 		s.coreVer.version, s.coreVer.failedAt = "", time.Now()
 		if s.coreVer.goodKey == key && s.coreVer.good != "" {
+			s.coreVer.startErr.Store(nil)
 			return s.coreVer.good
+		}
+		if why := coreStartCause(out, err); why != "" {
+			s.coreVer.startErr.Store(&why)
+		} else {
+			s.coreVer.startErr.Store(nil)
 		}
 		return ""
 	}
+	s.coreVer.startErr.Store(nil)
 	s.coreVer.version, s.coreVer.failedAt = strings.TrimSpace(out), time.Time{}
 	if s.coreVer.goodKey != key || s.coreVer.good != s.coreVer.version {
 		s.coreVer.good, s.coreVer.goodKey = s.coreVer.version, key
@@ -167,6 +183,58 @@ func (s *Server) recordCoreVersion(c config.Config, key, out string, err error) 
 		}
 	}
 	return s.coreVer.version
+}
+
+// The causes the panel has in the reader's language; anything else is the core's own last line.
+const (
+	coreCauseLibc = "it was built for another C library"
+	coreCauseCPU  = "it was built for another processor"
+	coreCauseMode = "its file is not executable"
+)
+
+// coreStartCause says why a core that was run for its version did not start, or "" when that is not
+// certain: no answer in time, killed for memory, a file still being written. The caller then keeps
+// asking instead of telling the operator that the core is broken.
+func coreStartCause(out string, err error) string {
+	switch {
+	case err == nil, errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		return ""
+	case errors.Is(err, fs.ErrNotExist): // the file is there: what is missing is its program loader
+		return coreCauseLibc
+	case errors.Is(err, syscall.ENOEXEC):
+		return coreCauseCPU
+	case errors.Is(err, fs.ErrPermission):
+		return coreCauseMode
+	}
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		return ""
+	}
+	how := exit.String()
+	switch {
+	case strings.Contains(how, "illegal instruction"):
+		return coreCauseCPU
+	case strings.Contains(how, "killed"):
+		return ""
+	}
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	last := strings.TrimSpace(lines[len(lines)-1])
+	if last == "" {
+		return how
+	}
+	if r := []rune(last); len(r) > 200 {
+		last = string(r[:200])
+	}
+	return last
+}
+
+// coreStartError is why the configured core does not start on this router, "" when it does, is absent
+// or has not been asked yet. It runs nothing.
+func (s *Server) coreStartError() string {
+	if why := s.coreVer.startErr.Load(); why != nil {
+		return *why
+	}
+	return ""
 }
 
 // executionCoreVersion is the version an Apply's host snapshot read from the configured binary,

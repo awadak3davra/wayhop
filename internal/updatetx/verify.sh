@@ -8,7 +8,8 @@
 # through its init (or lets the package manager do it), waits a bounded window for the NEW build to
 # answer /api/health with its own commit, and otherwise stops the service, puts the rollback copy back
 # (a plain or hard-linked .bak, or a .bak.gz) and starts it again. It runs once per update: the marker
-# is removed before the old build is restarted, so a rollback is never itself judged and never loops.
+# is removed before the old build is restarted, so a rollback is never itself judged and never loops. It
+# stays until that build is back in place: a power cut before then leaves the next boot to finish.
 #
 # Written by the daemon (and the installers) from the copy embedded in the binary
 # (`wayhop update-verifier`), next to the config, where the init script finds it at boot.
@@ -41,14 +42,21 @@ FROM="$(val from)"; TO="$(val to)"; BY="$(val by)"; WINDOW="$(val window)"; BOOT
 case "$WINDOW" in ''|*[!0-9]*) WINDOW=90 ;; esac
 case "$BOOTS" in ''|*[!0-9]*) BOOTS=0 ;; esac
 if [ -z "$BIN" ] || [ -z "$SVC" ]; then log "the pending marker names no binary or init; dropping it"; rm -f "$M"; exit 1; fi
+# The installer judges its own upgrade, and on Entware the start it makes runs this script as well. Once
+# its marker has gone or describes another build, the judgement was made there: going on stopped a healthy
+# daemon minutes after the installer's own rollback, or undid the build a second run had just installed.
+JUDGING=1; MINE="$(sed '/^boots=/d' "$M" 2>/dev/null)"
+superseded() { [ "$JUDGING" = 1 ] && [ "$(sed '/^boots=/d' "$M" 2>/dev/null)" != "$MINE" ]; }
 # /tmp is world-writable and this runs as root: whatever is at the name is removed first, and the
 # write refuses to go through anything put there in between (noclobber opens with O_EXCL).
 rm -f "$PIDF" 2>/dev/null
 ( set -C; echo "$$" > "$PIDF" ) 2>/dev/null
 trap 'rm -f "$PIDF"' EXIT
 
-# Where the daemon answers: the config's listen address, a wildcard probed on loopback.
-LISTEN="$(sed -n 's/.*"listen"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$CONF" 2>/dev/null | tail -n 1)"
+# Where the daemon answers: the config's listen address, a wildcard probed on loopback. The first
+# "listen" is the panel's own; panel_tls has one too, an HTTPS-only port that answers no plain probe, and
+# taking that one rolled every healthy update back.
+LISTEN="$(grep -o '"listen"[[:space:]]*:[[:space:]]*"[^"]*"' "$CONF" 2>/dev/null | head -n 1 | sed 's/.*"\([^"]*\)"$/\1/')"
 PORT="${LISTEN##*:}"; case "$PORT" in ''|*[!0-9]*) PORT=8088 ;; esac
 HOST=127.0.0.1
 case "$LISTEN" in *:*) _h="${LISTEN%:*}"; case "$_h" in ''|0.0.0.0|'[::]'|::) ;; *) HOST="$_h" ;; esac ;; esac
@@ -83,6 +91,7 @@ judge() { # <commit> <version>: 0 when that build answers
 verify() { # <seconds> <commit> <version>: 0 once that build answers within the window
   _end=$(( $(now) + $1 )); ALIVE=0; DEAD=0
   while :; do
+    if superseded; then log "judged elsewhere (the installer); nothing left to do here"; exit 0; fi
     judge "$2" "$3" && return 0
     [ "$(now)" -ge "$_end" ] && break
     sleep 3
@@ -106,11 +115,17 @@ restore() { # the rollback copy back under the binary's name; the service is sto
       gzip -t "$ROLLBACK" 2>/dev/null || return 1
       # Unpacked in /tmp first where it fits, so the failed binary goes only once a good copy is in hand.
       _u=""; _k=$(( $(wc -c < "$ROLLBACK") * 4 / 1024 + 1024 ))
-      if [ "$(df -Pk /tmp 2>/dev/null | awk 'NR == 2 { print $4 }')" -ge "$_k" ] 2>/dev/null; then
-        gzip -dc "$ROLLBACK" > /tmp/wayhop-rollback.$$ 2>/dev/null && _u=/tmp/wayhop-rollback.$$
+      # In a directory of its own that must not exist yet: /tmp is world-writable, and a file made at a
+      # predictable name beforehand stays its maker's to change until it is installed and run as root.
+      _d=/tmp/wayhop-rollback.$$
+      if [ "$(df -Pk /tmp 2>/dev/null | awk 'NR == 2 { print $4 }')" -ge "$_k" ] 2>/dev/null && (umask 077; mkdir "$_d") 2>/dev/null; then
+        gzip -dc "$ROLLBACK" > "$_d/wayhop" 2>/dev/null && _u="$_d/wayhop"
+      else
+        _d=""
       fi
       rm -f "$BIN"
-      if [ -n "$_u" ]; then cp "$_u" "$BIN.rb"; _rc=$?; rm -f "$_u"; else gzip -dc "$ROLLBACK" > "$BIN.rb"; _rc=$?; fi
+      if [ -n "$_u" ]; then cp "$_u" "$BIN.rb"; _rc=$?; else gzip -dc "$ROLLBACK" > "$BIN.rb"; _rc=$?; fi
+      [ -z "$_d" ] || rm -rf "$_d"
       [ "$_rc" = 0 ] || { rm -f "$BIN.rb"; return 1; } ;;
     *)
       ln "$ROLLBACK" "$BIN.rb" 2>/dev/null || cp "$ROLLBACK" "$BIN.rb" || { rm -f "$BIN.rb"; return 1; } ;;
@@ -118,14 +133,17 @@ restore() { # the rollback copy back under the binary's name; the service is sto
   chmod 0755 "$BIN.rb" && sync && mv "$BIN.rb" "$BIN"
 }
 rollback() { # <reason>
-  rm -f "$M"   # first: whatever happens below happens once, and the old build is never judged
+  JUDGING=0
   if [ -z "$ROLLBACK" ]; then
+    rm -f "$M"
     result failed "$1; $(val norollback)"
     return
   fi
   log "rolling back: $1"
   stop_wait
-  if ! restore; then
+  restore; _back=$?
+  rm -f "$M"   # not before: without it no boot would undo the failed build. Not after: a start judges what it names
+  if [ "$_back" != 0 ]; then
     "$SVC" start >/dev/null 2>&1
     result failed "$1; the rollback copy $ROLLBACK could not be restored -- restore it by hand"
     return
@@ -175,11 +193,15 @@ case "$MODE" in
     fi ;;
   pm)
     case "${2:-}" in
-      apk) PMC="apk update && apk upgrade wayhop" ;;
-      opkg) _o="$(command -v opkg 2>/dev/null || echo /opt/bin/opkg)"; PMC="$_o update && $_o upgrade wayhop" ;;
+      # One unreachable package source is no reason to stop: both managers then report the refresh as
+      # failed although WayHop's own list came, and apk upgrades nothing at all without the option.
+      apk) PMU="apk update"; PMC="apk upgrade --force-missing-repositories wayhop" ;;
+      opkg) _o="$(command -v opkg 2>/dev/null || echo /opt/bin/opkg)"; PMU="$_o update"; PMC="$_o upgrade wayhop" ;;
       *) log "unknown package manager '${2:-}'"; rm -f "$M"; exit 2 ;;
     esac
-    log "running: $PMC"
+    log "running: $PMU; $PMC"
+    sh -c "$PMU" < /dev/null 2>&1
+    _urc=$?
     sh -c "$PMC" < /dev/null 2>&1
     _rc=$?
     if [ "$_rc" != 0 ]; then
@@ -190,6 +212,7 @@ case "$MODE" in
       # The panel asked because the catalogue lists $TO; nothing changing means something kept it,
       # most often a pinned version (apk add wayhop=<version> writes the pin into /etc/apk/world).
       rm -f "$M"
+      [ "$_urc" = 0 ] || { result failed "the package lists could not all be refreshed and nothing new was installed: '$PMU' exited $_urc (see /tmp/wayhop-update.log)"; exit 0; }
       result failed "the package manager installed nothing new although the feed lists $TO: a pinned or held version keeps $FROM (apk: 'apk add wayhop' unpins it; opkg: see 'opkg status wayhop' for a hold flag)"
       exit 0
     fi

@@ -188,6 +188,10 @@ func (m *Manager) Welcome(ctx context.Context, rec config.TelegramChat) error {
 	return err
 }
 
+// Announce tells the owners that the panel let the chat rec in, or gave it a role with more in it. It
+// waits in the outbox like any alert while the bot is not connected.
+func (m *Manager) Announce(rec config.TelegramChat) { m.out.push(accessAlert(rec, m.now())) }
+
 // DeepLink is the t.me link that pairs a chat with code, "" while the bot's name is unknown.
 func (m *Manager) DeepLink(code string) string {
 	b, _, err := m.running()

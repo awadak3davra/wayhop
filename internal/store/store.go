@@ -96,6 +96,7 @@ func OpenWith(path string, opt Options) (*Store, error) {
 		return nil, fmt.Errorf("parse profile %s: %w", path, err)
 	}
 	s.openListCache(&p, opt)
+	model.SettleFirstPeers(&p) // an older version let the two copies part; the next write stores them
 	if !s.legacyEmbedded {
 		// What the next write would produce for an unchanged profile, if the file is in today's
 		// format; an indentation or field-order difference only costs that one rewrite.
@@ -226,6 +227,19 @@ func (s *Store) Replace(p model.Profile) error {
 	if err := p.Validate(); err != nil {
 		return err
 	}
+	return s.replace(p)
+}
+
+// Restore is Replace for a backup: a profile this store could have held is taken back, its unfinished
+// parts included (model.ValidateStored).
+func (s *Store) Restore(p model.Profile) error {
+	if err := p.ValidateStored(); err != nil {
+		return err
+	}
+	return s.replace(p)
+}
+
+func (s *Store) replace(p model.Profile) error {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
 	// Clone before publishing: the caller may retain aliases to p's slices, and a published
@@ -283,6 +297,15 @@ func (s *Store) UpsertEndpoint(e model.Endpoint) error {
 
 // UpsertEndpointAt is UpsertEndpoint committed only while the stored endpoint is still at rev (see Rev).
 func (s *Store) UpsertEndpointAt(e model.Endpoint, rev Rev) (Saved, error) {
+	return s.UpsertEndpointInto(e, rev, -1)
+}
+
+// UpsertEndpointInto is UpsertEndpointAt that puts a NEW endpoint at index pos (0 = first) instead of
+// last; pos < 0 or past the end appends, and an existing endpoint keeps its place. Undo of a delete
+// puts the connection back where it was: appended, the saved profile differed from the applied one
+// only in the order of its connections, which the change list does not show, so the panel said
+// "awaiting apply" with nothing to review or discard until a needless Apply.
+func (s *Store) UpsertEndpointInto(e model.Endpoint, rev Rev, pos int) (Saved, error) {
 	if e.ID == "" {
 		return Saved{}, errors.New("endpoint id is required")
 	}
@@ -304,9 +327,14 @@ func (s *Store) UpsertEndpointAt(e model.Endpoint, rev Rev) (Saved, error) {
 	if err := checkRev(rev, at >= 0, saved.Was); err != nil {
 		return saved, err
 	}
-	if at >= 0 {
+	switch {
+	case at >= 0:
 		p.Endpoints[at] = e
-	} else {
+	case pos >= 0 && pos < len(p.Endpoints):
+		out := make([]model.Endpoint, 0, len(p.Endpoints)+1)
+		out = append(append(append(out, p.Endpoints[:pos]...), e), p.Endpoints[pos:]...)
+		p.Endpoints = out
+	default:
 		p.Endpoints = append(p.Endpoints, e)
 	}
 	if err := s.publish(&p); err != nil {
@@ -324,18 +352,19 @@ func (s *Store) UpsertEndpointAt(e model.Endpoint, rev Rev) (Saved, error) {
 // so it can't regress on a profile a prior unvalidated upsert left imperfect. An endpoint with an
 // empty ID is skipped and its input index returned in skipped.
 func (s *Store) UpsertEndpoints(eps []model.Endpoint) (skipped []int, err error) {
-	return s.upsertEndpoints(eps, false, 0)
+	return s.upsertEndpoints(eps, nil, false, 0)
 }
 
 // UpsertEndpointsIfGen is UpsertEndpoints committed only while the profile is still at generation
 // wantGen, else refused with ErrStaleGen: for a writer that merged eps from a snapshot (the bulk import
 // merges a re-imported link into the stored connection) and must not write that merge over a newer one.
-func (s *Store) UpsertEndpointsIfGen(eps []model.Endpoint, wantGen uint64) (skipped []int, err error) {
-	return s.upsertEndpoints(eps, true, wantGen)
+// groups are new groups of them, added in the same write: no import leaves half of itself behind.
+func (s *Store) UpsertEndpointsIfGen(eps []model.Endpoint, wantGen uint64, groups ...model.Group) (skipped []int, err error) {
+	return s.upsertEndpoints(eps, groups, true, wantGen)
 }
 
-func (s *Store) upsertEndpoints(eps []model.Endpoint, ifGen bool, wantGen uint64) (skipped []int, err error) {
-	if len(eps) == 0 {
+func (s *Store) upsertEndpoints(eps []model.Endpoint, groups []model.Group, ifGen bool, wantGen uint64) (skipped []int, err error) {
+	if len(eps) == 0 && len(groups) == 0 {
 		return nil, nil
 	}
 	s.wmu.Lock()
@@ -362,6 +391,7 @@ func (s *Store) upsertEndpoints(eps []model.Endpoint, ifGen bool, wantGen uint64
 			p.Endpoints = append(p.Endpoints, e)
 		}
 	}
+	p.Groups = append(p.Groups, groups...)
 	return skipped, s.publish(&p)
 }
 
@@ -916,6 +946,8 @@ func (s *Store) publish(p *model.Profile) error {
 	// change (a group member removed, an exit deleted). Validate refuses the mismatch, and a stored
 	// profile that fails Validate fails every later Apply, so it is restored here for every writer.
 	model.TidyListFastest(p)
+	// The same for a tunnel's first peer, which is stored twice (model.SettleFirstPeer).
+	model.SettleFirstPeers(p)
 	// A write may not switch something off while live references still point at it, nor aim a new
 	// reference at something already off. The delete paths refuse exactly these references, but the
 	// same break is reachable by ordinary edits that strand nothing and are answered 200 — disabling

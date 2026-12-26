@@ -3,6 +3,7 @@ package server
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -27,6 +28,8 @@ type feedFailure struct {
 	last  time.Time // the last one counted
 	seen  time.Time // the last one, counted or not
 	err   string    // the last one's reason, credentials removed
+	// noWay are the sources that opened neither directly nor through the list's exit (bothWaysError).
+	noWay []string
 	// feeds are the sources the failures were of. A list given other sources starts over: what
 	// failed before says nothing about the new ones.
 	feeds string
@@ -67,7 +70,7 @@ func (s *Server) noteFeedRefresh(rl model.RoutingList, now time.Time, err error)
 		cur.fails++
 		cur.last = now
 	}
-	cur.seen, cur.err = now, feedReason(rl.ID, err)
+	cur.seen, cur.err, cur.noWay = now, feedReason(rl.ID, err), failedBothWays(err)
 	f.m[rl.ID] = cur
 }
 
@@ -94,6 +97,15 @@ func (s *Server) feedFailuresNow() map[string]feedFailure {
 		out[id] = v
 	}
 	return out
+}
+
+// feedOpensNoWay reports a feed whose last fetch failed directly and through its list's exit both.
+func (s *Server) feedOpensNoWay(rl *model.RoutingList, source string) bool {
+	f := &s.feedFails
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cur := f.m[rl.ID]
+	return cur.feeds == feedsOf(*rl) && slices.Contains(cur.noWay, source)
 }
 
 // feedReason is a refresh error as a person reads it: the first failure only (a list with two feeds

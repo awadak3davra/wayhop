@@ -36,6 +36,7 @@ func LangFor(code string) string {
 var msgs = map[string][2]string{
 	// Headline verdicts.
 	"h.good":       {"All good", "Всё в порядке"},
+	"h.notsetup":   {"Not set up yet: all traffic goes the usual way", "Ещё не настроено: весь трафик идёт как обычно"},
 	"h.testing":    {"Test Apply awaiting confirmation", "Тестовое применение ждёт подтверждения"},
 	"h.degraded":   {"Degraded", "Частичный сбой"},
 	"h.localfault": {"No internet on the uplink", "Нет интернета у провайдера"},
@@ -238,6 +239,7 @@ var msgs = map[string][2]string{
 	"al.down.none":   {"Group %s has no working member left", "В группе %s не осталось рабочих участников"},
 	"al.up":          {"🟢 <b>%s</b> is back", "🟢 <b>%s</b> снова в строю"},
 	"al.down.many":   {"🔴 <b>%d exits are down</b>", "🔴 <b>Недоступно выходов: %d</b>"},
+	"al.access":      {"🔐 <b>%s</b> can now use this bot, role: <b>%s</b>.\nIf that was not you, disconnect the chat in the panel (Settings → Telegram) and change the panel password.", "🔐 <b>%s</b> теперь пользуется этим ботом, роль: <b>%s</b>.\nЕсли это сделали не вы, отключите чат в панели (Настройки → Telegram) и смените пароль панели."},
 	"al.unreachable": {"⚠️ <b>%s</b> no longer accepts the bot's messages (Telegram says: %s). Alerts do not reach it until it does; to stop trying, disconnect it in the panel.", "⚠️ <b>%s</b> больше не принимает сообщения бота (Telegram: %s). Оповещения туда не доходят, пока это так; чтобы бот перестал пытаться, отключите чат в панели."},
 	"al.up.many":     {"🟢 <b>%d exits are back</b>", "🟢 <b>Снова в строю выходов: %d</b>"},
 	"al.up.after":    {" · was down %s", " · не работал %s"},
@@ -395,6 +397,7 @@ var msgs = map[string][2]string{
 	"mt.apply.ok":          {"✅ Apply as a test", "✅ Применить как тест"},
 	"mt.apply.run":         {"⏳ Applying…", "⏳ Применяю…"},
 	"mt.apply.done":        {"✅ <b>Test Apply started</b> by %s. Keep it or roll it back in the message that follows.", "✅ <b>Тестовое применение запустил %s.</b> Оставить или откатить можно в следующем сообщении."},
+	"mt.apply.changed":     {"the changes or their warnings are different by now, so nothing was applied. Open Apply again.", "изменения или предупреждения к ним уже другие, поэтому ничего не применено. Откройте «Применить» ещё раз."},
 	"mt.apply.fail":        {"❌ Apply failed: %s", "❌ Применить не удалось: %s"},
 	"mt.restart.ask":       {"♻️ <b>Restart WayHop?</b>\nThe panel, the routing core and this bot drop for a few seconds. The bot says when it is back.", "♻️ <b>Перезапустить WayHop?</b>\nПанель, ядро маршрутизации и этот бот пропадут на несколько секунд. Бот напишет, когда вернётся."},
 	"mt.restart.ok":        {"♻️ Restart", "♻️ Перезапустить"},
@@ -468,17 +471,17 @@ var msgs = map[string][2]string{
 	"up.available": {"⬆️ <b>WayHop %s is available</b> (this router runs %s).", "⬆️ <b>Доступна WayHop %s</b> (на роутере %s)."},
 	"up.auto":      {"Auto-update is on: it installs by itself within a day.", "Автообновление включено: установится само в течение суток."},
 	"up.latest":    {"✅ WayHop %s is the latest release.", "✅ WayHop %s: это последняя версия."},
-	"up.lastnote":  {"⚠️ Last update: %s", "⚠️ Последнее обновление: %s"},
 	"up.managed":   {"📦 WayHop is installed by %s here: update it with the package manager (Components in the panel).", "📦 WayHop здесь установлен через %s: обновляйте его пакетным менеджером (раздел «Компоненты» в панели)."},
 	"up.nochannel": {"This build has no update channel: its release list is not published.", "У этой сборки нет канала обновлений: список релизов не опубликован."},
 	"up.fail":      {"The check failed: %s", "Проверить не удалось: %s"},
 	"up.unknown":   {"This router runs WayHop %s; whether a newer release exists could not be told.", "На роутере WayHop %s; есть ли версия новее, определить не удалось."},
+	"up.busy":      {"⏳ An update is being installed and checked right now. If it does not work out, the bot says so.", "⏳ Обновление сейчас устанавливается и проверяется. Если оно не удастся, бот об этом напишет."},
 	"up.none":      {"There is nothing newer to install.", "Нового для установки нет."},
 	"up.ask": {"⬆️ <b>Install WayHop %s?</b>\nIt downloads the release, verifies it, keeps the running binary as a backup, and restarts. The bot is back in about a minute.",
 		"⬆️ <b>Установить WayHop %s?</b>\nСкачает релиз, проверит его, сохранит текущую версию как резервную и перезапустится. Бот вернётся примерно через минуту."},
 	"up.ok":             {"⬆️ Install", "⬆️ Установить"},
 	"up.installing":     {"⏳ Downloading and verifying WayHop %s…", "⏳ Скачиваю и проверяю WayHop %s…"},
-	"up.done":           {"⬆️ <b>WayHop %s is installed.</b> Restarting now; the bot is back in about a minute.", "⬆️ <b>WayHop %s установлена.</b> Перезапуск; бот вернётся примерно через минуту."},
+	"up.done":           {"⬆️ <b>Installing WayHop %s.</b> The bot goes quiet for about a minute. If the update does not work out, it says so here.", "⬆️ <b>Устанавливаю WayHop %s.</b> Бот замолчит примерно на минуту. Если обновление не удастся, он об этом напишет."},
 	"up.done.norestart": {"⬆️ WayHop %s is installed, but the restart did not start: %s", "⬆️ WayHop %s установлена, но перезапуск не начался: %s"},
 	"up.installfail":    {"⬆️ The update failed: %s", "⬆️ Обновить не удалось: %s"},
 
@@ -500,6 +503,7 @@ var msgs = map[string][2]string{
 	"hc.singbox-build":  {"sing-box build supports your endpoints", "Сборка sing-box поддерживает ваши подключения"},
 	"hc.disk-space":     {"Router storage has room", "На накопителе роутера есть место"},
 	"hc.subscription":   {"Subscription auto-refresh is healthy", "Автообновление подписки работает"},
+	"hc.firmware":       {"Router firmware", "Прошивка роутера"},
 
 	// Units. Speeds are in bits per second, like the panel.
 	"u.bps":  {"%s bit/s", "%s бит/с"},

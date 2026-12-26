@@ -56,6 +56,13 @@ func TestKeeneticTeardownDeletesEveryRuleTheScriptAdds(t *testing.T) {
 			}
 			continue
 		}
+		if strings.HasPrefix(line, "  for d in wr_a; do ") {
+			// The rule into the engine's device for an interface the firmware names at run time.
+			if loop := ipt + " -D FORWARD -i \"$i\" -o wr_a -j ACCEPT"; !strings.Contains(down, loop) {
+				t.Errorf("the teardown never runs %q", loop)
+			}
+			continue
+		}
 		del := ipt + table + " -D " + chain + " " + spec
 		if !strings.Contains(down, del) {
 			t.Errorf("the script adds a rule the teardown never deletes:\n  %s\nwant %q", line, del)
@@ -69,8 +76,8 @@ func TestKeeneticTeardownDeletesEveryRuleTheScriptAdds(t *testing.T) {
 			}
 		}
 	}
-	// 2 redirects, DoT and one refusal per well-known DoH address.
-	if want := 3 + len(WellKnownDoHEndpoints); dnsRules != want {
+	// 4 redirects (2 of them for devices in an access policy), DoT and one refusal per well-known DoH address.
+	if want := 5 + len(WellKnownDoHEndpoints); dnsRules != want {
 		t.Errorf("checked %d DNS interception rules, want %d:\n%s", dnsRules, want, script)
 	}
 	for _, c := range []string{"iptables -t mangle PREROUTING", "ip6tables -t mangle PREROUTING", "iptables -t nat POSTROUTING",
@@ -155,6 +162,10 @@ func TestKeeneticScriptWithoutRefusalsIsUnchanged(t *testing.T) {
 	}
 	redirect := plan.RenderIptablesScript(IpsetOptions{DNSIntercept: true, DNSInterceptLAN: "br0"})
 	want := plain
+	for _, proto := range []string{"udp", "tcp"} {
+		spec := "PREROUTING -i br0 -p " + proto + " -m mark --mark 0xff0000/0xff0000 --dport 53 -j REDIRECT --to-ports 53"
+		want += "iptables -t nat -C " + spec + " 2>/dev/null || iptables -t nat -I " + spec + "\n"
+	}
 	for _, proto := range []string{"udp", "tcp"} {
 		want += "iptables -t nat -C PREROUTING -i br0 -p " + proto + " --dport 53 -j REDIRECT --to-ports 53 2>/dev/null || " +
 			"iptables -t nat -A PREROUTING -i br0 -p " + proto + " --dport 53 -j REDIRECT --to-ports 53\n"

@@ -84,6 +84,8 @@ func TestApplyConfigFields_CopiesEveryExportedField(t *testing.T) {
 		Features:          map[string]config.FeatureConfig{"iptv": {Enabled: true}},
 		Backup:            config.Backup{AutoHours: 6, KeepN: 5, Dir: "/bk"},
 		Flash:             config.Flash{RuntimeDir: "/tmp/x", RAMBudgetMB: 2, MinFreeMB: 16, CacheFlushHours: 12},
+		PanelTLS:          &config.PanelTLS{Listen: ":8443", Cert: "/etc/wayhop/tls/fullchain.pem", Key: "/etc/wayhop/tls/key.pem"},
+		PanelTLSKept:      true,
 		IgnoredDrift:      []string{"ep1"},
 		Telegram:          config.Telegram{Enabled: true, Token: "123456:abcdefghijklmnopqrstuvwxyz"},
 		TelegramBridge:    config.TelegramBridge{Enabled: true, Port: 2443, Secret: "0123456789abcdef0123456789abcdef"},
@@ -199,6 +201,17 @@ func TestApplyConfigFields_CopiesEveryExportedField(t *testing.T) {
 			}
 			continue
 		}
+		if f.Name == "PanelTLS" {
+			// Hand-edited in config.json and read at start, like Flash: a Settings save that copied the
+			// page's (absent) value would switch the panel's HTTPS off.
+			if dst.PanelTLS != nil {
+				t.Errorf("PanelTLS must NOT be copied (not a Settings field), got %+v", dst.PanelTLS)
+			}
+			continue
+		}
+		if f.Name == "PanelTLSKept" {
+			continue // Save writes it from PanelTLS (config/paneltlskeep.go); nothing sets it
+		}
 		if f.Name == "IgnoredDrift" {
 			// Dismissed drift warnings are written by setIgnoredDrift, never by the bulk Settings
 			// PUT — which does not send the field at all, so copying it here would wipe every
@@ -289,7 +302,7 @@ func TestConfigExport_RedactsByDefault(t *testing.T) {
 	s := cfgFileServer(t)
 	s.cfg.Clash.Secret = "supersecret"
 	s.cfg.Watchdog.NotifyURL = "https://hook.test/abc"
-	s.cfg.Auth = config.Auth{Username: "operator", PasswordHash: "argon2-record"}
+	s.cfg.Auth = config.Auth{Username: "operator", PasswordHash: "argon2-record", Tokens: []config.APIToken{{ID: "t", Name: "n", Scope: "read", Hash: "token-hash"}}}
 
 	w := getRec(t, s.handleConfigExport, "/api/config/export")
 	if w.Code != http.StatusOK {
@@ -313,6 +326,9 @@ func TestConfigExport_RedactsByDefault(t *testing.T) {
 	}
 	if full.Clash.Secret != "supersecret" {
 		t.Fatalf("secrets=1 should include real secrets: %+v", full)
+	}
+	if full.Auth.Username != "operator" || full.Auth.PasswordHash != config.RedactedMark || strings.Contains(w.Body.String(), "token-hash") {
+		t.Fatalf("secrets=1 carries the account's hashes, which no import takes: %+v", full.Auth)
 	}
 }
 
@@ -365,8 +381,8 @@ func TestConfigReset_PreservesReachability(t *testing.T) {
 	if got.Ports.Clash != 9090 || got.Ports.DNS != 5353 {
 		t.Errorf("non-UI ports not reset: %+v", got.Ports)
 	}
-	if got.RoutingMode != "" {
-		t.Errorf("routing_mode not reset: %q", got.RoutingMode)
+	if got.RoutingMode != "fast" {
+		t.Errorf("reset changed the routing mode: %q", got.RoutingMode)
 	}
 }
 

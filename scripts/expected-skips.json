@@ -13,6 +13,10 @@
       "why": "helper process for TestReadUCIGivesUpOnAUCIThatHangs",
       "when": "env:WAYHOP_UCI_HANG"
     },
+    "TestBootFillNameHelperProcess": {
+      "why": "helper process for TestBootFillLeavesTheDaemonsName",
+      "when": "env:WAYHOP_FILLNAME_HELPER"
+    },
     "TestLoaderPathHelperProcess": {
       "why": "helper process for TestChildrenDoNotInheritLoaderPath",
       "when": "env:WAYHOP_LOADERENV_HELPER"
@@ -23,6 +27,10 @@
     },
     "TestCoreVersionRuleSetFetch": {
       "why": "WR_SINGBOX not set — set it to a sing-box binary to run the core",
+      "when": "env:WR_SINGBOX"
+    },
+    "TestWGNamesFromFileKeepsTheCoreUp": {
+      "why": "WR_SINGBOX not set",
       "when": "env:WR_SINGBOX"
     },
     "TestCoreVersionSingBoxCheck": {
@@ -81,12 +89,20 @@
       "why": "WR_SINGBOX not set — set it to a sing-box binary for a real `check`",
       "when": "env:WR_SINGBOX"
     },
+    "TestListDNSSingBoxRuntime": {
+      "why": "WR_SINGBOX not set",
+      "when": "env:WR_SINGBOX"
+    },
     "TestMultiplexSingBoxRuntime": {
       "why": "WR_SINGBOX not set — set it to a sing-box binary to run the core",
       "when": "env:WR_SINGBOX"
     },
     "TestCertificatePinSingBoxCheck": {
       "why": "WR_SINGBOX not set — set it to a sing-box binary for a real `check`",
+      "when": "env:WR_SINGBOX"
+    },
+    "TestFeedCoreSingBoxRuntime": {
+      "why": "WR_SINGBOX not set",
       "when": "env:WR_SINGBOX"
     },
     "TestCertificatePinSingBoxRuntime": {
@@ -239,6 +255,10 @@
     "TestResolve_SymlinkRefused": {
       "why": "symlinks need privileges on Windows",
       "when": "os:win32"
+    },
+    "TestNameServiceInterop": {
+      "why": "set WAYHOP_NAMES_INTEROP and WAYHOP_NAMES_INTEROP_CA (node nameservice/test/interop.mjs prints both)",
+      "when": "env:WAYHOP_NAMES_INTEROP"
     }
   }
 }

@@ -3,6 +3,7 @@ package server
 import (
 	"io"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -173,12 +174,12 @@ func TestLimitConnsBoundsAnIPv6PrefixAboveItsAddresses(t *testing.T) {
 		"[2001:db8:1::1]:5001", "[2001:db8:1::1]:5002", "[2001:db8:1::1]:5003", // one address: two, the third refused
 		"[2001:db8:1::2]:5004", "[2001:db8:1::2]:5005", // a second address of the /64 is not kept out by the first
 		"[2001:db8:1:0:aaaa::3]:5006",                                           // the /64 now holds five
-		"[2001:db8:1::4]:5007",                                                  // refused: the /64's share is taken
+		"[2001:db8:1::4]:5007",                                                  // the /64's share is taken: in at the cost of a host that holds two
 		"[2001:db8:2::1]:5008",                                                  // another /64
 		"[fe80::1%br-lan]:5009", "[fe80::1%br-lan]:5010", "[fe80::1%eth0]:5011", // the zone is not the address
 		"192.0.2.1:5012", "192.0.2.2:5013", "192.0.2.1:5014", "192.0.2.1:5015") // IPv4: per address only
 	want := "[2001:db8:1::1]:5001 [2001:db8:1::1]:5002 [2001:db8:1::2]:5004 [2001:db8:1::2]:5005 " +
-		"[2001:db8:1:0:aaaa::3]:5006 [2001:db8:2::1]:5008 [fe80::1%br-lan]:5009 [fe80::1%br-lan]:5010 " +
+		"[2001:db8:1:0:aaaa::3]:5006 [2001:db8:1::4]:5007 [2001:db8:2::1]:5008 [fe80::1%br-lan]:5009 [fe80::1%br-lan]:5010 " +
 		"192.0.2.1:5012 192.0.2.2:5013 192.0.2.1:5014"
 	if strings.Join(got, " ") != want {
 		t.Fatalf("served\n %v\nwant\n %s", got, want)
@@ -207,8 +208,8 @@ func TestLimitConnsOnePrefixLeavesHalfTheTotal(t *testing.T) {
 	if n := l.perPrefix["2001:db8:1::/64"]; n != maxConnsTotal/2 {
 		t.Errorf("one /64 holds %d connections, want its share of %d", n, maxConnsTotal/2)
 	}
-	if l.perClient["2001:db8:1::1"] != maxConnsPerClient || l.perClient["2001:db8:1::2"] != 1 {
-		t.Errorf("per address: first host %d, second host %d", l.perClient["2001:db8:1::1"], l.perClient["2001:db8:1::2"])
+	if l.perClient["2001:db8:1::2"] != 1 {
+		t.Errorf("the second host holds %d, want its 1 whatever the first one does", l.perClient["2001:db8:1::2"])
 	}
 	tail := strings.Join(got[len(got)-2:], " ")
 	if tail != "192.0.2.1:4000 [2001:db8:2::1]:4001" {
@@ -231,5 +232,62 @@ func TestLimitConnsKeepsLoopbackOpenWhenTheTotalIsTaken(t *testing.T) {
 	}
 	if l.total != 2 || l.perClient[connLoopback] != 2 {
 		t.Fatalf("total %d (loopback must not count), loopback share %d", l.total, l.perClient[connLoopback])
+	}
+}
+
+// One device with many addresses takes the whole total; a client that holds nothing still gets in, at
+// the cost of the one that holds the most, and the holder cannot take the place back.
+func TestLimitConnsMakesRoomForAClientThatHoldsNothing(t *testing.T) {
+	var peers []string
+	for i := range 8 {
+		for range 64 {
+			peers = append(peers, net.JoinHostPort(net.IPv4(192, 0, 2, byte(10+i)).String(), "40000"))
+		}
+	}
+	l := LimitConns(nil).(*connLimiter)
+	if got := served(l, peers...); len(got) != 512 {
+		t.Fatalf("%d connections before the owner", len(got))
+	}
+	owner := "192.0.2.99:50000"
+	if got := served(l, owner, owner, owner); len(got) != 3 {
+		t.Fatalf("the owner got %d of 3 connections", len(got))
+	}
+	if l.total != 512 {
+		t.Fatalf("total = %d", l.total)
+	}
+	if got := served(l, slices.Repeat([]string{"192.0.2.10:40000"}, 5)...); len(got) != 0 {
+		t.Fatalf("the holder took %d places back", len(got))
+	}
+}
+
+// One device with a few IPv6 addresses held its whole /64's share, and everyone else on the LAN was
+// refused over IPv6. A client that holds nothing takes a place from the one that holds the most, as it
+// does in the total, and only from within its own /64.
+func TestLimitConnsMakesRoomInsideAnIPv6Prefix(t *testing.T) {
+	var peers []string
+	for a := range 4 {
+		for range maxConnsPerClient {
+			peers = append(peers, "[2001:db8:1::"+strconv.Itoa(a+1)+"]:40000")
+		}
+	}
+	for range maxConnsPerClient {
+		peers = append(peers, "192.0.2.1:40000")
+	}
+	l := LimitConns(nil).(*connLimiter)
+	if got := served(l, peers...); len(got) != len(peers) {
+		t.Fatalf("%d of %d connections before the owner", len(got), len(peers))
+	}
+	owner := "[2001:db8:1::99]:50000"
+	if got := served(l, owner, owner, owner); len(got) != 3 {
+		t.Fatalf("the owner got %d of 3 connections", len(got))
+	}
+	if n := l.perPrefix["2001:db8:1::/64"]; n != maxConnsTotal/2 {
+		t.Fatalf("the /64 holds %d, want %d", n, maxConnsTotal/2)
+	}
+	if n := l.perClient["192.0.2.1"]; n != maxConnsPerClient {
+		t.Fatalf("a place was taken from outside the /64: IPv4 client holds %d", n)
+	}
+	if got := served(l, "[2001:db8:1::1]:40001"); len(got) != 0 {
+		t.Fatal("the holder took the place back")
 	}
 }

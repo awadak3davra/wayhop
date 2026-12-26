@@ -638,7 +638,7 @@ func TestFailSafeRollback_NothingLeftToUndoRunsNothing(t *testing.T) {
 		phase     string
 	}{
 		{"already rolled back", (*Server).recordRollback, nil, "rolled_back"},
-		{"kept", (*Server).recordCommit, failsafe.ErrSuperseded, "armed"},
+		{"kept", func(s *Server) { _ = s.recordCommit() }, failsafe.ErrSuperseded, "armed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, fake := applytest_server(t)

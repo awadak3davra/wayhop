@@ -828,6 +828,7 @@ func revertEndpointField(e *model.Endpoint, b model.Endpoint, field string) bool
 			e.Params[key] = bv
 		}
 	}
+	model.SettleFirstPeer(e) // the server and keys are in the list of peers too
 	return true
 }
 
@@ -893,6 +894,8 @@ func revertRoutingField(r *model.RoutingList, b model.RoutingList, field string)
 		r.TLSFragment = b.TLSFragment
 	case "FakeIP":
 		r.FakeIP = b.FakeIP
+	case "Look up names through the list's exit":
+		r.OwnDNS = b.OwnDNS
 	case "Tunnels":
 		r.Candidates = append([]string(nil), b.Candidates...)
 		if len(b.Candidates) > 0 {

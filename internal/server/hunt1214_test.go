@@ -32,12 +32,12 @@ func TestWANSweepRemovesUnclaimedRoutes(t *testing.T) {
 		t.Fatalf("keep = %v: the running tunnel's server must be kept", keep)
 	}
 	o.s.sweepWANRoutes(ctx, keep)
-	if f.route == "" {
+	if f.ours() == "" {
 		t.Fatal("the sweep removed a route a running tunnel claims")
 	}
 	o.s.sweepWANRoutes(ctx, wanKeep(&p, nil))
-	if f.route != "" {
-		t.Fatalf("the route of a tunnel no controller runs for is still there: dev %s; %q", f.route, f.cmds)
+	if f.ours() != "" {
+		t.Fatalf("the route of a tunnel no controller runs for is still there: dev %s; %q", f.ours(), f.cmds)
 	}
 }
 

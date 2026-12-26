@@ -39,6 +39,9 @@ func ParseSubscriptionNotes(text string) (eps []model.Endpoint, errs, notes []st
 	// Strip it once.
 	text = strings.TrimPrefix(text, "\uFEFF")
 	text = strings.TrimSpace(text)
+	if why := docTooLong(text); why != "" {
+		return []model.Endpoint{}, []string{why}, nil
+	}
 
 	// Clash / Clash-Meta YAML is the dominant config format in this ecosystem and
 	// is structurally distinct from a share-link / base64 subscription (it has a
@@ -72,6 +75,9 @@ func ParseSubscriptionNotes(text string) (eps []model.Endpoint, errs, notes []st
 	if !strings.Contains(text, "://") && !strings.Contains(text, "[Interface]") {
 		if dec := decodeB64(text); dec != "" {
 			text = dec
+			if why := docTooLong(text); why != "" {
+				return []model.Endpoint{}, []string{why}, nil
+			}
 		}
 	}
 
@@ -81,7 +87,8 @@ func ParseSubscriptionNotes(text string) (eps []model.Endpoint, errs, notes []st
 	// host (a common subscription shape) produce the same ID and would silently
 	// overwrite each other on bulk import. Keep batch IDs distinct by suffixing
 	// collisions; single endpoints keep their natural slug.
-	seen := map[string]bool{}
+	seen := map[string]int{}
+	n := 0
 	// Split on newlines (trimming any \r) rather than FieldsFunc so a genuine LINE NUMBER survives to
 	// the error list — FieldsFunc collapses blank lines and would report the wrong position.
 	for i, line := range strings.Split(text, "\n") {
@@ -89,7 +96,14 @@ func ParseSubscriptionNotes(text string) (eps []model.Endpoint, errs, notes []st
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		e, err := Parse(line)
+		if n++; n > maxEntries {
+			return []model.Endpoint{}, []string{errTooManyEntries.Error()}, nil
+		}
+		var e *model.Endpoint
+		err := errEntryTooLong
+		if len(line) <= maxEntrySize {
+			e, err = Parse(line)
+		}
 		if err != nil {
 			// The raw line IS the credential for a share link (the UUID/password/key rides in it), so
 			// it never enters the error. The line number and the (safe) scheme locate the bad entry for
@@ -195,7 +209,7 @@ func sanitizeTitle(s string) string {
 	var b strings.Builder
 	prevSpace := false
 	for _, r := range s {
-		if r == utf8.RuneError || unicode.IsControl(r) {
+		if r == utf8.RuneError || unicode.IsControl(r) || r >= 0x202a && r <= 0x202e || r >= 0x2066 && r <= 0x2069 {
 			continue
 		}
 		if unicode.IsSpace(r) {
@@ -225,16 +239,17 @@ func sanitizeTitle(s string) string {
 }
 
 // uniqueID returns id if unused, else id-2 / id-3 / … so each parsed endpoint in
-// a batch keeps a distinct ID. Records the chosen id in seen.
-func uniqueID(id string, seen map[string]bool) string {
-	if id != "" && !seen[id] {
-		seen[id] = true
+// a batch keeps a distinct ID. Records the chosen id in seen, which holds the last number tried for
+// each id: counted from 2 every time, a list of one host and port took the square of its length.
+func uniqueID(id string, seen map[string]int) string {
+	if id != "" && seen[id] == 0 {
+		seen[id] = 1
 		return id
 	}
-	for n := 2; ; n++ {
+	for n := max(seen[id], 1) + 1; ; n++ {
 		cand := id + "-" + strconv.Itoa(n)
-		if !seen[cand] {
-			seen[cand] = true
+		if seen[cand] == 0 {
+			seen[cand], seen[id] = 1, n
 			return cand
 		}
 	}

@@ -5,13 +5,11 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math"
-	"net/netip"
 	"strconv"
 	"strings"
 
 	"wayhop/internal/awg"
 	"wayhop/internal/model"
-	"wayhop/internal/util"
 )
 
 // awgUAPI renders an AmneziaWG endpoint as the UAPI set that configures amneziawg-go: the userspace
@@ -29,11 +27,11 @@ import (
 // header protection key, I1, RandomTrailers and DisableCookies running under the new config - so a
 // changed config gets a new amneziawg-go, not a second set.
 //
-// endpoint is the peer's address, already resolved: UAPI takes only a numeric address (the tools
-// resolve the name before they write), and resolving belongs to bring-up, which can retry it.
+// peers are its servers, their names already looked up: UAPI takes only a numeric address, and looking
+// them up belongs to bring-up, which asks again for one that is not found (awgLookAgain).
 //
 // The warnings are for the operator; none of them stops the tunnel.
-func awgUAPI(e model.Endpoint, endpoint netip.AddrPort) (lines []awg.KV, warnings []string, err error) {
+func awgUAPI(e model.Endpoint, peers []awgPeer) (lines []awg.KV, warnings []string, err error) {
 	p := e.Params
 	add := func(k, v string) { lines = append(lines, awg.KV{Key: k, Value: v}) }
 
@@ -189,36 +187,12 @@ func awgUAPI(e model.Endpoint, endpoint netip.AddrPort) (lines []awg.KV, warning
 		warnings = append(warnings, "RandomTrailers with junk packets, S1-S4 paddings and H ranges lost 37-55% of packets in a measurement on upstream 3.1.20260812; if the tunnel drops packets, this combination is the first suspect")
 	}
 
-	pub, err := uapiKey(p, "peer_public_key", "PublicKey", true)
-	if err != nil {
-		return nil, nil, err
-	}
-	psk, err := uapiKey(p, "pre_shared_key", "PresharedKey", false)
-	if err != nil {
-		return nil, nil, err
-	}
-	if !endpoint.IsValid() || endpoint.Port() == 0 {
-		return nil, nil, fmt.Errorf("the peer endpoint %q is not a resolved address and port", endpoint)
-	}
-	// A resolver can hand back an IPv4 address in its IPv6-mapped form; send the plain one.
-	endpoint = netip.AddrPortFrom(endpoint.Addr().Unmap(), endpoint.Port())
-	kaLo, kaHi, err := awg.ParseRange(awgKeepalive(e), math.MaxUint16)
-	if err != nil {
-		return nil, nil, fmt.Errorf("PersistentKeepalive: %v", err)
-	}
-	add("public_key", pub)
-	if psk != "" {
-		add("preshared_key", psk)
-	}
-	add("endpoint", endpoint.String())
-	add("persistent_keepalive_interval", rangeStr(kaLo, kaHi))
-	add("replace_allowed_ips", "true")
-	for _, a := range strings.Split(util.WGAllowedIPs(p), ",") {
-		pfx, err := netip.ParsePrefix(strings.TrimSpace(a))
+	for _, peer := range peers {
+		l, err := awgPeerLines(peer)
 		if err != nil {
-			return nil, nil, fmt.Errorf("allowed IP %q: %v", a, err)
+			return nil, nil, err
 		}
-		add("allowed_ip", pfx.String())
+		lines = append(lines, l...)
 	}
 	return lines, warnings, nil
 }

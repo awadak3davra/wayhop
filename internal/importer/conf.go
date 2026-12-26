@@ -173,7 +173,7 @@ func parseConf(text string) (*model.Endpoint, error) {
 	// PersistentKeepalive keeps the NAT/firewall UDP mapping alive on an idle
 	// tunnel; dropping it lets the mapping expire so the link silently dies until
 	// new traffic forces a re-handshake. The user's awg0/awg1 set it.
-	if ka := atoiDefault(first["persistentkeepalive"], 0); ka > 0 {
+	if ka := keepaliveSeconds(first["persistentkeepalive"]); ka > 0 {
 		e.Params["persistent_keepalive"] = ka
 	}
 	// Accumulate EVERY [Peer] as a structured list so the generator can emit all of
@@ -200,7 +200,7 @@ func parseConf(text string) (*model.Endpoint, error) {
 		if aips := splitCSV(p["allowedips"]); len(aips) > 0 {
 			entry["allowed_ips"] = aips
 		}
-		if ka := atoiDefault(p["persistentkeepalive"], 0); ka > 0 {
+		if ka := keepaliveSeconds(p["persistentkeepalive"]); ka > 0 {
 			entry["persistent_keepalive"] = ka
 		}
 		peerList = append(peerList, entry)

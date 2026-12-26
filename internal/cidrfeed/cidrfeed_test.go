@@ -152,3 +152,42 @@ func TestParseList_StripsBOM(t *testing.T) {
 		t.Errorf("cidrs = %v, want both prefixes (first not dropped by the BOM)", cidrs)
 	}
 }
+
+// Which failures another path to the source may cure, and which are the source's own word.
+func TestPathMatters(t *testing.T) {
+	serve := func(status int, contentType, body string) error {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", contentType)
+			if status == 0 { // the connection is cut half way
+				w.Header().Set("Content-Length", "100000")
+				_, _ = w.Write([]byte(body))
+				panic(http.ErrAbortHandler)
+			}
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(body))
+		}))
+		defer srv.Close()
+		_, _, err := FetchDomains(context.Background(), srv.Client(), srv.URL)
+		return err
+	}
+	gone := httptest.NewServer(http.NotFoundHandler())
+	gone.Close()
+	_, _, nobody := FetchDomains(context.Background(), http.DefaultClient, gone.URL)
+	for name, tc := range map[string]struct {
+		err             error
+		matters, silent bool
+	}{
+		"nobody answers":  {nobody, true, true},
+		"cut half way":    {serve(0, "text/plain", "example.com"), true, true},
+		"403":             {serve(403, "text/plain", ""), true, false},
+		"451":             {serve(451, "text/plain", ""), true, false},
+		"a block page":    {serve(200, "text/html", "<html>blocked</html>"), true, false},
+		"404":             {serve(404, "text/plain", ""), false, false},
+		"500":             {serve(500, "text/plain", ""), false, false},
+		"the list itself": {serve(200, "text/plain", "example.com"), false, false},
+	} {
+		if PathMatters(tc.err) != tc.matters || NoAnswer(tc.err) != tc.silent {
+			t.Errorf("%s: %v: path matters %v, no answer %v", name, tc.err, PathMatters(tc.err), NoAnswer(tc.err))
+		}
+	}
+}

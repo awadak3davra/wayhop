@@ -139,7 +139,7 @@ func TestSettingsSaveRefusesAPanelAddressThatIsNotThisRouters(t *testing.T) {
 		"203.0.113.77:8088": false,
 		"router.lan:8088":   false,
 		"198.51.100.1:8088": true,
-		"127.0.0.1:8088":    true,
+		"127.0.0.1:8088":    false, // the save comes from the LAN (cutoff_test.go has the tunnel)
 		"0.0.0.0:8088":      true,
 		":8088":             true,
 	} {

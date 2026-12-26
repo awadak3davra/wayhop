@@ -119,23 +119,31 @@ func (s *Store) Get(id string) (Server, bool) {
 // demand opposite responses - create it, versus tell the operator their change did not persist.
 var ErrNotFound = errors.New("server not found")
 
-func (s *Store) Upsert(sv Server) error {
-	if sv.ID == "" {
-		return errors.New("server id is required")
+func (s *Store) Upsert(sv Server) error { return s.UpsertAll([]Server{sv}) }
+
+// UpsertAll is Upsert for several servers in one write: all of them or, when it fails, none. A restore
+// used to write the file once per server and stopped halfway at the first one it could not take.
+func (s *Store) UpsertAll(in []Server) error {
+	if len(in) == 0 {
+		return nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	cand := make([]Server, len(s.srv))
+	cand := make([]Server, len(s.srv), len(s.srv)+len(in))
 	copy(cand, s.srv)
-	replaced := false
+	at := make(map[string]int, cap(cand))
 	for i := range cand {
-		if cand[i].ID == sv.ID {
-			cand[i] = sv
-			replaced = true
-			break
-		}
+		at[cand[i].ID] = i
 	}
-	if !replaced {
+	for _, sv := range in {
+		if sv.ID == "" {
+			return errors.New("server id is required")
+		}
+		if i, ok := at[sv.ID]; ok {
+			cand[i] = sv
+			continue
+		}
+		at[sv.ID] = len(cand)
 		cand = append(cand, sv)
 	}
 	if err := s.saveLocked(cand); err != nil {

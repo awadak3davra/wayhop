@@ -172,20 +172,51 @@ func scrubErr(err error) string {
 	}
 	// Belt and braces for a cause that embedded a URL of its own.
 	for _, scheme := range []string{"https://", "http://"} {
-		for {
-			i := strings.Index(s, scheme)
+		for from := 0; ; {
+			i := strings.Index(s[from:], scheme)
 			if i < 0 {
 				break
 			}
+			i += from
 			j := i + len(scheme)
 			for j < len(s) && !isURLEnd(s[j]) {
 				j++
+			}
+			if from = i; j == i+len(scheme) {
+				from = j // the scheme alone, as in "a plaintext http:// mirror"
+				continue
 			}
 			s = s[:i] + "(url)" + s[j:]
 		}
 	}
 	return s
 }
+
+// withoutURL is err with the text scrubErr gives it. What it unwraps to is the cause inside the
+// *url.Error, so a cancelled or timed-out download still reads as one.
+func withoutURL(err error) error {
+	if err == nil {
+		return nil
+	}
+	s := scrubErr(err)
+	if s == err.Error() {
+		return err
+	}
+	out := &scrubbedError{text: s}
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		out.err = ue.Err
+	}
+	return out
+}
+
+type scrubbedError struct {
+	text string
+	err  error
+}
+
+func (e *scrubbedError) Error() string { return e.text }
+func (e *scrubbedError) Unwrap() error { return e.err }
 
 func isURLEnd(c byte) bool {
 	return c == ' ' || c == '"' || c == '\'' || c == '\n' || c == '\t' || c == ',' || c == ')'

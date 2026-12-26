@@ -428,7 +428,7 @@ func selfPackagePaths(exePath string) []string {
 // or unsafe request — drop it with a log line instead, keeping the rest in order.
 func sanitizeMirrors(mirrors []string) []string {
 	out := make([]string, 0, len(mirrors))
-	for _, m := range mirrors {
+	for i, m := range mirrors {
 		if m == "" {
 			out = append(out, m) // direct (no mirror) sentinel — always valid
 			continue
@@ -437,7 +437,8 @@ func sanitizeMirrors(mirrors []string) []string {
 			out = append(out, m)
 			continue
 		}
-		log.Printf("updater: ignoring invalid mirror %q (must be an http:// or https:// prefix)", m)
+		// By its place, not its text: a mirror's path may hold a token, and this goes to the log.
+		log.Printf("updater: ignoring mirror %d of the list: it must be an http:// or https:// prefix", i+1)
 	}
 	return out
 }
@@ -591,6 +592,10 @@ type Release struct {
 	Name       string  `json:"name"`
 	Prerelease bool    `json:"prerelease"`
 	Assets     []Asset `json:"assets"`
+
+	// signed is, for a companion's release, the checksum list and signature of the WayHop release it
+	// ships with: Assets holds the companion's own files alone.
+	signed []Asset
 }
 
 type Asset struct {
@@ -948,6 +953,21 @@ func (u *Updater) releaseDirect(ctx context.Context, e Engine, tag string) (Rele
 	return r, err
 }
 
+// ReleaseDirect is the release of version ("" for the newest stable one) over the direct GitHub API only,
+// for a caller that hands its digests to a machine which will run the binary as root: a mirror that
+// answered the metadata too could name a digest of its own build.
+func (u *Updater) ReleaseDirect(ctx context.Context, e Engine, version string) (Release, error) {
+	if version != "" {
+		return u.releaseDirect(ctx, e, "v"+version)
+	}
+	if u.Offline || e.Companion != "" {
+		return Release{}, fmt.Errorf("no direct release lookup for %s here", e.ID)
+	}
+	var r Release
+	err := u.apiGetDirect(ctx, "/repos/"+e.Repo+"/releases/latest", &r)
+	return r, err
+}
+
 // Install downloads the asset for u.Arch from the given release tag, verifies it against a MANDATORY
 // sha256 digest fetched over the direct GitHub API (never a mirror), extracts the binary, and
 // installs it atomically. A release with no digest, a mismatched digest, or reachable only over a
@@ -1071,6 +1091,11 @@ func (u *Updater) InstallWith(ctx context.Context, e Engine, tag string, opts In
 	if e.SumsAsset != "" {
 		if err := u.checkReleaseSums(ctx, e, rel, *asset); err != nil {
 			return "", fmt.Errorf("%s %s: %w", e.ID, rel.Tag, err)
+		}
+	}
+	if signedRepo(e.Repo) {
+		if err := u.checkReleaseSignature(ctx, rel, *asset); err != nil {
+			return "", fmt.Errorf("%s: %w", e.ID, err)
 		}
 	}
 	if err := os.MkdirAll(u.BinDir, 0o755); err != nil {
@@ -1351,7 +1376,7 @@ func (u *Updater) download(ctx context.Context, rawURL string, maxBytes int64) (
 	if len(attempts) > 1 {
 		return nil, fmt.Errorf("all %d download paths failed — %s", len(attempts), strings.Join(attempts, "; "))
 	}
-	return nil, lastErr
+	return nil, withoutURL(lastErr) // the only path may be a mirror with a token in its address
 }
 
 // downloadPathLabel names one entry of u.Mirrors the way the operator configured it. The empty
@@ -1746,6 +1771,14 @@ func (u *Updater) SelfUpdateWith(ctx context.Context, repo, tag, exePath string,
 	// Refused before anything on disk is touched: the binary runs as root, so the digest is mandatory.
 	if !digestDeclared(asset.Digest) {
 		return "", verifyDigestSum("", asset.Digest, true)
+	}
+	if signedRepo(repo) {
+		if err := assetOfTag(tag, asset.Name); err != nil {
+			return "", err
+		}
+		if err := u.checkReleaseSignature(ctx, rel, *asset); err != nil {
+			return "", err
+		}
 	}
 	dir := filepath.Dir(exePath)
 	// What interrupted updates and installs left beside the binary goes first, so the pre-flight sees

@@ -82,8 +82,8 @@ func ruleDumpLines(spec string, pref int) []string {
 				}
 			}
 			marks = append(marks, fmt.Sprintf("fwmark %#x%s", mark, suffix))
-			if mark == 0 {
-				marks = append(marks, "fwmark 0x0"+suffix)
+			if mark == 0 { // C's %#x prints a bare 0, Go's 0x0
+				marks = append(marks, "fwmark 0"+suffix)
 			}
 		default:
 			return nil
@@ -133,16 +133,36 @@ func ruleDumpLines(spec string, pref int) []string {
 // guardRule writes body only when the rule spec at pref is not in the family's dump. A program that
 // read no dump (an empty variable) rewrites every rule, as before.
 func guardRule(b *strings.Builder, ip, spec string, pref int, body string) {
-	lines := ruleDumpLines(spec, pref)
-	if len(lines) == 0 {
+	pats := ruleDumpPattern(spec, pref)
+	if pats == "" {
 		b.WriteString(body)
 		return
 	}
+	fmt.Fprintf(b, "case \"$%s\" in %s) ;; *)\n", ruleDumpVar(ip), pats)
+	b.WriteString(body)
+	b.WriteString(";; esac\n")
+}
+
+// ruleDumpPattern is the shell case pattern of the rule spec at pref, "" when it cannot be modelled.
+func ruleDumpPattern(spec string, pref int) string {
+	lines := ruleDumpLines(spec, pref)
 	pats := make([]string, len(lines))
 	for i, l := range lines {
 		pats[i] = "*\"" + l + "\"[!0-9]*"
 	}
-	fmt.Fprintf(b, "case \"$%s\" in %s) ;; *)\n", ruleDumpVar(ip), strings.Join(pats, "|"))
-	b.WriteString(body)
-	b.WriteString(";; esac\n")
+	return strings.Join(pats, "|")
+}
+
+// guardRules is guardRule for rules that are only written together: body runs when any is missing.
+func guardRules(b *strings.Builder, ip string, specs []string, pref int, body string) {
+	var checks strings.Builder
+	for _, spec := range specs {
+		pats := ruleDumpPattern(spec, pref)
+		if pats == "" {
+			b.WriteString(body)
+			return
+		}
+		fmt.Fprintf(&checks, "case \"$%s\" in %s) ;; *) wr_in= ;; esac\n", ruleDumpVar(ip), pats)
+	}
+	b.WriteString("wr_in=1\n" + checks.String() + "[ -n \"$wr_in\" ] || {\n" + body + "}\n")
 }

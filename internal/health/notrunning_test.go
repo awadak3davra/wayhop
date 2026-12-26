@@ -86,3 +86,19 @@ func TestNotRunningExpires(t *testing.T) {
 		t.Errorf("an unconfirmed verdict older than the TTL still applied: %q", v.State)
 	}
 }
+
+// The demo has no router to start a tunnel on and its tick says every exit is alive, so a verdict
+// that expired flipped a stopped demo tunnel to working five minutes after start.
+func TestNotRunningDoesNotExpireInTheDemo(t *testing.T) {
+	m := notRunningMonitor(t)
+	m.demo = true
+	m.SetNotRunning(map[string]bool{"nl": false})
+	m.nrMu.Lock()
+	mk := m.notRunning["nl"]
+	mk.at -= notRunningTTLms + 1
+	m.notRunning["nl"] = mk
+	m.nrMu.Unlock()
+	if v, _ := viewOf(m.Snapshot(), "nl"); v.State != string(Down) || v.CauseID != causeTunnelNotRunning {
+		t.Errorf("demo tunnel the router reports stopped: %q (%s), want down, not running", v.State, v.CauseID)
+	}
+}

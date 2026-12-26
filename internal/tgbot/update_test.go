@@ -20,6 +20,7 @@ func TestUpdateViews(t *testing.T) {
 		{UpdateInfo{Current: "0.5.6", Err: "github unreachable"}, "The check failed: github unreachable"},
 		{UpdateInfo{Current: "0.5.6", Latest: "0.5.6", Decided: true}, "WayHop 0.5.6 is the latest release"},
 		{UpdateInfo{Current: "0.5.6"}, "could not be told"},
+		{UpdateInfo{Current: "0.5.6", Busy: true}, "is being installed and checked right now"},
 		{UpdateInfo{Current: "0.5.6", Latest: "0.5.7", Available: true, Decided: true, Auto: true}, "WayHop 0.5.7 is available</b> (this router runs 0.5.6).\nAuto-update is on"},
 	}
 	for _, c := range cases {
@@ -40,8 +41,8 @@ func TestUpdateViews(t *testing.T) {
 		t.Errorf("a package update offered no Install:\n%s %+v", text, kb)
 	}
 	// The last update's outcome, when it is news, follows whatever the check found.
-	noted := UpdateInfo{Current: "0.5.7", Latest: "0.5.7", Decided: true, Note: "The update to v0.5.8 was rolled back at 2026-10-17 14:00: it crashes on start."}
-	if text, _ := owner.Update(noted); !strings.Contains(text, "Last update: The update to v0.5.8 was rolled back") {
+	noted := UpdateInfo{Current: "0.5.7", Latest: "0.5.7", Decided: true, Note: noted("The update to v0.5.8 was rolled back.")}
+	if text, _ := owner.Update(noted); !strings.Contains(text, "⚠️ en: The update to v0.5.8 was rolled back") {
 		t.Errorf("the rollback was not reported:\n%s", text)
 	}
 }
@@ -63,7 +64,7 @@ func TestUpdateFromMaintenance(t *testing.T) {
 	if len(h.be.installed) != 1 || h.be.installed[0] != "0.5.7" {
 		t.Fatalf("installed %v: the version asked about must be the one installed", h.be.installed)
 	}
-	if e := lastEdit(h); !strings.Contains(e, "WayHop 0.5.7 is installed.</b> Restarting now") {
+	if e := lastEdit(h); !strings.Contains(e, "Installing WayHop 0.5.7.</b>") {
 		t.Fatalf("done: %q", e)
 	}
 }
@@ -145,4 +146,9 @@ func TestUpdateAlertButtons(t *testing.T) {
 	if _, kb := auto.Render("en", roleOwner); strings.Contains(toJSON(kb), cbAsk) {
 		t.Fatal("with auto-update on, Install is not offered")
 	}
+}
+
+// noted is the daemon's sentence with the language it was asked for in front.
+func noted(sentence string) func(string) string {
+	return func(lang string) string { return lang + ": " + sentence }
 }

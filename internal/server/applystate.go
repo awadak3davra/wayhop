@@ -58,6 +58,10 @@ type appliedRevision struct {
 	// a build from before the field. A record of another build may be generated differently by this
 	// one: engineupdate.go compares once and offers one Apply. omitempty: older records read the same.
 	Build string `json:"build,omitempty"`
+	// form is the profile the core guard's core-free form was made from (coreguard.go); Desired stays the
+	// committed one. WayHop's own resolver reads who it asks from it. Only in memory: a start builds the
+	// form again.
+	form *model.Profile
 }
 
 // applyInFlight marks an Apply that started mutating the router and has not recorded its result.
@@ -66,6 +70,14 @@ type applyInFlight struct {
 	At   int64  `json:"at"`
 	Save bool   `json:"save"`
 	Rev  string `json:"rev"`
+	// Target is what the Apply was installing, nil when the record does not say. Boot undoes it
+	// (adoptInFlightOnBoot): on OpenWrt its UCI writes are on flash before the record is. On disk it is
+	// TargetRef, a blob like the revisions' (applystateblobs.go); TargetRef is unset in memory.
+	Target    *appliedRevision    `json:"-"`
+	TargetRef *appliedRevisionRef `json:"target,omitempty"`
+	// over is the unfinishedApply this one was started over, whose values an interface it has not reached
+	// still holds. Only in memory: for the rollback of this very run.
+	over *appliedRevision
 }
 
 type applyLastResult struct {
@@ -100,6 +112,8 @@ type applyStateRecord struct {
 	// switch_on): undoing it means switching routing off again, not restoring the committed revision,
 	// which was not running. Named by Rev and At like RollbackOutstanding; omitempty as above.
 	LiveFromOff *liveFromOff `json:"live_from_off,omitempty"`
+	// Previous names the settings the last Apply replaced, for a day (applyprevious.go).
+	Previous *previousRevision `json:"previous,omitempty"`
 }
 
 // liveFromOff names the live Test that switched routing on, and the DNS-page chain the off state kept
@@ -302,6 +316,7 @@ func (s *Server) stateLocked() *applyStateRecord {
 			rec.Acks = map[string]int64{}
 		}
 		st.rec = rec
+		s.expirePreviousLocked()
 	case errors.Is(err, os.ErrNotExist):
 		s.migrateApplyStateLocked()
 	default:
@@ -516,7 +531,7 @@ func (s *Server) applyStateSnapshot() (rec applyStateRecord, saveErr string) {
 // recordApplied advances the record after a successful execution: a saving Apply becomes the
 // committed state (and closes any window), a Test becomes the live state.
 func (s *Server) recordApplied(save bool, rev *appliedRevision) {
-	s.recordAppliedFrom(save, rev, nil)
+	_ = s.recordAppliedFrom(save, rev, nil)
 }
 
 // recordAppliedFrom is recordApplied; fromOff, when not nil, is the routing-off record this Apply
@@ -524,7 +539,10 @@ func (s *Server) recordApplied(save bool, rev *appliedRevision) {
 // says both "off" and "this revision runs", and a Test is marked so that undoing it switches routing
 // off again (LiveFromOff). A Test applied over such a Test inherits the mark: the committed revision
 // was not running before either of them.
-func (s *Server) recordAppliedFrom(save bool, rev *appliedRevision, fromOff *routingOffRecord) {
+//
+// The error is the record's write: the configuration runs, but a restart returns to what the file on
+// flash still says. The record in RAM is updated all the same, because it describes the router.
+func (s *Server) recordAppliedFrom(save bool, rev *appliedRevision, fromOff *routingOffRecord) error {
 	if fromOff != nil {
 		defer s.kickEngineCheck() // skipped while routing was off
 	}
@@ -550,6 +568,7 @@ func (s *Server) recordAppliedFrom(save bool, rev *appliedRevision, fromOff *rou
 	}
 	rec.LiveFromOff = nil
 	if save {
+		s.keepPreviousLocked(rec, rev)
 		rec.Committed = rev
 		rec.Live = nil
 		s.applyState.guard = nil // a new committed revision; the core guard judges it afresh
@@ -570,6 +589,15 @@ func (s *Server) recordAppliedFrom(save bool, rev *appliedRevision, fromOff *rou
 	if save {
 		s.flushListCachesOnCommit()
 	}
+	return s.saveErrLocked()
+}
+
+// saveErrLocked is the last record write's failure, nil when it worked. Caller holds applyState.mu.
+func (s *Server) saveErrLocked() error {
+	if s.applyState.saveErr == "" {
+		return nil
+	}
+	return errors.New(s.applyState.saveErr)
 }
 
 // flushListCachesOnCommit writes the routing-list feed caches the committed configuration was built
@@ -585,22 +613,34 @@ func (s *Server) flushListCachesOnCommit() {
 	}
 }
 
-// recordCommit keeps the live state: it becomes committed and the window closes.
-func (s *Server) recordCommit() {
+// recordCommit keeps the live state: it becomes committed and the window closes. When the record cannot
+// be written nothing is kept: the file still names the Test as unsaved, so the next boot rolls it back,
+// and Keep must not have said otherwise.
+func (s *Server) recordCommit() error {
 	defer s.kickEngineCheck()
 	s.applyState.mu.Lock()
 	defer s.applyState.mu.Unlock()
 	rec := s.stateLocked()
+	before, guard := *rec, s.applyState.guard
 	if rec.Live != nil {
+		s.keepPreviousLocked(rec, rec.Live)
 		rec.Committed = rec.Live
 		rec.Live = nil
 		s.applyState.guard = nil // a new committed revision; the core guard judges it afresh
-		s.guardBypass.Store(nil)
 	}
 	rec.RollbackOutstanding = nil
 	rec.LiveFromOff = nil
 	s.persistLocked()
+	if err := s.saveErrLocked(); err != nil {
+		*rec, s.applyState.guard = before, guard
+		s.syncGuardFormLiveLocked()
+		return err
+	}
+	if before.Live != nil {
+		s.guardBypass.Store(nil)
+	}
 	s.flushListCachesOnCommit()
+	return nil
 }
 
 // recordRollback drops the live state: the router runs the committed state again.
@@ -622,11 +662,18 @@ func (s *Server) recordRollback() {
 }
 
 // recordFailure notes a failed Apply without touching the applied revisions.
-func (s *Server) recordFailure(rev string, err error) {
+func (s *Server) recordFailure(rev string, err error) { s.recordFailureLeaving(rev, err, nil) }
+
+// recordFailureLeaving is recordFailure for an Apply after which left is still on the router beside what
+// the record says runs: it stays in flight, for the next rollback or removal to undo (unfinishedApply).
+func (s *Server) recordFailureLeaving(rev string, err error, left *appliedRevision) {
 	s.applyState.mu.Lock()
 	defer s.applyState.mu.Unlock()
 	rec := s.stateLocked()
 	rec.InFlight = nil
+	if left != nil {
+		rec.InFlight = &applyInFlight{At: left.At, Rev: left.Rev, Target: left}
+	}
 	msg := ""
 	if err != nil {
 		msg = err.Error()
@@ -635,12 +682,74 @@ func (s *Server) recordFailure(rev string, err error) {
 	s.persistLocked()
 }
 
-func (s *Server) setInFlight(save bool, rev string) {
+func (s *Server) setInFlight(save bool, rev string) { s.setInFlightTarget(save, rev, nil) }
+
+// setInFlightTarget is setInFlight with what the Apply installs, for boot to undo when it is cut short.
+// Its blobs are the ones recordApplied names a moment later, so an Apply that works writes them once.
+func (s *Server) setInFlightTarget(save bool, rev string, target *appliedRevision) {
 	s.applyState.mu.Lock()
 	defer s.applyState.mu.Unlock()
 	rec := s.stateLocked()
-	rec.InFlight = &applyInFlight{At: time.Now().Unix(), Save: save, Rev: rev}
+	var over *appliedRevision
+	if rec.InFlight != nil {
+		over = rec.InFlight.Target
+	}
+	rec.InFlight = &applyInFlight{At: time.Now().Unix(), Save: save, Rev: rev, Target: target, over: over}
 	s.persistLocked()
+}
+
+// cutApply is the Apply a previous process was cut short in while a Test ran, until the rollback of
+// that Test has undone it too; nil otherwise. Caller holds applyMu, so no Apply is running now.
+func (s *Server) cutApply() *appliedRevision {
+	s.applyState.mu.Lock()
+	defer s.applyState.mu.Unlock()
+	if rec := s.stateLocked(); rec.InFlight != nil && rec.Live != nil {
+		return rec.InFlight.Target
+	}
+	return nil
+}
+
+// startedOver is the unfinishedApply the running Apply was started over, nil for none.
+func (s *Server) startedOver() *appliedRevision {
+	s.applyState.mu.Lock()
+	defer s.applyState.mu.Unlock()
+	if rec := s.stateLocked(); rec.InFlight != nil {
+		return rec.InFlight.over
+	}
+	return nil
+}
+
+// unfinishedApply is an Apply that was cut short, or that failed and could not be undone, while something
+// else is the state to go back to: a Test (cutApply) or routing switched off. nil otherwise. Caller holds
+// applyMu, so no Apply is running now.
+func (s *Server) unfinishedApply() *appliedRevision {
+	s.applyState.mu.Lock()
+	defer s.applyState.mu.Unlock()
+	if rec := s.stateLocked(); rec.InFlight != nil {
+		return rec.InFlight.Target
+	}
+	return nil
+}
+
+// adoptInFlightOnBoot makes an Apply the previous process did not finish something boot undoes. Power
+// lost after OpenWrt's UCI was committed left the new values on flash with a record that named only the
+// revision: the committed plan's preflight then refused them, before the core step, at every attempt,
+// so the router came up without its VPN until somebody applied again. With no Test in the record the
+// cut Apply takes that place; over a Test it stays in InFlight (cutApply), and the Test no longer runs
+// as tested, so it cannot be kept. With routing off it stays in InFlight too: the off state's own boot
+// pass undoes it (removeForOffLocked).
+func (s *Server) adoptInFlightOnBoot() {
+	s.applyState.mu.Lock()
+	defer s.applyState.mu.Unlock()
+	rec := s.stateLocked()
+	if rec.InFlight == nil || rec.InFlight.Target == nil || rec.RoutingOff != nil {
+		return
+	}
+	if rec.Live == nil {
+		rec.Live, rec.InFlight.Target = rec.InFlight.Target, nil
+	}
+	rec.RollbackOutstanding = &rollbackOutstanding{Rev: rec.Live.Rev, At: rec.Live.At,
+		Error: "an Apply was cut short by a restart", KernelPlane: rollbackPlaneUnknown}
 }
 
 // setAcks records (acked=true) or forgets (acked=false) acknowledgements by finding id.
@@ -712,8 +821,10 @@ func (s *Server) discardLiveOnBoot(keepLive bool) bool {
 	}
 	if rec.InFlight != nil {
 		log.Printf("apply-state: an Apply of %s (save=%v) did not finish before the previous process stopped — converging to the committed state", rec.InFlight.Rev, rec.InFlight.Save)
+		if rec.InFlight.Target == nil || (rec.Live == nil && rec.RoutingOff == nil) {
+			rec.InFlight = nil // otherwise unfinishedApply, until the rollback or the off state has undone it
+		}
 	}
-	rec.InFlight = nil
 	if had {
 		s.persistLocked()
 	}
@@ -1107,6 +1218,9 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		resp["engine_update"] = changes.EngineUpdate
 	}
 	resp["routing"] = s.routingSwitchView()
+	if p := s.previousSettings(); p != nil {
+		resp["previous"] = p
+	}
 	// The core guard (coreguard.go): sing-box cannot run, so the committed configuration runs without
 	// what needed it. Present only while it has something to say.
 	if g := s.coreGuardStateView(); g != nil {

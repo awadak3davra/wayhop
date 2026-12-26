@@ -38,7 +38,8 @@ func TestAWGBuiltin(t *testing.T) {
 }
 
 // A generation-2 router is not "carrying AmneziaWG itself, nothing to install": the component is
-// offered, as optional, and a connection set to run on it makes it needed instead.
+// offered, as optional, and a connection set to run on it makes it needed instead. Not on KeeneticOS, whose
+// own AmneziaWG comes first: there the component is named only for a connection the router cannot run.
 func TestAWGComponentOffersTheNewestGeneration(t *testing.T) {
 	gen2 := awg.Probe{Kernel: awg.Gen2, TUN: true, GenlVersion: 2, GenlMaxAttr: 25}
 	chosen := executionAWGEndpoint("chosen")
@@ -61,7 +62,7 @@ func TestAWGComponentOffersTheNewestGeneration(t *testing.T) {
 
 	st = awgComponentServer(platform.Keenetic, keeneticAWGCapabilities(), gen2, false).
 		awgComponent(context.Background(), model.Profile{})
-	if st.Builtin != "2" || !st.Optional {
+	if st.Builtin != "2" || st.Optional {
 		t.Errorf("KeeneticOS: %+v", st)
 	}
 

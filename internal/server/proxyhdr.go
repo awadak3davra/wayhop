@@ -88,6 +88,19 @@ func forwardedClient(r *http.Request) string {
 	return ""
 }
 
+// openPanelRows is the full check's warning about a panel that opens from the internet and asks nobody
+// for a password. A save cannot make that state any more; a router that already has it keeps it, since
+// the proxy in front may ask for a sign-in of its own. No row at all otherwise.
+func (s *Server) openPanelRows() []healthRow {
+	if s == nil || s.auth == nil || !s.config().TrustProxyHeaders || !s.openWithoutPassword() {
+		return nil
+	}
+	return []healthRow{{ID: "panel_open", Label: "Panel access", Status: "warn",
+		Summary: "the panel opens from the internet without a password",
+		Detail:  "Access through a proxy on this router (KeenDNS) is on. Unless that proxy asks for a sign-in of its own, anyone who knows the address can control the router.",
+		Fix:     "Set a password in Settings, Panel access, or switch the access through a proxy off there."}}
+}
+
 // routerProxyRefusal is what a visitor through a proxy on this router reads while that way in is off.
 const routerProxyRefusal = "Access to WayHop through a proxy on this router (KeenDNS, an nginx) is switched off.\n" +
 	"Open the panel from your local network and switch it on in Settings > Security:\n" +

@@ -15,6 +15,9 @@ func ifaceBytes(iface string) (rx, tx int64, ok bool) {
 	return ifaceBytesFrom("/sys/class/net", iface)
 }
 
+// IfaceBytes is ifaceBytes for the daemon's own checks of a tunnel.
+func IfaceBytes(iface string) (rx, tx int64, ok bool) { return ifaceBytes(iface) }
+
 // ifaceBytesFrom is ifaceBytes with an injectable sysfs root, for tests.
 func ifaceBytesFrom(root, iface string) (rx, tx int64, ok bool) {
 	rb, err1 := os.ReadFile(filepath.Join(root, iface, "statistics", "rx_bytes"))

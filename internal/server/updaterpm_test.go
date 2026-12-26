@@ -158,6 +158,28 @@ func TestPMRefreshFailureDoesNotLeakRepositoryURLs(t *testing.T) {
 	}
 }
 
+// apk's own words on OpenWrt 25.12.2 with eight of nine sources unreachable: exit status 8, not a failure.
+func TestPMRefreshApkPartialSuccess(t *testing.T) {
+	s, sc := pmServer(t)
+	sc.answers["apk update"] = " [https://token@example.invalid/apk/x86_64/packages.adb]\n8 unavailable, 0 stale; 183 distinct packages available\n"
+	sc.errs["apk update"] = errors.New("exit status 8")
+	w := httptest.NewRecorder()
+	s.handleUpdaterPMRefreshApply(w, httptest.NewRequest(http.MethodPost,
+		"/api/updater/pm/refresh/apply", strings.NewReader(`{"argv":["apk","update"]}`)))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"partial":true`) || !strings.Contains(w.Body.String(), `"updated_sources":1`) ||
+		strings.Contains(w.Body.String(), "example.invalid") {
+		t.Fatalf("status = %d, body %s", w.Code, w.Body.String())
+	}
+	// The one that answered was not accepted (a bad signature): apk keeps its earlier copy, nothing is new.
+	sc.answers["apk update"] = "WARNING: updating https://x.example.invalid/packages.adb: UNTRUSTED signature\n [https://x.example.invalid/packages.adb]\n8 unavailable, 1 stale; 183 distinct packages available\n"
+	w = httptest.NewRecorder()
+	s.handleUpdaterPMRefreshApply(w, httptest.NewRequest(http.MethodPost,
+		"/api/updater/pm/refresh/apply", strings.NewReader(`{"argv":["apk","update"]}`)))
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("all stale: status = %d, body %s", w.Code, w.Body.String())
+	}
+}
+
 func TestPMRefreshOpkgPartialSuccessIsTruthfulAndSanitized(t *testing.T) {
 	up := updater.New("/opt/bin", "aarch64", nil)
 	sc := &pmScript{answers: map[string]string{}, errs: map[string]error{}}
@@ -423,9 +445,9 @@ func TestPMApplyEndpoint_ReloadsTheCoreAfterReplacingItsBinary(t *testing.T) {
 	// the real apk never prints that for that command, it keeps the installed build and says
 	// "OK: 76.6 MiB in 189 packages". A fake that lies in the direction of the code lets an upgrade
 	// path that cannot upgrade anything pass its tests.
-	sc.answers["apk upgrade sing-box"] = "OK: 1 package upgraded"
+	sc.answers["apk upgrade --force-missing-repositories sing-box"] = "OK: 1 package upgraded"
 
-	body := `{"action":"upgrade","argv":["apk","upgrade","sing-box"],"steps":[["apk","upgrade","sing-box"]]}`
+	body := `{"action":"upgrade","argv":["apk","upgrade","--force-missing-repositories","sing-box"],"steps":[["apk","upgrade","--force-missing-repositories","sing-box"]]}`
 	r := httptest.NewRequest(http.MethodPost, "/api/updater/sing-box/pm/apply", strings.NewReader(body))
 	r.SetPathValue("id", "sing-box")
 	w := httptest.NewRecorder()
@@ -458,9 +480,9 @@ func TestPMApplyEndpoint_AFailedReloadIsReportedNotSwallowed(t *testing.T) {
 	// the real apk never prints that for that command, it keeps the installed build and says
 	// "OK: 76.6 MiB in 189 packages". A fake that lies in the direction of the code lets an upgrade
 	// path that cannot upgrade anything pass its tests.
-	sc.answers["apk upgrade sing-box"] = "OK: 1 package upgraded"
+	sc.answers["apk upgrade --force-missing-repositories sing-box"] = "OK: 1 package upgraded"
 
-	body := `{"action":"upgrade","argv":["apk","upgrade","sing-box"],"steps":[["apk","upgrade","sing-box"]]}`
+	body := `{"action":"upgrade","argv":["apk","upgrade","--force-missing-repositories","sing-box"],"steps":[["apk","upgrade","--force-missing-repositories","sing-box"]]}`
 	r := httptest.NewRequest(http.MethodPost, "/api/updater/sing-box/pm/apply", strings.NewReader(body))
 	r.SetPathValue("id", "sing-box")
 	w := httptest.NewRecorder()
@@ -517,9 +539,9 @@ func TestPMApplyEndpoint_RestartsAPluginOntoItsNewBinary(t *testing.T) {
 		reload:        func() (bool, error) { t.Fatal("a plugin upgrade reloaded the core"); return false, nil },
 		restartPlugin: func(bin string) int { restarted = append(restarted, bin); return 1 },
 	}
-	sc.answers["apk upgrade xray"] = "OK: 1 package upgraded"
+	sc.answers["apk upgrade --force-missing-repositories xray"] = "OK: 1 package upgraded"
 
-	body := `{"action":"upgrade","argv":["apk","upgrade","xray"],"steps":[["apk","upgrade","xray"]]}`
+	body := `{"action":"upgrade","argv":["apk","upgrade","--force-missing-repositories","xray"],"steps":[["apk","upgrade","--force-missing-repositories","xray"]]}`
 	r := httptest.NewRequest(http.MethodPost, "/api/updater/xray/pm/apply", strings.NewReader(body))
 	r.SetPathValue("id", "xray")
 	w := httptest.NewRecorder()

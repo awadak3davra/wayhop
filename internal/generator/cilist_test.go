@@ -23,6 +23,7 @@ var ciCoreCheckExcluded = map[string]string{
 	"TestFetchedFeedsFollowTheHybridSplit": "hybrid TUN: auto_redirect",
 	"TestFetchedFeedsReachTheCore":         "TUN: auto_redirect",
 	"TestGenerateDNSFakeIPKeptInTun":       "TUN: auto_redirect",
+	"TestListDNSTunSingBoxCheck":           "TUN: auto_redirect",
 }
 
 // TestSingBoxGatedTestsRunInCI keeps CI's singbox-check allowlist in step with the tests that use a

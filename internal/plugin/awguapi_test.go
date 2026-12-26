@@ -22,6 +22,14 @@ func hexKey(b byte) string { return strings.Repeat(fmt.Sprintf("%02x", b), 32) }
 
 var testPeer = netip.MustParseAddrPort("192.0.2.1:51820")
 
+// awgUAPIAt is e's configuration with its server found at addr.
+func awgUAPIAt(e model.Endpoint, addr netip.AddrPort) ([]awg.KV, []string, error) {
+	e.Port = int(addr.Port())
+	peers := awgPeers(e)
+	awgSettle(peers, map[string]awgAnswer{e.Server: {addr: addr.Addr().Unmap()}})
+	return awgUAPI(e, peers)
+}
+
 // awg31Endpoint is a full 3.1 client: every generation's parameters, as the importer stores them.
 func awg31Endpoint() model.Endpoint {
 	return model.Endpoint{
@@ -42,7 +50,7 @@ func awg31Endpoint() model.Endpoint {
 // The exact request, in amneziawg-tools' own order (src/ipc-uapi.h): keys in hex, ranges in the
 // form amneziawg-go prints back, booleans as 0/1.
 func TestAWGUAPI_Full31Config(t *testing.T) {
-	lines, warnings, err := awgUAPI(awg31Endpoint(), testPeer)
+	lines, warnings, err := awgUAPIAt(awg31Endpoint(), testPeer)
 	if err != nil {
 		t.Fatalf("a valid 3.1 endpoint was refused: %v", err)
 	}
@@ -76,7 +84,7 @@ func TestAWGUAPI_KeysFromEveryBase64Spelling(t *testing.T) {
 	} {
 		e := awg31Endpoint()
 		e.Params["private_key"] = b64Key(0xfb, enc) // 0xfb makes '+' and '/' (or '-' and '_') appear
-		lines, _, err := awgUAPI(e, testPeer)
+		lines, _, err := awgUAPIAt(e, testPeer)
 		if err != nil || lines[0].Value != hexKey(0xfb) {
 			t.Errorf("%s base64: got %v, %v", name, lines, err)
 		}
@@ -118,12 +126,9 @@ func TestAWGUAPI_Refusals(t *testing.T) {
 	for _, c := range awgRefusalCases {
 		e := awg31Endpoint()
 		c.mod(e.Params)
-		if lines, _, err := awgUAPI(e, testPeer); err == nil {
+		if lines, _, err := awgUAPIAt(e, testPeer); err == nil {
 			t.Errorf("%s: accepted as %v", c.why, lines)
 		}
-	}
-	if _, _, err := awgUAPI(awg31Endpoint(), netip.AddrPort{}); err == nil {
-		t.Error("an unresolved endpoint was accepted")
 	}
 }
 
@@ -131,7 +136,7 @@ func TestAWGUAPI_Refusals(t *testing.T) {
 func TestAWGUAPI_JcZeroLeavesJunkSizesAlone(t *testing.T) {
 	e := awg31Endpoint()
 	e.Params["jc"], e.Params["jmin"], e.Params["jmax"] = 0, 80, 40
-	if _, _, err := awgUAPI(e, testPeer); err != nil {
+	if _, _, err := awgUAPIAt(e, testPeer); err != nil {
 		t.Fatalf("refused: %v", err)
 	}
 }
@@ -143,7 +148,7 @@ func TestAWGUAPI_RewritesWithWarnings(t *testing.T) {
 	e.Params["i1"] = "0xc0ffee00c0ffee00"
 	e.Params["i2"] = "<b 0x01><c>"
 	e.Params["i3"] = 12345 // a number, which awgConfig drops on the kernel path too
-	lines, warnings, err := awgUAPI(e, testPeer)
+	lines, warnings, err := awgUAPIAt(e, testPeer)
 	if err != nil {
 		t.Fatalf("refused: %v", err)
 	}
@@ -173,7 +178,7 @@ func TestAWGUAPI_RewritesWithWarnings(t *testing.T) {
 func TestAWGUAPI_HazardWarnings(t *testing.T) {
 	e := awg31Endpoint()
 	e.Params["random_trailers"] = true
-	_, warnings, err := awgUAPI(e, testPeer)
+	_, warnings, err := awgUAPIAt(e, testPeer)
 	if err != nil || !strings.Contains(strings.Join(warnings, "\n"), "RandomTrailers") {
 		t.Errorf("RT + J + S + H ranges: warnings %q, err %v", warnings, err)
 	}
@@ -181,13 +186,13 @@ func TestAWGUAPI_HazardWarnings(t *testing.T) {
 	for i := 1; i <= 4; i++ {
 		e.Params[fmt.Sprintf("h%d", i)] = fmt.Sprint(100000 * i)
 	}
-	_, warnings, _ = awgUAPI(e, testPeer)
+	_, warnings, _ = awgUAPIAt(e, testPeer)
 	if strings.Contains(strings.Join(warnings, "\n"), "RandomTrailers") {
 		t.Errorf("warned without H ranges: %q", warnings)
 	}
 	e = awg31Endpoint()
 	e.Params["s1"], e.Params["s2"] = 40, 96
-	_, warnings, _ = awgUAPI(e, testPeer)
+	_, warnings, _ = awgUAPIAt(e, testPeer)
 	if !strings.Contains(strings.Join(warnings, "\n"), "S1 + 56 = S2") {
 		t.Errorf("S1 + 56 = S2 did not warn: %q", warnings)
 	}
@@ -196,7 +201,7 @@ func TestAWGUAPI_HazardWarnings(t *testing.T) {
 func TestAWGUAPI_EndpointAndAllowedIPs(t *testing.T) {
 	e := awg31Endpoint()
 	e.Params["local_address"] = []any{"10.8.0.2/32", "fd00::2/128"}
-	lines, _, err := awgUAPI(e, netip.MustParseAddrPort("[2001:db8::1]:443"))
+	lines, _, err := awgUAPIAt(e, netip.MustParseAddrPort("[2001:db8::1]:443"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -210,7 +215,7 @@ func TestAWGUAPI_EndpointAndAllowedIPs(t *testing.T) {
 	if strings.Join(got["allowed_ip"], ",") != "0.0.0.0/0,::/0" {
 		t.Errorf("a dual-stack tunnel routes %q", got["allowed_ip"])
 	}
-	lines, _, _ = awgUAPI(e, netip.MustParseAddrPort("[::ffff:192.0.2.7]:443"))
+	lines, _, _ = awgUAPIAt(e, netip.MustParseAddrPort("[::ffff:192.0.2.7]:443"))
 	for _, kv := range lines {
 		if kv.Key == "endpoint" && kv.Value != "192.0.2.7:443" {
 			t.Errorf("an IPv4-mapped endpoint went out as %q", kv.Value)
@@ -239,7 +244,7 @@ func TestAWGUAPI_FromAnImported31Conf(t *testing.T) {
 	if n := awg.Need(e.Params); n != awg.Gen31 {
 		t.Errorf("an imported 3.1 config needs generation %v, want 3.1", n)
 	}
-	lines, warnings, err := awgUAPI(*e, testPeer)
+	lines, warnings, err := awgUAPIAt(*e, testPeer)
 	if err != nil {
 		t.Fatalf("translate: %v", err)
 	}
@@ -279,7 +284,7 @@ func TestAWGUAPI_CarriesEverySetting(t *testing.T) {
 		if e.Params[key] == nil {
 			t.Fatalf("%s has no sample value in the fixture or in this test; add one", key)
 		}
-		lines, _, err := awgUAPI(e, testPeer)
+		lines, _, err := awgUAPIAt(e, testPeer)
 		if err != nil {
 			t.Fatalf("%s: a valid endpoint was refused: %v", key, err)
 		}

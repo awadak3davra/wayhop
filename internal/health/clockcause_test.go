@@ -83,7 +83,7 @@ func TestDeriveCause_ClockSkewIsTheClockNotTrust(t *testing.T) {
 		}
 		line := "ERROR [3141592 12ms] connection: open outbound connection: " + msg
 		m := &Monitor{logs: clockLogs{line}}
-		id, title, fix := m.deriveCause()
+		id, title, fix := m.causeFor("x", true)
 		if id != "gen-clock" {
 			t.Errorf("%s: derived %q (%s), want gen-clock", c.name, id, title)
 		}
@@ -101,7 +101,7 @@ func TestDeriveCause_UntrustedCertificateKeepsTheTrustAdvice(t *testing.T) {
 		t.Fatalf("Go's error changed shape: %q", msg)
 	}
 	m := &Monitor{logs: clockLogs{"ERROR connection: open outbound connection: " + msg}}
-	if id, title, _ := m.deriveCause(); id != "gen-self-signed" {
+	if id, title, _ := m.causeFor("x", true); id != "gen-self-signed" {
 		t.Errorf("derived %q (%s), want gen-self-signed, the trust entry it was before", id, title)
 	}
 }

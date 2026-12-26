@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"wayhop/internal/clash"
 	"wayhop/internal/platform"
 )
 
@@ -73,6 +74,31 @@ func listIDFromRulePayload(payload string) string {
 		}
 	}
 	return ""
+}
+
+// listOfCoreConn is the routing list whose rule sent a connection of the core to its exit, "" for another
+// rule. sing-box describes the rule it matched in words, `source_ip_cidr=… rule_set=[rs-ID rsm-ID] =>
+// route(tag)`, and leaves rulePayload empty. Only rule_set's own value is read: an exit or a domain in the
+// same text may look like a list's tag.
+func listOfCoreConn(c *clash.Conn) string {
+	for rest := c.Rule; ; {
+		_, after, ok := strings.Cut(rest, "rule_set=")
+		if !ok {
+			return listIDFromRulePayload(c.RulePayload)
+		}
+		stop := " )"
+		if strings.HasPrefix(after, "[") {
+			stop = "]"
+		}
+		value := after
+		if i := strings.IndexAny(after, stop); i >= 0 {
+			value = after[:i]
+		}
+		if id := listIDFromRulePayload(value); id != "" {
+			return id
+		}
+		rest = after
+	}
 }
 
 // coreVisibleLists reads the sing-box config the core is running and returns the routing-list IDs it

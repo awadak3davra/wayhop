@@ -71,6 +71,7 @@ type supportBundle struct {
 func (s *Server) buildSupportBundle() supportBundle {
 	c := s.config()
 	p := s.store.Profile()
+	mask := serverMask(p)
 
 	b := supportBundle{
 		WayHopSupport: supportBundleSchema,
@@ -89,7 +90,7 @@ func (s *Server) buildSupportBundle() supportBundle {
 	for i := range p.Endpoints {
 		e := &p.Endpoints[i]
 		b.Profile.Endpoints = append(b.Profile.Endpoints, supportEndpoint{
-			ID: e.ID, Name: e.Name, Protocol: string(e.Protocol), Engine: string(e.Engine),
+			ID: mask(e.ID), Name: mask(e.Name), Protocol: string(e.Protocol), Engine: string(e.Engine),
 			Port: e.Port, Enabled: e.Enabled, HasServer: e.Server != "",
 		})
 	}
@@ -106,8 +107,13 @@ func (s *Server) buildSupportBundle() supportBundle {
 	b.PBR.Mode = s.routingMode(c)
 
 	b.Watchdog = s.supervisionStats()
+	b.Watchdog.LastError = mask(b.Watchdog.LastError)
 	if s.monitor != nil {
 		b.Health = s.monitor.Snapshot()
+		for i := range b.Health {
+			v := &b.Health[i]
+			v.ID, v.Name, v.Cause, v.CauseFix = mask(v.ID), mask(v.Name), mask(v.Cause), mask(v.CauseFix)
+		}
 	}
 	return b
 }

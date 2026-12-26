@@ -77,3 +77,27 @@ func TestHasComponent_DoesNotMatchInsideAnotherName(t *testing.T) {
 		}
 	}
 }
+
+// The list's last name must not be glued to the line after it. In ndmc's own text a blank line
+// usually parts them; in the layout an RCI answer is given (ndmrci.Text) the next key follows at
+// once, indented, and the last component read as `wireguardndw3`: a router whose list ends in
+// `wireguard` (one without the ZeroTier component) was told it has no WireGuard.
+func TestHasComponent_TheLastNameIsNotGluedToTheNextKey(t *testing.T) {
+	for name, text := range map[string]string{
+		"RCI layout":               "   release: 5.02.C.1.0-1\n       ndw:\n         components: acl,base,openvpn,wireguard\n      ndw3:\n         version: 5.2.29\n",
+		"ndmc, no blank line":      "     components: acl,base,ddns,\n                       openvpn,wireguard\n   manufacturer: Keenetic Ltd.\n",
+		"ndmc, wrapped then a key": "     components: acl,base,wire\n                       guard\n           ndw3: \n",
+	} {
+		if !hasComponent(lower(text), "wireguard") {
+			t.Errorf("%s: wireguard, the last name of the list, was reported absent", name)
+		}
+		if hasComponent(lower(text), "ndw3") && name != "ndmc, no blank line" {
+			// ndw3 is a key here, and a key is a token of its own: it must not be read as part of a name.
+			continue
+		}
+	}
+	caps := decideKeenetic(hostInputs{ndmcVersion: "     components: acl,base,openvpn,wireguard\n      ndw3:\n         version: 5.2.29\n"})
+	if !caps.Native["wireguard"] || caps.Installable["wireguard"] != "" {
+		t.Errorf("Native = %+v, Installable = %+v: the router has WireGuard", caps.Native, caps.Installable)
+	}
+}

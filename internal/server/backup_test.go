@@ -380,3 +380,95 @@ func TestRestoreConfig_RollbackOnSaveFailure(t *testing.T) {
 			beforeMode, s.cfg.RoutingMode, beforeGW, s.cfg.Gateway)
 	}
 }
+
+// A backup's saved servers go through the form's own check: a record the form would refuse is left out
+// and counted, the rest is restored.
+func TestBackupRestoreChecksSavedServers(t *testing.T) {
+	s, _ := backup_newServer(t)
+	good := serverstore.Server{ID: "srv-a", Host: "203.0.113.50"} // no port, user or name: filled in
+	bundle := s.buildBackupBundle()
+	bundle.Profile = sampleProfile()
+	bundle.Servers = []serverstore.Server{good,
+		{ID: "../../evil", Name: "x", Host: "203.0.113.51", Port: 22, User: "root"},
+		{ID: "a/b", Name: "x", Host: "203.0.113.51", Port: 22, User: "root"},
+		{ID: "srv-b", Name: "x", Host: "-oProxyCommand=id", Port: 22, User: "root"},
+		{ID: "srv-c", Name: "x", Host: "203.0.113.51", Port: 99999, User: "root"},
+		{ID: "srv-d", Name: "x", Host: "203.0.113.51", Port: 22, User: "root; id"},
+		{Name: "no id", Host: "203.0.113.51", Port: 22, User: "root"},
+	}
+	body, _ := json.Marshal(bundle)
+	w := opshandlers_post(s.handleBackupRestore, "/api/backup/restore", string(body))
+	var out struct {
+		Servers int `json:"servers"`
+		Skipped int `json:"servers_skipped"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || w.Code != http.StatusOK || out.Servers != 1 || out.Skipped != 6 {
+		t.Fatalf("restore = %d %s", w.Code, w.Body.String())
+	}
+	got := s.servers.List()
+	if len(got) != 1 || got[0].ID != "srv-a" || got[0].Port != 22 || got[0].User != "root" || got[0].Name != good.Host {
+		t.Errorf("saved servers = %+v", got)
+	}
+	// The form holds a typed id to the same rule.
+	if w := opshandlers_post(s.handleServers, "/api/servers", `{"id":"a/b","host":"203.0.113.51"}`); w.Code != http.StatusBadRequest {
+		t.Errorf("the form took the id a/b: %d", w.Code)
+	}
+}
+
+// An empty profile is valid, so a file with no profile in it erased the whole setup and answered 200.
+func TestBackupRestoreWithoutAProfileChangesNothing(t *testing.T) {
+	s, _ := backup_newServer(t)
+	if err := s.store.Replace(sampleProfile()); err != nil {
+		t.Fatal(err)
+	}
+	want := len(s.store.Profile().Endpoints)
+	for _, body := range []string{`{"wayhop_backup":1}`, `{"wayhop_backup":1,"profile":null}`,
+		`{"wayhop_backup":1,"profile":{}}`, `{"wayhop_backup":1,"profile":{"listen":":8088"}}`} {
+		w := opshandlers_post(s.handleBackupRestore, "/api/backup/restore", body)
+		if w.Code != http.StatusBadRequest || len(s.store.Profile().Endpoints) != want {
+			t.Errorf("%s = %d, %d connections left of %d", body, w.Code, len(s.store.Profile().Endpoints), want)
+		}
+	}
+}
+
+// A backup taken while something was unfinished comes back as it was: a list whose exit was deleted in
+// another tab is a state the panel saves, and the backup of it used to be refused.
+func TestBackupOfAnUnfinishedProfileIsRestored(t *testing.T) {
+	s, _ := backup_newServer(t)
+	if err := s.store.Replace(sampleProfile()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.store.UpsertGroup(model.Group{ID: "unfinished", Name: "U", Type: model.GroupURLTest, Members: []string{"deleted-elsewhere"}}); err != nil {
+		t.Fatal(err)
+	}
+	body, _ := json.Marshal(s.buildBackupBundle())
+	whole, _ := json.Marshal(s.store.Profile())
+	for path, req := range map[string][]byte{"/api/backup/restore": body, "/api/profile": whole} {
+		srvB, _ := backup_newServer(t)
+		h := srvB.handleBackupRestore
+		if path == "/api/profile" {
+			h = srvB.handleRestoreProfile
+		}
+		w := opshandlers_post(h, path, string(req))
+		p := srvB.store.Profile()
+		if g := p.GroupByID("unfinished"); w.Code != http.StatusOK || g == nil || len(g.Members) != 1 || len(p.Endpoints) != 1 {
+			t.Errorf("%s = %d %s, group %+v, %d connections", path, w.Code, w.Body.String(), g, len(p.Endpoints))
+		}
+	}
+}
+
+// Any other JSON file is said to be no backup, not one of another version: the panel's sentence for that
+// sends the operator looking for the right WayHop.
+func TestRestore_SaysWhichFileItWasGiven(t *testing.T) {
+	s, _ := backup_newServer(t)
+	for body, want := range map[string]string{
+		`{}`:                   "not a WayHop backup",
+		`{"listen":":8088"}`:   "not a WayHop backup",
+		`{"wayhop_backup":99}`: "another version",
+	} {
+		w := opshandlers_post(s.handleBackupRestore, "/api/backup/restore", body)
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), want) {
+			t.Errorf("restore of %s: HTTP %d %s, want a 400 that says %q", body, w.Code, w.Body, want)
+		}
+	}
+}

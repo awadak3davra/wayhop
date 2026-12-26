@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"fmt"
 	"net/netip"
 	"sort"
@@ -28,7 +29,38 @@ const (
 	findingBackstopBypass = "kill_switch.backstop_bypass"
 	// findingKillSwitchNeedsOpt: the kill switch lives on the Entware volume.
 	findingKillSwitchNeedsOpt = "kill_switch.needs_opt"
+	// findingKillSwitchNoPlane: a kill switch in a routing mode without the kernel plane that holds it.
+	findingKillSwitchNoPlane = "kill_switch.no_plane"
 )
+
+// keeneticKillSwitchNoPlane refuses a kill switch on KeeneticOS where the kernel plane does not route
+// the lists: in tun and mixed (what an empty routing_mode gives), and without Entware's ipset and
+// iptables. A list at one of the router's own tunnels is then a plain `ip route`: no marks, no backstop,
+// no hook, so nothing stops its traffic once that route is gone, and Review said nothing of it. The same
+// for a list the core carries, while the core is not running.
+func keeneticKillSwitchNoPlane(prof model.Profile) []platform.Unsupported {
+	var out []platform.Unsupported
+	refuse := func(item, what string) {
+		out = append(out, platform.Unsupported{
+			Setting: findingKillSwitchNoPlane + ":" + item, Value: strings.TrimPrefix(item, "rule_"), Severity: platform.SeverityBlocked,
+			Reason: fmt.Sprintf("%s must not leave by the provider (a kill switch, or \"block when all tunnels are down\"), and in this routing "+
+				"mode KeeneticOS has nothing that holds it: the traffic follows an ordinary route, and while the tunnel is off, or not up yet "+
+				"after a reboot, it would go to the provider", what),
+			Remedy: "In Settings set the routing mode to «All traffic passes through WayHop» (hybrid); it needs ipset and iptables from Entware. Or switch the kill switch off for the group.",
+		})
+	}
+	for _, rl := range prof.RoutingLists {
+		if rl.Enabled && (model.ListKillSwitch(&prof, rl) || model.EffectiveAllDown(&prof, rl) == model.OnAllDownBlock) {
+			refuse(rl.ID, fmt.Sprintf("the list %q", cmp.Or(rl.Name, rl.ID)))
+		}
+	}
+	for _, r := range prof.Rules {
+		if !r.Disabled && model.ListKillSwitch(&prof, model.RoutingList{Outbound: r.Outbound}) {
+			refuse("rule_"+r.ID, fmt.Sprintf("the routing rule %q", r.ID))
+		}
+	}
+	return out
+}
 
 // keeneticInterceptsAllDNS reports whether clients' DNS is answered by the router whatever they ask:
 // plain DNS redirected, DoT and the well-known DoH endpoints refused.
@@ -63,12 +95,13 @@ func killSwitchBypassOverlap(plan *pbr.Plan) []string {
 }
 
 // keeneticKillSwitchPreflight is the Keenetic kernel plane's kill switch review. carries says whether
-// that plane routes the lists in this mode (keeneticKernelPlaneCarriesLists).
-func keeneticKillSwitchPreflight(c config.Config, prof model.Profile, carries bool) []platform.Unsupported {
+// that plane routes the lists in this mode (keeneticKernelPlaneCarriesLists), devices what
+// pbr.Options.Devices is: without it a list at a plain WireGuard connection has no zone to review.
+func keeneticKillSwitchPreflight(c config.Config, prof model.Profile, carries bool, devices map[string]string) []platform.Unsupported {
 	if !carries {
 		return nil
 	}
-	plan, _, err := pbr.Compile(&prof, pbr.Options{CollectDomainZones: true, ListEgresses: true})
+	plan, _, err := pbr.Compile(&prof, pbr.Options{CollectDomainZones: true, ListEgresses: true, CoreTuns: true, Devices: devices})
 	if err != nil || plan == nil {
 		return nil // the compile's own error is reported by the Apply that runs it
 	}
@@ -105,6 +138,7 @@ func keeneticKillSwitchPreflight(c config.Config, prof model.Profile, carries bo
 		// A list also fails closed by its own "block when all tunnels are down"; the text
 		// names the cause the profile has, and the remedy that matches it.
 		cause, off := "a kill switch", "switch the kill switch off for its group"
+		note := &platform.Note{}
 		item, what := o.ID, fmt.Sprintf("the list %q is", o.ID)
 		remedy := "Apply the list to all devices, or " + off + "."
 		if o.Kind == pbr.ZoneFromRule {
@@ -113,6 +147,7 @@ func keeneticKillSwitchPreflight(c config.Config, prof model.Profile, carries bo
 		} else if rl := prof.RoutingListByID(o.ID); rl != nil && !model.ListKillSwitch(&prof, *rl) {
 			cause = "\"block when all tunnels are down\""
 			remedy = "Apply the list to all devices, or set its \"when all tunnels are down\" to send by the provider."
+			note.Remedy = "Apply the list to all devices, or let it go by the provider when all its tunnels are down."
 		}
 		out = append(out, platform.Unsupported{
 			Setting: findingBackstopScoped + ":" + item, Value: o.ID, Severity: platform.SeverityBlocked,
@@ -120,6 +155,7 @@ func keeneticKillSwitchPreflight(c config.Config, prof model.Profile, carries bo
 				"enforced by a routing backstop that holds traffic by interface, not by device, so every time KeeneticOS rebuilds its firewall "+
 				"(every few minutes) and while the router boots, those devices' traffic would reach the provider", what, cause),
 			Remedy: remedy,
+			Note:   note,
 		})
 	}
 	// Everything the kill switch holds with comes from the Entware volume: the hook, the
@@ -149,8 +185,9 @@ func keeneticKillSwitchPreflight(c config.Config, prof model.Profile, carries bo
 					"traffic to those sites leaves by the provider. With interception on and encrypted DNS refused that is closed, except for "+
 					"DNS over HTTPS to a server that is not one of the well-known resolvers, and lookups made in the seconds KeeneticOS takes "+
 					"to rebuild its firewall: neither can be told apart from other traffic", id),
-				Remedy: "On the DNS page turn on \"Intercept clients' DNS\" with \"Refuse encrypted DNS\". Or make the list one of addresses " +
+				Remedy: "On the DNS page turn on \"Intercept clients' DNS\" with \"Break hardcoded encrypted resolvers\". Or make the list one of addresses " +
 					"(CIDR) only, or switch the kill switch off.",
+				Note: &platform.Note{Remedy: "On the DNS page turn on «Intercept clients' DNS» and «Break hardcoded encrypted resolvers», or keep only addresses in the list, or switch the kill switch off."},
 			})
 		}
 	}
@@ -175,8 +212,11 @@ func keeneticKillSwitchPreflight(c config.Config, prof model.Profile, carries bo
 				Setting: "dns_path:killswitch:" + id, Value: via, Severity: platform.SeverityPrivacy,
 				Reason: fmt.Sprintf("the list %q holds domain names under a kill switch, and WayHop's DNS listener is off: the router's resolver "+
 					"would look them up through its own upstreams, by the provider when those are direct", id),
-				Remedy: "On the DNS page turn on the DNS plane with \"Serve clients\", so the list's names are asked of WayHop alone " +
+				Remedy: "On the DNS page turn on \"Answer clients through these encrypted resolvers\", so the list's names are asked of WayHop alone " +
 					"and fail while the tunnel is down. Or switch the kill switch off.",
+				Note: &platform.Note{Item: id,
+					Text:   "The list holds site names under a kill switch, but the router looks them up by its own DNS, past the tunnel.",
+					Remedy: "On the DNS page turn on «Answer clients through these encrypted resolvers», or switch the kill switch off."},
 			})
 		}
 	}

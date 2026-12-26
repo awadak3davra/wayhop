@@ -40,7 +40,10 @@ func (m *Monitor) applyNotRunning(v *View, now int64) bool {
 	m.nrMu.Lock()
 	mark, ok := m.notRunning[v.ID]
 	m.nrMu.Unlock()
-	if !ok || now-mark.at > notRunningTTLms {
+	// The demo's tunnels are fixtures nobody can start, and its tick reads every exit alive: there the
+	// verdict expiring turned a stopped tunnel into "answered in 117 ms" five minutes after start, while
+	// the Diagnostics list still said it does not answer. On a router a real probe takes over instead.
+	if !ok || (!m.demo && now-mark.at > notRunningTTLms) {
 		return false
 	}
 	v.State = string(Down)

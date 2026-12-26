@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"net/netip"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -39,7 +40,12 @@ import (
 
 // Server wires the HTTP handlers to the daemon's components.
 type Server struct {
-	cfg *config.Config
+	// keeneticNamesUnread: dnsmasq did not restart for the last Apply's names (keeneticPolicyReload).
+	keeneticNamesUnread atomic.Bool
+	cfg                 *config.Config
+	// hostCheck is the Host guard's decider (Handler), shared so its snapshot of the router's own
+	// addresses and its rate limit hold for every caller.
+	hostCheck *hostDecider
 	// nativeResolver is WayHop's own DNS forwarder for a plan that runs no proxy core (nativeresolver.go).
 	nativeResolver nativeResolverRuntime
 	// routeHints counts direct connections that hang and checks them through an exit (routehints.go).
@@ -48,6 +54,8 @@ type Server struct {
 	routes []routeInfo
 	// wanRun replaces the commands Multi-WAN runs (ubus, ip, ping): a test seam. nil = the real ones.
 	wanRun wanCommand
+	// wanFIB replaces the question "which route does the kernel use for this address": a test seam.
+	wanFIB func(netip.Addr) (fibRoute, error)
 	// warp is the Cloudflare WARP registration's state (warp.go).
 	warp warpState
 	// fakeIP answers FakeIP lists' names and keeps their kernel mappings (fakeipruntime.go).
@@ -70,6 +78,8 @@ type Server struct {
 	exitHist *exithist.History
 	clash    *clash.Client
 	singbox  *core.SingBox
+	// tunnelMissing are the connections in the core whose server's name is not found (tunnelnames.go).
+	tunnelMissing atomic.Pointer[map[string]bool]
 	// coreProbe* is the last answer of the core's API as /api/health asked it (see coreAnswers).
 	// engineInstallMu serialises engine installs end to end (see handleUpdaterInstall).
 	engineInstallMu sync.Mutex
@@ -93,8 +103,14 @@ type Server struct {
 	// startedAt bounds what the failover log can possibly contain: it lives in RAM, so an empty log
 	// means "nothing since this time", not "nothing ever". The Failover page says which.
 	startedAt time.Time
+	// boundListen is the address the panel was opened on at this start: config.Listen before any save
+	// moved it, the -listen flag's included.
+	boundListen string
 	// feedFails records the routing lists whose feed refreshes keep failing; see feedfailures.go.
 	feedFails feedFailures
+	// feedCore is the short-lived sing-box that fetches a feed through a connection no running core
+	// carries; see feedcore.go.
+	feedCore feedCore
 	// feedAuto is what the feed auto-apply knows per routing list (last outcome, schedule, guards) and
 	// its test hooks; see feedauto.go.
 	feedAuto feedAutoBox
@@ -116,6 +132,8 @@ type Server struct {
 	// successful probe deletes it. Unlike routingProbes it does not expire, so Review still names a
 	// failing source minutes after the Routing page showed it (see sourceFailureFindings).
 	sourceFailures map[string]sourceFailure
+	// dnsLists is what Review read of the lists DNS rules name (dnsreview.go).
+	dnsLists listShapes
 
 	cfgMu sync.Mutex // serializes all s.cfg field writes + Save() + reads
 	// sbConfigPath mirrors s.cfg.SingBox.Config for readers that cannot take cfgMu (stateDir runs on
@@ -162,6 +180,8 @@ type Server struct {
 	// applyStage / applyInProgress publish the running Apply's step for GET /api/apply/status.
 	applyStage      atomic.Value
 	applyInProgress atomic.Bool
+	// ownCoreOf stands in for the core's state in tests (fastdns_routed.go, ownCoreRuns).
+	ownCoreOf func() bool
 	// ksb holds the kill switch backstop's routes (killswitchbackstop.go).
 	ksb ksBackstop
 	// ksl persists the learned members of kill-switched domain sets for the boot fill
@@ -174,6 +194,13 @@ type Server struct {
 	ksLearn atomic.Pointer[ksLearnTarget]
 	// offKeep walks the kill-switched names while routing is off (routingoffkeep.go).
 	offKeep offKeepState
+	// panelCert is the panel's HTTPS certificate (paneltls.go), nil without panel_tls; under cfgMu.
+	panelCert *PanelCert
+	// panelNonces back the plain page's move to HTTPS (panelupgrade.go).
+	panelNonces panelNonces
+	// panelACMEv is the panel certificate's renewal loop (panelacmeloop.go), made on first use.
+	panelACMEOnce sync.Once
+	panelACMEv    *panelACME
 	// ksLocal is the router's own routes as the nft guard is told them (killswitchlocal.go).
 	ksLocal ksLocal
 	// ksRemote is the kill-switched remote lists' prefixes as the nft guard is told them
@@ -189,8 +216,14 @@ type Server struct {
 	ksGuardTx sync.Mutex
 	// ksCoreSeen is whether the core ran at the last reconcile tick (killswitchnft.go coreReturned).
 	ksCoreSeen atomic.Int32
+	// coreRules watches the core's own routing rules (corerules.go); under applyMu.
+	coreRules coreRulesWatch
+	// coreFW keeps the router's firewall in force over what the core captures (corefirewall.go).
+	coreFW coreFirewall
 	// hok keeps the route into the overlap hand-off TUN (handoffcore.go).
 	hok handoffRouteKeeper
+	// ctk keeps the routes into the core's TUNs of the lists sent to a proxy (coretuns.go).
+	ctk coreTunKeeper
 	// leaks resets flows that left by the WAN while the marking chain was rebuilt (leaksweep.go).
 	leaks leakSweeper
 	// kernelPlaneState is the last kernel-plane observation (postcheck / reconcile), for /api/state.
@@ -227,6 +260,7 @@ type Server struct {
 	dnsFastProgress     dnscheck.Progress
 	dnsFastReports      map[string]*dnscheck.FastReport
 	dnsFastNetOf        func() dnscheck.FastNet
+	dnsServerTestMu     sync.Mutex // dnsservertest.go
 	dnsFastMeasureOf    dnsFastMeasureFunc
 	dnsFastGroupIfaceOf func(*model.Profile, *model.Group) (string, error)
 	// dnsAuto is the Encrypted DNS card's opt-in daily switch to the fastest resolver (dnsauto.go).
@@ -255,6 +289,8 @@ type Server struct {
 	// discoverOf is nil in production (netvpn.DiscoverAll); tests give the native-tunnel discovery a
 	// router. See vpndiscover.go.
 	discoverOf func(context.Context) netvpn.Discovery
+	// interfaceProbe is nil in production (probeExecutionInterface); tests give the router interfaces.
+	interfaceProbe executionInterfaceProbe
 	// offloadObserver is nil in production (the bounded/cancellable strict observer). Tests inject a
 	// captured fixture so API truth can be checked without reading the development host's /proc.
 	offloadObserver func(context.Context, string, string) (platform.OffloadState, []string)
@@ -305,6 +341,7 @@ type Server struct {
 	fastest fastestState
 	// throughput is the capped RAM result store, budget and serialized manual/scheduled work queue.
 	throughput throughputState
+	dataChecks dataChecks // datacheck.go
 	// Test seams; nil selects the real interface-bound downloader, WAN discovery and clock.
 	throughputRunOf    func(context.Context, model.Endpoint, string, speedtest.DownloadOptions) (speedtest.DownloadResult, error)
 	throughputWANOf    func() (string, error)
@@ -332,8 +369,11 @@ type Server struct {
 	// (coreguardrecovery.go); nil otherwise. guardFormLive is the guard record whose form is what the
 	// router runs right now (no Test over it, routing on), nil otherwise: the bypass applies only while
 	// its record is that one.
-	guardBypass        atomic.Pointer[guardBypassState]
-	guardFormLive      atomic.Pointer[coreGuardRecord]
+	guardBypass   atomic.Pointer[guardBypassState]
+	guardFormLive atomic.Pointer[coreGuardRecord]
+	// lookups answers WayHop's own lookups when the router's DNS does not (lookupfallback.go).
+	lookups            lookupFallback
+	demoHostKeys       sync.Map // host:port asked for in the demo (scanHostKey)
 	coreGuardObserveOf func() coreObservation
 	coreGuardBuildOf   func(context.Context, *appliedRevision) (*coreGuardForm, error)
 	// coreVer remembers the configured sing-box's `version` answer per binary identity, for the
@@ -409,6 +449,8 @@ type Server struct {
 	updZone    func() *time.Location
 	// selfSwap is the release-asset swap (updater.SelfUpdateWith), as a seam for the same reason.
 	selfSwap func(ctx context.Context, repo, tag, exe string, before func(string) error) (string, error)
+	// selfBusy is set while a release archive of WayHop itself is downloaded and swapped in.
+	selfBusy atomic.Bool
 
 	// underlay is the carrier failover of carried tunnels (underlay.go): one controller per tunnel on
 	// KeeneticOS, or the demo's in-memory tunnels.
@@ -434,9 +476,10 @@ func New(cfg *config.Config, hub *traffic.Hub, cl *clash.Client, sb *core.SingBo
 	s := &Server{cfg: cfg, hub: hub, clash: cl, singbox: sb, store: st, updater: up, monitor: mon, cidrChecks: newCIDRCheckState(),
 		failsafe: failsafe.New(failsafe.DefaultDurations()), plugins: plugin.New(pdir, filepath.Dir(cfg.SingBox.Bin)),
 		servers: ss, jobs: initserver.NewJobManager(), ui: ui, pbrRunner: pbr.ExecRunner{}, updErrs: map[string]string{},
-		startedAt: time.Now(), keeneticConfigReader: readKeeneticRunningConfig}
+		startedAt: time.Now(), boundListen: cfg.Listen, keeneticConfigReader: readKeeneticRunningConfig}
 	s.noteSingBoxPath()
 	s.ksb.ready = ksBackstopReadyStamp // set once, before any goroutine reads it
+	s.ksb.coreUp = s.ownCoreRuns
 	s.auth = newAuthManager(s)
 	// NDM owns KeeneticOS's AmneziaWG kernel module: the plugin must not add links on it behind NDM's
 	// back, so every AmneziaWG endpoint it runs there runs on amneziawg-go.
@@ -446,10 +489,10 @@ func New(cfg *config.Config, hub *traffic.Hub, cl *clash.Client, sb *core.SingBo
 	// Component downloads consult the chosen path per connection, so a saved choice applies from the
 	// first fetch and a group follows its healthy member without waiting for a config write.
 	up.BindVia(s.updaterDownloadIface)
-	// Every start of the core (the watchdog's included) first puts the routing lists' rule-set files in
-	// place; the config cannot start without them.
+	// Every start of the core (the watchdog's included) first puts the routing lists' rule-set files and
+	// the tunnel servers' addresses in place; the config cannot start without them.
 	if sb != nil {
-		sb.SetPreStart(s.ensureCoreRuleSets)
+		sb.SetPreStart(s.ensureCoreFiles)
 	}
 	// Crash-restart supervision for sing-box (and best-effort the engine plugins).
 	wd := watchdog.New("sing-box", sb)
@@ -495,9 +538,23 @@ func (s *Server) Handler() http.Handler {
 	s.route(mux, authRoutePublic, "GET /api/auth/status", s.handleAuthStatus)
 	s.route(mux, authRoutePublic, "POST /api/auth/setup", s.handleAuthSetup)
 	s.route(mux, authRoutePublic, "POST /api/auth/login", s.handleAuthLogin)
+	s.route(mux, authRoutePublic, "POST /api/auth/resume", s.handleAuthResume)
+	s.route(mux, authRoutePublic, "DELETE /api/auth/resume", s.handleForgetThisBrowser)
 	s.route(mux, authRouteSession, "POST /api/auth/logout", s.handleAuthLogout)
 	s.route(mux, authRouteSession, "POST /api/auth/password", s.handleAuthPassword)
+	s.route(mux, authRouteSession, "GET /api/auth/remembered", s.handleRememberedList)
+	s.route(mux, authRouteSession, "DELETE /api/auth/remembered/{id}", s.handleRememberedForget)
+	s.route(mux, authRouteSession, "POST /api/auth/signout-others", s.handleSignOutOthers)
 	s.route(mux, authRoutePublic, "GET /api/health", s.handleHealth)
+	// The plain page's move to HTTPS: asked before anyone signs in (panelupgrade.go).
+	s.route(mux, authRoutePublic, "GET /api/panel/https", s.handlePanelHTTPS)
+	s.route(mux, authRoutePublic, "GET /api/panel/probe", s.handlePanelProbe)
+	// The panel's own certificate: the account's business, never an API token's.
+	s.route(mux, authRouteSession, "GET /api/panel/tls", s.handleGetPanelTLS)
+	s.route(mux, authRouteSession, "PUT /api/panel/tls", s.handlePutPanelTLS)
+	s.route(mux, authRouteSession, "POST /api/panel/tls/renew", s.handleRenewPanelTLS)
+	s.route(mux, authRouteSession, "PUT /api/panel/tls/cert", s.handlePutPanelOwnCert)
+	s.route(mux, authRouteSession, "DELETE /api/panel/tls/cert", s.handleDeletePanelOwnCert)
 	// API tokens (apitoken.go) and the API description made from this table.
 	s.route(mux, authRouteSession, "GET /api/tokens", s.handleTokens)
 	s.route(mux, authRouteSession, "POST /api/tokens", s.handleTokenCreate)
@@ -532,6 +589,7 @@ func (s *Server) Handler() http.Handler {
 
 	// Profile API (M2b). Go 1.22 method+wildcard routing.
 	s.route(mux, authRouteProtected, "POST /api/import", s.handleImport)
+	s.route(mux, authRouteProtected, "POST /api/import/file", s.handleImportFile)
 	s.route(mux, authRouteProtected, "POST /api/subscription", s.handleSubscription)
 	s.route(mux, authRouteProtected, "GET /api/profile", s.handleGetProfile)
 	s.route(mux, authRouteProtected, "POST /api/profile", s.handleRestoreProfile)
@@ -582,6 +640,7 @@ func (s *Server) Handler() http.Handler {
 	s.route(mux, authRouteProtected, "POST /api/dns/check", s.handleDNSCheckStart)
 	s.route(mux, authRouteRead, "GET /api/dns/fast", s.handleDNSFastState)
 	s.route(mux, authRouteProtected, "POST /api/dns/fast", s.handleDNSFastStart)
+	s.route(mux, authRouteProtected, "POST /api/dns/server/test", s.handleDNSServerTest)
 	s.route(mux, authRouteProtected, "GET /api/dns/fast/auto", s.handleDNSAutoState)
 	s.route(mux, authRouteProtected, "PUT /api/dns/fast/auto", s.handleDNSAutoSet)
 
@@ -609,7 +668,8 @@ func (s *Server) Handler() http.Handler {
 	s.route(mux, authRouteRead, "GET /api/apply/status", s.handleApplyStatus)
 	s.route(mux, authRouteProtected, "GET /api/apply/plan", s.handleApplyPlan)
 	s.route(mux, authRouteProtected, "POST /api/apply/ack", s.handleApplyAck)
-	s.route(mux, authRouteRead, "GET /api/state", s.handleState) // saved vs applied vs pending (survives reload)
+	s.route(mux, authRouteProtected, "POST /api/apply/previous", s.handleApplyPrevious) // the settings from before the last Apply
+	s.route(mux, authRouteRead, "GET /api/state", s.handleState)                        // saved vs applied vs pending (survives reload)
 	// Structured "what would Apply change?" review: per-field diff vs the applied baseline, grouped
 	// by subsystem, secrets never included.
 	s.route(mux, authRouteProtected, "GET /api/changeset", s.handleChangeSet)
@@ -621,6 +681,7 @@ func (s *Server) Handler() http.Handler {
 	s.route(mux, authRouteProtected, "DELETE /api/throughput/measure", s.handleThroughputCancel)
 	s.route(mux, authRouteProtected, "GET /api/plugins", s.handlePlugins)
 	s.route(mux, authRouteProtected, "GET /api/watchdog", s.handleWatchdog)
+	s.route(mux, authRouteProtected, "POST /api/watchdog/test", s.handleWebhookTest)
 	s.route(mux, authRouteRead, "GET /api/system", s.handleSystem)
 	s.route(mux, authRouteRead, "GET /api/system/recent", s.handleSystemRecent)         // RAM-only per-iface history (seeds the graph on load)
 	s.route(mux, authRouteRead, "GET /api/traffic/outbounds", s.handleTrafficOutbounds) // per-outbound rates so proxy exits (VLESS/SOCKS) show a speed
@@ -638,6 +699,7 @@ func (s *Server) Handler() http.Handler {
 	s.route(mux, authRouteProtected, "GET /api/vpn/discover", s.handleVPNDiscover)
 	s.route(mux, authRouteProtected, "POST /api/vpn/adopt", s.handleVPNAdopt)
 	s.route(mux, authRouteProtected, "POST /api/endpoints/{id}/replace-tunnel", s.handleReplaceTunnel)
+	s.route(mux, authRouteProtected, "POST /api/endpoints/{id}/update-from", s.handleUpdateFromFile)
 	s.route(mux, authRouteProtected, "POST /api/drift/ignore", s.handleDriftIgnore)
 	s.route(mux, authRouteProtected, "GET /api/native/capabilities", s.handleNativeCapabilities)
 	s.route(mux, authRouteRead, "GET /api/interfaces", s.handleInterfaces)
@@ -668,6 +730,7 @@ func (s *Server) Handler() http.Handler {
 	s.route(mux, authRouteProtected, "GET /api/server/options", s.handleServerOptions)
 	s.route(mux, authRouteProtected, "GET /api/server/job/{id}", s.handleServerJob)
 	s.route(mux, authRouteProtected, "POST /api/server/check", s.handleServerCheck)
+	s.route(mux, authRouteProtected, "POST /api/server/hostkey", s.handleServerHostKey)
 	s.route(mux, authRouteProtected, "POST /api/server/script", s.handleServerScript)
 	s.route(mux, authRouteProtected, "POST /api/server/provision", s.handleServerProvision)
 	s.route(mux, authRouteProtected, "POST /api/server/harden/keys", s.handleServerHardenKeys)
@@ -688,6 +751,7 @@ func (s *Server) Handler() http.Handler {
 	// touches the access-critical config (see backup.go).
 	s.route(mux, authRouteProtected, "GET /api/backup", s.handleBackupExport)
 	s.route(mux, authRouteProtected, "POST /api/backup/restore", s.handleBackupRestore)
+	s.route(mux, authRouteSession, "POST /api/backup/panel-tls", s.handleRestorePanelTLS)
 	s.route(mux, authRouteProtected, "GET /api/support-bundle", s.handleSupportBundle)
 	s.route(mux, authRouteProtected, "POST /api/service/restart", s.handleServiceRestart)
 
@@ -696,11 +760,12 @@ func (s *Server) Handler() http.Handler {
 	s.route(mux, authRouteProtected, "GET /api/telegram", s.handleTelegramGet)
 	s.route(mux, authRouteProtected, "PUT /api/telegram", s.handleTelegramPut)
 	s.route(mux, authRouteProtected, "POST /api/telegram/check", s.handleTelegramCheck)
-	s.route(mux, authRouteProtected, "POST /api/telegram/pair", s.handleTelegramPair)
+	// Who the bot obeys is decided signed in: a chat an API token let in would stay after the token is gone.
+	s.route(mux, authRouteSession, "POST /api/telegram/pair", s.handleTelegramPair)
 	s.route(mux, authRouteProtected, "POST /api/telegram/test", s.handleTelegramTest)
-	s.route(mux, authRouteProtected, "PUT /api/telegram/chats/{id}", s.handleTelegramChatPut)
+	s.route(mux, authRouteSession, "PUT /api/telegram/chats/{id}", s.handleTelegramChatPut)
 	s.route(mux, authRouteProtected, "DELETE /api/telegram/chats/{id}", s.handleTelegramChatDelete)
-	s.route(mux, authRouteProtected, "POST /api/telegram/strangers/{id}/allow", s.handleTelegramStrangerAllow)
+	s.route(mux, authRouteSession, "POST /api/telegram/strangers/{id}/allow", s.handleTelegramStrangerAllow)
 	s.route(mux, authRouteProtected, "DELETE /api/telegram/strangers/{id}", s.handleTelegramStrangerDelete)
 	s.route(mux, authRouteProtected, "GET /api/telegram-bridge", s.handleTelegramBridgeGet)
 	s.route(mux, authRouteProtected, "PUT /api/telegram-bridge", s.handleTelegramBridgePut)
@@ -755,7 +820,11 @@ func (s *Server) Handler() http.Handler {
 	// request-body size cap -> routes.
 	// The proxy guard comes right after the Host guard: a visitor through KeenDNS while that way in
 	// is off reaches nothing, the sign-in page included (proxyhdr.go).
-	chain := hostAllowGuard(newHostDecider(s.allowedHosts, s.allowAnyHost),
+	hosts := newHostDecider(s.allowedHosts, s.allowAnyHost)
+	hosts.tlsOnly = s.panelCertHosts
+	hosts.refused = func(w http.ResponseWriter, r *http.Request) bool { return s.hostRefused(hosts, w, r) }
+	s.hostCheck = hosts
+	chain := hostAllowGuard(hosts,
 		routerProxyGuard(func() bool { return s.config().TrustProxyHeaders },
 			logRequests(gzipMiddleware(sameOriginGuard(limitBody(mux))))))
 	// Security headers are outermost so literally every response carries them, including a Host

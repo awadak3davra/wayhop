@@ -102,6 +102,7 @@ const (
 	rtnThrow       = 9
 	rtprotStatic   = 4
 	rtScopeUniv    = 0
+	rtScopeNowhere = 255
 	rtTableUnspec  = 0
 	rtTableCompat  = 252
 	afInet         = 2
@@ -148,8 +149,12 @@ func encodeRouteType(msgType uint16, seq uint32, table uint32, p netip.Prefix, r
 	if table <= maxRouteTable8 {
 		r[4] = uint8(table)
 	}
-	r[5] = rtprotStatic
-	r[6] = rtScopeUniv
+	r[5], r[6] = rtprotStatic, rtScopeUniv
+	if msgType == rtmDelRoute {
+		// Whoever added it, as `ip route del` asks: the boot hold's routes come from the hook's `ip`
+		// (protocol boot), and the kernel answers "no such process" for a protocol that differs.
+		r[5], r[6] = 0, rtScopeNowhere
+	}
 	r[7] = rtype
 	off := nlmsgHdrLen + rtmsgLen
 	binary.NativeEndian.PutUint16(b[off:], uint16(dst))

@@ -581,17 +581,37 @@ func (s *Server) buildCoreGuardForm(ctx context.Context, committed *appliedRevis
 	if committed.Desired == nil {
 		return nil, errors.New("the applied configuration does not record what was asked for, so no form without the core can be derived from it")
 	}
-	if why := openwrtModeWithoutForm(s.detectedPlatform(), committed.Desired.Config); why != "" {
+	plat := s.detectedPlatform()
+	if why := openwrtModeWithoutForm(plat, committed.Desired.Config); why != "" {
 		return nil, errors.New(why)
 	}
+	if !nativeResolverHere(plat, committed.Desired.Config) {
+		return s.coreGuardFormWith(ctx, committed, false)
+	}
+	form, err := s.coreGuardFormWith(ctx, committed, true)
+	if err == nil {
+		return form, nil
+	}
+	// WayHop's own resolver cannot carry what is left of the DNS plane (its server's tunnel has no
+	// device, say): the form then leaves DNS to the router. Leak protection refuses that one.
+	if plain, plainErr := s.coreGuardFormWith(ctx, committed, false); plainErr == nil {
+		return plain, nil
+	}
+	return nil, err
+}
+
+// coreGuardFormWith is buildCoreGuardForm for one answer to who serves DNS without the core:
+// nativeResolver says WayHop's own resolver does, otherwise the router's.
+func (s *Server) coreGuardFormWith(ctx context.Context, committed *appliedRevision, nativeResolver bool) (*coreGuardForm, error) {
 	capset := s.capabilitySet(ctx, false)
 	caps := s.planCapabilities(capset)
-	nativeResolver := s.detectedPlatform() == platform.Keenetic && keeneticNativeResolver(committed.Desired.Config)
 	prof, cfg, moved, err := coreFreeProfile(committed.Desired.Profile, committed.Desired.Config, caps.SingboxRequired, nativeResolver)
 	if err != nil {
 		return nil, err
 	}
-	refusal, err := coreFreeRefusals(committed.Desired.Profile, prof, s.guardRemoteContent)
+	// With the lookups lists make of their own: what a kill switch kept in a tunnel stays out of the
+	// router's resolver, whoever wrote the DNS rule.
+	refusal, err := coreFreeRefusals(*committed.Desired.Profile.WithListDNS(), prof, s.guardRemoteContent)
 	if err != nil {
 		return nil, err
 	}
@@ -653,7 +673,7 @@ func (s *Server) buildCoreGuardForm(ctx context.Context, committed *appliedRevis
 		}
 	}
 	rev := &appliedRevision{Rev: committed.Rev, At: committed.At, Desired: committed.Desired,
-		Materialization: m, Build: s.engineBuild()}
+		Materialization: m, Build: s.engineBuild(), form: &desired.Profile}
 	return &coreGuardForm{Rev: rev, Moved: moved}, nil
 }
 

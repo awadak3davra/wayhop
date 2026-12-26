@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"wayhop/internal/keenetic"
@@ -248,6 +249,14 @@ func buildExecutionNativeDeltaV1(
 	if err != nil {
 		return executionNativeDeltaV1{}, fmt.Errorf("%w: %v", errExecutionNativeArtifact, err)
 	}
+	if target.Plan.Platform == platform.Keenetic && target.Capture.GlobalPriorities != nil {
+		// Nothing to put back on an interface the operator has deleted since, or taken off the ladder: the
+		// command would create an empty one in its place.
+		delta.KeeneticPriorityRestore = slices.DeleteFunc(delta.KeeneticPriorityRestore, func(block []string) bool {
+			_, ranked := target.Capture.GlobalPriorities[strings.TrimPrefix(block[0], "interface ")]
+			return !ranked
+		})
+	}
 	return executionNativeDeltaV1{
 		SchemaVersion: executionNativeDeltaSchemaV1,
 		Reconcile:     *delta,
@@ -272,7 +281,8 @@ func nativeBaselineFromMaterialization(materialization *executionMaterialization
 	return &owned
 }
 
-// keeneticPresentIdentities is the interface headers and route identities a running config carries.
+// keeneticPresentIdentities is the interface headers, route identities and route lines a running config
+// carries.
 func keeneticPresentIdentities(running string) map[string]bool {
 	present := make(map[string]bool)
 	for _, line := range normalizedNDMConfigLines(running) {
@@ -281,9 +291,20 @@ func keeneticPresentIdentities(running string) map[string]bool {
 			present[line] = true
 		case strings.HasPrefix(line, "ip route "), strings.HasPrefix(line, "ipv6 route "):
 			present[keenetic.RouteKey(line)] = true
+			present[line] = true // for keenetic.ReclaimRoutes
 		}
 	}
 	return present
+}
+
+// reclaimKeeneticRoutes is keenetic.ReclaimRoutes against a running config; one that could not be read
+// changes nothing.
+func reclaimKeeneticRoutes(plan *keenetic.Plan, running string, err error) *keenetic.Plan {
+	if err != nil || strings.TrimSpace(running) == "" || plan == nil || len(plan.AdoptedRoutes) == 0 {
+		return plan
+	}
+	present := keeneticPresentIdentities(running)
+	return keenetic.ReclaimRoutes(plan, func(what string) bool { return present[what] })
 }
 
 // ownershipBaseline is what an Apply compiles its native removals against while a rollback is
@@ -492,6 +513,29 @@ func cloneNDMPolicyMarks(source map[string]uint32) map[string]uint32 {
 		result[name] = mark
 	}
 	return result
+}
+
+// withCommittedSlots is capture with the slots of the committed KeeneticOS tunnels taken, whether they are
+// on the router now or not. A Test that edits or deletes a tunnel frees its slot; a second Test put a new
+// tunnel there, and the rollback, which needs that slot for the saved tunnel, found it holding something
+// else, left it, and reported the saved configuration restored with that tunnel missing and its routes
+// going into the other one. The capture itself is not changed: it says what is there.
+func withCommittedSlots(capture *executionNativeCaptureV1, committed *appliedRevision) *executionNativeCaptureV1 {
+	if capture == nil || committed == nil || capture.OccupiedInterfaces == nil {
+		return capture
+	}
+	plan := committed.Materialization.nativeTarget()
+	if plan == nil || plan.Keenetic == nil || len(plan.Keenetic.Interfaces) == 0 {
+		return capture
+	}
+	out := *capture
+	out.OccupiedInterfaces = cloneNativeInterfaceSet(capture.OccupiedInterfaces)
+	for _, block := range plan.Keenetic.Interfaces {
+		if len(block) != 0 {
+			out.OccupiedInterfaces[strings.TrimPrefix(block[0], "interface ")] = true
+		}
+	}
+	return &out
 }
 
 func cloneNativeInterfaceSet(source map[string]bool) map[string]bool {

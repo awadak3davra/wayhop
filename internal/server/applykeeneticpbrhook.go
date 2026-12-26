@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"wayhop/internal/atomicfile"
@@ -52,6 +53,10 @@ func renderKeeneticPBRHook(script []byte) (string, error) {
 	// A fast-mode program also refuses IPv6 DNS in ip6tables' filter table (pbr.FastFilterSectionEnd).
 	filter6 := strings.Contains(string(script), pbr.FastFilterSectionEnd)
 	filter := filter6 || strings.Contains(string(script), pbr.FilterSectionEnd)
+	nat6 := ""
+	if strings.Contains(string(script), "ip6tables -t nat -A ") {
+		nat6 = "|nat:ip6tables"
+	}
 	var b strings.Builder
 	b.WriteString("#!/opt/bin/sh\n")
 	b.WriteString("# WayHop policy plane — re-asserted after an NDM firewall rebuild.\n")
@@ -65,11 +70,11 @@ func renderKeeneticPBRHook(script []byte) (string, error) {
 	}
 	b.WriteString("case \"$table:$type\" in\n")
 	if filter6 {
-		b.WriteString("\tmangle:iptables|nat:iptables|mangle:ip6tables|filter:iptables|filter:ip6tables) ;;\n")
+		b.WriteString("\tmangle:iptables|nat:iptables|mangle:ip6tables|filter:iptables|filter:ip6tables" + nat6 + ") ;;\n")
 	} else if filter {
-		b.WriteString("\tmangle:iptables|nat:iptables|mangle:ip6tables|filter:iptables) ;;\n")
+		b.WriteString("\tmangle:iptables|nat:iptables|mangle:ip6tables|filter:iptables" + nat6 + ") ;;\n")
 	} else {
-		b.WriteString("\tmangle:iptables|nat:iptables|mangle:ip6tables) ;;\n")
+		b.WriteString("\tmangle:iptables|nat:iptables|mangle:ip6tables" + nat6 + ") ;;\n")
 	}
 	b.WriteString("\t*) exit 0 ;;\n")
 	b.WriteString("esac\n\n")
@@ -120,6 +125,11 @@ func installKeeneticPBRHook(artifact executionKernelIpsetArtifactV1) (restore fu
 	}
 	undo = append(undo, writeStep)
 	if len(artifact.DnsmasqConf) != 0 {
+		// The package brings no such directory; one that is missing failed the rename with a raw error.
+		if err := os.MkdirAll(filepath.Dir(keeneticPBRDnsmasqConfPath), 0o755); err != nil {
+			_ = rollback()
+			return nil, fmt.Errorf("%w: dnsmasq config: %v", errExactProductionKernelApply, err)
+		}
 		confStep, confErr := replaceFileIfChanged(
 			keeneticPBRDnsmasqConfPath, artifact.DnsmasqConf, keeneticPBRConfPerm)
 		if confErr != nil {
@@ -154,21 +164,29 @@ func reloadKeeneticDnsmasq(ctx context.Context, runner exactKeeneticKernelRunner
 	return reloadKeeneticDnsmasqWith(ctx, runner.Run)
 }
 
+// keeneticRemoveFile removes one of the plane's files; tests replace it.
+var keeneticRemoveFile = os.Remove
+
 // removeKeeneticPBRHook takes the plane's files back off the router. A hook left behind would keep
 // re-installing rules that the ledger no longer owns, which is the one failure mode that survives a
 // clean teardown of everything else.
 func removeKeeneticPBRHook() error { return removeKeeneticPBRHookKeeping(false) }
 
-// removeKeeneticPBRHookKeeping is removeKeeneticPBRHook that may keep the kill switch's learned
-// addresses: routing switched off with a kill switch on keeps them for its hold (routingoffhold.go).
-func removeKeeneticPBRHookKeeping(keepLearned bool) error {
-	paths := []string{keeneticPBRHookPath, keeneticPBRDnsmasqConfPath, keeneticPBRRestorePath}
-	if !keepLearned {
-		paths = append(paths, ksLearnedPath)
+// removeKeeneticPBRHookKeeping is removeKeeneticPBRHook that may keep what the kill switch's hold needs
+// with routing switched off (routingoffhold.go): the learned addresses, the restore file its boot hook
+// reads the static ones from, and that hook itself when it is the one in place.
+func removeKeeneticPBRHookKeeping(hold bool) error {
+	var paths []string
+	if !hold || !isOffHoldHook(keeneticPBRHookPath) {
+		paths = append(paths, keeneticPBRHookPath)
+	}
+	paths = append(paths, keeneticPBRDnsmasqConfPath)
+	if !hold {
+		paths = append(paths, keeneticPBRRestorePath, ksLearnedPath)
 	}
 	var firstErr error
 	for _, path := range paths {
-		if err := os.Remove(path); err != nil && !os.IsNotExist(err) && firstErr == nil {
+		if err := keeneticRemoveFile(path); err != nil && !os.IsNotExist(err) && firstErr == nil {
 			firstErr = err
 		}
 		// A temp a killed write left in the staging place. The only other sweep runs before the next

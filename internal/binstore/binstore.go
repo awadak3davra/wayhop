@@ -286,6 +286,11 @@ func Unpack(dir, name, runDir string) (string, error) {
 	if !ok || !rec.Compressed {
 		return "", ErrNotStored
 	}
+	// Before the copy below is reused, not only before one is written: the marker holds a published
+	// digest, so in a directory someone else made both it and the binary can be theirs.
+	if err := EnsureRunDir(runDir); err != nil {
+		return "", err
+	}
 	target := filepath.Join(runDir, name)
 	marker := target + ".src"
 	if b, err := os.ReadFile(marker); err == nil && strings.TrimSpace(string(b)) == rec.SHA256 {
@@ -300,9 +305,6 @@ func Unpack(dir, name, runDir string) (string, error) {
 	}
 	if sum != rec.SHA256 {
 		return "", fmt.Errorf("the compressed %s on flash does not match its record (sha256 %s, recorded %s); reinstall it", name, sum, rec.SHA256)
-	}
-	if err := EnsureRunDir(runDir); err != nil {
-		return "", err
 	}
 	// The marker goes before the copy it vouches for is replaced. Killed after the rename below (a
 	// SIGKILL or an OOM kill: the tmpfs survives both), a marker naming the previous build would vouch

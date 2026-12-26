@@ -97,6 +97,10 @@ func (s *Server) updateInFlight() error {
 	return nil
 }
 
+// updateUnderWay reports whether WayHop is being updated now: its archive on the way, or the supervisor
+// at work.
+func (s *Server) updateUnderWay() bool { return s.selfBusy.Load() || s.updateInFlight() != nil }
+
 // runningVersionLine is this build's --version line, which the supervisor compares the rolled-back
 // build against.
 func runningVersionLine() string { return "wayhop " + version.Get().String() }
@@ -105,6 +109,10 @@ func runningVersionLine() string { return "wayhop " + version.Get().String() }
 // the swap, recorded for the supervisor before it happens, then the restart through the supervisor.
 // Without an init script to restart through (a dev host, the demo) it swaps and says so, as before.
 func (s *Server) selfSwapAndJudge(ctx context.Context, repo, tag, exe, by string) (installed string, restarting bool, note string, err error) {
+	if !s.selfBusy.CompareAndSwap(false, true) { // a second press would wait minutes for the first one's download
+		return "", false, "", errUpdateInFlight
+	}
+	defer s.selfBusy.Store(false)
 	etc, init := s.updateDir(), s.updateInit()
 	judge := etc != "" && init != ""
 	if judge {
@@ -174,9 +182,9 @@ func pkgVersionCore(v string) string { return pkgRevision.ReplaceAllString(strin
 // pmUpgradeLine is what the supervisor runs for kind, for the messages that name it.
 func pmUpgradeLine(kind pm.Kind) string {
 	if kind == pm.Apk {
-		return "apk update && apk upgrade wayhop"
+		return "apk update; apk upgrade --force-missing-repositories wayhop"
 	}
-	return "opkg update && opkg upgrade wayhop"
+	return "opkg update; opkg upgrade wayhop"
 }
 
 // selfInstallPM updates a package-owned WayHop through its package manager, from the panel. The
@@ -244,6 +252,24 @@ func (s *Server) selfInstallPM(ctx context.Context, exe string, st updater.Packa
 		"note": fmt.Sprintf("updating through %s (%s); the package restarts WayHop, and the result is shown here when it is back", kind, line)}
 }
 
+// lastUpdate is the last update's outcome in words while it is news: a rollback or a failure of the last
+// week that nothing has overtaken. An update in flight has a result of its own coming, and a failed one
+// whose version runs here did get in, by hand or at a second try: "failed" stood beside the new version.
+func (s *Server) lastUpdate(now time.Time) (updatetx.Result, updatetx.Words) {
+	etc := s.updateDir()
+	if etc == "" {
+		return updatetx.Result{}, nil
+	}
+	r, ok := updatetx.ReadResult(etc)
+	if !ok || r.Result == "ok" || s.updateUnderWay() ||
+		r.Result == "failed" && sameRelease(pkgVersionCore(releaseVersion(r.To)), version.Version) {
+		return r, nil
+	}
+	return r, r.Words(now.In(s.updateZone()))
+}
+
+func asWritten(s string) string { return s }
+
 // selfUpdateReport adds the transaction's state to the self-update status: the last judgement (and
 // the sentence worth showing for a rollback or a failure), and whether an update is being judged now,
 // with the supervisor's log while it is.
@@ -254,12 +280,29 @@ func (s *Server) selfUpdateReport(out map[string]any) {
 	}
 	if r, ok := updatetx.ReadResult(etc); ok {
 		out["last_update"] = r
-		if n := r.Note(time.Now().In(s.updateZone())); n != "" {
-			out["last_update_note"] = n
+	}
+	if r, w := s.lastUpdate(time.Now()); w != nil {
+		out["last_update_note"], out["last_update_words"] = w.In(asWritten), w
+		if tail := updatetx.LogTail(12); r.By != "installer" && len(tail) > 0 {
+			out["last_update_log"] = tail // says more than an exit code; the installers write none
 		}
 	}
-	if updatetx.Pending(etc) {
+	if s.updateUnderWay() {
 		out["update_pending"] = true
+	}
+	if s.updateInFlight() != nil {
 		out["update_log"] = updatetx.LogTail(30)
+	}
+}
+
+// selfUpdateUnheard records a failure whose asker has gone, where the page and the bot look for the
+// result of a finished update.
+func (s *Server) selfUpdateUnheard(tag, reason string) {
+	etc := s.updateDir()
+	if etc == "" || s.updateUnderWay() {
+		return
+	}
+	if err := (updatetx.Result{Result: "failed", Reason: reason, From: runningVersionLine(), To: tag, By: "panel", At: time.Now().Unix()}).Write(etc); err != nil {
+		log.Printf("self-update to %s failed (%s), and the result could not be recorded: %v", tag, reason, err)
 	}
 }

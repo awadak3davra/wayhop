@@ -17,12 +17,14 @@ import (
 // routingoffkeep.go keeps the kill switch's hold current while routing is switched off
 // (routingoffhold.go).
 //
-// The hold blocks what was known when routing went off. Two things would wear it away:
+// The hold blocks what was known when routing went off. Three things would wear it away:
 //
 //   - Names resolved afterwards. While routing is on, a kill-switched name's answers go into the
 //     plane's sets as the resolver gives them (KeeneticOS: dnsmasq's ipset feed), or the daemon learns
 //     them from the core's connections (OpenWrt). Routing off takes both away: the LAN asks the
 //     router's own resolver, and the core is stopped.
+//   - On KeeneticOS, an access policy or an interface added afterwards: its traffic would be routed ahead
+//     of the backstop's rules, or by none of them (offKeepRules).
 //   - On OpenWrt, the learned addresses' timeouts: nothing renewed them, and a day later the guard let
 //     them go.
 //
@@ -120,7 +122,7 @@ func (s *Server) offKeepSource() *appliedRevision {
 	if off == nil || !off.KillSwitchHeld {
 		return nil
 	}
-	return killSwitchOffHoldRev(off.Leftover, s.committedRevision())
+	return killSwitchOffHoldRev(off.runRevs(s.committedRevision())...)
 }
 
 // offKeepOnce is one pass.
@@ -137,6 +139,9 @@ func (s *Server) offKeepOnce(ctx context.Context) {
 		s.offKeep.filed, s.offKeep.extra = nil, nil
 		s.offKeep.mu.Unlock()
 		return
+	}
+	if k.Ipset != nil {
+		s.offKeepRules(ctx, rev, *k)
 	}
 	batch := s.offKeepBatch(rev, *k)
 	var answers []offKeepAnswer
@@ -172,6 +177,24 @@ func (s *Server) offKeepOnce(ctx context.Context) {
 		if !quiet {
 			log.Printf("routing off: the kill switch hold was not brought up to date: %v", err)
 		}
+	}
+}
+
+// offKeepRules keeps the KeeneticOS hold's rules ahead of a policy NDM adds and on an interface that
+// comes up while routing is off, and its boot hook in step with them.
+func (s *Server) offKeepRules(ctx context.Context, rev *appliedRevision, k executionKernelArtifactV1) {
+	if !s.applyMu.TryLock() {
+		return
+	}
+	defer s.applyMu.Unlock()
+	if cur := s.offKeepSource(); cur == nil || cur.Rev != rev.Rev {
+		return
+	}
+	if !s.keepOffHoldRules(ctx, k.Plan, *k.Ipset) {
+		return
+	}
+	if err := s.syncOffHoldHook(k.Plan, *k.Ipset); err != nil {
+		log.Printf("routing off: the kill switch hold's boot hook was not brought up to date: %v", err)
 	}
 }
 

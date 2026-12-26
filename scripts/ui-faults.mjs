@@ -1477,7 +1477,7 @@ try {
   record('Keenetic without the add-on exposes native Mixed only and names TUN as compatibility',
     keeneticGate.autoDisabled && keeneticGate.fastDisabled && keeneticGate.hybridDisabled &&
       !keeneticGate.tunEnabled && keeneticGate.mixedEnabled &&
-      /sing-box compatibility/i.test(keeneticGate.tunLabel) && /Keenetic native mode/i.test(keeneticGate.mixedLabel),
+      /sing-box compatibility/i.test(keeneticGate.tunLabel) && /sends your lists to their tunnels itself/i.test(keeneticGate.mixedLabel),
     JSON.stringify(keeneticGate));
   record('unsupported saved routing and offload values remain visible without becoming dirty',
     keeneticGate.routingValue === 'fast' && keeneticGate.offloadValue === 'hw' &&

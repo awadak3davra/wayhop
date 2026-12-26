@@ -54,7 +54,7 @@ func TestBackstopSyncSkipsARefusedV6Family(t *testing.T) {
 func TestBackstopFillSkipsARefusedV6Family(t *testing.T) {
 	dir := t.TempDir()
 	static := filepath.Join(dir, "policy.ipset")
-	_ = os.WriteFile(static, []byte("add wr_list_tg_4 149.154.160.0/20 -exist\nadd wr_list_tg_6 2001:db8:100::/48 -exist\n"), 0o644)
+	_ = os.WriteFile(static, []byte("create wr_list_tg_4 hash:net\ncreate wr_list_tg_6 hash:net\nadd wr_list_tg_4 149.154.160.0/20 -exist\nadd wr_list_tg_6 2001:db8:100::/48 -exist\n"), 0o644)
 	hold4 := netip.MustParsePrefix("0.0.0.0/0")
 	table := &fakeRouteTable{routes: map[netip.Prefix]bool{hold4: true},
 		refuse6: fmt.Errorf("%w: operation not supported", rtblackhole.ErrFamilyUnsupported)}

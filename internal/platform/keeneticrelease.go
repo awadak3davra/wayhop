@@ -81,6 +81,17 @@ func KeeneticReleaseAWG(release string) (generation awg.Generation, known bool) 
 	}
 }
 
+// KeeneticAWGSince is the first KeeneticOS whose own AmneziaWG takes the settings of generation g.
+func KeeneticAWGSince(g awg.Generation) string {
+	switch {
+	case g > awg.Gen2:
+		return keeneticASC31Since.String()
+	case g == awg.Gen2:
+		return keeneticASC2Since.String()
+	}
+	return keeneticASCSince.String()
+}
+
 // ndmcField is the value of one `name: value` line of ndmc output, "" when there is none.
 func ndmcField(text, name string) string {
 	for _, line := range strings.Split(text, "\n") {

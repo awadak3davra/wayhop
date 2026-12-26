@@ -46,6 +46,10 @@ func TestDNSDefaultServerMatchesTheEmittedDefault(t *testing.T) {
 					emitted, _ = servers[0]["tag"].(string)
 				}
 			}
+			// FakeIP cannot be the core's own default: a last rule hands it the address questions.
+			if r, _ := dns["rules"].([]map[string]any); len(r) > 0 {
+				emitted, _ = r[len(r)-1]["server"].(string)
+			}
 			got := ""
 			if s := p.DNS.DefaultServer(tun); s != nil {
 				got = s.Tag

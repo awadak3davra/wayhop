@@ -16,12 +16,12 @@ function serverCard(sv) {
   const meta = inst.length
     ? inst.map(p => el("span", { class: "badge proto" }, SERVER_OPT_NAME[p] || p))
     : [el("span", { class: "hint" }, t("nothing set up by WayHop yet"))];
-  return el("div", { class: "card" },
+  return el("div", { class: "card", "data-server": sv.id },
     el("div", { class: "conn" },
       el("div", { class: "body" },
         el("div", { class: "name" }, sv.name || sv.host,
           sv.hardened ? el("span", { class: "pill ok pill--dot", title: t("Key-only login"), role: "img", "aria-label": t("Key-only login") }, el("span", { class: "dot" })) : null),
-        el("div", { class: "sub" }, ...meta, el("span", { class: "addr" }, (sv.user || "root") + "@" + sv.host + ":" + (sv.port || 22))),
+        el("div", { class: "sub" }, ...meta, el("span", { class: "addr" }, (sv.user || "root") + "@" + hostPort(sv.host, sv.port || 22))), // [v6]:port
         // Only what WayHop itself did is stated: it disabled password login (hardened). Otherwise it
         // has never looked, so the card says "not checked" rather than "password login still enabled".
         // The last "Check access" answer (S4-01) is its own line, kept for this tab: a passing check by
@@ -40,7 +40,18 @@ function serverCard(sv) {
       // appeared once the stress seed started making records, and the button-names gate found it
       // immediately. Same shape as AUD-01: visible label unchanged, accessible name carries the object.
       el("div", { class: "acts" }, ...serverActs(sv))),
-    serverJustAdded === sv.id ? serverNextNote(sv) : null);
+    serverJustAdded === sv.id && !sv.hardened ? serverNextNote(sv) : null); // secured: the note has nothing left to say
+}
+
+// serverCardRedraw redraws one server's card behind an open dialog. route() closes every dialog: after
+// Check access it took the "Secure it" the dialog had just offered, and after a set-up the result
+// shown only there (the MTProto link and its QR code).
+async function serverCardRedraw(sv) {
+  try {
+    const fresh = ((await api.get("/api/servers")) || []).find(x => x.id === sv.id);
+    const old = document.querySelector('.card[data-server="' + CSS.escape(sv.id) + '"]');
+    if (fresh && old) old.replaceWith(serverCard(fresh));
+  } catch (_) { /* the next visit draws it */ }
 }
 
 // serverStep: the next recommended step for this server's state (S3-01, S-04). Without a sign-in the
@@ -71,9 +82,12 @@ function serverNextNote(sv) {
   const known = sshSession.get(sshSessionKey(sv));
   return el("div", { class: "conn-next", role: "status", style: "margin-top:10px" },
     el("div", { class: "conn-next-t" }, t("“{0}” is saved.", sv.name || sv.host)),
-    el("div", { class: "hint" }, known
-      ? t("Next: check access with the sign-in you entered, then secure it so only a key can sign in.")
-      : t("No password or key was entered, so nothing has signed in to it yet. Check access first: WayHop asks for the sign-in once and keeps it in this browser tab.")),
+    // Said from the card's own next step: once Check access went through, "check access" is done.
+    el("div", { class: "hint" }, serverStep(sv) !== "access"
+      ? t("Access works. Next: secure it so only a key can sign in.")
+      : known
+        ? t("Next: check access with the sign-in you entered, then secure it so only a key can sign in.")
+        : t("No password or key was entered, so nothing has signed in to it yet. Check access first: WayHop asks for the sign-in once and keeps it in this browser tab.")),
     el("div", { class: "conn-next-acts" },
       el("button", { class: "btn btn-sm btn-ghost", type: "button", onclick: ev => { serverJustAdded = null; ev.currentTarget.closest(".conn-next").remove(); } }, t("Close"))));
 }
@@ -83,7 +97,11 @@ function serverNextNote(sv) {
 const serverAccessResult = new Map();
 function serverAccessPasswordOK(sv) {
   const r = serverAccessResult.get(sshSessionKey(sv));
-  return !!(r && r.ok && r.mode === "password");
+  if (r) return !!(r.ok && r.mode === "password");
+  // A job that signed in by password (set up, secure, versions) settles it as a check does: the card
+  // read "Password login: not checked" beside "signed in for this session" after a set-up by password.
+  const s = sshSession.get(sshSessionKey(sv));
+  return !!(s && s.verified && s.mode === "password");
 }
 function serverAccessLine(sv) {
   const r = serverAccessResult.get(sshSessionKey(sv));
@@ -122,6 +140,73 @@ async function delServer(sv) {
 // on reload or sign-out. Saved only after the server accepted it (a finished job), never on typing.
 const sshSession = new Map();
 function sshSessionKey(sv) { return sv ? (sv.id || ((sv.user || "root") + "@" + sv.host + ":" + (sv.port || 22))) : ""; }
+
+// A server job's steps come from initserver.go in English: every name, result and hint was shown
+// untranslated ("Read installed versions on 203.0.113.10 — read sing-box + AmneziaWG"). The fixed
+// texts are keys (listed here so the page dictionary carries them); the ones with a host, a name or
+// a number inside are matched below and translated with those parts as arguments. Only this page
+// polls a job, so the keys wait in its dictionary (the page-only fence, i18n-harvest.mjs).
+/* i18n:page-only */
+const SJ_FIXED = [L("Read client configs"), L("Verify key-based login"), L("Disable password authentication"),
+  L("ready — open it on the phone; it is in the result below, not in Connections"), L("installer finished"),
+  L("key installed into authorized_keys"), L("key-auth works"), L("password auth disabled, pubkey enforced"),
+  L("read sing-box + AmneziaWG"), L("key-based login confirmed"), L("no managed binaries found on the server"),
+  L("host reachable (UDP port can't be probed directly)"), L("internal error"), L("the installer returned no client config"),
+  L("the installer reported an error"),
+  L("could not save this server to your servers list"), L("nothing to sign in with"),
+  L("key generation failed"), L("could not log in with the new key"), L("could not disable password auth"),
+  L("couldn't read versions over SSH"),
+  L("the update did not confirm success"), L("endpoint not reachable yet"),
+  L("Check the install step output above — a protocol may have failed to install."),
+  L("Confirm the server is up, the port is right, and no firewall blocks it. Use Check reachability first."),
+  L("Enter the SSH password or key, or use Preview script and run it on the server yourself."), L("Enter the SSH password or key."),
+  L("the server's host key has changed"), L("Nothing was sent to it. Start again and compare the key: go on only if the server was reinstalled."),
+  L("the server's host key is not confirmed"), L("Nothing was sent to it. Start again and confirm the key."),
+  L("the server refused the sign-in"), L("Check the user name and the password or key. Many servers do not let root in with a password."),
+  L("no SSH server answered"), L("no SSH server answered: check the address and the port"),
+  L("the private key is protected with a passphrase"), L("WayHop cannot enter it. Use a key without a passphrase, or the password."),
+  L("the private key could not be read"), L("Paste the whole private key, from its -----BEGIN line to its -----END line."),
+  L("Review the output above. Common causes: a blocked apt mirror/PPA, no outbound internet, or insufficient privileges (need root)."),
+  L("The connections were imported and work; only the servers-list entry failed to write. Check free space on the router, then add the server again from Servers."),
+  L("Ensure ssh-keygen exists on the server and the user's home is writable."),
+  L("Aborting — password login is left ENABLED so you are not locked out. Re-run key install and download the key."),
+  L("sshd may have rejected the change; password login is unchanged. Review the output and harden manually if needed."),
+  L("Verify the credentials and that the server is reachable."),
+  L("The service may not have restarted; a .wayhop.bak of the old binary is on the server. Review the output.")];
+const SJ_PATTERNS = [
+  [/^Create client: (.+)$/, L("Create client: {0}")], [/^Test (.+)$/, L("Test {0}")], [/^Link: (.+)$/, L("Link: {0}")],
+  // A step names what is under way ("Installing …"), like its neighbours; "Install {0}" is the
+  // buttons' imperative and read as an order between "Connecting…" and "Creating…".
+  [/^Connect to (.+)$/, L("Connect to {0}")], [/^Install (.+)$/, L("Installing {0}")],
+  [/^Generate \+ install SSH key for (.+)$/, L("Generate and install an SSH key for {0}")],
+  [/^Read installed versions on (.+)$/, L("Read installed versions on {0}")], [/^Update (.+) on (.+)$/, L("Update {0} on {1}")],
+  [/^added “(.+)” to Connections \((.+)\)$/, L("added «{0}» to Connections ({1})")],
+  [/^reachable — (\d+) ms$/, L("reachable — {0} ms")], [/^reachable — port (\d+) open$/, L("reachable, port {0} open")],
+  [/^SSH port (\d+) open$/, L("SSH port {0} open")], [/^SSH port (\d+) is not reachable$/, L("SSH port {0} is not reachable")],
+  [/^could not parse the (.+) client config$/, L("could not parse the {0} client config")],
+  [/^could not add (.+) to Connections$/, L("could not add {0} to Connections")],
+  [/^(\d+) binary\(ies\) checked — all up to date$/, L("{0} binaries checked, all up to date")],
+  [/^(\d+) binary\(ies\) checked — (\d+) update\(s\) available$/, L("{0} binaries checked, updates available: {1}")],
+  [/^(.+) updated → (.+)$/, L("{0} updated to {1}")], [/^(.+) updated$/, L("{0} updated")]];
+const SJ_HINT_KEY = L("The client was saved, but {0} did not respond. Give the server a moment, then Test it from Connections.");
+/* /i18n:page-only */
+// sjText: a step's name or result. " (simulated)" (the demo's) and " · ping N ms" are carried apart.
+function sjText(s) {
+  s = String(s || "");
+  let tail = "", ping = "";
+  if (/ \(simulated\)$/.test(s)) { s = s.slice(0, -" (simulated)".length); tail = " (" + t("simulated") + ")"; }
+  s = s.replace(/ · ping (\d+) ms/, (_, n) => { ping = " · " + t("ping {0} ms", n); return ""; });
+  // The names a step carries are the option names the picker shows translated ("Installing AmneziaWG +
+  // MTProto (Telegram proxy)" kept the English one beside "MTProto (прокси для Telegram)" above it).
+  const arg = x => x.split(" + ").map(p => t(p)).join(" + ");
+  for (const [re, key] of SJ_PATTERNS) { const m = re.exec(s); if (m) return t(key, ...m.slice(1).map(arg)) + ping + tail; }
+  return t(s) + ping + tail;
+}
+// sjHint: a failed step's advice, a whole sentence (never matched by the step patterns: "Install ssh…").
+function sjHint(s) {
+  const m = /^The client was saved, but (.+) did not respond\. Give the server a moment, then Test it from Connections\.$/.exec(s);
+  return m ? t(SJ_HINT_KEY, m[1]) : t(s);
+}
 
 // Reusable SSH-credentials block (host/port/user + password|key tabs). Never stored on the router.
 function credsBlock(sv) {
@@ -182,9 +267,11 @@ function credsBlock(sv) {
   const forget = el("button", { class: "btn-link", type: "button", onclick: () => {
     if (sv) sshSession.delete(sshSessionKey(sv)); pw.value = ""; key.value = ""; sessionNote.hidden = true; pw.focus();
   } }, t("Forget it"));
+  if (sv) host.readOnly = true; // the saved server is this host; port and user are kept once they work
   const node = el("div", { "data-on-discard": "" },
     el("div", { style: "display:flex;gap:12px;flex-wrap:wrap" },
-      el("div", { class: "field", style: "flex:2;min-width:0" }, el("label", {}, t("Host / IP")), host),
+      el("div", { class: "field", style: "flex:2;min-width:0" }, el("label", {}, t("Host / IP")), host,
+        sv ? el("div", { class: "hint" }, t("Another address is another server: add it in the list.")) : null),
       el("div", { class: "field", style: "flex:1;min-width:0" }, el("label", {}, t("SSH port")), port)),
     el("div", { class: "field" }, el("label", {}, t("SSH user")), user),
     el("div", { class: "tabs", role: "tablist" }, pwTab, keyTab), pwWrap, keyWrap, sessionNote,
@@ -212,7 +299,14 @@ function credsBlock(sv) {
       [port, !pv || (Number.isInteger(pn) && pn >= 1 && pn <= 65535) ? "" : t("Enter a port between 1 and 65535.")],
       [user, !uv ? t("Enter the user name.") : shape(uv) ? "" : t("Enter a user name of letters, digits, dots, dashes or underscores, without @ or spaces.")],
     ];
-    if (withSecret) out.push(mode === "password" ? [pw, pw.value ? "" : t("Enter the SSH password.")] : [key, key.value.trim() ? "" : t("Paste the SSH private key.")]);
+    // A key that is not a private key (a public "ssh-ed25519 AAAA..." line, a fragment) used to go to
+    // the server and come back as "could not sign in", which read as a wrong password.
+    const kv = key.value.trim();
+    const keyMsg = !kv ? t("Paste the SSH private key.")
+      : /^(ssh-|ecdsa-|sk-)/.test(kv) ? t("That is a public key. Paste the private key, from its -----BEGIN line to its -----END line.")
+      : /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]+-----END [A-Z0-9 ]*PRIVATE KEY-----/.test(kv) ? ""
+      : t("Paste the whole private key, from its -----BEGIN line to its -----END line.");
+    if (withSecret) out.push(mode === "password" ? [pw, pw.value ? "" : t("Enter the SSH password.")] : [key, keyMsg]);
     return out;
   };
   const get = () => ({ host: host.value.trim(), port: parseInt(port.value, 10) || 22, user: user.value.trim(), password: mode === "password" ? pw.value : "", key: mode === "key" ? key.value : "" });
@@ -223,12 +317,40 @@ function credsBlock(sv) {
     const cr = get();
     sshSession.set(sshSessionKey(sv), Object.assign({ verified: true }, override || { mode, password: cr.password, key: cr.key }));
   };
+  // signIn: what a job that signs in sends, with the host key the operator confirmed. null: they did not,
+  // and nothing typed here has left for the server.
+  const signIn = async () => {
+    const cr = get(), hostKey = await confirmHostKey(sv, cr);
+    return hostKey ? Object.assign(cr, { host_key: hostKey }) : null;
+  };
   // hasSecret: a password or key is filled in for the chosen sign-in.
   const hasSecret = () => !!(mode === "password" ? pw.value : key.value.trim());
   // focusFirstEmpty: the dialog opens on the first field still to fill (S3-02: it focused the filled
   // Host, so typing the password went into the address). Called once the dialog is on screen.
   const focusFirstEmpty = () => setTimeout(() => { const f = checks(true).find(([, m]) => m); if (f && f[0].isConnected) f[0].focus(); }, 0);
-  return { node, checks, get, remember, hasSecret, focusFirstEmpty };
+  return { node, checks, get, signIn, remember, hasSecret, focusFirstEmpty };
+}
+
+// confirmHostKey asks the server for its host key before anything secret goes there and returns the
+// fingerprint to sign in with. A key confirmed before passes unasked; a new one, or another one than
+// before, is shown for the operator to compare. null: not confirmed.
+async function confirmHostKey(sv, cr) {
+  const r = await api.post("/api/server/hostkey", { server_id: sv && sv.id, host: cr.host, port: cr.port, user: cr.user });
+  if (r.state === "known") return r.key.fingerprint;
+  const changed = r.state === "changed", host = hostPort(r.host) + (r.port === 22 ? "" : ":" + r.port);
+  const line = k => k.type.replace(/^ssh-|-sha2-nistp\d+$/g, "").toUpperCase() + "  " + k.fingerprint;
+  const row = (label, keys) => el("div", { class: "field" }, label ? el("label", {}, label) : null, mono(keys.map(line).join("\n")));
+  const file = /^ecdsa/.test(r.key.type) ? "ecdsa" : r.key.type.replace(/^ssh-/, "");
+  const ok = await modalConfirm(changed
+    ? t("{0} now shows another key than at the last sign-in. That is expected after a reinstall. If nobody reinstalled it, something else may be answering at this address, and it would get your password or key.", host)
+    : t("WayHop signs in to {0} for the first time and has not sent it anything yet. The server shows this key:", host), {
+    title: changed ? t("The server's key has changed") : t("Is this your server?"),
+    okLabel: changed ? t("It was reinstalled, go on") : t("This is my server"), danger: changed, focusCancel: true,
+    extra: el("div", {}, changed ? row(t("Before"), r.known) : null, row(changed ? t("Now") : "", [r.key]),
+      el("div", { class: "hint full", style: "margin-bottom:8px" }, t("To check it, open the server's console in your hosting provider's panel and run this command. It must print the same key:")),
+      mono("ssh-keygen -lf /etc/ssh/ssh_host_" + file + "_key.pub")),
+  });
+  return ok ? r.key.fingerprint : null;
 }
 
 // Setup-options picker — the list of what WayHop can install, with details.
@@ -275,7 +397,13 @@ async function optionPicker(preselect) {
   // recommended ones to contrast against, so the label never reads oddly.
   addGroup(recommended.length ? t("Also available") : t("Available"), others);
 
-  return { node: wrap, get: () => Object.keys(inputs).filter(id => inputs[id].checked) };
+  // need(): with nothing ticked, says so under the first box (was a toast away from the list) and
+  // returns false; ticking any box takes the note away.
+  const first = () => inputs[Object.keys(inputs)[0]];
+  wrap.addEventListener("change", () => { const f = first(); if (f && f._fieldErr) fieldError(f, ""); });
+  const get = () => Object.keys(inputs).filter(id => inputs[id].checked);
+  const need = () => get().length ? true : first() ? checkFields([[first(), t("Pick at least one option")]]) : (toast(t("Pick at least one option"), "err"), false);
+  return { node: wrap, get, need };
 }
 
 // Smart console: polls a job and renders steps (✓/✗/…/∅) + a verbose log.
@@ -293,8 +421,8 @@ function smartConsole() {
       steps.appendChild(el("div", { class: "wr-step " + (CLS[st.state] || "run") },
         el("span", { class: "ic" }, ICON[st.state] || "…"),
         el("div", {},
-          el("div", { class: "nm" }, t(st.name) + (st.detail ? " — " + t(st.detail) : "")),
-          st.hint ? el("div", { class: "err-hint" }, t(st.hint)) : null)));
+          el("div", { class: "nm" }, sjText(st.name) + (st.detail ? " — " + sjText(st.detail) : "")),
+          st.hint ? el("div", { class: "err-hint" }, sjHint(st.hint)) : null)));
     });
     log.textContent = (v.console || []).join("\n");
     log.scrollTop = log.scrollHeight;
@@ -348,12 +476,18 @@ function openAddServer() {
   const back = modal({
     title: t("Add a server"),
     body: el("div", {}, el("div", { class: "field" }, el("label", {}, t("Name (optional)")), name), c.node),
-    footer: save,
+    // Cancel beside Add, as in every other form that adds something (a connection, a list, a group):
+    // this one could only be left by × or Escape.
+    footer: [el("button", { class: "btn btn-ghost", type: "button", onclick: () => back.remove() }, t("Cancel")), save],
   });
   save.addEventListener("click", async () => {
+    // In-flight guard: the button stayed live through the request, so a double-click sent a second
+    // POST, which found the first one's server and asked "Replace it?" about a server just added.
+    if (save.disabled) return;
     const cr = c.get();
     // Written under the field (and focus moved there), not a toast that sat beside "Server saved".
     if (!checkFields(c.checks(false))) return;
+    save.disabled = true;
     try {
       const rec = { name: name.value.trim(), host: cr.host, port: cr.port, user: cr.user };
       let sv;
@@ -364,7 +498,7 @@ function openAddServer() {
         const ex = e.data.existing || {};
         const hp = String(cr.host).includes(":") ? "[" + cr.host + "]:" + cr.port : cr.host + ":" + cr.port;
         if (!await modalConfirm(t("A server for {0} already exists ({1}). Replace it?", hp, ex.name || ex.host || ""),
-          { title: t("Replace server {0}?", ex.name || hp), okLabel: t("Replace") })) return;
+          { title: t("Replace server {0}?", ex.name || hp), okLabel: t("Replace"), focusCancel: true })) return; // QA-258: Enter must not overwrite it
         sv = await api.post("/api/servers?replace=1", rec);
       }
       // The password or key typed here is kept for this tab (never sent to the router's storage), so
@@ -375,6 +509,7 @@ function openAddServer() {
       serverJustAdded = sv.id;
       back.remove(); route();
     } catch (e) { toast(e.message, "err"); }
+    finally { save.disabled = false; } // a refusal or a declined "Replace?" leaves the dialog usable
   });
 }
 
@@ -399,7 +534,9 @@ function checkAccess(sv) {
     go.disabled = true; go.textContent = t("Signing in…");
     verdict.className = "hint"; verdict.textContent = t("Signing in to {0}…", sv.host);
     try {
-      const r = await api.post("/api/server/check-versions", { server_id: sv.id, ...c.get() });
+      const cr = await c.signIn();
+      if (!cr) { go.disabled = false; go.textContent = t("Check access"); verdict.textContent = t("Not signed in: the server's key was not confirmed."); return; }
+      const r = await api.post("/api/server/check-versions", { server_id: sv.id, ...cr });
       con.run(r.job_id, v => {
         go.disabled = false; go.textContent = t("Check again");
         const cred = c.get() || {};
@@ -411,7 +548,7 @@ function checkAccess(sv) {
           verdict.textContent = t("Signed in to {0}: access works.", sv.host);
           next.style.display = "";
           next.className = "btn btn-primary"; go.className = "btn";
-          route();
+          serverCardRedraw(sv);
         } else {
           verdict.className = "hint upd-err";
           verdict.textContent = t("Could not sign in to {0}: check the address, user and password or key. The console below says where it stopped.", sv.host);
@@ -465,7 +602,7 @@ async function openProvision(sv) {
   nextBtn.addEventListener("click", () => {
     // Each step checks what it asked for before the next one opens.
     if (step === 0 && !checkFields(c.checks(true))) return;
-    if (step === 1 && !picker.get().length) return toast(t("Pick at least one option"), "err");
+    if (step === 1 && !picker.need()) return;
     show(step + 1);
   });
   const back = modal({
@@ -489,7 +626,7 @@ async function openProvision(sv) {
     // The seconds count up beside the button, and the wait has a deadline: past it the dialog says
     // the host did not answer instead of sitting on "Checking…".
     const started = Date.now();
-    const tick = () => { checkOut.textContent = t("Checking {0}:{1}… {2} s", cr.host, cr.port, Math.round((Date.now() - started) / 1000)); };
+    const tick = () => { checkOut.textContent = t("Checking {0}:{1}… {2} s", hostPort(cr.host), cr.port, Math.round((Date.now() - started) / 1000)); };
     tick();
     const timer = setInterval(tick, 1000);
     const CHECK_DEADLINE_MS = 25000;
@@ -504,20 +641,25 @@ async function openProvision(sv) {
     } catch (e) { checkOut.replaceChildren(errNode(e.message)); checkOut.className = "hint upd-err"; } finally { clearInterval(timer); checkBtn.disabled = false; checkBtn.textContent = checkLabel; }
   });
   previewBtn.addEventListener("click", async () => {
-    const opts = picker.get(); if (!opts.length) return toast(t("Pick at least one option"), "err");
+    if (!picker.need()) return;
+    const opts = picker.get();
     try { const r = await api.post("/api/server/script", { protocols: opts, host: c.get().host }); modal({ title: t("Install script (review)"), body: mono(r.script) }); }
     catch (e) { toast(e.message, "err"); }
   });
   runBtn.addEventListener("click", async () => {
-    const cr = c.get(), opts = picker.get();
+    const opts = picker.get();
     if (!checkFields(c.checks(true))) return; // this step signs in over SSH: the password or key is asked here
-    if (!opts.length) return toast(t("Pick at least one option"), "err");
+    if (!picker.need()) return;
     runBtn.disabled = true; runBtn.textContent = t("Working…");
     try {
+      const cr = await c.signIn();
+      if (!cr) { runBtn.disabled = false; runBtn.textContent = t("Set up"); return; }
       const r = await api.post("/api/server/provision", { server_id: sv && sv.id, name: sv && sv.name, ...cr, protocols: opts });
       con.run(r.job_id, v => {
         runBtn.disabled = false; runBtn.textContent = t("Set up again");
-        if (v.ok) c.remember(); // signed in: Secure and Versions will not ask again in this tab
+        // Signed in: Secure and Versions will not ask again in this tab. The card behind the dialog is
+        // redrawn: it kept the old protocols and the old next step until the page was opened again.
+        if (v.ok) { c.remember(); serverCardRedraw(sv); }
         // A run that delivered SOME of what was asked for used to render as plain success: ok is
         // true as soon as one protocol comes up, so "ask for three, get one" read as Done.
         const res = v.result || {};
@@ -553,30 +695,35 @@ async function openHarden(sv) {
   const genBtn = el("button", { class: "btn btn-primary" }, t("Generate & install key"));
   const dlBtn = el("button", { class: "btn btn-sm", style: "display:none" }, "⤓ " + t("Download key"));
   const savedCb = el("input", { type: "checkbox" });
-  const savedWrap = el("label", { class: "check", style: "display:none" }, savedCb, el("span", {}, t("I've downloaded the key and can log in with it")));
+  // The box opens with the download of THIS key: ticked without it, the server was left with a key nobody has.
+  const savedWhy = el("small", { class: "hint", style: "display:block" }, t("Download the key first. Without this file nobody can sign in to the server."));
+  const savedWrap = el("label", { class: "check", style: "display:none" }, savedCb, el("span", {}, t("I've downloaded the key and can log in with it"), savedWhy));
+  const keySaved = yes => { savedCb.disabled = !yes; savedWhy.hidden = yes; if (!yes) { savedCb.checked = false; lockBtn.style.display = "none"; } };
   const lockBtn = el("button", { class: "btn btn-danger", style: "display:none;margin-top:10px" }, t("Disable password login"));
   const back = modal({
     title: t("Secure {0}", (sv && (sv.name || sv.host)) || t("server")),
     body: el("div", {}, c.node,
-      el("div", { class: "hint", style: "margin-top:6px" }, t("Step 1 installs a fresh SSH key and lets you download it. Step 2 (optional) disables password login so only the key works — do this only after you've saved and tested the key; it's your only way back in.")),
+      el("div", { class: "hint full", style: "margin-top:6px" }, t("Step 1 installs a fresh SSH key and lets you download it. Step 2 (optional) disables password login so only the key works — do this only after you've saved and tested the key; it's your only way back in.")),
       con.node,
       el("div", { style: "margin-top:12px;display:flex;gap:12px;align-items:center;flex-wrap:wrap" }, dlBtn, savedWrap),
       lockBtn),
     footer: genBtn,
   });
   genBtn.addEventListener("click", async () => {
-    const cr = c.get();
     if (!checkFields(c.checks(true))) return; // signs in over SSH: the password or key is asked here
     genBtn.disabled = true; genBtn.textContent = t("Working…");
     try {
+      const cr = await c.signIn();
+      if (!cr) { genBtn.disabled = false; genBtn.textContent = t("Generate & install key"); return; }
       const r = await api.post("/api/server/harden/keys", { server_id: sv && sv.id, ...cr });
       con.run(r.job_id, v => {
         genBtn.disabled = false; genBtn.textContent = t("Re-generate key");
         if (v.ok && v.result && v.result.private_key) {
           installedKey = v.result.private_key; keyFile = v.result.filename || "wr-key";
-          c.remember();
+          c.remember(); serverCardRedraw(sv);
           dlBtn.style.display = ""; savedWrap.style.display = "inline-flex";
-          dlBtn.onclick = () => downloadText(keyFile, installedKey);
+          keySaved(false);
+          dlBtn.onclick = () => { downloadText(keyFile, installedKey); keySaved(true); };
           toast(t("Key installed — download it now"), "ok");
         } else toast(t("Key install failed — see console"), "err");
       });
@@ -589,8 +736,9 @@ async function openHarden(sv) {
       { danger: true, title: t("Disable password login?"), okLabel: t("Disable password login") })) return;
     lockBtn.disabled = true; lockBtn.textContent = t("Working…");
     try {
-      const cr = c.get();
-      const r = await api.post("/api/server/harden/lockdown", { server_id: sv && sv.id, host: cr.host, port: cr.port, user: cr.user, key: installedKey });
+      const cr = c.get(), hostKey = await confirmHostKey(sv, cr);
+      if (!hostKey) { lockBtn.disabled = false; lockBtn.textContent = t("Disable password login"); return; }
+      const r = await api.post("/api/server/harden/lockdown", { server_id: sv && sv.id, host: cr.host, port: cr.port, user: cr.user, key: installedKey, host_key: hostKey });
       con.run(r.job_id, v => {
         lockBtn.disabled = false; lockBtn.textContent = t("Disable password login");
         // From now on only the new key signs in, so that is what this tab remembers.
@@ -639,10 +787,11 @@ async function updateBinary(sv, c, con, b, version, btn) {
   const what = b.managed === "apt" ? t("{0} via apt upgrade", b.name) : t("{0} → {1}", b.name, version);
   if (!await modalConfirm(t("Update {0} on {1}?\n\nThe service will briefly restart. The old binary is backed up on the server as <path>.wayhop.bak.", what, sv ? sv.host : t("the server")),
     { danger: true, title: t("Update and restart {0}?", b.name), okLabel: t("Update and restart") })) return;
-  const cr = c.get();
   if (!checkFields(c.checks(true))) return; // signs in over SSH
   if (btn) btn.disabled = true;
   try {
+    const cr = await c.signIn();
+    if (!cr) { if (btn) btn.disabled = false; return; }
     const r = await api.post("/api/server/update-binary", { server_id: sv && sv.id, ...cr, binary: b.key, version: version || "", confirm: true });
     con.run(r.job_id, v => {
       if (btn) btn.disabled = false;
@@ -658,7 +807,7 @@ async function updateBinary(sv, c, con, b, version, btn) {
 // this list in step with options.go.
 const SERVER_OPTION_TEXTS = [
   L("The connection WayHop adds also gets the certificate's public-key pin, printed beside the link: on sing-box 1.13 and later the router checks the server by that key, on 1.15 by the whole certificate too, and on 1.12 it accepts any certificate, as the insecure flag says."),
-  L("Censorship-resistant WireGuard with a junk-padded handshake."),
+  L("WireGuard with a junk-padded handshake that DPI does not recognise."),
   L("WireGuard fork that pads/obfuscates the handshake (Jc/Jmin/Jmax/S1/S2/H1-H4) to defeat DPI and TSPU."),
   L("Best choice where plain WireGuard is throttled or whitelisted (e.g. RU)."),
   L("Server listens on UDP :51820; wayhop generates the matching client automatically."),

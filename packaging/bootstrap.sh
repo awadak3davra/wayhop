@@ -20,6 +20,7 @@
 #   -- <install.sh flags…>                          forward the rest verbatim, e.g.  -- --port 8089
 #                                                   (OpenWrt: -- --cleanup [--dry-run] only reclaims the
 #                                                   space earlier installs and updates left behind)
+{ # to the last line: a shell runs nothing of a download that was cut short
 set -eu
 
 REPO="awadak3davra/wayhop"
@@ -101,9 +102,10 @@ detect_arch() {
     i386|i486|i586|i686)              echo x86-unsupported ;;
     mips|mips64)
       bb="$(command -v busybox 2>/dev/null || echo /bin/busybox)"
-      d="$(dd if="$bb" bs=1 skip=5 count=1 2>/dev/null | od -t u1 2>/dev/null | head -n1 | tr -s ' ' | cut -d' ' -f2)"
-      # d=1 little-endian → mipsle; d=2 big-endian → mips; unreadable → the more common mipsle.
-      [ "$d" = 2 ] && echo mips || echo mipsle ;;
+      # Without od: OpenWrt's busybox has none, and every big-endian router was taken for little-endian.
+      d="$(dd if="$bb" bs=1 skip=5 count=1 2>/dev/null | tr '\001\002' 'LB')"
+      # L little-endian → mipsle; B big-endian → mips; unreadable → the more common mipsle.
+      [ "$d" = B ] && echo mips || echo mipsle ;;
     *) echo unknown ;;
   esac
 }
@@ -150,9 +152,10 @@ BASE="$GH/$REPO/releases/download/$TAG"
 # Named so an interrupted run's directory is recognisable: the OpenWrt installer's leftover sweep
 # removes an old /tmp/wayhop-boot.* that no running process owns (this is RAM, on most routers).
 TMP="$(mktemp -d /tmp/wayhop-boot.XXXXXX 2>/dev/null || mktemp -d 2>/dev/null || true)"
-[ -n "$TMP" ] || { TMP="/tmp/wayhop-boot.$$"; (umask 077; mkdir -p "$TMP"); }
+[ -n "$TMP" ] || { TMP="/tmp/wayhop-boot.$$"; (umask 077; mkdir "$TMP") || die "$TMP already exists; remove it and retry"; }
 [ -d "$TMP" ] || die "could not create a temp dir"
-trap 'rm -rf "$TMP" 2>/dev/null || true' EXIT INT TERM
+trap 'rm -rf "$TMP" 2>/dev/null || true' EXIT
+trap 'exit 130' INT TERM
 
 info "platform=$FLAVOUR  pkg-manager=$PM  arch=$ARCH  release=$TAG"
 # Fetch and authenticate the small manifest before downloading a potentially large asset. A forged
@@ -187,6 +190,9 @@ if [ -n "$sigverify" ]; then
   else
     die "manifest SIGNATURE verification FAILED — the checksum file may be forged. Refusing to install."
   fi
+elif ! command -v curl >/dev/null 2>&1 && wget --help 2>&1 | grep -qi busybox; then
+  # BusyBox's wget encrypts but does not check who answers, so here the checksum proves nothing either.
+  warn "this router can check neither a signature (no usign/signify) nor GitHub's certificate (BusyBox wget): nothing proves these files are WayHop's. On a network you do not trust, stop now, run 'opkg update && opkg install curl ca-bundle' and start again."
 else
   warn "no usign/signify verifier is installed; manifest authenticity is not independently verified. SHA-256 over GitHub HTTPS will still be enforced before installation."
 fi
@@ -264,3 +270,4 @@ if [ -n "$AWG_SCRIPT" ]; then
   esac
 fi
 exit 0
+}

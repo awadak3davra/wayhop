@@ -40,6 +40,9 @@ func TestPutConfigRefusesAWebhookWithNoHost(t *testing.T) {
 			t.Errorf("%q = %d %s, want 400", bad, code, body)
 		}
 	}
+	if code, body := put(t, "http://127.0.0.1:8088/x", "https://hook.test/a"); code != http.StatusBadRequest || !strings.Contains(body, "router itself") {
+		t.Errorf("the router's own address = %d %s, want 400", code, body)
+	}
 	for _, good := range []string{"https://hook.test/b", "http://192.168.1.5:8080/x", ""} {
 		if code, body := put(t, good, "https://hook.test/a"); code != http.StatusOK {
 			t.Errorf("%q = %d %s, want 200", good, code, body)

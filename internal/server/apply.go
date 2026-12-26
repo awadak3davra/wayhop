@@ -8,7 +8,9 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"wayhop/internal/config"
@@ -75,6 +77,7 @@ const (
 	applyCodeAckRequired    = "ACK_REQUIRED"
 	applyCodeBlocked        = "BLOCKED"
 	applyCodeInvalidConfig  = "INVALID_CONFIG"
+	applyCodeNoSpace        = "NO_SPACE"
 	applyCodeApplyFailed    = "APPLY_FAILED"
 	applyCodeBusy           = "BUSY"
 	// applyCodeRollbackOutstanding is Keep refused while a failed rollback of the Test is unfinished.
@@ -83,6 +86,20 @@ const (
 	// place: it decides nothing, since nobody was asked about the newer one.
 	applyCodeWindowChanged = "WINDOW_CHANGED"
 )
+
+// coreCheckRefusal words a core check that did not pass. A full disk is no fault of the configuration:
+// reported as sing-box's rejection, it sent the operator looking for a broken rule.
+func coreCheckRefusal(err error) *applyError {
+	var full coreNoSpaceError
+	if errors.As(err, &full) || errors.Is(err, syscall.ENOSPC) {
+		return &applyError{Status: http.StatusInsufficientStorage, Code: applyCodeNoSpace, Stage: "check",
+			Message: outputTail(err.Error(), 2048),
+			Remedy:  "Free some space on the router, then apply again; the running configuration was not touched."}
+	}
+	return &applyError{Status: http.StatusBadRequest, Code: applyCodeInvalidConfig, Stage: "check",
+		Message: "sing-box rejected the generated config", Detail: outputTail(err.Error(), 2048),
+		Remedy: "Fix the connection or rule named in the output; the running configuration was not touched."}
+}
 
 // applyError is a refusal or failure with everything the operator needs to act on it.
 type applyError struct {
@@ -256,9 +273,27 @@ func (s *Server) runApply(ctx context.Context, req applyRequest) (*applyResult, 
 			Remedy:  "Tick the acknowledgements in the review and apply again.", Findings: unacked}
 	}
 
+	demo := desired.Config.Demo
+	if fromOff != nil && !demo && s.unfinishedApply() != nil {
+		// An earlier attempt to switch on is still there: back to the off state this one starts from. Where
+		// that fails again this Apply goes ahead over it, as the only other way on.
+		s.setStage("rollback")
+		undoCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), routingSwitchTimeout)
+		held, err := s.removeForOffLocked(undoCtx, s.productionExecOps(), fromOff, fromOff.runRevs(s.committedRevision())...)
+		cancel()
+		fromOff = withKillSwitchHeld(fromOff, held)
+		if err != nil {
+			log.Printf("apply: the earlier attempt to switch routing on could not be undone first: %v", err)
+		} else if was := s.routingOffRecord(); was.Error != "" || was.KillSwitchHeld != held {
+			// On record now: this Apply may yet be refused with nothing changed, and the switch would go on
+			// showing that attempt's failure, or no hold where there is one.
+			fromOff = withRoutingError(fromOff, "")
+			s.publishRoutingOff(fromOff, false)
+		}
+	}
+
 	// ONE host capture, inside applyMu, used consistently for the rest of this Apply.
 	s.setStage("capture")
-	demo := desired.Config.Demo
 	host, nativeCapture, captureErr := s.captureForApply(ctx, desired)
 	if captureErr != nil {
 		rolledBack := true // nothing was touched
@@ -305,8 +340,16 @@ func (s *Server) runApply(ctx context.Context, req applyRequest) (*applyResult, 
 		offCommitted = s.committedRevision()
 		previous = routingOffBaseline(fromOff, offCommitted, nativeCapture)
 	}
+	// An Apply that a restart cut short over a Test or the off state, and nothing has undone yet: this one
+	// takes its place in the record, so it retires its tunnels too, or nothing ever would.
+	offBase := previous // what a failure from the off state goes back to: without the unfinished one's tunnels
+	unfinished := s.unfinishedApply()
+	if unfinished != nil {
+		previous = ownershipBaseline(previous, &unfinished.Materialization, nativeCapture)
+	}
 	m, warnings, err := materialize(materializeInput{
-		desired: desired, host: host, native: nativeCapture, previous: previous, kernelOptions: kernelOptions,
+		desired: desired, host: host, native: withCommittedSlots(nativeCapture, s.committedRevision()),
+		previous: previous, kernelOptions: kernelOptions,
 		ndmPolicies: ndmPolicies,
 	})
 	if err != nil {
@@ -326,9 +369,7 @@ func (s *Server) runApply(ctx context.Context, req applyRequest) (*applyResult, 
 	if m.Core.Action == ExecutionEnsurePresent && ops.checkCore != nil {
 		s.setStage("check")
 		if err := ops.checkCore(ctx, m.Core); err != nil {
-			return nil, &applyError{Status: http.StatusBadRequest, Code: applyCodeInvalidConfig, Stage: "check",
-				Message: "sing-box rejected the generated config", Detail: outputTail(err.Error(), 2048),
-				Remedy: "Fix the connection or rule named in the output; the running configuration was not touched."}
+			return nil, coreCheckRefusal(err)
 		}
 	}
 
@@ -348,7 +389,12 @@ func (s *Server) runApply(ctx context.Context, req applyRequest) (*applyResult, 
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), applyDetachedTimeout)
 	defer cancel()
 	// Mark the record so a crash converges to the committed state on the next start.
-	s.setInFlight(req.Save, desired.DesiredRev)
+	var inFlight *appliedRevision
+	if !demo {
+		inFlight = &appliedRevision{Rev: desired.DesiredRev, At: time.Now().Unix(), BootID: s.bootID(),
+			Desired: &appliedDesired{Profile: desired.Profile, Config: desired.Config}, Materialization: m}
+	}
+	s.setInFlightTarget(req.Save, desired.DesiredRev, inFlight)
 	// Only this forward run refuses a changed WayHop-created interface; the rollback below gets the
 	// plain ctx and leaves such an interface as it is (withStrictNativePrepare).
 	res, execErr := executeMaterialization(withStrictNativePrepare(ctx), ops, &m, previous, s.setStage)
@@ -359,7 +405,7 @@ func (s *Server) runApply(ctx context.Context, req applyRequest) (*applyResult, 
 		if err := s.restoreDNSChainFor(ctx, fromOff.DNSChain, &appliedRevision{Rev: desired.DesiredRev,
 			Desired: &appliedDesired{Profile: desired.Profile, Config: desired.Config}, Materialization: m}); err != nil {
 			s.stopNativeResolver() // started for the chain's trial; routing stays off
-			return nil, s.failApplyFromOff(ctx, ops, fromOff, previous, &m, desired.DesiredRev, true, "dns_chain", err)
+			return nil, s.failApplyFromOff(ctx, ops, fromOff, offBase, &m, desired.DesiredRev, true, "dns_chain", err)
 		}
 	}
 	if fromOff != nil && execErr == nil && fromOff.DNSForward != nil {
@@ -369,11 +415,11 @@ func (s *Server) runApply(ctx context.Context, req applyRequest) (*applyResult, 
 		if err := s.restoreDNSForwardFor(ctx, fromOff.DNSForward, &appliedRevision{Rev: desired.DesiredRev,
 			Desired: &appliedDesired{Profile: desired.Profile, Config: desired.Config}, Materialization: m}); err != nil {
 			s.stopNativeResolver() // started for the forward; routing stays off
-			return nil, s.failApplyFromOff(ctx, ops, fromOff, previous, &m, desired.DesiredRev, true, "dns_forward", err)
+			return nil, s.failApplyFromOff(ctx, ops, fromOff, offBase, &m, desired.DesiredRev, true, "dns_forward", err)
 		}
 	}
 	if execErr != nil && fromOff != nil {
-		return nil, s.failApplyFromOff(ctx, ops, fromOff, previous, &m, desired.DesiredRev, res.Mutated, "execute", execErr)
+		return nil, s.failApplyFromOff(ctx, ops, fromOff, offBase, &m, desired.DesiredRev, res.Mutated, "execute", execErr)
 	}
 	if execErr != nil {
 		rolledBack := false
@@ -396,9 +442,18 @@ func (s *Server) runApply(ctx context.Context, req applyRequest) (*applyResult, 
 				// had stayed, and recordRollback below dropped the Test, so nothing would ever retire them.
 				// The same rollback from the Test finishes that; over the committed configuration just
 				// restored it changes only what the Test left.
-				if plane, rbErr = s.rollbackTo(ctx, ops, target, &baseline.Materialization); rbErr != nil && plane == rollbackPlaneTested {
-					// Stopped before its kernel step: the plane is the committed one the first run installed.
-					plane = rollbackPlaneCommitted
+				under := []*executionMaterializationV1{&baseline.Materialization}
+				if unfinished != nil {
+					under = append([]*executionMaterializationV1{&unfinished.Materialization}, under...)
+				}
+				for _, left := range under {
+					if plane, rbErr = s.rollbackTo(ctx, ops, target, left); rbErr != nil {
+						if plane == rollbackPlaneTested {
+							// Stopped before its kernel step: the plane is the committed one the first run installed.
+							plane = rollbackPlaneCommitted
+						}
+						break
+					}
 				}
 			}
 			if rbErr != nil {
@@ -458,7 +513,15 @@ func (s *Server) runApply(ctx context.Context, req applyRequest) (*applyResult, 
 				}
 			}
 		}
-		s.recordFailure(desired.DesiredRev, execErr)
+		var left *appliedRevision
+		if !rolledBack && unfinished != nil && s.liveRevision() == baseline {
+			// Still over that Test: this Apply's leftovers where it got to the router, the earlier one's where
+			// it did not (a refusal that changed nothing must not forget what is there).
+			if left = unfinished; res.Mutated {
+				left = inFlight
+			}
+		}
+		s.recordFailureLeaving(desired.DesiredRev, execErr, left)
 		var stepErr *applyExecError
 		stage := "execute"
 		detail := execErr.Error()
@@ -518,12 +581,20 @@ func (s *Server) runApply(ctx context.Context, req applyRequest) (*applyResult, 
 		}
 	}
 	if saved {
-		s.recordAppliedFrom(true, rev, fromOff)
+		if err := s.recordAppliedFrom(true, rev, fromOff); err != nil {
+			// It runs, and nothing is wrong with it, so no window rolls it back. But a restart returns to
+			// the configuration on flash, and "saved" would hide that.
+			problems = append(problems, map[string]any{"id": "record_persist", "engine": "wayhop",
+				"reason": "the configuration runs but could not be saved, so a restart returns to the previous one: " + err.Error() +
+					" — free space in the router's storage and apply again"})
+			saved = false
+		}
 		if s.failsafe != nil {
 			s.failsafe.Confirm()
 		}
 	} else {
-		s.recordAppliedFrom(false, rev, fromOff)
+		// A failed write is in /api/state, and a restart ends a test either way.
+		_ = s.recordAppliedFrom(false, rev, fromOff)
 		s.armFailSafe(rev)
 	}
 	if fromOff != nil {
@@ -646,6 +717,9 @@ func (s *Server) rollbackTo(ctx context.Context, ops applyExecOps, base *applied
 	if base == nil || !base.Materialization.known() {
 		err = teardownMaterialization(rbCtx, ops, failed)
 		s.markKernelPlane(kernelPlaneUnknown)
+		if err == nil {
+			s.saveRolledBackNative(rbCtx, ops, nil, failed.nativeTarget())
+		}
 		if err == nil || onlyNativeLeftover(err) {
 			s.flushStaleFlows(failed.kernelPlan(), nil)
 			return rollbackPlaneCommitted, err
@@ -671,7 +745,46 @@ func (s *Server) rollbackTo(ctx context.Context, ops applyExecOps, base *applied
 		// as a failure the record keeps what is left to undo, and Roll back retries the abort.
 		return rollbackPlaneCommitted, abortErr
 	}
+	s.saveRolledBackNative(rbCtx, ops, base.Materialization.nativeTarget(), failed.nativeTarget())
 	return rollbackPlaneCommitted, nil
+}
+
+// saveRolledBackNative saves KeeneticOS's configuration once a rollback has put its tunnels and routes
+// back. A Test is never saved by WayHop, but any change made in the KeeneticOS web interface while it
+// runs saves it, and so does an Apply & Save cut short between the router's save and the record's write.
+// Left there, the next reboot starts with the tunnels that were rolled back: nothing records them, so
+// nothing removes them, and one that holds the committed tunnel's address keeps boot from restoring the
+// VPN at all. base is nil when nothing router-native is left. A save that fails is logged only: the
+// rollback itself worked.
+func (s *Server) saveRolledBackNative(ctx context.Context, ops applyExecOps, base, failed *nativeplan.Plan) {
+	if ops.persistNative == nil || failed == nil || failed.Platform != platform.Keenetic || failed.Keenetic == nil {
+		return
+	}
+	if base == nil {
+		base = &nativeplan.Plan{Platform: platform.Keenetic, Keenetic: &keenetic.Plan{RunningConfigRev: failed.Keenetic.RunningConfigRev}}
+	}
+	if base.Keenetic == nil || slices.Equal(base.Keenetic.Commands(), failed.Keenetic.Commands()) {
+		return // the Test changed nothing the router would have saved
+	}
+	delta, err := nativeplan.Reconcile(failed, base, s.capabilitySet(ctx, false), "", "")
+	if err == nil {
+		err = ops.persistNative(ctx, *delta)
+	}
+	if err != nil {
+		log.Printf("apply: rollback: the router's configuration could not be saved: %v; if it was saved during the test, a reboot brings back the tunnels that were rolled back", err)
+	}
+}
+
+// rollbackLiveLocked is rollbackTo from live to the configuration under it, after undoing an Apply that
+// was cut short over live (cutApply). Caller holds applyMu.
+func (s *Server) rollbackLiveLocked(ctx context.Context, live *appliedRevision) (string, error) {
+	ops := s.productionExecOps()
+	if cut := s.cutApply(); cut != nil {
+		if plane, err := s.rollbackTo(ctx, ops, s.rollbackBase(), &cut.Materialization); err != nil {
+			return plane, err
+		}
+	}
+	return s.rollbackTo(ctx, ops, s.rollbackBase(), &live.Materialization)
 }
 
 // rollbackMaterialization prepares the baseline for re-execution over failed: the kernel retire is
@@ -714,7 +827,11 @@ func (s *Server) rollbackMaterialization(ctx context.Context, ops applyExecOps, 
 				networkUCI, firewallUCI = n, f
 			}
 		}
-		delta, err := nativeplan.Reconcile(failedNative, baseNative, s.capabilitySet(ctx, false), networkUCI, firewallUCI)
+		from := failedNative
+		if baseNative.Platform == platform.OpenWrt {
+			from = withBaselineOwnership(failedNative, baseNative)
+		}
+		delta, err := nativeplan.Reconcile(from, baseNative, s.capabilitySet(ctx, false), networkUCI, firewallUCI)
 		if err != nil {
 			log.Printf("apply: rollback: native reconcile from the failed target: %v — aborting it and re-applying the baseline additively", err)
 			if ops.abortNative != nil {
@@ -730,7 +847,16 @@ func (s *Server) rollbackMaterialization(ctx context.Context, ops applyExecOps, 
 			break
 		}
 		if baseNative.Platform == platform.OpenWrt {
-			delta.Target = rebaseOpenWrtRollback(baseNative, failedNative, networkUCI, firewallUCI)
+			wrote := []*nativeplan.Plan{failedNative}
+			// An Apply cut short over a Test leaves some interfaces as it wrote them and the rest as the
+			// Test did.
+			if cut := s.cutApply(); cut != nil {
+				wrote = append(wrote, cut.Materialization.nativeTarget(), s.liveRevision().Materialization.nativeTarget())
+			}
+			if over := s.startedOver(); over != nil {
+				wrote = append(wrote, over.Materialization.nativeTarget())
+			}
+			delta.Target = rebaseOpenWrtRollback(baseNative, wrote, networkUCI, firewallUCI)
 		}
 		target.Native = &executionNativeMaterializationV1{Delta: executionNativeDeltaV1{
 			SchemaVersion: executionNativeDeltaSchemaV1, Reconcile: *delta,
@@ -739,30 +865,54 @@ func (s *Server) rollbackMaterialization(ctx context.Context, ops applyExecOps, 
 	return &target, abortErr
 }
 
+// withBaselineOwnership is failed with the baseline's own tunnels it no longer has. The reconcile takes
+// ownership from the plan it starts from, so a Test that deleted a tunnel had "no ownership" of what the
+// rollback puts back: it was refused, and the fallback neither restored the tunnel nor removed one the
+// Test had added. The baseline is the record of what WayHop owned; nothing extra is removed, because
+// everything added here is in the target. failed is never modified.
+func withBaselineOwnership(failed, base *nativeplan.Plan) *nativeplan.Plan {
+	out := *failed
+	out.Decisions = slices.Clone(failed.Decisions)
+	for _, d := range base.Decisions {
+		if d.Interface != "" && !slices.ContainsFunc(failed.Decisions, func(f nativeplan.EndpointDecision) bool {
+			return f.Interface != "" && (f.Interface == d.Interface || f.EndpointID == d.EndpointID)
+		}) {
+			out.Decisions = append(out.Decisions, d)
+		}
+	}
+	return &out
+}
+
 // rebaseOpenWrtRollback rebuilds the baseline's write plan for each interface the failed apply left
 // modified, against the UCI as it is now. A recorded plan's Expected is the interface as it was when
 // the BASELINE was built — before the baseline itself, then the failed apply, changed it — so its
 // preflight refused ("the configuration changed after this plan was built") and the rollback of a
 // Test that edited an endpoint failed at native prepare, before the core step: rollback_failed in the
 // window, and after a reboot mid-window no sing-box at all. The rebuild happens only when the
-// interface is exactly what the failed plan wrote: anything else is someone else's edit, and the
-// recorded plan's refusal stands. base is never modified.
-func rebaseOpenWrtRollback(base, failed *nativeplan.Plan, networkUCI, firewallUCI string) *nativeplan.Plan {
+// interface is exactly what one of wrote's plans wrote, or is gone because one of them has no such
+// interface (a Test that deleted the tunnel): anything else is someone else's edit, and the recorded
+// plan's refusal stands. base is never modified.
+func rebaseOpenWrtRollback(base *nativeplan.Plan, wrote []*nativeplan.Plan, networkUCI, firewallUCI string) *nativeplan.Plan {
 	if networkUCI == "" {
 		return base
 	}
-	tested := make(map[string]netvpn.Plan, len(failed.OpenWrt))
-	for _, plan := range failed.OpenWrt {
-		tested[plan.Iface] = plan
-	}
 	current := netvpn.ParseUCIShow(networkUCI)
+	ours := func(iface string) bool {
+		now, exists := current[iface]
+		for _, written := range wrote {
+			if written == nil || written == base {
+				continue
+			}
+			i := slices.IndexFunc(written.OpenWrt, func(p netvpn.Plan) bool { return p.Iface == iface })
+			if exists == (i >= 0) && (!exists || len(netvpn.DiffInterface(written.OpenWrt[i].Intended, now)) == 0) {
+				return true
+			}
+		}
+		return false
+	}
 	var out *nativeplan.Plan
 	for i, plan := range base.OpenWrt {
-		wrote, ok := tested[plan.Iface]
-		if !ok || len(plan.PreflightAgainst(networkUCI)) == 0 {
-			continue
-		}
-		if now, exists := current[plan.Iface]; !exists || len(netvpn.DiffInterface(wrote.Intended, now)) != 0 {
+		if len(plan.PreflightAgainst(networkUCI)) == 0 || !ours(plan.Iface) {
 			continue
 		}
 		// The handler set is the one the baseline plan was resolved for: Intended carries the
@@ -981,7 +1131,14 @@ func (s *Server) applyConfirm(ctx context.Context, window string) (int, map[stri
 				"stage": stepNativePersist, "error": "the router-native configuration could not be saved", "detail": err.Error()}
 		}
 	}
-	s.recordCommit()
+	if err := s.recordCommit(); err != nil {
+		s.applyMu.Unlock()
+		// The window stays armed, as for the native half above.
+		log.Printf("apply/confirm: the record could not be written, keeping the window armed: %v", err)
+		return http.StatusInternalServerError, map[string]any{"code": applyCodeApplyFailed, "stage": "record",
+			"error":  "the configuration could not be saved, so it is still a test: free space in the router's storage and press Keep again",
+			"detail": err.Error()}
+	}
 	s.applyMu.Unlock()
 	// failsafe.Confirm must NOT run under applyMu: the rollback closure takes applyMu.
 	if s.failsafe != nil {
@@ -1112,7 +1269,7 @@ func (s *Server) applyRollback(ctx context.Context, window string) (int, map[str
 		}
 		return http.StatusOK, resp
 	}
-	plane, err := s.rollbackTo(ctx, s.productionExecOps(), s.rollbackBase(), &live.Materialization)
+	plane, err := s.rollbackLiveLocked(ctx, live)
 	if err == nil {
 		// Only a rollback that worked ends the live state: after a failure the record must still name
 		// what is left to undo, or the next Roll back finds nothing and says the committed

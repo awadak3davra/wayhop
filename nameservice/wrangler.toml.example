@@ -1,0 +1,49 @@
+# Copy to wrangler.toml and fill in the placeholders.
+# The API token is a secret, never put it here. Set it with:
+#   wrangler secret put CF_API_TOKEN
+# It needs Zone.DNS:Edit on this zone only.
+
+name = "wayhop-names"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+# Only at its own host, which must be in another zone than ZONE_NAME: the rules of your zone (the rate
+# limiting rule of the README) do not apply at workers.dev addresses.
+workers_dev = false
+preview_urls = false
+
+[[routes]]
+pattern = "REPLACE_WITH_THE_SERVICE_HOST"
+custom_domain = true
+
+# Requests per client address and minute, counted by Cloudflare before the database is asked. Required.
+[[ratelimits]]
+name = "IP_LIMIT"
+namespace_id = "1001"
+
+  [ratelimits.simple]
+  limit = 30
+  period = 60
+
+[[d1_databases]]
+binding = "DB"
+database_name = "wayhop-names"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+
+[vars]
+ZONE_NAME = "REPLACE_WITH_ZONE_NAME"
+ZONE_ID = "REPLACE_WITH_ZONE_ID"
+NEW_LABELS_PER_DAY = "20"
+NEW_LABELS_PER_IP_DAY = "3"
+CHALLENGES_PER_LABEL_DAY = "10"
+ADDRESS_UPDATES_PER_LABEL_HOUR = "12"
+REQUESTS_PER_LABEL_HOUR = "60"
+# Let's Encrypt gives the whole zone 50 new certificates a week, so keep this below 50 until it has
+# granted the zone more (README, step 9). Renewals are not counted.
+NEW_CERTIFICATES_WEEK = "40"
+# A little below the records the zone's plan allows (Free 200, Pro 3500).
+ZONE_RECORDS = "190"
+
+# Hourly cleanup of labels nobody uses.
+[triggers]
+crons = ["17 * * * *"]

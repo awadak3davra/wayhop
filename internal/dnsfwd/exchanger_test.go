@@ -259,6 +259,13 @@ func TestHTTPSExchanger(t *testing.T) {
 	if !https.transport.ForceAttemptHTTP2 || https.transport.MaxIdleConns != 4 || https.transport.IdleConnTimeout != 90*time.Second {
 		t.Fatal("DoH transport limits are not configured")
 	}
+	if https.transport.TLSHandshakeTimeout != httpsDialTimeout || https.transport.HTTP2 == nil || https.transport.HTTP2.PingTimeout == 0 {
+		t.Fatal("an attempt to open a DoH connection has no bound of its own")
+	}
+	https.CloseIdleConnections()
+	if _, err := exchanger.Exchange(context.Background(), testQuery(0x7778, "example.com", 1, 1)); err != nil {
+		t.Fatalf("after the idle connections were dropped: %v", err)
+	}
 	if err := exchanger.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -433,5 +440,31 @@ func TestUDPExchangerSkipsForeignID(t *testing.T) {
 	}
 	if ttl := binary.BigEndian.Uint32(msg[len(msg)-10 : len(msg)-6]); ttl != 30 {
 		t.Fatalf("took the forged reply: ttl %d", ttl)
+	}
+}
+
+// A resolver's path can be the account's profile, and the error of a failed exchange is kept in the
+// counters the panel shows.
+func TestHTTPSErrorNamesNoPath(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close() // nothing listens there now
+	ex, err := NewExchanger(Upstream{Type: "https", Addr: addr, Path: "/profile-topsecret"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ex.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err = ex.Exchange(ctx, make([]byte, 12))
+	if err == nil {
+		t.Fatal("an exchange with nobody succeeded")
+	}
+	var op *net.OpError
+	if strings.Contains(err.Error(), "topsecret") || !errors.As(err, &op) {
+		t.Errorf("error = %v, want the dial error without the path", err)
 	}
 }

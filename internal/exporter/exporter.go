@@ -354,21 +354,22 @@ func reservedCSV(p map[string]any, k string) string {
 
 func plainWGConf(e model.Endpoint) string {
 	var b strings.Builder
+	line := func(key, value string) { b.WriteString(key + " = " + util.ConfLine(value) + "\n") }
 	b.WriteString("[Interface]\n")
-	b.WriteString("PrivateKey = " + str(e.Params, "private_key") + "\n")
+	line("PrivateKey", str(e.Params, "private_key"))
 	if a := util.LocalAddr(e.Params); a != "" {
-		b.WriteString("Address = " + a + "\n")
+		line("Address", a)
 	}
 	// MTU/keepalive now live on typed Endpoint fields (the UI writes them there + drops the
 	// legacy Params copy on edit), so prefer the typed value and fall back to Params for
 	// not-yet-migrated configs — else a UI-edited tunnel would export WITHOUT its MTU.
 	if e.MTU > 0 {
-		b.WriteString("MTU = " + strconv.Itoa(e.MTU) + "\n")
+		line("MTU", strconv.Itoa(e.MTU))
 	} else if mtu := intStr(e.Params, "mtu"); mtu != "0" {
-		b.WriteString("MTU = " + mtu + "\n") // round-trips via parseConf; avoids fragmentation
+		line("MTU", mtu) // round-trips via parseConf; avoids fragmentation
 	}
 	if r := reservedCSV(e.Params, "reserved"); r != "" {
-		b.WriteString("Reserved = " + r + "\n") // WARP client-id bytes; round-trips via parseConf
+		line("Reserved", r) // WARP client-id bytes; round-trips via parseConf
 	}
 	b.WriteString("DNS = 1.1.1.1\n")
 	// A multi-[Peer] mesh .conf stores every peer in Params["peers"]; emit one [Peer] block per
@@ -378,38 +379,38 @@ func plainWGConf(e model.Endpoint) string {
 	if peers := wgExportPeers(e.Params); len(peers) > 1 {
 		for _, pr := range peers {
 			b.WriteString("\n[Peer]\n")
-			b.WriteString("PublicKey = " + str(pr, "public_key") + "\n")
+			line("PublicKey", str(pr, "public_key"))
 			if psk := str(pr, "pre_shared_key"); psk != "" {
-				b.WriteString("PresharedKey = " + psk + "\n")
+				line("PresharedKey", psk)
 			}
 			ep := str(pr, "server")
 			if port := intStr(pr, "port"); port != "0" {
 				ep = net.JoinHostPort(ep, port)
 			}
-			b.WriteString("Endpoint = " + ep + "\n")
+			line("Endpoint", ep)
 			aips := coerceStrings(pr["allowed_ips"])
 			if len(aips) == 0 {
 				aips = []string{"0.0.0.0/0", "::/0"}
 			}
-			b.WriteString("AllowedIPs = " + strings.Join(aips, ", ") + "\n")
+			line("AllowedIPs", strings.Join(aips, ", "))
 			if ka := intStr(pr, "persistent_keepalive"); ka != "0" {
-				b.WriteString("PersistentKeepalive = " + ka + "\n")
+				line("PersistentKeepalive", ka)
 			}
 		}
 		return b.String()
 	}
 
 	b.WriteString("\n[Peer]\n")
-	b.WriteString("PublicKey = " + str(e.Params, "peer_public_key") + "\n")
+	line("PublicKey", str(e.Params, "peer_public_key"))
 	if psk := str(e.Params, "pre_shared_key"); psk != "" {
-		b.WriteString("PresharedKey = " + psk + "\n")
+		line("PresharedKey", psk)
 	}
-	b.WriteString("Endpoint = " + hostPort(e) + "\n")
-	b.WriteString("AllowedIPs = " + util.WGAllowedIPs(e.Params) + "\n") // ::/0 too for a dual-stack/IPv6 endpoint, else v6 leaks outside the tunnel
+	line("Endpoint", hostPort(e))
+	line("AllowedIPs", util.WGAllowedIPs(e.Params)) // ::/0 too for a dual-stack/IPv6 endpoint, else v6 leaks outside the tunnel
 	if e.PersistentKeepalive > 0 {
-		b.WriteString("PersistentKeepalive = " + strconv.Itoa(e.PersistentKeepalive) + "\n")
+		line("PersistentKeepalive", strconv.Itoa(e.PersistentKeepalive))
 	} else if ka := intStr(e.Params, "persistent_keepalive"); ka != "0" {
-		b.WriteString("PersistentKeepalive = " + ka + "\n") // else an exported idle tunnel drops behind NAT
+		line("PersistentKeepalive", ka) // else an exported idle tunnel drops behind NAT
 	}
 	return b.String()
 }

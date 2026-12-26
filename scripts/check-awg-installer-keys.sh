@@ -1,8 +1,8 @@
 #!/bin/sh
-# check-awg-installer-keys.sh -- the feed keys embedded in the AmneziaWG installer must be the keys
-# the feed is signed with.
+# check-awg-installer-keys.sh -- the feed keys embedded in the AmneziaWG installer and in the one-line
+# installer (packaging/wayhop.sh) must be the keys the feed is signed with.
 #
-# install-awg.sh carries WayHop's usign key (opkg feeds), its fingerprint (the file name opkg looks
+# Both carry WayHop's usign key (opkg feeds), its fingerprint (the file name opkg looks
 # the key up by) and the apk key (OpenWrt 25.12+), so a router can trust the feed without fetching a
 # key over the same channel as the packages. The --with-awg hooks in bootstrap.sh and both
 # install.sh carry the release key (the same usign key) to verify a downloaded install-awg.sh.
@@ -15,7 +15,8 @@ set -u
 USIGN_PUB="packaging/feed/keys/wayhop.pub"
 APK_PUB="packaging/feed/keys/wayhop-apk.pem.pub"
 INSTALLER="packaging/awg/install-awg.sh"
-for f in "$USIGN_PUB" "$APK_PUB" "$INSTALLER" packaging/bootstrap.sh; do
+ONELINE="packaging/wayhop.sh"
+for f in "$USIGN_PUB" "$APK_PUB" "$INSTALLER" "$ONELINE" packaging/bootstrap.sh; do
   [ -s "$f" ] || { echo "FAIL  $f is missing: this check has no subject" >&2; exit 2; }
 done
 
@@ -47,16 +48,22 @@ fingerprint_of() {
 
 same "install-awg.sh usign key"  "$INSTALLER" AWG_USIGN_PUBKEY "$USIGN_PUB"
 same "install-awg.sh apk key"    "$INSTALLER" AWG_APK_PUBKEY   "$APK_PUB"
-checks=$((checks + 1))
+same "wayhop.sh usign key"       "$ONELINE"   FEED_USIGN_PUBKEY "$USIGN_PUB"
+same "wayhop.sh apk key"         "$ONELINE"   FEED_APK_PUBKEY   "$APK_PUB"
 want_fp="$(fingerprint_of "$USIGN_PUB")"
-got_fp="$(extract "$INSTALLER" AWG_USIGN_FINGERPRINT)"
-if [ "${#want_fp}" != 16 ]; then
-  echo "FAIL  cannot compute the fingerprint of $USIGN_PUB (need base64 and od)"; fails=$((fails + 1))
-elif [ "$got_fp" = "$want_fp" ]; then
-  echo "  ok  install-awg.sh usign fingerprint ($want_fp)"
-else
-  echo "FAIL  install-awg.sh AWG_USIGN_FINGERPRINT is '$got_fp', $USIGN_PUB has id $want_fp"; fails=$((fails + 1))
-fi
+same_fp() { # file VAR
+  checks=$((checks + 1))
+  got_fp="$(extract "$1" "$2")"
+  if [ "${#want_fp}" != 16 ]; then
+    echo "FAIL  cannot compute the fingerprint of $USIGN_PUB (need base64 and od)"; fails=$((fails + 1))
+  elif [ "$got_fp" = "$want_fp" ]; then
+    echo "  ok  ${1##*/} usign fingerprint ($want_fp)"
+  else
+    echo "FAIL  ${1##*/} $2 is '$got_fp', $USIGN_PUB has id $want_fp"; fails=$((fails + 1))
+  fi
+}
+same_fp "$INSTALLER" AWG_USIGN_FINGERPRINT
+same_fp "$ONELINE" FEED_USIGN_FINGERPRINT
 
 # Release key copies used by the --with-awg hooks (bootstrap.sh's is also checked by build.yml).
 same "bootstrap.sh release key" packaging/bootstrap.sh RELEASE_PUBKEY "$USIGN_PUB"

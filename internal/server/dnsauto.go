@@ -579,18 +579,16 @@ func (s *Server) handleDNSAutoState(w http.ResponseWriter, _ *http.Request) {
 // handleDNSAutoSet (PUT /api/dns/fast/auto) turns the daily switch on or off. It saves at once, like
 // the self-update switch: it changes what the daemon may stage, not the running configuration.
 func (s *Server) handleDNSAutoSet(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Enabled bool `json:"enabled"`
-	}
-	if err := decodeJSONBody(r.Body, &req); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid auto-switch JSON")
+	var req enabledBody
+	if err := decodeJSONBody(r.Body, &req); err != nil || req.Enabled == nil {
+		writeErr(w, http.StatusBadRequest, enabledBodyWanted)
 		return
 	}
-	if err := s.dnsAutoSave(func(a *config.DNSAutoFastest) { a.Enabled = req.Enabled }); err != nil {
+	if err := s.dnsAutoSave(func(a *config.DNSAutoFastest) { a.Enabled = *req.Enabled }); err != nil {
 		writeErr(w, http.StatusInternalServerError, "could not save the setting: "+err.Error())
 		return
 	}
-	if !req.Enabled {
+	if !*req.Enabled {
 		s.dnsAuto.mu.Lock()
 		s.dnsAuto.decided, s.dnsAuto.tried = time.Time{}, time.Time{}
 		s.dnsAuto.mu.Unlock()

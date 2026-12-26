@@ -187,7 +187,13 @@ func (w *Writer) dueLocked() time.Time {
 	now := w.opt.Now()
 	due := now.Add(w.opt.Debounce)
 	if w.opt.MinInterval > 0 && !w.lastWrite.IsZero() {
-		if earliest := w.lastWrite.Add(w.opt.MinInterval); earliest.After(due) {
+		last := w.lastWrite
+		if last.After(now) {
+			// A seeded file's time is ahead of a router clock not set yet (1970 at boot): counted from
+			// there, the write waited for decades.
+			last = now
+		}
+		if earliest := last.Add(w.opt.MinInterval); earliest.After(due) {
 			due = earliest
 		}
 	}

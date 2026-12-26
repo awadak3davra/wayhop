@@ -132,8 +132,8 @@ func TestTransportErrorNeverLeaksTheToken(t *testing.T) {
 	if strings.Contains(err.Error(), testToken) || strings.Contains(err.Error(), "TEST-token") {
 		t.Fatalf("token leaked: %v", err)
 	}
-	if !strings.Contains(err.Error(), "<token>") {
-		t.Fatalf("expected the scrubbed marker, got %v", err)
+	if strings.Contains(err.Error(), "/bot") || !strings.Contains(err.Error(), "dial tcp") {
+		t.Fatalf("want the reason without the request URL, got %v", err)
 	}
 	// Nothing it unwraps to carries the token either, and a timeout still reads as one.
 	for e := err; e != nil; e = errors.Unwrap(e) {

@@ -4,22 +4,7 @@ import (
 	"context"
 	"net/http"
 	"time"
-
-	"wayhop/internal/clash"
 )
-
-// coreConnIDs indexes the core's connections by client "ip:port" (flowKey), each with its id.
-func coreConnIDs(conns []clash.Conn) map[string]string {
-	out := make(map[string]string, len(conns))
-	for i := range conns {
-		m := conns[i].Metadata
-		if m.SourceIP == "" || m.SourcePort == "" || conns[i].ID == "" {
-			continue
-		}
-		out[flowKey(m.SourceIP, m.SourcePort)] = conns[i].ID
-	}
-	return out
-}
 
 // validCoreConnID accepts what the core uses as a connection id (a UUID) and nothing that could
 // change the path it is sent on.

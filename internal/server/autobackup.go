@@ -9,7 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -65,20 +65,13 @@ func (s *Server) autoBackupIfChanged(now time.Time) (path string, wrote bool, er
 	return path, err == nil, err
 }
 
-// newestBackup is the path of the newest finished backup in dir by the stamp in its name, or "".
+// newestBackup is the path of the newest scheduled backup in dir, or "".
 func newestBackup(dir string) string {
-	matches, _ := filepath.Glob(filepath.Join(dir, "wayhop-backup-*.json"))
-	best, bestKey := "", ""
-	for _, m := range matches {
-		fi, err := os.Stat(m)
-		if err != nil {
-			continue
-		}
-		if k := backupSortKey(backupFile{m, fi.ModTime()}); best == "" || k > bestKey || (k == bestKey && m > best) {
-			best, bestKey = m, k
-		}
+	own := ownBackups(dir)
+	if len(own) == 0 {
+		return ""
 	}
-	return best
+	return own[len(own)-1]
 }
 
 // writeAutoBackup writes a timestamped whole-setup backup into the backup dir (atomically)
@@ -106,71 +99,34 @@ func (s *Server) writeAutoBackup(now time.Time) (string, error) {
 	return path, nil
 }
 
-// pruneBackups keeps the newest `keep` auto-backup files (by modtime) and removes the
-// rest. keepPath — the just-written backup — is NEVER pruned, so a backward wall-clock
-// step (an NTP correction on an RTC-less router, which also boots at 1970 before sync)
-// cannot delete the freshest snapshot even if its timestamp NAME sorts as the oldest.
-// Best-effort. Ordering by modtime rather than by filename means a name whose timestamp
-// is out of order after a clock step doesn't misrank the file either.
-// backupFile is one candidate for pruning: its path and, as a fallback ordering key, its mtime.
-type backupFile struct {
-	path string
-	mod  time.Time
+// backupNameStamp matches the names writeAutoBackup gives.
+var backupNameStamp = regexp.MustCompile(`^wayhop-backup-\d{8}T\d{6}Z\.json$`)
+
+// ownBackups lists the finished backups the scheduled writer made in dir, oldest first. A file with
+// another name (one the operator downloaded, got from the bot or renamed to keep) is theirs: retention
+// counted those too, and removed them.
+//
+// The order is the UTC stamp in the name, not the mtime: a router's flash keeps mtimes to the second, and
+// copying or touching an old file makes it look the newest.
+func ownBackups(dir string) []string {
+	files, _ := filepath.Glob(filepath.Join(dir, "wayhop-backup-*.json"))
+	files = slices.DeleteFunc(files, func(p string) bool { return !backupNameStamp.MatchString(filepath.Base(p)) })
+	slices.Sort(files)
+	return files
 }
 
-// backupSortKey returns the ordering key for one backup: the UTC stamp encoded in its filename
-// when present, else a stamp derived from mtime so an unrecognised name still sorts sanely rather
-// than sinking to the bottom and being pruned first.
-func backupSortKey(f backupFile) string {
-	base := filepath.Base(f.path)
-	if m := backupNameStamp.FindStringSubmatch(base); m != nil {
-		return m[1]
-	}
-	return f.mod.UTC().Format("20060102T150405Z")
-}
-
-// backupNameStamp matches the timestamp written by the backup writer.
-var backupNameStamp = regexp.MustCompile(`wayhop-backup-(\d{8}T\d{6}Z)\.json$`)
-
+// pruneBackups removes the scheduled backups in dir older than the newest keep, best-effort. keepPath,
+// the one just written, always stays: after a backward clock step (an NTP correction on a router with no
+// clock of its own) its name sorts as the oldest.
 func pruneBackups(dir string, keep int, keepPath string) {
-	if keep <= 0 {
+	own := ownBackups(dir)
+	if keep <= 0 || len(own) <= keep {
 		return
 	}
-	matches, _ := filepath.Glob(filepath.Join(dir, "wayhop-backup-*.json"))
-	if len(matches) <= keep {
-		return
-	}
-	files := make([]backupFile, 0, len(matches))
-	for _, m := range matches {
-		fi, err := os.Stat(m)
-		if err != nil {
-			continue
+	for _, p := range own[:len(own)-keep] {
+		if p != keepPath {
+			_ = os.Remove(p)
 		}
-		files = append(files, backupFile{m, fi.ModTime()})
-	}
-	// Order by the timestamp in the FILENAME, not by mtime.
-	//
-	// mtime is the wrong key twice over. Its granularity on a router's jffs2/overlayfs is a second,
-	// so two backups written in the same second compare equal — and sort.Slice is not stable, so
-	// which one counted as "newest" was arbitrary and prune could delete the newer file. And mtime
-	// tracks the last WRITE, not the backup's content: restoring, copying or touching an old file
-	// makes it look newest, so a genuinely recent backup gets pruned instead.
-	//
-	// The name already carries an exact, lexicographically-ordered UTC stamp
-	// (wayhop-backup-20260102T030405Z.json), which is both correct and free. Paths break ties so
-	// the order is total and the outcome can never depend on scheduling.
-	sort.Slice(files, func(i, j int) bool {
-		ki, kj := backupSortKey(files[i]), backupSortKey(files[j])
-		if ki != kj {
-			return ki > kj // newest first
-		}
-		return files[i].path > files[j].path
-	})
-	for i, f := range files {
-		if i < keep || f.path == keepPath {
-			continue // among the newest `keep`, or the file we just wrote — always keep
-		}
-		_ = os.Remove(f.path)
 	}
 }
 

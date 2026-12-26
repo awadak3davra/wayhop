@@ -3,8 +3,10 @@ package server
 import (
 	"context"
 	"log"
+	"net"
 	"net/http"
 	"os/exec"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -13,6 +15,37 @@ import (
 	"wayhop/internal/model"
 	"wayhop/internal/netdiag"
 )
+
+// homeTarget reports a fail-safe target inside the home: a private, loopback or link-local address, one of
+// this router's own, or a name that leads only to such. It answers with the internet gone, so the
+// fail-safe would never undo an Apply that cut the home off. A name that does not resolve is not one.
+func (s *Server) homeTarget(ctx context.Context, target string) bool {
+	own := localAddrs()
+	home := func(ip net.IP) bool {
+		_, ours := own[normalizeHost(ip.String())]
+		return ours || ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() || ip.IsMulticast()
+	}
+	if ip := net.ParseIP(target); ip != nil {
+		return home(ip)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, target)
+	return err == nil && len(ips) > 0 && !slices.ContainsFunc(ips, func(a net.IPAddr) bool { return !home(a.IP) })
+}
+
+// silentTarget reports a fail-safe target that did not answer one ping now: every Apply would be undone.
+// A ping that could not run says nothing.
+func (s *Server) silentTarget(ctx context.Context, target string) bool {
+	ping := netdiag.Ping
+	if s.failSafePingOf != nil {
+		ping = s.failSafePingOf
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	p := ping(ctx, target, 1)
+	return p.Ran && !p.Ok
+}
 
 // failSafeReachURL is what the fail-safe fetches through the default exit: the same no-content page
 // groups test their members with, so it adds no new place the router talks to.

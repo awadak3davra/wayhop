@@ -273,7 +273,7 @@ func (u *Updater) streamAssetVia(ctx context.Context, asset Asset, binName strin
 	if len(attempts) > 1 {
 		return "", fmt.Errorf("all %d download paths failed — %s", len(attempts), strings.Join(attempts, "; "))
 	}
-	return "", lastErr
+	return "", withoutURL(lastErr) // the only path may be a mirror with a token in its address
 }
 
 // streamOne downloads url once and writes the asset (or the binary extracted from it) where place

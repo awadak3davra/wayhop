@@ -44,3 +44,25 @@ func TestNormalizeRealityPubKey(t *testing.T) {
 		t.Errorf("unparseable key should pass through unchanged, got %q", got)
 	}
 }
+
+// A key with whitespace around it is the key: the write checks judge it trimmed and it is stored as
+// it came, so the generator has to read it the same way or a saved Reality connection is rendered
+// as plain TLS.
+func TestRealityPubKeyWithWhitespaceAroundIt(t *testing.T) {
+	raw := make([]byte, 32)
+	for i := range raw {
+		raw[i] = byte(i*37 + 5)
+	}
+	want := base64.RawURLEncoding.EncodeToString(raw)
+	for _, in := range []string{want + " ", " " + want, "\t" + want + "\t", base64.StdEncoding.EncodeToString(raw) + " \n"} {
+		if !validRealityPubKey(in) {
+			t.Errorf("validRealityPubKey(%q) = false", in)
+		}
+		if got := normalizeRealityPubKey(in); got != want {
+			t.Errorf("normalizeRealityPubKey(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if validRealityPubKey("   ") || validRealityPubKey(want[:20]+" "+want[20:]) {
+		t.Error("blank, or a key with a space inside it, was accepted")
+	}
+}

@@ -46,6 +46,7 @@ type confirmation struct {
 	chat   int64
 	action string
 	arg    string
+	acks   []string // actApply: the findings the question named
 	until  time.Time
 	// end, once the question is answered, is how it ended, as the key of the text a later tap on
 	// either of its buttons gets: confirmed, cancelled or expired.
@@ -63,7 +64,7 @@ type confirms struct {
 // spentKeep is how long a used nonce is remembered: longer than any confirmed action runs.
 const spentKeep = 10 * time.Minute
 
-func (c *confirms) issue(chat int64, action, arg string, now time.Time) string {
+func (c *confirms) issue(chat int64, action, arg string, now time.Time, acks ...string) string {
 	buf := make([]byte, 5)
 	if _, err := rand.Read(buf); err != nil {
 		panic("tgbot: crypto/rand failed: " + err.Error())
@@ -79,7 +80,7 @@ func (c *confirms) issue(chat int64, action, arg string, now time.Time) string {
 			delete(c.m, k)
 		}
 	}
-	c.m[nonce] = confirmation{chat: chat, action: action, arg: arg, until: now.Add(confirmTTL)}
+	c.m[nonce] = confirmation{chat: chat, action: action, arg: arg, acks: acks, until: now.Add(confirmTTL)}
 	return nonce
 }
 
@@ -298,6 +299,7 @@ func (b *Bot) maintCallback(ctx context.Context, v view, q *CallbackQuery, rec c
 func (b *Bot) ask(ctx context.Context, v view, m *Message, action, ref string) {
 	var q strings.Builder
 	var ok, arg string
+	var acks []string
 	switch action {
 	case actApply:
 		cctx, cancel := context.WithTimeout(ctx, backendWait)
@@ -329,7 +331,7 @@ func (b *Bot) ask(ctx context.Context, v view, m *Message, action, ref string) {
 			q.WriteString("\n\n" + v.t("mt.apply.confirms") + "\n")
 			q.WriteString(v.bullets(p.Confirms, 5))
 		}
-		ok, arg = v.t("mt.apply.ok"), p.Rev
+		ok, arg, acks = v.t("mt.apply.ok"), p.Rev, p.Acks
 	case actRestart:
 		q.WriteString(v.t("mt.restart.ask"))
 		ok = v.t("mt.restart.ok")
@@ -365,7 +367,7 @@ func (b *Bot) ask(ctx context.Context, v view, m *Message, action, ref string) {
 	default:
 		return
 	}
-	nonce := b.confirms.issue(m.Chat.ID, action, arg, b.now())
+	nonce := b.confirms.issue(m.Chat.ID, action, arg, b.now(), acks...)
 	kb := &Keyboard{Rows: [][]InlineButton{{btn(ok, cbConfirm+nonce), btn(v.t("b.cancel"), cbCancel+nonce)}}}
 	b.show(ctx, m, strings.TrimRight(q.String(), "\n"), kb)
 }
@@ -375,7 +377,7 @@ func (b *Bot) ask(ctx context.Context, v view, m *Message, action, ref string) {
 func (v view) bullets(items []string, n int) string {
 	var b strings.Builder
 	for _, t := range firstN(items, n) {
-		b.WriteString("• " + esc(t) + "\n")
+		b.WriteString("• " + esc(v.daemon(t)) + "\n")
 	}
 	if len(items) > n {
 		b.WriteString(v.t("digest.more", len(items)-n) + "\n")
@@ -396,7 +398,7 @@ func firstN(ss []string, n int) []string {
 func (b *Bot) run(ctx context.Context, v view, m *Message, cf confirmation, who string) {
 	switch cf.action {
 	case actApply:
-		b.detachAction(func() { b.applyTest(ctx, v, m, cf.arg, who) })
+		b.detachAction(func() { b.applyTest(ctx, v, m, cf, who) })
 	case actRestart:
 		// Said first: the restart takes this process down with it.
 		b.show(ctx, m, v.t("mt.restart.run"), nil)
@@ -429,10 +431,10 @@ func (b *Bot) run(ctx context.Context, v view, m *Message, cf confirmation, who 
 
 // applyTest is the confirmed Apply, as a test: the watcher sees the window open and sends Keep /
 // Roll back to every owner.
-func (b *Bot) applyTest(ctx context.Context, v view, m *Message, rev, who string) {
+func (b *Bot) applyTest(ctx context.Context, v view, m *Message, cf confirmation, who string) {
 	b.show(ctx, m, v.t("mt.apply.run"), nil)
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), applyWait) // see detachedAction
-	err := b.be.ApplyTest(cctx, rev)
+	err := b.be.ApplyTest(cctx, cf.arg, cf.acks)
 	cancel()
 	if err != nil {
 		b.show(ctx, m, v.t("mt.apply.fail", esc(errorText(v, err))), v.maintBack())

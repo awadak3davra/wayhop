@@ -31,20 +31,31 @@ type view struct {
 	lang  string
 	now   time.Time
 	ref   func(id string) string
-	role  string    // the chat's role: owners get the buttons that change things
-	muted time.Time // the chat's alerts are muted until then (zero: not muted)
+	role  string                       // the chat's role: owners get the buttons that change things
+	muted time.Time                    // the chat's alerts are muted until then (zero: not muted)
+	say   func(sentence string) string // the panel's translation of one of the router's sentences (Backend.Say)
+}
+
+// daemon is one of the router's own sentences in the chat's language: the bot's own words for it, else
+// the panel's, else as written.
+func (v view) daemon(s string) string {
+	if tr := daemonIn(v.lang, s); tr != s || v.say == nil || v.lang == Languages[0] {
+		return tr
+	}
+	return v.say(s)
 }
 
 // esc makes untrusted text safe for a message: HTML-escaped, and on one line. A name from a share
 // link can hold a newline ("NL%0AAmsterdam" imports as two lines), and the views build lines that
 // open and close their own tags; a newline inside a name split one of them, and the summary after
 // quiet hours, which takes each alert's first line, sent "<b>NL" and was refused as broken HTML.
+// Marks that turn the writing direction are dropped: one in a name reordered the rest of its line.
 func esc(s string) string {
 	return html.EscapeString(strings.Map(func(r rune) rune {
 		switch {
-		case r == '\n' || r == '\r' || r == '\t':
+		case r == '\n' || r == '\r' || r == '\t' || r == 0x2028 || r == 0x2029:
 			return ' '
-		case r < 0x20 || r == 0x7f:
+		case r < 0x20 || r == 0x7f, r >= 0x202a && r <= 0x202e, r >= 0x2066 && r <= 0x2069:
 			return -1
 		}
 		return r
@@ -79,6 +90,8 @@ func headline(h Health) (icon, key string) {
 	switch h {
 	case HealthRoutingOff:
 		return "⏸", "h.routingoff"
+	case HealthNotSetUp:
+		return "⚪", "h.notsetup"
 	case HealthTesting:
 		return "⏳", "h.testing"
 	case HealthDegraded:

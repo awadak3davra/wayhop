@@ -100,13 +100,28 @@ fi
 # ===========================================================================
 # 1. STOP + DISABLE the service BEFORE removing anything
 # ===========================================================================
+# proc_running PATTERN: a process whose name matches it runs.
+proc_running() {
+  for _c in "$R"/proc/[0-9]*/comm; do
+    [ -r "$_c" ] && read -r _n < "$_c" 2>/dev/null || continue
+    # shellcheck disable=SC2254 # a pattern on purpose
+    case "$_n" in $1) return 0 ;; esac
+  done
+  return 1
+}
+
 hdr "Service"
 if [ -x "$INIT" ]; then
   say "stopping service"
   "$INIT" stop 2>/dev/null || true
   say "disabling service (removing boot symlink)"
   "$INIT" disable 2>/dev/null || true
-  ok "service stopped + disabled"
+  # procd only sends the signal, and the daemon has 20 s to finish (term_timeout in the init script). Its
+  # core goes with it: seen running below, it was taken for the operator's own and its files stayed.
+  _i=0
+  while proc_running wayhop && [ "$_i" -lt 25 ]; do sleep 1; _i=$((_i + 1)); done
+  if proc_running wayhop; then warn "the service is still running after ${_i}s; going on without waiting"
+  else ok "service stopped + disabled"; fi
 else
   info "no init script at $INIT (already removed?)"
 fi
@@ -121,12 +136,13 @@ hdr "Network rules"
 CLEANED=0
 DNS_CHANGED=0
 # WayHop's nft tables, by exact name (internal/pbr: wayhop_pbr the routing plane, wayhop_dns the fast
-# DNS plane's sets, Plan.DNSTable; wayhop_ks the kill switch guard, GuardTable). No other table is
-# touched. The kill switch guard goes after the routing table, so a kill-switched list is held until
-# its marks are gone too; left behind it would go on dropping those lists' addresses with no WayHop
-# to route them. dnsmasq fills wayhop_dns from the fast-path snippet, so its removal restarts dnsmasq.
+# DNS plane's sets, Plan.DNSTable; wayhop_ks the kill switch guard, GuardTable). The guard goes after
+# the routing table, so a kill-switched list is held until its marks are gone too; left behind it would
+# go on dropping those lists' addresses with no WayHop to route them. wayhop_fw keeps the router's own
+# blocks in force over the proxy core; its accept rule in fw4's input chains goes with it. dnsmasq
+# fills wayhop_dns from the fast-path snippet, so its removal restarts dnsmasq.
 if command -v nft >/dev/null 2>&1; then
-  for _t in wayhop_pbr wayhop_dns wayhop_ks; do
+  for _t in wayhop_pbr wayhop_dns wayhop_ks wayhop_fw; do
     nft list table inet "$_t" >/dev/null 2>&1 || continue
     if nft delete table inet "$_t" 2>/dev/null; then
       ok "removed nft table inet $_t"; CLEANED=1
@@ -136,6 +152,24 @@ if command -v nft >/dev/null 2>&1; then
     fi
   done
 fi
+if command -v nft >/dev/null 2>&1; then
+  nft -a list table inet fw4 2>/dev/null | awk '$1=="chain"{c=$2} /comment "!wayhop: /{print "delete rule inet fw4 " c " handle " $NF}' | nft -f - 2>/dev/null || true
+fi
+# The core's own redirect table. A sing-box that was killed leaves it, and it then sends every TCP
+# connection of the home network to a port nobody listens on, until a reboot. While any sing-box runs
+# (one of the operator's own) the table is in use and stays.
+_core=""
+if proc_running 'sing-box*'; then _core=1; fi
+if [ -z "$_core" ] && command -v nft >/dev/null 2>&1; then
+  for _t in sing-box sing-box_probe; do
+    nft list table inet "$_t" >/dev/null 2>&1 || continue
+    if nft delete table inet "$_t" 2>/dev/null; then ok "removed nft table inet $_t, left by a sing-box that is gone"; CLEANED=1
+    else warn "could not remove nft table inet $_t: it sends TCP connections to a sing-box that is gone"; fi
+  done
+fi
+# The rules sing-box adds to the firewall for WayHop's TUN stay in /etc even after a clean stop.
+_f="$R/etc/nftables.d/0-sing-box-auto-redirect.nft"
+if [ -z "$_core" ] && grep -q '"whtun0"' "$_f" 2>/dev/null; then rm -f "$_f"; ok "removed the firewall file sing-box wrote for WayHop's TUN"; fi
 # The guard's boot loader (S18, before the firewall) and its rule files.
 rm -f "$R/etc/rc.d/S18wayhop-guard" "$INITD/wayhop-guard" "$ETC/ks-guard.nft" "$ETC/ks-learned.nft"
 # WayHop's ip rules, told apart the way the daemon's own sweep tells them (internal/pbr:
@@ -268,6 +302,10 @@ for _f in $(for _d in $_dirs; do printf '%s\n' "$_d/wayhop-fastpath.conf"; done 
 done
 # The fast DNS plane's RAM work dir (decompiled rule-sets, the carry-over copy of the sets).
 rm -rf "$R/tmp/wayhop"
+# The panel's own name (wayhop.lan), which dnsmasq answers from this file until a reboot.
+if [ -e "$R/tmp/hosts/wayhop-panel" ]; then
+  rm -f "$R/tmp/hosts/wayhop-panel" && ok "removed the panel's name from dnsmasq" && DNS_CHANGED=1
+fi
 
 # The forward the DNS page asks for: dnsmasq -> 127.0.0.1#<ports.dns> (or ::1). Mirrors
 # internal/nativedns/openwrt_aside.go SetAsideCmds: the first dnsmasq section's server entries that
@@ -368,6 +406,12 @@ if [ "$PURGE" = 1 ]; then
     else
       info "$d already absent"
     fi
+  done
+  # What sysupgrade keeps of WayHop. With the config kept it stays, so a firmware upgrade keeps that too.
+  for f in "$R/lib/upgrade/keep.d/wayhop" "$R/lib/upgrade/keep.d/wayhop.new"; do
+    [ -e "$f" ] || continue
+    if rm -f "$f"; then ok "removed $f"
+    else warn "could not remove $f"; fi
   done
 else
   KEPT=0

@@ -323,10 +323,11 @@ func (s *Server) sampleOutbounds(ctx context.Context) {
 	cur := make(map[string]int64, len(conns.Connections))
 	tagBytes := map[string]int64{}
 	live := map[string]int{}
-	for _, c := range conns.Connections {
+	for i := range conns.Connections {
+		c := &conns.Connections[i]
 		total := c.Upload + c.Download
 		cur[c.ID] = total
-		listID := listIDFromRulePayload(c.RulePayload)
+		listID := listOfCoreConn(c)
 		if listID != "" {
 			live[listID]++
 			// A connection is counted once, on the poll that first sees it. Counting every poll

@@ -291,6 +291,14 @@ func (p *Profile) Validate() error {
 		default:
 			return fmt.Errorf("group %q: invalid election_mode %q (latency|throughput|mixed)", g.ID, g.ElectionMode)
 		}
+		// QA-260: sing-box reads a urltest tolerance as uint16, so 100000 ms saved fine and then made the
+		// core refuse the whole generated config at the next Apply.
+		if g.Test != nil && (g.Test.Tolerance < 0 || g.Test.Tolerance > MaxTolerance) {
+			return fmt.Errorf("group %q: tolerance %d ms out of range (0-%d)", g.ID, g.Test.Tolerance, MaxTolerance)
+		}
+		if g.Test != nil && len(g.Test.Backup) > MaxHealthBackups {
+			return fmt.Errorf("group %q: at most %d backup check addresses", g.ID, MaxHealthBackups)
+		}
 		if g.Test != nil && (g.Test.FailCycles < 0 || g.Test.FailCycles > MaxFailCycles) {
 			return fmt.Errorf("group %q: fail_cycles %d out of range (1-%d, 0 = default)", g.ID, g.Test.FailCycles, MaxFailCycles)
 		}
@@ -485,8 +493,7 @@ func (p *Profile) Validate() error {
 			return fmt.Errorf("duplicate id %q (already used by %s)", rl.ID, prev)
 		}
 		ids[rl.ID] = "routing list"
-		if rl.Source == "" && len(rl.Manual) == 0 && rl.CIDRSource == "" && len(rl.CIDRCache) == 0 &&
-			rl.DomainSource == "" && len(rl.DomainCache) == 0 {
+		if rl.empty() {
 			return fmt.Errorf("routing list %q: needs a source URL, a CIDR source, a domain source, or manual entries", rl.ID)
 		}
 		if err := ValidateManualEntries(rl); err != nil {
@@ -628,6 +635,12 @@ func validCIDRSource(s string) bool {
 			if r < '0' || r > '9' {
 				return false
 			}
+		}
+		// QA-243: an AS number is 1 to 4294967295. "asn:0" or "asn:4294967296" was saved, the
+		// list's cached prefixes went with the old source, and every refresh after that failed
+		// with "no prefixes returned".
+		if n, err := strconv.ParseUint(a, 10, 32); err != nil || n == 0 {
+			return false
 		}
 	}
 	return true

@@ -85,6 +85,8 @@ type DNSSettings struct {
 	IndependentCache         bool   `json:"independent_cache,omitempty"` // forced on when FakeIP
 	ClientSubnet             string `json:"client_subnet,omitempty"`     // ECS subnet
 	ReverseMapping           bool   `json:"reverse_mapping,omitempty"`
+
+	lists []ListDNS // what WithListDNS added to a copy of the settings; never stored
 }
 
 // DNS server-type sets. Encrypted types keep the query unreadable by the ISP; plaintext types
@@ -258,6 +260,10 @@ func validateDNS(dns *DNSSettings, ids map[string]string, enabled map[string]boo
 		if strings.TrimSpace(s.Tag) == "" {
 			return fmt.Errorf("dns server has empty tag")
 		}
+		// The tag "reject" is reserved (a rule's Server holds a resolver's tag or "reject" for Block),
+		// but it is refused where DNS settings are written (server.dnsReservedTagProblem), not here: a
+		// profile stored with such a resolver before the reservation would fail this check, and with
+		// it every Apply, until the tag was renamed.
 		if tags[s.Tag] {
 			return fmt.Errorf("dns: duplicate server tag %q", s.Tag)
 		}

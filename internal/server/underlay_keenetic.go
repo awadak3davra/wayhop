@@ -618,7 +618,7 @@ func showKeeneticInterface(ctx context.Context, name string) (string, error) {
 	if keeneticKernelName(name) == "" {
 		return "", fmt.Errorf("underlay: %q is not a WireguardN interface", name)
 	}
-	return runHostCommandBounded(ctx, keeneticRunningConfigTimeout, keeneticRunningConfigLimit,
+	return runNDMCRead(ctx, keeneticRunningConfigTimeout, keeneticRunningConfigLimit,
 		applyHostCommandWaitDelay, exactKeeneticNDMCPath, "-c", "show interface "+name)
 }
 

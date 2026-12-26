@@ -84,13 +84,22 @@ type ksNames struct {
 	// now and write stand in for the clock and the durable write in tests.
 	now   func() time.Time
 	write func(path string, data []byte, perm os.FileMode) error
+	start time.Time // clock's origin
 }
 
+// clock is seconds that only elapsed time moves, as the kernel counts the same timeouts. A router
+// without a battery clock starts in the past and is set right by NTP: read from the wall clock, that
+// step expired every learned address here and on flash while the kernel still held them. Caller holds mu.
 func (n *ksNames) clock() int64 {
+	now := time.Now
 	if n.now != nil {
-		return n.now().Unix()
+		now = n.now
 	}
-	return time.Now().Unix()
+	at := now()
+	if n.start.IsZero() {
+		n.start = at
+	}
+	return n.start.Unix() + int64(at.Sub(n.start)/time.Second)
 }
 
 // ksNamesEnabled: the nft plane's guard exists on OpenWrt only, and the demo writes nothing.
@@ -470,8 +479,11 @@ func (s *Server) holdNamePairs(ctx context.Context, plan *pbr.Plan, pairs []ksNa
 		}
 		add[set][a.String()] = ksNameTTL
 		undo = append(undo, func() {
-			if known {
-				n.sets[set][a] = exp
+			if addrs := n.sets[set]; addrs == nil {
+				// An Apply without this list has dropped its set meanwhile (syncLearnedFile), which is
+				// also why the load failed.
+			} else if known {
+				addrs[a] = exp
 			} else {
 				delete(n.sets[set], a)
 			}

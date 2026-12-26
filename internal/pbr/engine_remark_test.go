@@ -32,7 +32,7 @@ func nftChain(t *testing.T, nft, name string) string {
 
 // TestRenderNft_LateRemarkChain: the classification rules must be emitted a SECOND time, for
 // ICMP/UDP only, at a priority that runs AFTER sing-box's auto_redirect chain. That chain
-// (`prerouting_udp_icmp`, priority dstnat + 2) ends with an unmasked `meta mark set <exclude mark>`
+// (`prerouting_udp_icmp`, priority dstnat + 2, + 3 since 1.14) ends with an unmasked `meta mark set <exclude mark>`
 // which wipes the egress mark wr_mark sets at mangle priority — measured live: TCP to a routed CIDR
 // left via the tunnel while ICMP and UDP to the same address left via the WAN. Without this second
 // pass every UDP service on a routed list (Telegram voice, games, VoWiFi) silently bypasses its
@@ -67,11 +67,12 @@ func TestRenderNft_LateRemarkChain(t *testing.T) {
 	if !strings.Contains(nft, "\tchain wr_mark {\n\t\ttype filter hook prerouting priority mangle; policy accept;\n") {
 		t.Errorf("wr_mark lost its mangle-priority header:\n%s", nft)
 	}
-	// The late chain must sit strictly after dstnat + 2 (the engine's chain) and open with the
+	// The late chain must sit strictly after dstnat + 3 (1.14's chain; at the same number the kernel runs
+	// whichever was loaded last first) and open with the
 	// l4proto guard — anything above that guard would also re-run for TCP, which the engine never
 	// clobbers and whose destination it may already have rewritten.
 	wantHead := "\tchain wr_mark_late {\n" +
-		"\t\ttype filter hook prerouting priority dstnat + 3; policy accept;\n" +
+		"\t\ttype filter hook prerouting priority dstnat + 8; policy accept;\n" +
 		"\t\tmeta l4proto != { icmp, udp, ipv6-icmp } return\n"
 	if !strings.Contains(nft, wantHead) {
 		t.Fatalf("late chain header/guard wrong, want:\n%s---\ngot:\n%s", wantHead, nft)

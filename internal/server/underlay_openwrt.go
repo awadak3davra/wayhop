@@ -28,11 +28,31 @@ import (
 
 const (
 	// wanRouteProto marks the host routes this file installs, so Current reads back only ours and a
-	// route someone else set to the same server is never taken for one.
-	wanRouteProto  = "77"
-	wanRouteMetric = "1"
-	wanCmdWait     = 5 * time.Second
+	// route someone else set to the same server is never taken for one, nor deleted.
+	wanRouteProto   = "77"
+	wanRouteProtoNr = 77
+	wanCmdWait      = 5 * time.Second
+	wanRoutesMost   = 8 // host routes of ours to one server that Direct takes away; there is one
 )
+
+// fibRoute is the route the kernel uses for an address: who put it there (rtnetlink's protocol number)
+// and the device it leaves by.
+type fibRoute struct {
+	Proto uint8
+	Dev   string
+}
+
+// fibRouteTo is readFIBRoute, or the test's.
+func (s *Server) fibRouteTo(addr string) (fibRoute, error) {
+	a, err := netip.ParseAddr(addr)
+	if err != nil {
+		return fibRoute{}, err
+	}
+	if s.wanFIB != nil {
+		return s.wanFIB(a)
+	}
+	return readFIBRoute(a)
+}
 
 // wanUplink is one provider channel as netifd reports it.
 type wanUplink struct {
@@ -258,11 +278,55 @@ func (o *openwrtWAN) Carry(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	if out, err := o.run(ctx, "ip", "route", "replace", srv+"/32", "via", u.Gateway, "dev", u.Device,
-		"proto", wanRouteProto, "metric", wanRouteMetric); err != nil {
-		return fmt.Errorf("ip route replace: %v: %s", err, strings.TrimSpace(out))
+	// netifd keeps a host route of its own to the server of every tunnel it runs, by the channel that was
+	// the default when the tunnel came up and with that channel's metric, 0 as a rule. A route with metric
+	// 1 lost to it: the tunnel stayed on the dead channel and was reported moved. So ours goes in front of
+	// it (prepend), and netifd's stays for the way back.
+	ours := []string{srv + "/32", "via", u.Gateway, "dev", u.Device, "proto", wanRouteProto}
+	prepend := append([]string{"route", "prepend"}, ours...)
+	out, err := o.run(ctx, "ip", prepend...)
+	if err != nil && strings.Contains(out, "File exists") {
+		// Ours to this channel is there already, maybe behind another one: take it out, put it first.
+		if out, err := o.run(ctx, "ip", append([]string{"route", "del"}, ours...)...); err != nil {
+			return fmt.Errorf("ip route del: %v: %s", err, strings.TrimSpace(out))
+		}
+		out, err = o.run(ctx, "ip", prepend...)
 	}
+	if err != nil {
+		return fmt.Errorf("ip route prepend: %v: %s", err, strings.TrimSpace(out))
+	}
+	o.dropOldRoutes(ctx, srv, u)
 	return nil
+}
+
+// dropOldRoutes takes away our routes to srv by any channel but u. BusyBox's ip ignores `proto` when it
+// lists, so others' routes may be named too; the deletion carries it and the kernel leaves those alone.
+func (o *openwrtWAN) dropOldRoutes(ctx context.Context, srv string, u wanUplink) {
+	out, err := o.run(ctx, "ip", "-4", "route", "show", srv+"/32", "proto", wanRouteProto)
+	if err != nil {
+		return // the next Carry or Direct meets them again
+	}
+	for _, line := range strings.Split(out, "\n") {
+		at := map[string]string{}
+		f := strings.Fields(line)
+		for i := 1; i+1 < len(f); i++ {
+			if f[i] == "via" || f[i] == "dev" || f[i] == "metric" {
+				at[f[i]] = f[i+1]
+			}
+		}
+		if at["dev"] == "" || at["dev"] == u.Device && at["via"] == u.Gateway && at["metric"] == "" {
+			continue
+		}
+		args := []string{"route", "del", srv + "/32"}
+		for _, k := range []string{"via", "dev", "metric"} {
+			if at[k] != "" {
+				args = append(args, k, at[k])
+			}
+		}
+		if out, err := o.run(ctx, "ip", append(args, "proto", wanRouteProto)...); err != nil && !strings.Contains(out, "No such process") {
+			log.Printf("multi-wan: the old route to %s by %s could not be removed: %v: %s", srv, at["dev"], err, strings.TrimSpace(out))
+		}
+	}
 }
 
 func (o *openwrtWAN) Direct(ctx context.Context) error {
@@ -270,9 +334,14 @@ func (o *openwrtWAN) Direct(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	out, err := o.run(ctx, "ip", "route", "del", srv+"/32", "proto", wanRouteProto, "metric", wanRouteMetric)
-	if err != nil && !strings.Contains(out, "No such process") {
-		return fmt.Errorf("ip route del: %v: %s", err, strings.TrimSpace(out))
+	for range wanRoutesMost {
+		out, err := o.run(ctx, "ip", "route", "del", srv+"/32", "proto", wanRouteProto)
+		if err != nil && strings.Contains(out, "No such process") {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("ip route del: %v: %s", err, strings.TrimSpace(out))
+		}
 	}
 	return nil
 }
@@ -297,6 +366,10 @@ func (s *Server) sweepWANRoutes(ctx context.Context, keep map[string]bool) {
 		}
 		a, err := netip.ParseAddr(strings.TrimSuffix(f[0], "/32"))
 		if err != nil || !a.Is4() || keep[a.String()] {
+			continue
+		}
+		// BusyBox lists every host route here, netifd's to each tunnel's server among them.
+		if r, err := s.fibRouteTo(a.String()); err == nil && r.Proto != wanRouteProtoNr {
 			continue
 		}
 		if o, err := run(ctx, "ip", "route", "del", a.String()+"/32", "proto", wanRouteProto); err != nil && !strings.Contains(o, "No such process") {
@@ -338,25 +411,19 @@ func (o *openwrtWAN) Align(ctx context.Context, carrier string) error {
 	return nil
 }
 
-// Current reads our host route back: the channel whose device it leaves by, or Direct without one.
+// Current reads the route the server is reached by now: the channel whose device it leaves by when that
+// route is ours, or Direct.
 func (o *openwrtWAN) Current(ctx context.Context) (string, bool) {
 	srv, err := o.server()
 	if err != nil {
 		return "", false
 	}
-	out, err := o.run(ctx, "ip", "-4", "route", "show", srv+"/32", "proto", wanRouteProto)
+	route, err := o.s.fibRouteTo(srv)
 	if err != nil {
 		return "", false
 	}
-	dev := ""
-	if f := strings.Fields(out); len(f) > 0 {
-		for i := 0; i+1 < len(f); i++ {
-			if f[i] == "dev" {
-				dev = f[i+1]
-			}
-		}
-	}
-	if dev == "" {
+	dev := route.Dev
+	if route.Proto != wanRouteProtoNr || dev == "" {
 		return underlay.Direct, true
 	}
 	ups, err := o.ups(ctx)

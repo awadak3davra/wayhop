@@ -81,12 +81,12 @@ func TestRouteCommands_ADestinationIsWrittenAsItsNetwork(t *testing.T) {
 		t.Errorf("routes = %q, want %q", got, want)
 	}
 	e := slotreuse_endpoint("a", "198.51.100.10")
-	e.Params["local_address"] = []string{"192.0.2.2/24"}
+	e.Params["local_address"] = []string{"10.8.9.2/24"}
 	block, err := WireguardCommands(e, WireguardOpts{Index: 10, Metric: 100})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Contains(block, "ip address 192.0.2.2 255.255.255.0") {
+	if !slices.Contains(block, "ip address 10.8.9.2 255.255.255.0") {
 		t.Errorf("the interface address lost its host bits: %q", block)
 	}
 }

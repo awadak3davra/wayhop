@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -15,6 +16,7 @@ import (
 
 	"wayhop/internal/pbr"
 	"wayhop/internal/platform"
+	"wayhop/internal/rtblackhole"
 )
 
 // The large lists' routing tables (pbr routed.go): their prefixes are routes, loaded here because a
@@ -36,6 +38,41 @@ var routedIP = func(ctx context.Context, stdin string, args ...string) (string, 
 		return out.String(), fmt.Errorf("ip %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(errb.String()))
 	}
 	return out.String(), nil
+}
+
+// ownCoreRuns reports the daemon's own core running, without coreUp's question to an outside one, which
+// can take two seconds. Tests stand in through ownCoreOf.
+func (s *Server) ownCoreRuns() bool {
+	if s.ownCoreOf != nil {
+		return s.ownCoreOf()
+	}
+	return s.singbox != nil && s.singbox.Running()
+}
+
+// runRouteBatch gives ip the route changes in lines: in one batch, or, while the core runs, in bursts
+// with a pause between, because the core follows every route change and sing-box 1.13 stalls on a long
+// unbroken run of them (rtblackhole.Paced). A failed burst does not keep the next ones back, as -force
+// does not inside one.
+func (s *Server) runRouteBatch(ctx context.Context, flag string, lines []string) error {
+	var errs []error
+	for first := true; len(lines) > 0; first = false {
+		n := len(lines)
+		if n > rtblackhole.Burst && s.ownCoreRuns() {
+			n = rtblackhole.Burst
+		}
+		if !first {
+			select {
+			case <-ctx.Done():
+				return errors.Join(append(errs, ctx.Err())...)
+			case <-time.After(rtblackhole.BurstGap):
+			}
+		}
+		if _, err := routedIP(ctx, strings.Join(lines[:n], ""), flag, "-force", "-batch", "-"); err != nil {
+			errs = append(errs, err)
+		}
+		lines = lines[n:]
+	}
+	return errors.Join(errs...)
 }
 
 // limitedWriter keeps at most n bytes.
@@ -173,27 +210,27 @@ func (s *Server) syncRoutedTable(ctx context.Context, r pbr.RoutedZone, flag str
 	}
 	have := parseRoutedTable(out, flag == "-6")
 	want := map[string]bool{}
-	var batch strings.Builder
+	var batch []string
 	for _, p := range wanted {
 		want[p] = true
 		if have[p] == routedKind(r) {
 			continue
 		}
-		fmt.Fprintf(&batch, "route replace %s table %d\n", r.RouteSpec(p), r.Table)
+		batch = append(batch, fmt.Sprintf("route replace %s table %d\n", r.RouteSpec(p), r.Table))
 	}
 	for p, kind := range have {
 		if !want[p] {
 			if kind == "blackhole" {
-				fmt.Fprintf(&batch, "route del blackhole %s table %d\n", p, r.Table)
+				batch = append(batch, fmt.Sprintf("route del blackhole %s table %d\n", p, r.Table))
 			} else {
-				fmt.Fprintf(&batch, "route del %s table %d\n", p, r.Table)
+				batch = append(batch, fmt.Sprintf("route del %s table %d\n", p, r.Table))
 			}
 		}
 	}
-	if batch.Len() == 0 {
+	if len(batch) == 0 {
 		return nil
 	}
-	if _, err := routedIP(ctx, batch.String(), flag, "-force", "-batch", "-"); err != nil {
+	if err := s.runRouteBatch(ctx, flag, batch); err != nil {
 		return err
 	}
 	log.Printf("fast path: large list %s: table %d (%s) holds %d prefixes", r.Zone.Name, r.Table, flag, len(wanted))

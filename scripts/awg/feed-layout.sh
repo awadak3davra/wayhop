@@ -150,6 +150,7 @@ for d in "$SRC"/openwrt/*/*/*/; do
 done
 
 # --- userspace packages: they join the existing wayhop directories and indexes ------------------------
+archmap="$here/../../packaging/feed/arch-map.txt"
 # <directory under dist/awg and under the feed>:<package extension>
 for spec in entware:ipk ipk:ipk apk:apk; do
   kind="${spec%%:*}"; ext="${spec##*:}"
@@ -157,6 +158,11 @@ for spec in entware:ipk ipk:ipk apk:apk; do
     [ -d "$d" ] || continue
     d="${d%/}"; tok="${d##*/}"
     printf '%s\n' "$tok" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]*$' || die "$d: '$tok' is not a package architecture"
+    # An AmneziaWG release packed before arch-map.txt took Entware's own names: no opkg installs these.
+    if [ "$kind" = entware ] && [ -f "$archmap" ] && ! grep -Eq "[|][[:space:]]*$tok[[:space:]]*\$" "$archmap"; then
+      echo "::warning::entware/$tok is not an architecture Entware's opkg knows, its AmneziaWG packages are left out: publish a new awg-v* release" >&2
+      continue
+    fi
     out="$DST/$kind/$tok"
     mkdir -p "$out"
     n=0

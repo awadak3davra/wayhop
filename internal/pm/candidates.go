@@ -144,14 +144,6 @@ func (m Manager) Candidates(ctx context.Context, pkg string) ([]Candidate, error
 	if err != nil {
 		return nil, fmt.Errorf("pm: listing %s: %w", pkg, err)
 	}
-	// apk exits zero while printing an installed-database row even when every configured repository
-	// index is absent. Treating that answer as a healthy catalog is what made the panel offer an
-	// update that could only reinstall the already-installed build. Keep the raw repository URLs out
-	// of the API response (custom feeds can contain credentials) and return one actionable condition.
-	if m.Kind == Apk && strings.Contains(out, "WARNING: opening from cache") &&
-		strings.Contains(out, "No such file or directory") {
-		return nil, fmt.Errorf("apk package indexes are unavailable; refresh package lists and retry")
-	}
 	var got []Candidate
 	if m.Kind == Apk {
 		got = apkCandidates(out, pkg)
@@ -159,6 +151,17 @@ func (m Manager) Candidates(ctx context.Context, pkg string) ([]Candidate, error
 		got = opkgCandidates(out, pkg)
 	}
 	sort.SliceStable(got, func(i, j int) bool { return newerVersion(got[i].Version, got[j].Version) })
+	// apk exits zero while printing an installed-database row even when every configured repository
+	// index is absent. Treating that answer as a healthy catalog is what made the panel offer an
+	// update that could only reinstall the already-installed build. Keep the raw repository URLs out
+	// of the API response (custom feeds can contain credentials) and return one actionable condition.
+	// The warning alone does not say so: apk prints it for each missing index, and one dead custom feed
+	// refused every install and update the other repositories offer. A build on top of the list that is
+	// not the installed one can only have come from a repository.
+	if m.Kind == Apk && strings.Contains(out, "WARNING: opening from cache") &&
+		strings.Contains(out, "No such file or directory") && (len(got) == 0 || got[0].Installed) {
+		return nil, fmt.Errorf("apk package indexes are unavailable; refresh package lists and retry")
+	}
 	return got, nil
 }
 

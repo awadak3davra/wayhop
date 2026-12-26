@@ -17,6 +17,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"unicode"
 
 	"wayhop/internal/model"
 	"wayhop/internal/util"
@@ -66,6 +67,9 @@ type Egress struct {
 	// seed) included. Empty for a single tunnel. The MSS clamp and the kill-switch guard read it; a
 	// plan stored before the field existed has none and renders byte for byte as it did.
 	Ifaces []string `json:"ifaces,omitempty"`
+	// Core says Iface is a TUN of the proxy core's (Plan.CoreTuns): it lives and dies with the core,
+	// carries no IPv6, and no elector may move the table to another device.
+	Core bool `json:"core,omitempty"`
 }
 
 // Devices is every device this egress's table may hold: Iface and Ifaces, in a stable order.
@@ -173,6 +177,30 @@ const (
 	ZoneFromRule = "rule"
 )
 
+// KillSwitchCoreOnly names the kill-switched lists and rules the proxy core carries, whole or in part:
+// this plane marks nothing of theirs. On OpenWrt the guard holds their addresses (GuardCore) and the
+// learned addresses of their names; on KeeneticOS nothing does while the core is away, and Review says so.
+// Like ZoneOrigin, known only of a plan Compile made in this process.
+func (pl *Plan) KillSwitchCoreOnly() []ZoneOrigin {
+	if pl == nil {
+		return nil
+	}
+	return pl.coreOnly
+}
+
+// GuardCoreV6 reports a hold of the core's IPv6 addresses: the core's TUN has to carry IPv6 for them.
+func (pl *Plan) GuardCoreV6() bool {
+	if pl == nil {
+		return false
+	}
+	for _, z := range pl.GuardCore {
+		if len(z.V6) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // ZoneOrigin reports the model item zone name was compiled from, false for an unknown zone or a plan
 // not produced by Compile in this process.
 func (pl *Plan) ZoneOrigin(name string) (ZoneOrigin, bool) {
@@ -188,7 +216,19 @@ func (pl *Plan) ZoneOrigin(name string) (ZoneOrigin, bool) {
 type Warning struct {
 	Scope string `json:"scope"` // rule/list id
 	Msg   string `json:"msg"`
+	// ProxyExit: the list or rule leaves through a connection only the proxy core can carry.
+	ProxyExit bool `json:"proxy_exit,omitempty"`
+	// Kind tells KeeneticOS's Review what the message is about (WarnNoExit, WarnRouted; "" = the plane
+	// leaves the item, or a part of it, out).
+	Kind string `json:"-"`
 }
+
+// Warning.Kind.
+const (
+	WarnNoExit = "no_exit" // the exit has no device: Plan.CoreOver and CoreBlocked name the item too
+	WarnRouted = "routed"  // the item is routed all the same
+	WarnFirst  = "first"   // routed, by its first tunnel instead of the fastest
+)
 
 // Flowtable is the optional Phase-1b flow-offload datapath: general (UNmarked) LAN↔WAN
 // flows are offloaded to the kernel/HW fast-path, while carve-out flows (any plan mark
@@ -216,6 +256,10 @@ type Plan struct {
 	// mode the core's TUN is IPv4-only too. Nothing would mark them and they would leave by the
 	// provider. The nft guard (RenderNftGuard) drops them. All-device lists and rules only.
 	GuardV6 []string `json:"guard_v6,omitempty"`
+	// GuardV6Scoped is GuardV6 for the lists and rules limited to some devices: a zone each, with the
+	// IPv6 prefixes and the source match only. A device known by its IPv4 address alone is not in it:
+	// nothing tells which IPv6 packets are its.
+	GuardV6Scoped []Zone `json:"guard_v6_scoped,omitempty"`
 	// GuardNames says a kill switch covers something this plane does not carry by address: a list's
 	// domain names, a remote rule-set not fetched yet, a rule that matches names, geo sets or ports.
 	// The core routes those, so only the core holds them, and while it is not running nothing does.
@@ -227,6 +271,29 @@ type Plan struct {
 	// puts the addresses those names were reached at into them, and the guard lets such an address
 	// leave only by the core's TUN or a tunnel. Empty on a plan stored before the field existed.
 	GuardNameSets []GuardNameSet `json:"guard_name_sets,omitempty"`
+	// GuardCore is the addresses of the kill-switched lists and rules that this plane leaves to the
+	// core: their tunnels are proxies, or the rule also matches names. They are in no zone, so nothing
+	// but the core kept them from the provider, and while it does not run nothing did. The nft guard lets
+	// them leave by the core's TUN or a tunnel only. Zones without an egress of their own; empty on
+	// KeeneticOS, whose backstop cannot tell the core's traffic from a leak (KillSwitchCoreOnly).
+	GuardCore []Zone `json:"guard_core,omitempty"`
+	// GuardMissed is the zones of GuardCore whose devices the core cannot tell: it has no matcher for a
+	// MAC address or an interface, and took their traffic to its default route, the provider's.
+	GuardMissed []GuardMiss `json:"guard_missed,omitempty"`
+	// GuardKeepPorts is the source ports the core matches a rule by that GuardCore does not hold by address: the
+	// guard leaves UDP from them as it is (guardOwnPorts).
+	GuardKeepPorts []int `json:"guard_keep_ports,omitempty"`
+	// coreOnly is every kill-switched list and rule the core carries, whole or in part. coreAddrs is the
+	// addresses they name, on every plane, and coreOpen those of the ones without a kill switch
+	// (yieldDirectToCore).
+	coreOnly  []ZoneOrigin
+	coreAddrs []Zone
+	coreOpen  []Zone
+	// CoreTuns are the TUNs the core has to open for this plan's Core egresses (coretun.go). coreBlocked
+	// is the kill-switched lists and rules blocked because there was no TUN left for their exit.
+	CoreTuns    []CoreTun `json:"core_tuns,omitempty"`
+	coreBlocked []ZoneOrigin
+	coreOver    []ZoneOrigin // the same without a kill switch: out of the plane, by the provider
 	// CoreTun is the device name of the core's TUN as the generated config states it, and CoreTunV6
 	// whether that TUN carries IPv6. Written by the server once the config for
 	// this plan is generated; empty on a plan stored before that, and on a plane without a TUN.
@@ -292,6 +359,8 @@ type GuardNameSet struct {
 	// it would stop traffic the operator allowed by the provider.
 	Shared   bool     `json:"shared,omitempty"`
 	RuleSets []string `json:"rule_sets,omitempty"`
+	// SrcPort is the source ports of a rule that names them: the core knows its packets by them (guardOwnPorts).
+	SrcPort []int `json:"src_port,omitempty"`
 }
 
 // Options tune the marking/table scheme. The defaults keep the table window well clear of what
@@ -337,6 +406,12 @@ type Options struct {
 	// Zone.Domains (for the Keenetic dnsmasq-ipset plane) instead of warning-and-dropping them.
 	// Default false → the OpenWrt nft path is byte-identical (domains stay warnings).
 	CollectDomainZones bool
+
+	// CoreTuns gives every exit only the proxy core can carry a TUN of the core's, and with it an egress
+	// like a tunnel's (KeeneticOS, coretun.go): the core captures nothing by itself there. An exit past
+	// MaxCoreTuns stays out of the plane, and a kill-switched list or rule sent to it is blocked. Off
+	// (OpenWrt, whose core has a TUN over all traffic): byte-identical.
+	CoreTuns bool
 
 	// FastDNS turns on the fast DNS plane on the nft plane (routing mode "fast", Phase 2): domain
 	// entries of lists and rules become Zone.Domains, which dnsmasq resolves into `dlist_<zone>` sets
@@ -596,6 +671,7 @@ func Compile(p *model.Profile, opt Options) (*Plan, []Warning, error) {
 	}
 	var warns []Warning
 	warn := func(scope, msg string) { warns = append(warns, Warning{Scope: scope, Msg: msg}) }
+	tell := func(k string) { warns[len(warns)-1].Kind = k } // of the warning just added
 	// collect: a list's or rule's names become Zone.Domains (the Keenetic ipset plane, or the fast DNS
 	// plane on nft) instead of a warning.
 	collect := opt.CollectDomainZones || opt.FastDNS
@@ -608,29 +684,28 @@ func Compile(p *model.Profile, opt Options) (*Plan, []Warning, error) {
 	remoteSrc := ""
 	// fakeIPFor is read by addZone: the list being added answers its names with FakeIP addresses.
 	fakeIPFor := false
-	// coreOutbound reports an outbound only the core can carry (fast DNS plane): a proxy endpoint or
-	// plugin, or a group none of whose members, nested groups included, has a kernel device.
-	coreOutbound := func(tag string) bool {
-		if !opt.FastDNS {
-			return false
+	// coreTuns is, per outbound only the core can carry, the core's TUN that leads to it (Options.CoreTuns).
+	coreTuns := map[string]string{}
+	if opt.CoreTuns {
+		plan.CoreTuns = coreTunsFor(p, device)
+		for _, t := range plan.CoreTuns {
+			coreTuns[t.Outbound] = t.Iface
 		}
-		if _, ok := model.ListEgressID(tag); ok {
-			return false
+	}
+	// coreOnlyTag reports an outbound only the core can carry: a proxy endpoint or plugin, or a group none of
+	// whose members, nested groups included, has a kernel device. One with a TUN of the core's is not: this
+	// plane routes it like a tunnel. coreOutbound is the same for the fast DNS
+	// plane, which lets such traffic through to the core by its destinations.
+	coreOnlyTag := func(tag string) bool { return coreTuns[tag] == "" && coreOnlyExit(p, device, tag) }
+	coreOutbound := func(tag string) bool { return opt.FastDNS && coreOnlyTag(tag) }
+	// coreAbove is the addresses the core takes for every device by the lists and rules read so far: they
+	// stand above the next one (GuardMiss.Above4).
+	var coreAbove []string
+	// openCore records the addresses of a list or rule without a kill switch that only the core carries.
+	openCore := func(kind, id string, cidrs []string) {
+		if v4, v6, _ := classifyCIDRs(cidrs); len(v4)+len(v6) > 0 {
+			plan.coreOpen = append(plan.coreOpen, Zone{V4: v4, V6: v6, origin: ZoneOrigin{Kind: kind, ID: id}})
 		}
-		switch tag {
-		case model.OutboundDirect, model.OutboundBlock, "":
-			return false
-		}
-		if _, ok := model.NDMPolicyName(tag); ok {
-			return false
-		}
-		if e := p.EndpointByID(tag); e != nil {
-			return device(e) == ""
-		}
-		if g := p.GroupByID(tag); g != nil {
-			return len(groupDevices(p, g, device, map[string]bool{})) == 0
-		}
-		return false
 	}
 	// addCoreZone records a list's or rule's destinations for wr_corepin (Plan.CoreZones).
 	addCoreZone := func(name, egTag string, entries []string, kind, scope string) {
@@ -645,6 +720,7 @@ func Compile(p *model.Profile, opt Options) (*Plan, []Warning, error) {
 				name = fmt.Sprintf("%s_%d", base, i)
 			}
 			warn(scope, "kernel set name collided with another id → renamed to "+name)
+			tell(WarnRouted)
 		}
 		usedNames[name] = true
 		plan.CoreZones = append(plan.CoreZones, Zone{Name: name, EgressTag: egTag, V4: v4, V6: v6, Domains: domains,
@@ -656,21 +732,38 @@ func Compile(p *model.Profile, opt Options) (*Plan, []Warning, error) {
 	listEgress := map[string]string{}
 	listDevices := map[string][]string{}
 	listFailClosed := map[string]bool{}
+	listCore := map[string]bool{} // lists whose own egress is a TUN of the core's
+	// closedTag: a kill switch covers the outbound, the group's own or one of a group nested in it
+	// (model.ListKillSwitch, which Review, the core guard and the panel go by too).
+	closedTag := func(tag string) bool { return model.ListKillSwitch(p, model.RoutingList{Outbound: tag}) }
 	// strippedV6 is, per egress tag, the IPv6 prefixes the v4-only posture kept out of the plane.
 	strippedV6 := map[string][]string{}
+	// strippedV6Scoped is the same for the lists and rules limited to some devices.
+	var strippedV6Scoped []Zone
 	if opt.ListEgresses {
 		n := 0
 		for i := range p.RoutingLists {
 			rl := p.RoutingLists[i]
-			if !model.FastestActive(p, rl) {
+			active := model.FastestActive(p, rl)
+			// own: the list must not leave by the provider and the table it would share lets it: its
+			// first tunnel's, or a group's without a kill switch. Only an egress of its own can drop,
+			// whether or not there is a choice to make.
+			own := model.ListFailsClosed(p, rl) && !closedTag(rl.Outbound)
+			if !active && !own {
 				continue
+			}
+			from := rl
+			if !active {
+				from.Candidates = nil // no choice: the list goes by its first tunnel, the others wait for one
 			}
 			var first string
 			var devs []string
-			kernel := 0
-			for _, id := range model.ListCandidates(p, rl) {
+			kernel, usable, leads := 0, 0, false // leads: the first tunnel in use is a kernel one
+			for _, id := range model.ListCandidates(p, from) {
 				if e := p.EndpointByID(id); e != nil && e.Enabled {
+					usable++
 					if ifc := device(e); ifc != "" {
+						leads = leads || usable == 1
 						kernel++
 						devs = append(devs, ifc)
 						if first == "" {
@@ -680,11 +773,30 @@ func Compile(p *model.Profile, opt Options) (*Plan, []Warning, error) {
 				}
 			}
 			if kernel < 2 {
-				warn(rl.ID, "fastest tunnel needs two or more tunnels the kernel routes; the list keeps its first tunnel")
-				continue
+				if active {
+					warn(rl.ID, "fastest tunnel needs two or more tunnels the kernel routes; the list keeps its first tunnel")
+					tell(WarnFirst)
+				}
+				// A list whose first tunnel runs inside the core stays with the core (GuardCore holds it). A group
+				// goes by its first kernel tunnel, whatever stands before it (resolveEgress).
+				if g := p.GroupByID(rl.Outbound); g != nil {
+					leads = kernel > 0 && len(groupDevices(p, g, device, map[string]bool{})) > 0
+				}
+				if !own || !leads {
+					// KeeneticOS: the first tunnel is behind a TUN of the core's. The list's block needs a table
+					// of its own there as well: the one it would share falls through to the provider.
+					if dev := coreTuns[rl.Outbound]; own && dev != "" {
+						listEgress[rl.ID], listDevices[rl.ID] = dev, []string{dev}
+						listFailClosed[rl.ID], listCore[rl.ID] = true, true
+					}
+					continue
+				}
 			}
-			if n >= model.MaxFastestLists {
+			// A list that must not leave by the provider keeps its egress past the limit: sharing a table
+			// would undo its block. Review refuses more than the limit.
+			if n >= model.MaxFastestLists && !own {
 				warn(rl.ID, fmt.Sprintf("more than %d lists in fastest mode; this one shares its first tunnel's table", model.MaxFastestLists))
+				tell(WarnFirst)
 				continue
 			}
 			n++
@@ -694,8 +806,19 @@ func Compile(p *model.Profile, opt Options) (*Plan, []Warning, error) {
 			// covers its tunnels (review F3): the group's KillSwitch is keyed by the group's tag, and this
 			// egress's tag is the list's, so it has to be carried over here or the list leaks to the WAN
 			// when the elected tunnel's link goes down.
-			listFailClosed[rl.ID] = model.EffectiveAllDown(p, rl) == model.OnAllDownBlock || model.ListKillSwitch(p, rl)
+			listFailClosed[rl.ID] = model.ListFailsClosed(p, rl)
 		}
+	}
+
+	// v4Only: the exit's IPv6 prefixes stay out of the plane, and the nft plane's guard drops them when the
+	// exit is kill-switched (GuardV6). The KeeneticOS plane has no such guard: there a kill-switched exit
+	// keeps them, and its own table refuses what its tunnel cannot carry instead of the provider getting it.
+	v4Only := func(outbound, egTag string) bool {
+		if !egressV4OnlyPosture(p, outbound) {
+			return false
+		}
+		id, ok := model.ListEgressID(egTag)
+		return !(opt.CollectDomainZones && ok && listFailClosed[id])
 	}
 
 	// resolveEgress maps a model outbound tag to a kernel egress kind+iface.
@@ -724,7 +847,12 @@ func Compile(p *model.Profile, opt Options) (*Plan, []Warning, error) {
 			if ifc := device(e); ifc != "" {
 				return EgressInterface, ifc, true
 			}
+			if ifc := coreTuns[tag]; ifc != "" {
+				return EgressInterface, ifc, true
+			}
 			warn(scope, "outbound "+tag+" is a proxy endpoint (userspace plane) — not kernel-routed")
+			warns[len(warns)-1].ProxyExit = true
+			tell(WarnNoExit)
 			return "", "", false
 		}
 		if g := p.GroupByID(tag); g != nil {
@@ -762,7 +890,11 @@ func Compile(p *model.Profile, opt Options) (*Plan, []Warning, error) {
 				// not a defect of every list pointing at it.
 				return EgressInterface, ifc, true
 			}
+			if ifc := coreTuns[tag]; ifc != "" {
+				return EgressInterface, ifc, true
+			}
 			warn(scope, "group "+tag+" has no kernel-plane member — not kernel-routed")
+			tell(WarnNoExit)
 			return "", "", false
 		}
 		warn(scope, "unknown outbound "+tag)
@@ -779,6 +911,60 @@ func Compile(p *model.Profile, opt Options) (*Plan, []Warning, error) {
 		mac   []string
 		iface []string
 		port  []int
+		// missed: the core has no matcher for this source, except where it comes from one of known.
+		missed bool
+		known  []string
+	}
+	stripScoped := func(egTag string, v6 []string, src srcSpec, negate bool) {
+		s4, s6, _ := classifyCIDRs(src.cidrs)
+		z := Zone{Name: fmt.Sprintf("wh_uncarried_%d", len(strippedV6Scoped)), EgressTag: egTag, V6: v6, SrcV4: s4, SrcV6: s6,
+			SrcMAC: canonicalMACs(src.mac), SrcIface: src.iface, SrcPort: src.port, SrcScoped: true, SrcNegate: negate}
+		if len(v6) > 0 && len(zoneMatches(z)) > 0 {
+			strippedV6Scoped = append(strippedV6Scoped, z)
+		}
+	}
+	// holdCore records a kill-switched list or rule the core carries (Plan.GuardCore). cidrs is what it
+	// matches by address and named says it names a destination at all; srcs is whom it is limited to, one
+	// zone each (none: everyone).
+	holdCore := func(kind, id string, cidrs []string, named bool, srcs []srcSpec, negate bool) {
+		plan.coreOnly = append(plan.coreOnly, ZoneOrigin{Kind: kind, ID: id})
+		v4, v6, _ := classifyCIDRs(cidrs)
+		if len(v4)+len(v6) > 0 {
+			plan.coreAddrs = append(plan.coreAddrs, Zone{V4: v4, V6: v6, origin: ZoneOrigin{Kind: kind, ID: id}})
+		}
+		if opt.CollectDomainZones || named && len(v4)+len(v6) == 0 {
+			return
+		}
+		if len(srcs) == 0 {
+			srcs = []srcSpec{{}}
+		}
+		for _, src := range srcs {
+			s4, s6, _ := classifyCIDRs(src.cidrs)
+			z := Zone{Name: fmt.Sprintf("wh_core_%d", len(plan.GuardCore)), V4: v4, V6: v6, SrcV4: s4, SrcV6: s6,
+				SrcMAC: canonicalMACs(src.mac), SrcIface: src.iface, SrcPort: src.port, SrcNegate: negate, origin: ZoneOrigin{Kind: kind, ID: id}}
+			z.SrcScoped = len(s4)+len(s6)+len(z.SrcMAC)+len(z.SrcIface)+len(z.SrcPort) > 0
+			if len(zoneMatches(z)) > 0 {
+				plan.GuardCore = append(plan.GuardCore, z)
+				if src.missed {
+					k4, k6, _ := classifyCIDRs(src.known)
+					a4, a6, _ := classifyCIDRs(overlapping(coreAbove, append(append([]string(nil), v4...), v6...)))
+					plan.GuardMissed = append(plan.GuardMissed, GuardMiss{Zone: z.Name, Known4: k4, Known6: k6, Above4: a4, Above6: a6})
+				}
+			}
+		}
+	}
+	// blockCore reports a kill-switched list or rule whose exit only the core carries and has no TUN of the
+	// core's (past MaxCoreTuns): on KeeneticOS nothing else keeps it from the provider, so it is blocked.
+	blockCore := func(kind, id, outbound string, closed bool) bool { // the caller sends it to "block" instead
+		if !opt.CoreTuns || !coreOnlyTag(outbound) {
+			return false
+		}
+		if !closed {
+			plan.coreOver = append(plan.coreOver, ZoneOrigin{Kind: kind, ID: id})
+			return false
+		}
+		plan.coreBlocked = append(plan.coreBlocked, ZoneOrigin{Kind: kind, ID: id})
+		return true
 	}
 	addZone := func(name, egTag string, cidrs []string, src *srcSpec, negate bool, scope string) {
 		kind := ZoneFromList // a rule's zone is "rule_<id>", a list's ListZoneName (read before any rename)
@@ -799,7 +985,7 @@ func Compile(p *model.Profile, opt Options) (*Plan, []Warning, error) {
 			domains = normalizeDomains(bad) // the non-IP entries are domains for dnsmasq
 		} else {
 			for _, b := range bad {
-				warn(scope, "skipped non-IP entry "+b+" (domain matching is Phase 2)")
+				warn(scope, "skipped non-IP entry "+b+" (the kernel routes addresses, not names)")
 			}
 		}
 		// A caller that NAMED a destination which classification then emptied - every entry a
@@ -824,6 +1010,7 @@ func Compile(p *model.Profile, opt Options) (*Plan, []Warning, error) {
 				name = fmt.Sprintf("%s_%d", base, i)
 			}
 			warn(scope, "kernel set name collided with another id → renamed to "+name)
+			tell(WarnRouted)
 		}
 		usedNames[name] = true
 		z := Zone{Name: name, EgressTag: egTag, V4: v4, V6: v6, Domains: domains, RemoteList: remoteFor, RemoteSource: remoteSrc,
@@ -891,19 +1078,47 @@ func Compile(p *model.Profile, opt Options) (*Plan, []Warning, error) {
 		// DomainSuffix literals too (sing-box ORs them inside a rule; dnsmasq matches a name and every
 		// name under it, so an exact Domain is widened to a suffix there - Review says so).
 		dest := r.IPCIDR
+		if coreOnlyTag(r.Outbound) && !r.HasSourceMatcher() && len(r.Port)+len(r.Domain)+len(r.DomainSuffix)+len(r.GeoSite)+len(r.GeoIP) == 0 {
+			coreAbove = append(coreAbove, r.IPCIDR...)
+		}
+		if coreOnlyTag(r.Outbound) && !closedTag(r.Outbound) {
+			openCore(ZoneFromRule, r.ID, r.IPCIDR)
+		}
+		// holdRule: the rule stays with the core. With a destination port it is not held by address (the
+		// port is no part of the hold), only by what is learned of it (GuardNameSets).
+		holdRule := func() {
+			if !closedTag(r.Outbound) {
+				return
+			}
+			cidrs, named := r.IPCIDR, len(r.IPCIDR)+len(r.Domain)+len(r.DomainSuffix)+len(r.GeoSite)+len(r.GeoIP) > 0
+			if len(r.Port) > 0 {
+				cidrs, named = nil, true
+			}
+			var srcs []srcSpec
+			if r.HasSourceMatcher() {
+				srcs = []srcSpec{{cidrs: r.SourceIPCIDR, mac: r.SourceMAC, iface: r.SourceIface, port: r.SourcePort,
+					missed: !named && len(r.SourceIPCIDR)+len(r.SourcePort) == 0}} // the core gets no rule at all
+			}
+			if named || len(srcs) > 0 {
+				holdCore(ZoneFromRule, r.ID, cidrs, named, srcs, false)
+			}
+		}
 		if opt.FastDNS && len(r.GeoSite) == 0 && len(r.Domain)+len(r.DomainSuffix) > 0 {
 			dest = append(append(append([]string(nil), r.IPCIDR...), r.Domain...), r.DomainSuffix...)
 		} else if len(r.Domain)+len(r.DomainSuffix)+len(r.GeoSite) > 0 {
-			warn(r.ID, "domain/geosite matching not kernel-routed in Phase 1 - rule not kernel-routed")
+			warn(r.ID, "the kernel does not match domains or geosite sets - rule not kernel-routed")
+			holdRule()
 			continue
 		}
 		if len(r.GeoIP) > 0 {
-			warn(r.ID, "geoip rule-set not kernel-routed in Phase 1 (expand to a CIDR set in Phase 2) - rule not kernel-routed")
+			warn(r.ID, "the kernel does not match geoip rule-sets - rule not kernel-routed")
+			holdRule()
 			continue
 		}
 		// A rule at an outbound only the core carries: the core matches it whole (ports and sources
 		// included), so the kernel needs only its destinations, to let them through to the core.
 		if coreOutbound(r.Outbound) {
+			holdRule()
 			if len(dest) == 0 {
 				warn(r.ID, "a rule with no destination cannot let only its own traffic through to the proxy core - rule not routed")
 				continue
@@ -913,6 +1128,7 @@ func Compile(p *model.Profile, opt Options) (*Plan, []Warning, error) {
 		}
 		if len(r.Port) > 0 {
 			warn(r.ID, "destination port matching not kernel-routed - rule not kernel-routed")
+			holdRule()
 			continue
 		}
 		// A rule with no dest AND no source matcher has nothing to kernel-route — skip. A
@@ -920,7 +1136,11 @@ func Compile(p *model.Profile, opt Options) (*Plan, []Warning, error) {
 		if len(dest) == 0 && !r.HasSourceMatcher() {
 			continue
 		}
-		if k, _, ok := resolveEgress(r.ID, r.Outbound); ok && k != "" {
+		egTag := r.Outbound
+		if blockCore(ZoneFromRule, r.ID, r.Outbound, closedTag(r.Outbound)) {
+			egTag = model.OutboundBlock
+		}
+		if k, _, ok := resolveEgress(r.ID, egTag); ok && k != "" {
 			cidrsForZone := dest
 			srcForZone := r.SourceIPCIDR // empty for non-source rules → no source-scoping
 			dnsNoV6 = false
@@ -935,6 +1155,8 @@ func Compile(p *model.Profile, opt Options) (*Plan, []Warning, error) {
 				srcForZone, _, _ = classifyCIDRs(srcForZone) // align source families with the v4-only dest
 				if !r.HasSourceMatcher() {
 					strippedV6[r.Outbound] = append(strippedV6[r.Outbound], dropped6...)
+				} else {
+					stripScoped(r.Outbound, dropped6, srcSpec{cidrs: r.SourceIPCIDR, mac: r.SourceMAC, iface: r.SourceIface, port: r.SourcePort}, false)
 				}
 				// The fast DNS plane: names are not addresses (see the list path below); they stay, and
 				// their zone takes A answers only.
@@ -958,8 +1180,10 @@ func Compile(p *model.Profile, opt Options) (*Plan, []Warning, error) {
 			// Build a zone when there is a dest OR a source matcher (source-only zone). addZone's
 			// early-return drops a zone that ends up with neither after classification.
 			if len(cidrsForZone) > 0 || src != nil {
-				addZone("rule_"+nftName(r.ID), r.Outbound, cidrsForZone, src, false, r.ID)
+				addZone("rule_"+nftName(r.ID), egTag, cidrsForZone, src, false, r.ID)
 			}
+		} else {
+			holdRule()
 		}
 	}
 	// Device-scope resolver: a RoutingList's ScopeGroups → the member MACs + IPs of its groups.
@@ -989,6 +1213,30 @@ func Compile(p *model.Profile, opt Options) (*Plan, []Warning, error) {
 		return
 	}
 
+	// holdList: the list stays with the core, for the devices its scope names.
+	holdList := func(rl *model.RoutingList, cidrs []string) {
+		if !model.ListFailsClosed(p, *rl) {
+			return
+		}
+		macs, ips := scopeMembers(rl)
+		var srcs []srcSpec
+		switch {
+		case rl.ScopeMode == "only":
+			if len(macs) > 0 {
+				srcs = append(srcs, srcSpec{mac: macs, missed: true, known: ips})
+			}
+			if len(ips) > 0 {
+				srcs = append(srcs, srcSpec{cidrs: ips})
+			}
+			if len(srcs) == 0 {
+				return // nobody
+			}
+		case rl.ScopeMode == "except" && len(macs)+len(ips) > 0:
+			srcs = []srcSpec{{mac: macs, cidrs: ips}}
+		}
+		holdCore(ZoneFromList, rl.ID, cidrs, true, srcs, rl.ScopeMode == "except")
+	}
+
 	for i := range p.RoutingLists {
 		rl := &p.RoutingLists[i]
 		if !rl.Enabled {
@@ -1001,7 +1249,8 @@ func Compile(p *model.Profile, opt Options) (*Plan, []Warning, error) {
 			haveRemote = haveRemote && remote.Source == rl.Source && len(remote.Unrepresentable) == 0
 		}
 		if rl.Source != "" && !haveRemote {
-			warn(rl.ID, "remote rule-set ("+rl.Source+") not kernel-routed in Phase 1 (set population is Phase 2)")
+			// The list by its id, not by its address: this text goes into Review, and an address may hold a token.
+			warn(rl.ID, "remote rule-set of list "+rl.ID+" not kernel-routed")
 		}
 		// Kernel zone CIDRs = Manual ∪ CIDRCache (the last-good auto-refresh fetch). Both
 		// optional; classifyCIDRs in addZone dedups + collapses the union. CIDRCache is
@@ -1024,10 +1273,17 @@ func Compile(p *model.Profile, opt Options) (*Plan, []Warning, error) {
 		if len(cidrs) == 0 && remoteFor == "" {
 			continue
 		}
+		if coreOnlyTag(rl.Outbound) && listEgress[rl.ID] == "" && (rl.ScopeMode == "" || rl.ScopeMode == "all") {
+			coreAbove = append(coreAbove, cidrs...)
+		}
+		if coreOnlyTag(rl.Outbound) && listEgress[rl.ID] == "" && !model.ListFailsClosed(p, *rl) {
+			openCore(ZoneFromList, rl.ID, cidrs)
+		}
 		// A list at an outbound only the core carries: the core matches it, the kernel lets its
 		// destinations through to the core (Plan.CoreZones). Its device scope is the core's to apply.
 		if coreOutbound(rl.Outbound) && listEgress[rl.ID] == "" {
 			addCoreZone("core_"+nftName(rl.ID), rl.Outbound, cidrs, ZoneFromList, rl.ID)
+			holdList(rl, cidrs)
 			continue
 		}
 		// Resolve device scope. "only" routes just for the group members (as MAC + IP zones); an
@@ -1052,14 +1308,26 @@ func Compile(p *model.Profile, opt Options) (*Plan, []Warning, error) {
 		egTag := rl.Outbound
 		if listEgress[rl.ID] != "" {
 			egTag = model.ListEgressTag(rl.ID)
+		} else if blockCore(ZoneFromList, rl.ID, rl.Outbound, model.ListFailsClosed(p, *rl)) {
+			egTag = model.OutboundBlock
 		}
 		if k, _, ok := resolveEgress(rl.ID, egTag); ok && k != "" {
 			cidrList := cidrs
 			dnsNoV6 = false
-			if k == EgressInterface && egressV4OnlyPosture(p, rl.Outbound) {
+			if k == EgressInterface && v4Only(rl.Outbound, egTag) {
 				// v4-only fail-closed posture (EngineExternal, or a positively-v4-only AmneziaWG).
 				v4only, dropped6, names := classifyCIDRs(cidrList)
-				if scopeKind != "only" && scopeKind != "except" {
+				switch scopeKind {
+				case "only": // by MAC or by address, as the zones below
+					if len(scopeMAC) > 0 {
+						stripScoped(egTag, dropped6, srcSpec{mac: scopeMAC}, false)
+					}
+					if len(scopeIP) > 0 {
+						stripScoped(egTag, dropped6, srcSpec{cidrs: scopeIP}, false)
+					}
+				case "except":
+					stripScoped(egTag, dropped6, srcSpec{mac: scopeMAC, cidrs: scopeIP}, true)
+				default:
 					strippedV6[egTag] = append(strippedV6[egTag], dropped6...)
 				}
 				// A name is not an address. The resolver decides which family it resolves to and
@@ -1082,10 +1350,10 @@ func Compile(p *model.Profile, opt Options) (*Plan, []Warning, error) {
 			case "only":
 				// Separate MAC / IP source zones so they OR (see the scopeMembers comment).
 				if len(scopeMAC) > 0 {
-					addZone(base+"_dm", egTag, cidrList, &srcSpec{mac: scopeMAC}, false, rl.ID)
+					addZone(base+zoneByMAC, egTag, cidrList, &srcSpec{mac: scopeMAC}, false, rl.ID)
 				}
 				if len(scopeIP) > 0 {
-					addZone(base+"_di", egTag, cidrList, &srcSpec{cidrs: scopeIP}, false, rl.ID)
+					addZone(base+zoneByIP, egTag, cidrList, &srcSpec{cidrs: scopeIP}, false, rl.ID)
 				}
 			case "except":
 				// ONE NEGATED zone: mark for every source NOT in the group (ether saddr != macs AND ip
@@ -1097,6 +1365,8 @@ func Compile(p *model.Profile, opt Options) (*Plan, []Warning, error) {
 				addZone(base, egTag, cidrList, nil, false, rl.ID)
 			}
 			fakeIPFor = false
+		} else {
+			holdList(rl, cidrs)
 		}
 	}
 
@@ -1110,14 +1380,15 @@ func Compile(p *model.Profile, opt Options) (*Plan, []Warning, error) {
 		if !e.Enabled || device(e) == "" {
 			continue
 		}
-		if e.Server != "" {
-			bypass = append(bypass, e.Server)
-		}
+		bypass = append(bypass, e.ServerAddresses()...)
 		// External endpoints carry the peer IP in params["endpoint_ip"], not in Server.
 		// Mirror generator.endpointBypass so the two bypass sets never diverge.
 		if eip, ok := e.Params["endpoint_ip"].(string); ok && eip != "" {
 			bypass = append(bypass, eip)
 		}
+	}
+	for _, t := range plan.CoreTuns { // and the servers of the proxies the core's TUNs lead to
+		bypass = append(bypass, exitServers(p, t.Outbound, map[string]bool{})...)
 	}
 	plan.BypassV4, plan.BypassV6, _ = classifyCIDRs(bypass)
 
@@ -1159,7 +1430,11 @@ func Compile(p *model.Profile, opt Options) (*Plan, []Warning, error) {
 	sort.Strings(others)
 	sort.Strings(lists)
 	others = append(others, lists...) // list egresses last: every other mark and table stays put
-	slots := assignSlots(others, opt.Slots, int(opt.MarkMask/opt.MarkStep)-2)
+	maxSlot := int(opt.MarkMask/opt.MarkStep) - 2
+	if len(others) > maxSlot+1 {
+		return nil, nil, fmt.Errorf("%d tunnels and lists need a routing mark of their own, and at most %d fit", len(others), maxSlot+1)
+	}
+	slots := assignSlots(others, opt.Slots, maxSlot)
 	for _, tag := range others {
 		k, ifc, _ := resolveEgress(tag, tag) // already validated above; re-resolve for kind/iface
 		i := slots[tag]
@@ -1182,17 +1457,19 @@ func Compile(p *model.Profile, opt Options) (*Plan, []Warning, error) {
 				eg.Ifaces = nil
 			}
 		}
-		// A kill-switched GROUP makes its tunnel table fail closed. Each outbound tag gets its own
+		// A kill switch over the GROUP (its own, or a nested group's) makes its table fail closed. Each outbound tag gets its own
 		// table, so this is per-group: rules routing to this same group share the table and its
 		// fail-closed fate; rules routing elsewhere (even out the same iface via another tag) are
 		// unaffected. Only a kernel tunnel egress can fail closed.
 		if k == EgressInterface {
-			if g := p.GroupByID(tag); g != nil && g.KillSwitch {
+			if closedTag(tag) {
 				eg.FailClosed = true
 			}
 			if id, ok := model.ListEgressID(tag); ok && listFailClosed[id] {
 				eg.FailClosed = true // on_all_down "block": an emptied table drops instead of leaking
 			}
+			id, isList := model.ListEgressID(tag)
+			eg.Core = isList && listCore[id] || !isList && coreTuns[tag] != ""
 		}
 		plan.Egresses = append(plan.Egresses, eg)
 	}
@@ -1202,23 +1479,42 @@ func Compile(p *model.Profile, opt Options) (*Plan, []Warning, error) {
 	// no egress at all (every prefix of the list was IPv6), so the kill switch is read from the model.
 	{
 		var held []string
+		closed := func(tag string) bool {
+			if closedTag(tag) {
+				return true
+			}
+			id, ok := model.ListEgressID(tag)
+			return ok && listFailClosed[id]
+		}
 		for tag, cidrs := range strippedV6 {
-			closed := false
-			if g := p.GroupByID(tag); g != nil && g.KillSwitch {
-				closed = true
-			}
-			if id, ok := model.ListEgressID(tag); ok && listFailClosed[id] {
-				closed = true
-			}
-			if closed {
+			if closed(tag) {
 				held = append(held, cidrs...)
 			}
 		}
 		_, plan.GuardV6, _ = classifyCIDRs(held)
+		for _, z := range strippedV6Scoped {
+			if closed(z.EgressTag) {
+				plan.GuardV6Scoped = append(plan.GuardV6Scoped, z)
+			}
+		}
 	}
 	if !opt.CollectDomainZones {
 		plan.GuardNameSets = killSwitchedNameSets(p, listFailClosed)
+		for i := range p.Rules {
+			r := &p.Rules[i]
+			byAddress := closedTag(r.Outbound) && len(r.Port)+len(r.Domain)+len(r.DomainSuffix)+len(r.GeoSite)+len(r.GeoIP) == 0
+			if !r.Disabled && !r.Default && !byAddress {
+				plan.GuardKeepPorts = append(plan.GuardKeepPorts, r.SourcePort...)
+			}
+		}
+		slices.Sort(plan.GuardKeepPorts)
+		plan.GuardKeepPorts = slices.Compact(plan.GuardKeepPorts)
 		plan.GuardNames = len(plan.GuardNameSets) > 0
+	}
+
+	for _, o := range plan.yieldDirectToCore(p) {
+		warn(o.ID, "too many addresses of the proxy lists above it lie inside its ranges: they go directly. A kill switch on those lists, or a smaller direct list, keeps them in the proxy")
+		tell(WarnRouted)
 	}
 
 	// Denormalize each zone's mark from its egress, and sort for stable output.
@@ -1346,14 +1642,14 @@ func Compile(p *model.Profile, opt Options) (*Plan, []Warning, error) {
 	default:
 		warn("offload", "unknown offload mode "+opt.Offload+" (want off|sw|hw) — skipped")
 	}
-	if len(opt.KillSwitchBlocks) > 0 {
+	if len(opt.KillSwitchBlocks)+len(plan.coreBlocked) > 0 {
 		kind := map[string]EgressKind{}
 		for _, e := range plan.Egresses {
 			kind[e.Tag] = e.Kind
 		}
 		for i := range plan.Zones {
 			z := &plan.Zones[i]
-			if kind[z.EgressTag] == EgressBlackhole && opt.KillSwitchBlocks[z.origin.Kind+":"+z.origin.ID] {
+			if kind[z.EgressTag] == EgressBlackhole && (opt.KillSwitchBlocks[z.origin.Kind+":"+z.origin.ID] || slices.Contains(plan.coreBlocked, z.origin)) {
 				z.KillSwitchBlock = true
 			}
 		}
@@ -1464,6 +1760,14 @@ func collapsePrefixes(in []netip.Prefix) []netip.Prefix {
 	return kept
 }
 
+// notInName reports a character that cannot be part of a name and has a meaning in dnsmasq's
+// configuration, a line break above all. Feeds the router fetches are clean and hand-written entries
+// are checked when saved, but a restored backup carries a list's fetched contents as they are: an entry
+// "a.com<newline>server=198.51.100.66" became a line of its own, an upstream for the whole network.
+func notInName(r rune) bool {
+	return r <= ' ' || r == 0x7f || strings.ContainsRune("#!/,=\"'\\;", r) || unicode.IsSpace(r) || unicode.IsControl(r)
+}
+
 // normalizeDomains lowercases, trims, de-dups, and drops obvious non-domain noise (comments,
 // entries with spaces, leading wildcards) from the non-IP entries of a list, producing the
 // domain set for a dnsmasq `ipset=` directive. dnsmasq matches a domain and every subdomain,
@@ -1475,7 +1779,7 @@ func normalizeDomains(in []string) []string {
 		s = strings.ToLower(strings.TrimSpace(s))
 		s = strings.TrimPrefix(s, "*.")
 		s = strings.TrimPrefix(s, ".")
-		if s == "" || strings.ContainsAny(s, " \t#!/") || !strings.Contains(s, ".") {
+		if s == "" || strings.ContainsFunc(s, notInName) || !strings.Contains(s, ".") {
 			continue
 		}
 		if !seen[s] {
@@ -1627,13 +1931,18 @@ func zoneRank(z Zone, kindByTag map[string]EgressKind, failClosed map[string]boo
 
 // assignSlots gives every tag its slot: the one prev holds for it when that is free and inside the
 // mark space, else the lowest free one, in the order given. max is the highest usable slot.
+const tailscaleSlot = 6
+
 func assignSlots(tags []string, prev map[string]int, max int) map[string]int {
 	out := make(map[string]int, len(tags))
-	taken := map[int]bool{}
+	// tailscaled marks its own packets 0x80000/0xff0000 to keep them out of its tunnel, and slot 6 has
+	// that mark: with a seventh exit Tailscale's connections took the exit's table. A new exit gets the
+	// slot only when no other is left; one that has it in the applied plan keeps it, as its table is live.
+	taken, used := map[int]bool{tailscaleSlot: len(tags) <= max}, map[int]bool{}
 	for _, tag := range tags {
-		if slot, ok := prev[tag]; ok && slot >= 0 && slot <= max && !taken[slot] {
+		if slot, ok := prev[tag]; ok && slot >= 0 && slot <= max && !used[slot] {
 			out[tag] = slot
-			taken[slot] = true
+			taken[slot], used[slot] = true, true
 		}
 	}
 	next := 0
@@ -1699,8 +2008,11 @@ func killSwitchedNameSets(p *model.Profile, listFailClosed map[string]bool) []Gu
 			open[rl.Outbound] = true
 		}
 	}
+	closedRule := func(r model.Rule) bool {
+		return model.ListKillSwitch(p, model.RoutingList{Outbound: r.Outbound})
+	}
 	for _, r := range p.Rules {
-		if g := p.GroupByID(r.Outbound); g == nil || !g.KillSwitch {
+		if !r.Disabled && !closedRule(r) {
 			open[r.Outbound] = true
 		}
 	}
@@ -1726,12 +2038,11 @@ func killSwitchedNameSets(p *model.Profile, listFailClosed map[string]bool) []Gu
 		}
 	}
 	for _, r := range p.Rules {
-		g := p.GroupByID(r.Outbound)
-		if g == nil || !g.KillSwitch {
-			continue
+		if r.Disabled || r.Default || !closedRule(r) {
+			continue // off, or the catch-all, which matches by nothing (its matchers are ignored)
 		}
 		if len(r.Domain)+len(r.DomainSuffix)+len(r.GeoSite)+len(r.GeoIP)+len(r.Port) > 0 {
-			out = append(out, GuardNameSet{Set: "kn_rule_" + nftName(r.ID), Kind: ZoneFromRule, ID: r.ID, Outbounds: []string{r.Outbound}})
+			out = append(out, GuardNameSet{Set: "kn_rule_" + nftName(r.ID), Kind: ZoneFromRule, ID: r.ID, Outbounds: []string{r.Outbound}, SrcPort: r.SourcePort})
 		}
 	}
 	return out

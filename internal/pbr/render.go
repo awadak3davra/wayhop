@@ -2,6 +2,8 @@ package pbr
 
 import (
 	"fmt"
+	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -212,6 +214,13 @@ func (pl *Plan) RenderNft() string {
 	// below — so a flow stays on its tunnel even after its dest leaves an expiring set. Peer IPs were
 	// already accepted above, so the restore can't re-pin them. See connmarkRestoreLines for why this
 	// is per-egress (nft can't express a masked meta↔ct merge).
+	if pl.hasV6() {
+		// An IPv6 reply gets no tunnel's mark back: it goes to the LAN client, whose address is a public
+		// one of the delegated prefix, and the mark sent it into the tunnel it came from (the private
+		// destinations alone are pinned to the main table). IPv4 keeps the mark: its clients are private,
+		// and a strict reverse path check that honours marks needs it.
+		fmt.Fprintf(&mb, "\t\tmeta nfproto ipv6 ct direction reply ct mark & %s != %s return\n", hexMark(pl.Mask), hexMark(wanMark))
+	}
 	for _, line := range pl.connmarkRestoreLines() {
 		fmt.Fprintf(&mb, "\t\t%s\n", line)
 	}
@@ -353,7 +362,7 @@ func (pl *Plan) RenderNft() string {
 
 	// Second pass at a LATER priority, for ICMP/UDP only. sing-box's own auto_redirect table
 	// (`table inet sing-box`, which WayHop must not edit) ends its `prerouting_udp_icmp` chain —
-	// `type filter hook prerouting priority dstnat + 2`, i.e. AFTER our mangle-priority chain —
+	// `type filter hook prerouting priority dstnat + 2` (+ 3 since 1.14), i.e. AFTER our mangle-priority chain —
 	// with `ct mark != <tun mark> meta mark set <exclude mark> ct mark set meta mark`. That is an
 	// ABSOLUTE assignment, not a masked one, so it wipes the egress mark wr_mark just set and
 	// poisons the connmark too (defeating the L2 restore above). The packet then finds no
@@ -370,19 +379,27 @@ func (pl *Plan) RenderNft() string {
 	// steers the packet. What this cannot repair is UDP/ICMP egress affinity: the engine overwrites
 	// the connmark on every packet before this chain runs, so the L2 restore can only re-adopt a
 	// flow while its destination is still in the set.
+	//
+	// The priority leaves room behind the engine's: of two chains at one priority the kernel runs the one
+	// registered last first, and at dstnat + 3 this pass tied with 1.14's chain. Whichever of the core and
+	// the plane was loaded last then decided, and with the plane last UDP lost its tunnel.
 	if classified || sourceOnly {
 		b.WriteString("\tchain wr_mark_late {\n")
 		// One step later when the plan has resolver-fed sets: their own late chain (wayhop_dns) runs at
-		// dstnat + 3, and this one has to see its marks (fastdns.go RenderNftDNS).
-		late := "dstnat + 3"
+		// lateMarkDNSPriority, and this one has to see its marks (fastdns.go RenderNftDNS).
+		late := lateMarkDNSPriority
 		if len(pl.DlistSets()) > 0 {
-			late = "dstnat + 4"
+			late = lateMarkPriority
 		}
 		fmt.Fprintf(&b, "\t\ttype filter hook prerouting priority %s; policy accept;\n", late)
 		b.WriteString("\t\tmeta l4proto != { icmp, udp, ipv6-icmp } return\n")
 		b.WriteString(mb.String())
 		b.WriteString("\t}\n")
 	}
+
+	b.WriteString(pl.unmarkReplies())
+	b.WriteString(pl.keepScoped())
+	b.WriteString(pl.keepOwnDNS())
 
 	// The flow-offload chain (wr_offload) is emitted by RenderOffload (best-effort second
 	// transaction), NOT here — see the flowtable note near the top of RenderNft.
@@ -458,12 +475,102 @@ func (pl *Plan) RenderNft() string {
 	return b.String()
 }
 
+// keepOwnDNS keeps the router's own questions to a resolver on the internet out of the core's redirect,
+// which sent them to an address where nobody answers (generator/routerdns.go). The core's config names
+// dnsmasq only; this covers a resolver under any other user. The binding to the address the packet
+// already goes to is made before the redirect's chain, as in keepScoped: that one is at priority mangle
+// (sing-box 1.13), and of two chains at one priority the kernel runs the one registered last first, so
+// at the same number a core restarted under a running plane took the questions back. "" without a TUN.
+func (pl *Plan) keepOwnDNS() string {
+	if pl.CoreTun == "" {
+		return ""
+	}
+	return "\tchain wr_dns_out {\n\t\ttype nat hook output priority mangle - 1; policy accept;\n" +
+		"\t\toifname \"lo\" return\n\t\tmeta l4proto != { tcp, udp } return\n\t\tth dport != 53 return\n" +
+		"\t\tmeta nfproto ipv4 dnat ip to ip daddr\n\t\tmeta nfproto ipv6 dnat ip6 to ip6 daddr\n\t}\n"
+}
+
+// unmarkReplies takes a tunnel's mark off a reply right before it is routed, unless it goes to a private
+// IPv4 address, which the ip rules look up in the main table (privatePinRules). Any other client's
+// reply went back into the tunnel it came from, and the connection never opened:
+//   - a client outside the private ranges: the phone of a Tailscale exit node, a LAN on 100.64.0.0/10;
+//   - every IPv6 client behind a Tailscale of 1.98 or later. wr_mark gives an IPv6 reply no mark, but
+//     Tailscale restores the connection's own (mangle prerouting, the same 0xff0000 bits), before or
+//     after wr_mark, whichever table was loaded last.
+//
+// The address is the client's own here: the reply's source NAT is undone at dstnat. "" when nothing goes to a tunnel.
+func (pl *Plan) unmarkReplies() string {
+	seen, marks := map[uint32]bool{}, []string(nil)
+	for _, e := range pl.nonWanEgresses() {
+		if e.Mark != 0 && !seen[e.Mark] {
+			seen[e.Mark] = true
+			marks = append(marks, hexMark(e.Mark))
+		}
+	}
+	if len(marks) == 0 || len(pl.Zones) == 0 {
+		return ""
+	}
+	return "\tchain wr_reply {\n\t\ttype filter hook prerouting priority " + replyUnmarkPriority + "; policy accept;\n" +
+		"\t\tct direction original return\n" +
+		"\t\tip daddr " + nftBraces(planePrivateV4) + " return\n" +
+		fmt.Sprintf("\t\tmeta mark & %s == %s meta mark set meta mark & %s\n\t}\n", hexMark(pl.Mask), nftBraces(marks), hexMark(^pl.Mask))
+}
+
+func nftBraces(items []string) string { return "{ " + strings.Join(items, ", ") + " }" }
+
+// keepScoped keeps the TCP of a device-scoped zone out of the core's redirect. The TUN cannot leave the
+// zone's destinations out (every other device's traffic to them is the core's), so the redirect took the
+// marked connection as well, and for a device known by its MAC address, which the core has no matcher
+// for, it left by the core's default route. A nat binding to the address it already goes to, made one
+// step before the redirect, ends the nat chains for the connection and the mark routes it (wr_corepin
+// does the same for the fast DNS plane). A block zone the core can match stays with the core, which
+// refuses the connection at once. "" without a TUN or such a zone.
+func (pl *Plan) keepScoped() string {
+	if pl.CoreTun == "" || pl.CorePinActive() {
+		return ""
+	}
+	kind := map[string]EgressKind{}
+	for _, e := range pl.Egresses {
+		kind[e.Tag] = e.Kind
+	}
+	marks, lines := map[uint32]bool{}, []string(nil)
+	for _, z := range pl.Zones {
+		switch {
+		case !z.SrcScoped || z.NDMPolicy != "" || z.Mark == 0:
+		case kind[z.EgressTag] != EgressBlackhole:
+			marks[z.Mark] = true
+		case len(z.SrcMAC)+len(z.SrcIface) > 0:
+			for _, m := range zoneMatches(z) {
+				lines = append(lines, fmt.Sprintf("%s meta mark & %s == %s", m, hexMark(pl.Mask), hexMark(z.Mark)))
+			}
+		}
+	}
+	for _, e := range pl.Egresses {
+		if marks[e.Mark] {
+			marks[e.Mark] = false
+			lines = append(lines, fmt.Sprintf("meta mark & %s == %s", hexMark(pl.Mask), hexMark(e.Mark)))
+		}
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\tchain wr_keep {\n\t\ttype nat hook prerouting priority dstnat - 1; policy accept;\n")
+	b.WriteString("\t\tmeta l4proto != tcp return\n\t\ttcp dport 53 return\n\t\tfib daddr type local return\n") // DNS: generator/routerdns.go
+	for _, l := range lines {
+		fmt.Fprintf(&b, "\t\t%s meta nfproto ipv4 dnat ip to ip daddr\n\t\t%s meta nfproto ipv6 dnat ip6 to ip6 daddr\n", l, l)
+	}
+	b.WriteString("\t}\n")
+	return b.String()
+}
+
 // RenderOffload renders the Phase-1b flow-offload (flowtable + the mark-gated wr_offload chain) as an
 // INCREMENTAL nft program added to the table RenderNft already created. Apply runs it as a SEPARATE,
 // best-effort `nft -f -` AFTER the core plane succeeds, so a kernel without CONFIG_NF_FLOW_TABLE
 // (flowtable rejected) or a NIC that can't do `flags offload` (hw rejected) degrades offload alone and
 // never bricks routing. Returns "" when no flowtable is configured. The forward chain returns for any
-// owned mark bit (carve-outs keep their per-packet PBR); only general (mark 0) tcp/udp is offloaded.
+// owned mark bit of the packet or its flow (carve-outs keep their per-packet PBR); only general (mark 0)
+// tcp/udp is offloaded.
 // Torn down with the whole table by RenderTeardown's `delete table` (both live in table inet pl.Table).
 func (pl *Plan) RenderOffload() string {
 	ft := pl.Flowtable
@@ -479,6 +586,7 @@ func (pl *Plan) RenderOffload() string {
 	b.WriteString(" }\n")
 	fmt.Fprintf(&b, "add chain inet %s wr_offload { type filter hook forward priority filter - 1; policy accept; }\n", pl.Table)
 	fmt.Fprintf(&b, "add rule inet %s wr_offload meta mark & %s != 0x0 return\n", pl.Table, hexMark(pl.Mask))
+	fmt.Fprintf(&b, "add rule inet %s wr_offload ct mark & %s != 0x0 return\n", pl.Table, hexMark(pl.Mask)) // an IPv6 reply carries no mark
 	fmt.Fprintf(&b, "add rule inet %s wr_offload meta l4proto { tcp, udp } flow add @ft\n", pl.Table)
 	return b.String()
 }
@@ -594,6 +702,35 @@ func (pl *Plan) privatePinRules(opt Options, v6 bool, verb string) []string {
 	return out
 }
 
+// lanV6Rules keep the LAN's own public IPv6 networks on the main table for a packet a zone that covers all
+// of IPv6 marked: the first packet of a connection from outside to a home server, or from one home
+// segment to another, has such a destination and went into the tunnel (IPv4 has the private pins above,
+// and a port forward is addressed to the router). A route of the main table counts from /48 on, the
+// largest prefix a home is delegated: the default and any broad route through another exit do not.
+// What a kill switch covers still never leaves by the provider: the guard asks no route.
+func (pl *Plan) lanV6Rules(opt Options, verb string) []string {
+	opt.withDefaults()
+	public := netip.MustParsePrefix(globalV6)
+	tabled := pl.nonWanEgresses()
+	covers := false
+	for _, z := range pl.Zones {
+		for _, c := range z.V6 {
+			p, ok := parseZonePrefix(c)
+			covers = covers || ok && p.Bits() <= public.Bits() && p.Overlaps(public) &&
+				slices.ContainsFunc(tabled, func(e Egress) bool { return e.Tag == z.EgressTag })
+		}
+	}
+	if !covers {
+		return nil
+	}
+	var out []string
+	for _, e := range tabled {
+		out = append(out, fmt.Sprintf("ip -6 rule %s to %s fwmark %s/%s lookup main suppress_prefixlength 47 priority %d",
+			verb, globalV6, hexMark(e.Mark), hexMark(pl.Mask), privatePinPref(opt)))
+	}
+	return out
+}
+
 // LegacyPrivatePinDels removes the unscoped private pins an earlier build installed (`to <cidr>
 // lookup main` at RulePref-3..-1, no fwmark). Apply runs them before its install; the exact-artifact
 // path retires them from the stored teardown. Absent is the normal outcome.
@@ -663,6 +800,7 @@ func (pl *Plan) RenderIP(opt Options) []string {
 	cmds = append(cmds, pl.unpinCommands(opt, false, "add")...)
 	if v6 {
 		cmds = append(cmds, pl.unpinCommands(opt, true, "add")...)
+		cmds = append(cmds, pl.lanV6Rules(opt, "add")...)
 	}
 	// The device-scoped direct names' mark (fast DNS plane) looks up the WAN table by a rule of its own
 	// at WayHop's priority, as a direct egress's traffic reaches it.
@@ -752,6 +890,7 @@ func (pl *Plan) ipTeardown(opt Options) []string {
 	cmds = append(cmds, pl.routedFlush(opt)...)
 	cmds = append(cmds, pl.unpinCommands(opt, false, "del")...)
 	if v6 {
+		cmds = append(cmds, pl.lanV6Rules(opt, "del")...)
 		cmds = append(cmds, pl.unpinCommands(opt, true, "del")...)
 	}
 	cmds = append(cmds, pl.privatePinRules(opt, false, "del")...)

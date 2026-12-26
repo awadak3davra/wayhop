@@ -676,6 +676,10 @@ type UserspaceEndpoint struct {
 	Reason string              // why the router's own AmneziaWG does not carry it, in words for the review
 	Code   platform.ReasonCode // the same, as a stable code
 	Remedy string              // what would let the router carry it natively, when anything would
+	// Of a KeeneticOS connection set to Automatic, what would put it on the router's own AmneziaWG: the
+	// WireGuard component, or the KeeneticOS release that takes its settings.
+	Component bool
+	Release   string
 }
 
 // KeeneticUserspace is the set of AmneziaWG endpoints KeeneticOS runs on WayHop's own AmneziaWG
@@ -732,7 +736,7 @@ func keeneticUserspaceReason(endpoint model.Endpoint, capabilities platform.Capa
 			if u.Remedy != "" {
 				u.Remedy += " Then set the connection's engine back to Automatic."
 			}
-			u.Code = platform.ReasonOperatorChoice
+			u.Code, u.Component, u.Release = platform.ReasonOperatorChoice, false, ""
 			return u, true
 		}
 		return UserspaceEndpoint{
@@ -747,25 +751,29 @@ func keeneticUserspaceReason(endpoint model.Endpoint, capabilities platform.Capa
 // Automatic: to amneziawg-go when NDM definitely cannot carry it, with the reason and what would
 // change that; otherwise it stays native (false).
 func keeneticAutomaticReason(endpoint model.Endpoint, capabilities platform.CapabilitySet) (UserspaceEndpoint, bool) {
+	create := capabilities.Get(platform.NativeOperationCapabilityID(string(endpoint.Protocol), platform.NativeCreate))
+	component := create.Reason == platform.ReasonMissingFirmwareComp
+	release := platform.KeeneticAWGSince(awg.Need(endpoint.Params))
+	update := "Update KeeneticOS to " + release + " or newer to run this connection on the router's own WireGuard."
 	generation := KeeneticAWGGeneration(capabilities)
-	if settings := beyondGeneration(endpoint, generation); len(settings) != 0 {
+	// Without the component nothing is known of what this KeeneticOS takes, and it is the first thing missing.
+	if settings := beyondGeneration(endpoint, generation); len(settings) != 0 && !component {
 		out := UserspaceEndpoint{
 			Reason: fmt.Sprintf("it uses AmneziaWG %s settings (%s) that KeeneticOS's own AmneziaWG cannot carry",
 				awg.Need(endpoint.Params), strings.Join(settings, ", ")),
-			Code: platform.ReasonPlatformUnsupported,
+			Code: platform.ReasonPlatformUnsupported, Release: release, Remedy: update,
 		}
 		if len(beyondGeneration(endpoint, keenetic.AWGGeneration)) == 0 {
 			// The writer has the arguments; this firmware release does not take them.
 			firmware := capabilities.Get(platform.CapNativeAWGGen2)
 			out.Reason = fmt.Sprintf("it uses AmneziaWG %s settings (%s): %s",
 				awg.Need(endpoint.Params), strings.Join(settings, ", "), firmware.Detail)
-			out.Remedy = firmware.Remedy
 		}
 		return out, true
 	}
 	// The firmware takes the 3.x settings, but a line cannot be written without the key and the timers
 	// the connection did not carry: WayHop's own engine runs it instead of the writer guessing them.
-	if endpoint.Protocol == model.ProtoAmneziaWG {
+	if endpoint.Protocol == model.ProtoAmneziaWG && !component {
 		if missing := keenetic.ASC31Missing(endpoint.Params); len(missing) != 0 {
 			return UserspaceEndpoint{
 				Reason: "its AmneziaWG 3.x settings lack " + strings.Join(missing, ", ") + ", which KeeneticOS's `wireguard asc` needs",
@@ -788,10 +796,14 @@ func keeneticAutomaticReason(endpoint model.Endpoint, capabilities platform.Capa
 			if why == "" {
 				why = string(capability.Reason)
 			}
-			return UserspaceEndpoint{
+			out := UserspaceEndpoint{
 				Reason: "KeeneticOS cannot run it natively (" + why + ")",
-				Code:   capability.Reason, Remedy: capability.Remedy,
-			}, true
+				Code:   capability.Reason, Remedy: capability.Remedy, Component: component,
+			}
+			if capability.Reason == platform.ReasonPlatformUnsupported && capability.Remedy != "" {
+				out.Release, out.Remedy = release, update // this KeeneticOS is older than its AmneziaWG
+			}
+			return out, true
 		}
 		return UserspaceEndpoint{}, false
 	}

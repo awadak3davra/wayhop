@@ -5,9 +5,12 @@
 # arch). So from each Go binary we emit several tiny packages that differ ONLY in that field. Add
 # subtargets here as you meet them; exotic ones use the documented --force-architecture escape hatch.
 #
+# The Entware column is the name in Entware's own opkg.conf (`arch mipsel-3.4 160`), not the name of
+# its repository (mipselsf-k3.4): opkg refuses a package stamped with anything else.
+#
 # goname  openwrt-tokens                                          | entware-token
 arm64     aarch64_cortex-a53 aarch64_cortex-a72 aarch64_generic   | aarch64-3.10
-arm       arm_cortex-a7 arm_cortex-a9 arm_cortex-a15_neon-vfpv4   | armv7sf-k3.2
-mipsle    mipsel_24kc                                             | mipselsf-k3.4
+arm       arm_cortex-a7 arm_cortex-a9 arm_cortex-a15_neon-vfpv4   | armv7-3.2
+mipsle    mipsel_24kc                                             | mipsel-3.4
 mips      mips_24kc                                               | mips-3.4
-amd64     x86_64                                                  | x86-64-3.2
+amd64     x86_64                                                  | x64-3.2

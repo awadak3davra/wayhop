@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"wayhop/internal/clash"
 )
 
 // The Routing page prints these numbers next to each rule, so every way the attribution can be wrong
@@ -40,6 +42,27 @@ func TestListIDFromRulePayload(t *testing.T) {
 func TestListIDFromRulePayload_ManualPrefixWinsOverRemote(t *testing.T) {
 	if got := listIDFromRulePayload("rsm-stream"); got != "stream" {
 		t.Errorf(`"rsm-stream" belongs to list "stream", got %q`, got)
+	}
+}
+
+// The rule text is what the core really sends (1.13.13 and 1.14.3); its rulePayload is always empty.
+func TestListOfCoreConn(t *testing.T) {
+	for rule, want := range map[string]string{
+		"rule_set=rsm-video => route(nl)":                                   "video",
+		"rule_set=[rs-video rsm-video] => route(nl)":                        "video",
+		"source_ip_cidr=192.168.77.10 rule_set=rsf-kids => route(nl)":       "kids",
+		"(source_ip_cidr=192.168.77.10) && (rule_set=rs-kids) => route(nl)": "kids",
+		"rule_set=geosite-video => route(rs-nl)":                            "",
+		"domain_suffix=rs-shop.example => route(nl)":                        "",
+		"rule_set=geosite-video rule_set=[geoip-x rsm-video] => route(nl)":  "video",
+		"final": "", "": "",
+	} {
+		if got := listOfCoreConn(&clash.Conn{Rule: rule}); got != want {
+			t.Errorf("%q: list %q, want %q", rule, got, want)
+		}
+	}
+	if got := listOfCoreConn(&clash.Conn{RulePayload: "rs-video"}); got != "video" {
+		t.Errorf("a core that fills rulePayload: %q", got)
 	}
 }
 

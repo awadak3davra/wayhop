@@ -83,11 +83,25 @@ func (adapter *exactKernelAdapter) guardProgram(plan *pbr.Plan) string {
 // learned addresses of the plan's kill-switched names, and the names hold's remaining time when the
 // core is down, all in one transaction.
 func (adapter *exactKernelAdapter) loadGuard(ctx context.Context, guard string, plan *pbr.Plan) error {
+	return adapter.loadGuardProgram(ctx, guard+pbr.GuardProofProgram(guard), plan)
+}
+
+// loadGuardAhead loads guard before plan's own rules are in. late is what completes it once they are
+// (pbr.GuardBeforePlane), the marker included: until it has run, the guard reads as absent and is loaded
+// again by whatever looks next. "" when the guard is complete already.
+func (adapter *exactKernelAdapter) loadGuardAhead(ctx context.Context, guard string, plan *pbr.Plan) (late string, err error) {
+	first, late := plan.GuardBeforePlane(guard)
+	if late == "" {
+		return "", adapter.loadGuard(ctx, guard, plan)
+	}
+	return late + pbr.GuardProofProgram(guard), adapter.loadGuardProgram(ctx, first, plan)
+}
+
+func (adapter *exactKernelAdapter) loadGuardProgram(ctx context.Context, program string, plan *pbr.Plan) error {
 	if adapter.guardTx != nil {
 		adapter.guardTx.Lock()
 		defer adapter.guardTx.Unlock()
 	}
-	program := guard + pbr.GuardProofProgram(guard)
 	if adapter.learned != nil && plan != nil {
 		program += adapter.learned(plan)
 	}
@@ -182,13 +196,20 @@ func (runner exactKernelToolRunner) Run(
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}
-	cmd.Stdout = applyHostCommandWriter{output: output, retain: true}
+	stdout := &lineKeeper{next: applyHostCommandWriter{output: output, retain: true}}
+	if n := len(args); name == executionToolIP && n >= 4 && slices.Equal(args[n-4:], []string{"route", "show", "table", "all"}) {
+		stdout.keep = defaultRouteLine
+	}
+	cmd.Stdout = stdout
 	// Retain bounded stderr too: BusyBox ip reports an idempotent delete miss only there. Without
 	// that machine evidence the recovery adapter mistakes "No such process" for a fatal command
 	// failure, rolls the authenticated PBR artifact back, and can never complete after a cold boot.
 	cmd.Stderr = applyHostCommandWriter{output: output, retain: true}
 	cmd.WaitDelay = applyHostCommandWaitDelay
 	err := cmd.Run()
+	if !errors.Is(err, exec.ErrWaitDelay) {
+		stdout.flush()
+	}
 	if output.exceededLimit() || errors.Is(err, exec.ErrWaitDelay) || runCtx.Err() != nil {
 		return "", errExactKernelArtifact
 	}
@@ -274,10 +295,11 @@ func (adapter *exactKernelAdapter) apply(
 	//    would start the names hold's timeouts again, and a plane that something keeps breaking, so
 	//    that it is reinstalled every half minute, would then hold the LAN for as long as that
 	//    lasts instead of for the hold's one period.
-	guard := adapter.guardProgram(artifact.Plan)
+	guard, guardRest := adapter.guardProgram(artifact.Plan), ""
 	if guard != "" {
 		if !adapter.guardLoaded(ctx, guard) {
-			if err := adapter.loadGuard(ctx, guard, artifact.Plan); err != nil {
+			var err error
+			if guardRest, err = adapter.loadGuardAhead(ctx, guard, artifact.Plan); err != nil {
 				return fmt.Errorf("%w: kill switch guard: %v", errExactKernelArtifact, err)
 			}
 		}
@@ -299,12 +321,12 @@ func (adapter *exactKernelAdapter) apply(
 				continue
 			}
 			if exactKernelDeviceRouteMissingDevice(command, err) {
-				// The tunnel device is not there yet (boot before the endpoint resolves, amneziawg-go
-				// being relaunched). Rolling back here deletes the nft table and the kill-switch
+				// The tunnel device is not there or not up yet (boot before the endpoint resolves,
+				// amneziawg-go being relaunched), or carries no IPv6. Rolling back here deletes the nft table and the kill-switch
 				// blackhole with every other egress's rules, which is the fail-open this plane exists
 				// to prevent. Only this route is skipped: the blackhole in the same table still
 				// installs, and restoreLostTableRoutes seeds the route once the device is up.
-				log.Printf("apply: kernel plane: %q skipped, the device does not exist yet: %v", command, err)
+				log.Printf("apply: kernel plane: %q skipped, the device does not take it now: %v", command, err)
 				continue
 			}
 			return rollback(fmt.Errorf("%w: route install: %v", errExactKernelArtifact, err))
@@ -340,6 +362,12 @@ func (adapter *exactKernelAdapter) apply(
 			if _, err := adapter.runner.Run(ctx, prog, "nft", "-f", "-"); err != nil {
 				return rollback(fmt.Errorf("%w: fast path sets: %v", errExactKernelArtifact, err))
 			}
+		}
+	}
+	// The marks are this plan's from here on.
+	if guardRest != "" {
+		if _, err := adapter.runner.Run(ctx, guardRest, "nft", "-f", "-"); err != nil {
+			return rollback(fmt.Errorf("%w: kill switch guard: %v", errExactKernelArtifact, err))
 		}
 	}
 	for _, command := range cleanups {
@@ -594,25 +622,31 @@ func validExactKernelPresentArtifact(artifact executionKernelArtifactV1) bool {
 // The postcheck's marker follows the rendering, so the first reconcile after an upgrade reinstalls
 // the plane once in the new form.
 func rerenderKernelArtifact(artifact executionKernelArtifactV1) executionKernelArtifactV1 {
+	out, note := rerenderedKernelArtifact(artifact)
+	if note != "" {
+		log.Print(note)
+	}
+	return out
+}
+
+// rerenderedKernelArtifact is rerenderKernelArtifact with what it has to say to the log.
+func rerenderedKernelArtifact(artifact executionKernelArtifactV1) (executionKernelArtifactV1, string) {
 	if artifact.Action != ExecutionEnsurePresent || artifact.Ipset != nil || artifact.Plan == nil ||
 		artifact.Renderer == kernelRendererID() || validExactKernelPresentArtifact(artifact) ||
 		!validExecutionToolIdentity(artifact.NFTTool, executionToolNFT) ||
 		!validExecutionToolIdentity(artifact.IPTool, executionToolIP) {
-		return artifact
+		return artifact, ""
 	}
-	// Only plans whose shape every build renders alike are re-rendered: hybrid and
-	// fast without the resolver plane. A fast plan with the resolver plane (routing mode fast, Phase 2,
-	// never released) from another build carries choices this build may refuse (which lists are routed
-	// by tables, which stay in nft): it is not re-rendered, and Diagnostics asks for one Apply.
-	if fastPlanOfAnotherBuild(artifact) {
-		log.Printf("apply: the stored fast-mode plane was planned by another build; it is not re-rendered: Apply once to plan it again")
-		return artifact
+	// A fast plan also says which large lists are routed by a table. One this build would have kept in
+	// nft (a kill switch's, a device's) is not rendered again: Diagnostics asks for one Apply. Every
+	// other fast plan is, or a reboot after an update would leave the lists on the provider's route.
+	if why := artifact.Plan.ForeignRoutedZone(); why != "" {
+		return artifact, "apply: the stored fast-mode plane was planned by another build in a way this one does not run (" + why + "): Apply once to plan it again"
 	}
 	// The stored bytes must still prove the stored plan: a plan changed beside an old
 	// rendering is not made executable here; it takes a fresh Review and Apply.
 	if why := renderingDisagrees(artifact); why != "" {
-		log.Printf("apply: the stored kernel plane was rendered by another build and its plan does not match that rendering (%s); a new Review and Apply is needed", why)
-		return artifact
+		return artifact, "apply: the stored kernel plane was rendered by another build and its plan does not match that rendering (" + why + "); a new Review and Apply is needed"
 	}
 	out := artifact
 	out.Nft = []byte(artifact.Plan.RenderNft())
@@ -624,15 +658,19 @@ func rerenderKernelArtifact(artifact executionKernelArtifactV1) executionKernelA
 	// (an IPv6 blackhole at an older metric would otherwise outrank the tunnel's route and stay).
 	out.Retire = append(append([]string(nil), artifact.Retire...), supersededKernelCommands(artifact.IP, out.IP)...)
 	if validExactKernelPresentArtifact(out) {
-		log.Printf("apply: the stored kernel plane was rendered by an older build; re-rendered from its plan")
+		return out, "apply: the stored kernel plane was rendered by an older build; re-rendered from its plan"
 	}
-	return out
+	return out, ""
 }
 
-// staleFastPlan reports a stored fast plan of another build whose rendering this build would not run
-// as stored (it renders differently now), so it waits for an Apply.
+// staleFastPlan reports a stored fast plan of another build that this build runs neither as stored nor
+// rendered again, so it waits for an Apply.
 func staleFastPlan(a executionKernelArtifactV1) bool {
-	return a.Action == ExecutionEnsurePresent && a.Ipset == nil && fastPlanOfAnotherBuild(a) && !validExactKernelPresentArtifact(a)
+	if a.Action != ExecutionEnsurePresent || a.Ipset != nil || !fastPlanOfAnotherBuild(a) {
+		return false
+	}
+	re, _ := rerenderedKernelArtifact(a)
+	return !validExactKernelPresentArtifact(re)
 }
 
 // fastPlanOfAnotherBuild reports a stored plan of the fast DNS plane (or one carrying its routed
@@ -709,6 +747,11 @@ func renderingDisagrees(a executionKernelArtifactV1) string {
 		}
 		if e.Kind == pbr.EgressInterface && e.Iface != "" && !strings.Contains(ip, "dev "+e.Iface+" ") {
 			return "egress " + e.Tag + "'s device is not in the rendering"
+		}
+	}
+	for _, r := range a.Plan.RoutedZones(exactKernelOptions()) {
+		if !strings.Contains(ip+"\n", fmt.Sprintf(" table %d priority %d\n", r.Table, r.Pref)) {
+			return "zone " + r.Zone.Name + "'s table is not in the rendering"
 		}
 	}
 	// Each prefix as a whole element of the old program, not a substring of one.
@@ -788,8 +831,10 @@ func exactKernelAlreadyAbsent(command string, err error) bool {
 	if strings.HasPrefix(command, "ip ") && exactKernelIPCleanupCommand(command) {
 		// BusyBox uses both RTNETLINK spellings for an already-absent rule/route. A missing
 		// executable remains fatal because the errors.Is checks above run before text matching.
-		fragments = append(fragments, "no such process", "no such file or directory",
-			"cannot find device", "no such device")
+		fragments = append(fragments, "no such process", "no such file or directory")
+		if pbr.SaysNoDevice(message) {
+			return true
+		}
 	}
 	for _, fragment := range fragments {
 		if strings.Contains(message, fragment) {
@@ -801,23 +846,30 @@ func exactKernelAlreadyAbsent(command string, err error) bool {
 
 // exactKernelDeviceRouteMissingDevice reports whether err is the one install failure that is not a
 // fault of the plane: a per-egress `ip [-6] route replace default dev <iface> table <n>` answered
-// with the device being absent. Any other command, and any other error on that command, stays fatal.
+// with the device being absent, down (ENETDOWN) or, for IPv6, without it (EACCES). Any other command,
+// and any other error on that command, stays fatal.
 func exactKernelDeviceRouteMissingDevice(command string, err error) bool {
-	if err == nil || errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
+	if err == nil || errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
 		return false
 	}
 	name, args, ok := exactKernelCommand(command)
 	if !ok || name != executionToolIP {
 		return false
 	}
-	if len(args) != 0 && args[0] == "-6" {
+	v6 := len(args) != 0 && args[0] == "-6"
+	if v6 {
 		args = args[1:]
 	}
 	if len(args) != 7 || !slices.Equal(args[:4], []string{"route", "replace", "default", "dev"}) || args[5] != "table" {
 		return false
 	}
+	// iproute2 prints the kernel's own sentence, BusyBox only the errno's.
+	fragments := []string{"is not up", "network is down"}
+	if v6 {
+		fragments = append(fragments, "ipv6 is disabled", "permission denied")
+	}
 	message := strings.ToLower(err.Error())
-	return strings.Contains(message, "cannot find device") || strings.Contains(message, "no such device")
+	return pbr.SaysNoDevice(message) || slices.ContainsFunc(fragments, func(f string) bool { return strings.Contains(message, f) })
 }
 
 // exactKernelRuleAlreadyPresent reports whether err is an `ip [-6] rule add` refused because the

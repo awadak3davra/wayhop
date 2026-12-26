@@ -145,7 +145,7 @@ func TestAuthPasswordChangeEnforcesTheSetupPolicy(t *testing.T) {
 	_, handler, cfgPath := authTestServer(t)
 	cookie, csrf := setupAuth(t, handler, false, nil)
 
-	for _, weak := range []string{"short", strings.Repeat("x", authPasswordMinBytes-1), "  padded password  "} {
+	for _, weak := range []string{"short", strings.Repeat("x", authPasswordMinChars-1), strings.Repeat("й", authPasswordMinChars-1), "  padded password  "} {
 		body := `{"current_password":"` + authTestPassword + `","new_password":"` + weak + `"}`
 		response := authRequest(t, handler, http.MethodPost, "/api/auth/password", body, cookie, csrf, false)
 		if response.Code != http.StatusBadRequest {

@@ -2,7 +2,9 @@ package server
 
 import (
 	"net"
+	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 )
@@ -20,6 +22,10 @@ import (
 type hostDecider struct {
 	configured func() []string // operator's allowed_hosts
 	anyHost    func() bool     // explicit compatibility opt-out
+	// tlsOnly is names allowed over TLS only: the panel certificate's (allowConn). nil: none.
+	tlsOnly func() []string
+	// refused answers a person whose page was refused (hostrefused.go), false for everything else. nil: nobody.
+	refused func(http.ResponseWriter, *http.Request) bool
 
 	mu       sync.Mutex
 	local    map[string]struct{} // literal IPs currently on this machine
@@ -50,10 +56,8 @@ func (d *hostDecider) allow(host string) bool {
 	if h == "" {
 		return false
 	}
-	for _, c := range d.configured() {
-		if n := normalizeHost(c); n != "" && n == h {
-			return true
-		}
+	if d.matches(d.configured(), h) {
+		return true
 	}
 	if ip := net.ParseIP(h); ip != nil {
 		if ip.IsLoopback() {
@@ -62,6 +66,52 @@ func (d *hostDecider) allow(host string) bool {
 		return d.isLocalAddr(h)
 	}
 	return d.isLocalName(h)
+}
+
+// allowConn is allow for a request that came over TLS (tls) or plain HTTP. The panel certificate's
+// own names (tlsOnly) are let in over TLS only: whoever controls their public DNS (the DuckDNS
+// account, the name service's zone) could otherwise rebind them to the router over plain HTTP with no
+// certificate at all, so with no trace in the CT logs. Over TLS the browser holds them to a
+// certificate for the name.
+func (d *hostDecider) allowConn(host string, tls bool) bool {
+	if d.allow(host) {
+		return true
+	}
+	if !tls || d.tlsOnly == nil {
+		return false
+	}
+	h := normalizeHost(host)
+	return h != "" && d.matches(d.tlsOnly(), h)
+}
+
+// matches reports whether h is one of names, or spells one of this router's own private addresses
+// under a wildcard entry ("*.<label>.<zone>", the name service's certificate): never any name under
+// the zone an attacker could make.
+func (d *hostDecider) matches(names []string, h string) bool {
+	for _, c := range names {
+		n := normalizeHost(c)
+		if n != "" && n == h {
+			return true
+		}
+		if zone, ok := strings.CutPrefix(n, "*."); ok && zone != "" && d.isDashedLocal(h, zone) {
+			return true
+		}
+	}
+	return false
+}
+
+// isDashedLocal reports whether h is "<a>-<b>-<c>-<d>.<zone>" for a private IPv4 address currently
+// assigned to an interface.
+func (d *hostDecider) isDashedLocal(h, zone string) bool {
+	first, ok := strings.CutSuffix(h, "."+zone)
+	if !ok || first == "" || strings.Contains(first, ".") {
+		return false
+	}
+	ip := net.ParseIP(strings.ReplaceAll(first, "-", ".")).To4()
+	if ip == nil || !ip.IsPrivate() || strings.ReplaceAll(ip.String(), ".", "-") != first {
+		return false
+	}
+	return d.isLocalAddr(ip.String())
 }
 
 // isLocalAddr reports whether h is an IP literal currently assigned to an interface.

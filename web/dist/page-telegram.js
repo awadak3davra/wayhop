@@ -280,6 +280,9 @@ async function telegramManage(onChange) {
       const m = e.message || "";
       if (/^telegram: the token should look like/.test(m)) { fieldError(tokenInput, t("The token looks like 123456789:AA… — copy it from @BotFather.")); tokenInput.focus(); }
       else if (/^telegram: the Bot API server /.test(m)) { fieldError(apiBase, t("Enter a full address such as https://api.example.com, with no spaces.")); openFoldsAround(apiBase); apiBase.focus(); }
+      // A changed Bot API server without the token again (errTokenFollowsServer): an English toast too.
+      // A saved token hides the field behind "Replace token": opened here, so there is a field to type in.
+      else if (/^to use a different Bot API server, enter the bot token again/.test(m)) { tokenInput.dataset.replacing = "1"; renderToken(); fieldError(tokenInput, t("A different Bot API server needs the bot token again: the token is sent to that server.")); tokenInput.focus(); }
       else toast(m, "err");
     }
     finally { btn.disabled = false; }
@@ -322,8 +325,10 @@ async function telegramManage(onChange) {
   // where there is room, a line under it.
   const roleHint = key => t((TG_ROLES.find(r => r[0] === key) || TG_ROLES[0])[2]);
   // A channel only receives alerts: its subscribers can press its buttons without being in it.
+  // data-nodirty: a role is saved the moment it is picked (or, for a stranger and a pairing, is no
+  // setting at all), so it is no edit for "Close without saving?" to ask about.
   const roleSelect = (value, isGroup, isChannel) => {
-    const s = el("select", {});
+    const s = el("select", { "data-nodirty": "" });
     TG_ROLES.forEach(([key, label]) => {
       const o = el("option", { value: key }, t(label));
       if ((key === "owner" && isGroup) || (isChannel && key !== "alerts")) o.disabled = true;
@@ -347,15 +352,16 @@ async function telegramManage(onChange) {
       const role = roleSelect(c.role, isGroup, c.type === "channel");
       role.setAttribute("aria-label", t("Role of {0}", c.name || c.id));
       role.addEventListener("change", async () => {
-        try { model = await api.put("/api/telegram/chats/" + c.id, { role: role.value }); renderLive(); changed(); dlg.markClean(); }
+        // No markClean: this saves the role only, and it forgot the unsaved form (alerts, quiet hours).
+        try { model = await api.put("/api/telegram/chats/" + c.id, { role: role.value }); renderLive(); changed(); }
         catch (e) { toast(e.message, "err"); role.value = c.role; }
       });
-      const langSel = el("select", { "aria-label": t("Language of {0}", c.name || c.id) },
+      const langSel = el("select", { "data-nodirty": "", "aria-label": t("Language of {0}", c.name || c.id) },
         el("option", { value: "en" }, "English"), el("option", { value: "ru" }, "Русский"),
         el("option", { value: "uk" }, "Українська"));
       langSel.value = c.lang || "en";
       langSel.addEventListener("change", async () => {
-        try { model = await api.put("/api/telegram/chats/" + c.id, { lang: langSel.value }); changed(); dlg.markClean(); }
+        try { model = await api.put("/api/telegram/chats/" + c.id, { lang: langSel.value }); changed(); }
         catch (e) { toast(e.message, "err"); }
       });
       const drop = el("button", { class: "btn btn-sm btn-danger", type: "button" }, t("Disconnect"));
@@ -367,7 +373,7 @@ async function telegramManage(onChange) {
       });
       chatsBox.appendChild(el("div", { class: "tg-chat" },
         el("div", { class: "tg-chat-who" },
-          el("span", { class: "tg-chat-name" }, (isGroup ? "👥 " : "👤 ") + (c.name || String(c.id))),
+          el("span", { class: "tg-chat-name" }, isGroup ? "👥 " : "👤 ", el("bdi", {}, c.name || String(c.id))),
           el("span", { class: "hint" }, c.paired_at ? t("paired {0}", tgAgo(new Date(c.paired_at * 1000).toISOString())) : "")),
         role, langSel, drop));
     });
@@ -398,7 +404,10 @@ async function telegramManage(onChange) {
       });
       strangersBox.appendChild(el("div", { class: "tg-chat" },
         el("div", { class: "tg-chat-who" },
-          el("span", { class: "tg-chat-name" }, (isGroup ? "👥 " : "👤 ") + s.name + (s.username ? " @" + s.username : "")),
+          el("span", { class: "tg-chat-name" }, isGroup ? "👥 " : "👤 ", el("bdi", {}, s.name)),
+          // Anyone can call themselves "Mum @mums_name": the username, which cannot be made up, and the
+          // chat's number stand apart from the name.
+          el("span", { class: "hint" }, (s.username ? "@" + s.username + " · " : isGroup ? "" : t("no username") + " · ") + "ID " + s.chat_id),
           el("span", { class: "hint" }, t("wrote {0} · {1} message(s)", tgAgo(s.last_seen), s.attempts))),
         role, allow, dismiss));
     });
@@ -494,7 +503,9 @@ async function telegramManage(onChange) {
     if (!(model.chats || []).length) return t("Connect a chat first.");
     return "";
   };
-  const pairReason = () => model.has_token ? "" : t("Save the bot token first.");
+  // A bot switched off reads no messages: a code issued then went unanswered for its ten minutes.
+  const pairReason = () => !model.has_token ? t("Save the bot token first.")
+    : model.enabled === false ? t("Switch the bot on first: while it is off it does not read the code.") : "";
   testBtn.addEventListener("click", async () => {
     testBtn.disabled = true;
     try {
@@ -746,11 +757,19 @@ async function tgBridgeManage(onChange) {
       renderLive();
       toast(t("Saved."), "ok");
       changed();
-      if (dlg) dlg.markClean(); // saved: closing the dialog now loses nothing
+      // Saved: closing the dialog now loses nothing. Not after "New secret", which sends the stored
+      // settings and leaves the form's unsaved edits unsaved.
+      if (dlg && btn === save) dlg.markClean();
     } catch (e) { toast(e.message, "err"); }
     finally { btn.disabled = false; }
   };
-  save.addEventListener("click", () => put(save, tgBridgeBody(f)));
+  save.addEventListener("click", () => {
+    // QA-261: said at the field, before the request: 80 came back as the daemon's English ("port 80 is
+    // out of range (1024-65535; …)"), and 1.5 was read as port 1. Blank is the default (1443).
+    const p = f.port.value.trim(), n = Number(p);
+    if (!checkFields([[f.port, !p || (Number.isInteger(n) && n >= 1024 && n <= 65535) ? "" : t("Enter a port from 1024 to 65535: the bridge runs without root.")]])) return;
+    put(save, tgBridgeBody(f));
+  });
   // A new secret changes only the secret: the saved settings go back as they are, whatever the form
   // holds unsaved. Every link handed out so far stops working, hence the question first.
   regen.addEventListener("click", async () => {
@@ -787,4 +806,26 @@ async function tgBridgeManage(onChange) {
     } catch (_) { /* the next tick tries again; the dialog keeps what it has */ }
   }, 3000);
   return dlg;
+}
+
+// The alert webhook of Settings (internal/server/webhook.go): its hint and button, and what the daemon says of
+// it in the reader's language. Here and not in app.js because only Settings needs them.
+ERR_KINDS.unshift(
+  [/webhook cannot point at the router itself/i, L("A webhook cannot point at the router itself or at a service address. Enter another device's address or a public one.")],
+  [/webhook's name leads inside the local network/i, L("This name leads inside your network. For a device at home enter its IP address instead of the name.")],
+  [/webhook redirects elsewhere/i, L("This address redirects elsewhere, and a redirect loses the message. Enter the final address.")],
+  [/webhook answered HTTP (\d+)/i, m => t("The address answered HTTP {0} and did not take the message. Check the address.", m[1])]);
+function webhookTestFill(slot, input) {
+  const btn = el("button", { class: "btn btn-sm", type: "button", style: "margin-top:8px" }, t("Send a test message"));
+  btn.addEventListener("click", async () => {
+    if (!isHTTPUrl(input.value.trim())) { toast(t("Webhook URL must start with http:// or https://."), "err"); input.focus(); return; }
+    btn.disabled = true;
+    try {
+      const r = await api.post("/api/watchdog/test", { notify_url: input.value.trim() });
+      if (r.ok) toast(t("The webhook accepted the test message."), "ok"); else toast(r.error, "err");
+    } catch (e) { toast(e.message, "err"); }
+    finally { btn.disabled = false; }
+  });
+  slot.replaceChildren(el("div", { class: "hint", style: "margin-top:6px" },
+    t("WayHop POSTs {\"text\":\"…\"} there when the core crashes, a test Apply is rolled back, or routing or the kill switch changes. A device at home works too, e.g. Home Assistant.")), btn);
 }

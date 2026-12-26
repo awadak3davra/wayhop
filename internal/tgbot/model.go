@@ -64,8 +64,9 @@ type Backend interface {
 	// ApplyPreview reviews the saved changes the way Review & Apply does.
 	ApplyPreview(ctx context.Context) (ApplyPreview, error)
 	// ApplyTest applies the reviewed revision as a test (the fail-safe window, not saved),
-	// acknowledging the findings the review listed as needing it.
-	ApplyTest(ctx context.Context, rev string) error
+	// acknowledging acks, the findings the owner was shown (ApplyPreview.Acks), and no other:
+	// ErrReviewChanged when the review holds another one by now, or describes another revision.
+	ApplyTest(ctx context.Context, rev string, acks []string) error
 	// SetRouting is the panel's routing switch: on=false takes WayHop's routing off the router (the
 	// tunnels stay up, unrouted, and every client goes out through the WAN), on=true restores the
 	// last applied configuration. The configuration itself is not touched either way.
@@ -78,6 +79,10 @@ type Backend interface {
 	UpdateCheck(ctx context.Context) UpdateInfo
 	// UpdateInstall downloads, verifies and swaps in WayHop version, then restarts the service.
 	UpdateInstall(ctx context.Context, version string) (UpdateResult, error)
+
+	// Say is one of the router's own sentences (a finding's title, a refusal) as the panel words it in
+	// lang, unchanged when its dictionary has none.
+	Say(lang, sentence string) string
 
 	// ClaimDigest records that the daily summary for day ("2006-01-02", the router's date) is going
 	// out and reports whether it had not been already. The record outlives the process, so a daemon
@@ -95,9 +100,10 @@ type UpdateInfo struct {
 	NoChannel bool   // the release list is not published: this build does not self-update
 	Auto      bool   // auto-update is on
 	Err       string // the check failed, in a sentence
+	Busy      bool   // an update is being installed or judged now: nothing else is known until it ends
 	// Note is the last update's outcome when it is news: a rollback or a failure the update
-	// supervisor recorded (the daemon's sentence).
-	Note string
+	// supervisor recorded, in the reader's language; nil = none.
+	Note func(lang string) string `json:"-"`
 }
 
 // UpdateResult is what an install did.
@@ -127,6 +133,21 @@ type ApplyPreview struct {
 	MayInterrupt bool     // connections may drop briefly
 	Blockers     []string // titles of findings that block an Apply; the panel is where they are fixed
 	Confirms     []string // titles of findings an Apply acknowledges
+	Acks         []string // the ids of those findings
+}
+
+// ErrReviewChanged refuses an Apply whose question no longer says what it would do: the configuration
+// changed, or the review found something nobody was asked about.
+var ErrReviewChanged = errors.New("the review changed since the question was asked, so nothing was changed")
+
+// DaemonError is a refusal in the router's own sentences: what is wrong, and what to do about it.
+type DaemonError struct{ Message, Remedy string }
+
+func (e *DaemonError) Error() string {
+	if e.Remedy == "" {
+		return e.Message
+	}
+	return e.Message + ". " + e.Remedy
 }
 
 // ErrBadTarget is the refusal of a target that is not a hostname or an IP address.
@@ -264,6 +285,13 @@ type Pulse struct {
 	FailSafe       FailSafePulse
 	Mem            MemPulse
 	Disk           DiskPulse
+	Update         UpdatePulse
+}
+
+// UpdatePulse is a WayHop update that was rolled back or failed since this daemon started.
+type UpdatePulse struct {
+	At  int64                    // when, which tells one result from the next
+	Say func(lang string) string `json:"-"` // what happened, in the reader's language; nil = no news
 }
 
 // CorePulse is the crash-restart supervisor's view of sing-box.
@@ -323,8 +351,9 @@ type BootInfo struct {
 	RouterUp    time.Duration // the router's uptime when the daemon started; 0 = unknown
 	LastSeen    time.Time     // the last heartbeat before this start; zero = none recorded
 	Version     string
-	// UpdateNote is an update rolled back or failed just before this start (the daemon's sentence).
-	UpdateNote string
+	// UpdateNote is an update rolled back or failed just before this start, in the reader's language;
+	// nil = none.
+	UpdateNote func(lang string) string `json:"-"`
 }
 
 // Store persists the bot's settings. Update runs fn on a copy and saves the result atomically.
@@ -448,7 +477,8 @@ type Rates struct {
 type Changes struct {
 	Known   bool // false: could not be read (the configuration was being written)
 	Pending bool
-	Count   int // number of changes when the review could count them, 0 = not counted
+	Never   bool // no configuration was ever applied on this router
+	Count   int  // number of changes when the review could count them, 0 = not counted
 }
 
 // FeedIssue is a routing list whose feed failed its last refresh. The list keeps the content it last
@@ -525,6 +555,7 @@ type Health int
 // Headline verdicts, from best to worst.
 const (
 	HealthGood Health = iota
+	HealthNotSetUp
 	HealthRoutingOff
 	HealthTesting
 	HealthDegraded
@@ -540,6 +571,9 @@ func (s Status) Verdict() Health {
 	case s.Routing.Off:
 		// Switched off on purpose: the stopped core and the exits it carried are not news.
 		return HealthRoutingOff
+	case s.Changes.Never && !s.Core.Running && up == 0 && !s.FailSafe.Armed:
+		// Nothing was applied yet, so nothing of WayHop's carries traffic: neither well nor badly.
+		return HealthNotSetUp
 	case coreDown:
 		return HealthDown
 	case s.LocalFault:

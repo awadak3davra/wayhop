@@ -1,7 +1,7 @@
 package server
 
 import (
-	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,11 +11,13 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,6 +26,7 @@ import (
 	"time"
 	"unicode"
 
+	"wayhop/internal/cidrfeed"
 	"wayhop/internal/config"
 	"wayhop/internal/generator"
 	"wayhop/internal/importer"
@@ -162,6 +165,26 @@ func liteProfileOf(p model.Profile, checkedAt func(id string) int64) liteProfile
 	return out
 }
 
+// restoredProfile is a profile read from a file someone chose. null, {} and any other JSON object decode
+// into an empty profile without an error, an empty profile is a valid one, and replacing the stored one
+// with it erases every connection, group, rule, list and DNS setting with a 200 "restored". So found says
+// whether the object is a profile at all: WayHop always writes "endpoints", null when there are none.
+type restoredProfile struct {
+	model.Profile
+	found bool
+}
+
+func (p *restoredProfile) UnmarshalJSON(b []byte) error {
+	var has struct {
+		Endpoints json.RawMessage `json:"endpoints"`
+	}
+	if err := json.Unmarshal(b, &has); err != nil {
+		return err
+	}
+	p.found = has.Endpoints != nil
+	return json.Unmarshal(b, &p.Profile)
+}
+
 // handleRestoreProfile replaces the ENTIRE routing profile (endpoints/groups/rules/lists) from an
 // uploaded backup — the JSON that GET /api/profile returns. store.Replace validates it before it
 // lands (a bad backup is rejected, the current profile untouched), and persists atomically; the
@@ -169,27 +192,20 @@ func liteProfileOf(p model.Profile, checkedAt func(id string) int64) liteProfile
 // for the daemon config — together they let a user back up + restore or migrate a full WayHop
 // setup. POST /api/profile.
 func (s *Server) handleRestoreProfile(w http.ResponseWriter, r *http.Request) {
-	var raw json.RawMessage
-	if err := decodeJSONBody(r.Body, &raw); err != nil {
+	var body restoredProfile
+	if err := decodeJSONBody(r.Body, &body); err != nil {
 		if writeBodyTooLarge(w, err, "the profile") {
 			return
 		}
 		writeErr(w, http.StatusBadRequest, "invalid profile JSON")
 		return
 	}
-	// A body of null decodes into an empty profile without an error, and replacing the profile with it
-	// would erase every connection, group, rule, list and DNS setting with a 200 "restored". A restore
-	// is a profile object or nothing.
-	if t := bytes.TrimSpace(raw); len(t) == 0 || t[0] != '{' {
-		writeErr(w, http.StatusBadRequest, "invalid profile JSON: the body must be a profile object")
+	if !body.found {
+		writeErr(w, http.StatusBadRequest, "this is not a WayHop profile (it has no \"endpoints\"): nothing was changed")
 		return
 	}
-	var p model.Profile
-	if err := json.Unmarshal(raw, &p); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid profile JSON")
-		return
-	}
-	if err := s.store.Replace(p); err != nil {
+	p := body.Profile
+	if err := s.store.Restore(p); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid profile: "+err.Error())
 		return
 	}
@@ -219,6 +235,10 @@ func (s *Server) handleUpsertEndpoint(w http.ResponseWriter, r *http.Request) {
 	e.TLS.CanonicalizePins()
 	cur := s.store.Profile()
 	if msg := wgFieldProblem(cur.EndpointByID(e.ID), e); msg != "" {
+		writeErr(w, http.StatusBadRequest, msg)
+		return
+	}
+	if msg := realityKeyProblem(cur.EndpointByID(e.ID), e); msg != "" {
 		writeErr(w, http.StatusBadRequest, msg)
 		return
 	}
@@ -296,7 +316,7 @@ func (s *Server) saveEndpoint(ctx context.Context, e model.Endpoint, q url.Value
 	e.Origin = ""
 	stored := s.store.Profile()
 	if cur := stored.EndpointByID(e.ID); cur != nil && cur.Origin != "" &&
-		importer.ContentKey(*cur) == importer.ContentKey(e) {
+		importer.ContentKey(*cur) == importer.ContentKey(e) && importer.AgreedKey(*cur) == importer.AgreedKey(e) {
 		e.Origin = cur.Origin
 	}
 	// The same for the XHTTP hold: the form does not send it, and an edit that leaves the endpoint off
@@ -313,23 +333,8 @@ func (s *Server) saveEndpoint(ctx context.Context, e model.Endpoint, q url.Value
 	if strings.TrimSpace(e.ID) == "" {
 		return fail(http.StatusBadRequest, "endpoint id is required")
 	}
-	if code, msg := s.gateEndpoint(ctx, e); code != 0 {
+	if code, msg := s.endpointSaveProblem(ctx, &stored, e); code != 0 {
 		return fail(code, msg)
-	}
-	if msg := s.underlayCarrierProblem(e); msg != "" {
-		return fail(http.StatusUnprocessableEntity, msg)
-	}
-	// Enabled, an endpoint the core cannot load fails model.Validate and with it every Apply of the
-	// whole profile. Refuse it here, where the caller can still fix it, as the gate does.
-	if e.Enabled {
-		if p := model.EndpointParamProblem(&e); p != "" {
-			name := e.Name
-			if name == "" {
-				name = e.ID
-			}
-			return fail(http.StatusUnprocessableEntity, fmt.Sprintf("%s (%s): %s. Save it disabled if you need to retain it as a draft.",
-				name, e.Protocol, p))
-		}
 	}
 	refused := func(err error, code int) (int, any) {
 		if isStale(err) {
@@ -360,7 +365,12 @@ func (s *Server) saveEndpoint(ctx context.Context, e model.Endpoint, q url.Value
 			return done(saved)
 		}
 	}
-	saved, err := s.store.UpsertEndpointAt(e, rev)
+	// ?at=N: a new connection goes in at index N (Undo of a delete puts it back where it was).
+	pos := -1
+	if v, err := strconv.Atoi(q.Get("at")); err == nil && v >= 0 {
+		pos = v
+	}
+	saved, err := s.store.UpsertEndpointInto(e, rev, pos)
 	if err != nil {
 		if isStale(err) {
 			return http.StatusPreconditionFailed, staleBody("This connection")
@@ -384,6 +394,47 @@ func (s *Server) saveEndpoint(ctx context.Context, e model.Endpoint, q url.Value
 		return fail(http.StatusBadRequest, err.Error())
 	}
 	return done(saved)
+}
+
+// endpointSaveProblem is what refuses to save e into stored whatever else the save does, as a status
+// and a reason; 0 is nothing. The preview of an update from a file asks it too, so what the preview
+// shows as possible is what the save accepts.
+func (s *Server) endpointSaveProblem(ctx context.Context, stored *model.Profile, e model.Endpoint) (int, string) {
+	// Switching on a Reality connection whose key cannot work is refused like saving it new. The
+	// import stores such a link switched off, with the reason; the list's switch is a PATCH that never
+	// passed the form's check, so it turned the connection on and the generator rendered plain TLS.
+	// Asked before the host's capabilities: what is wrong with the connection itself comes first.
+	if cur := stored.EndpointByID(e.ID); cur != nil && !cur.Enabled && e.Enabled {
+		if msg := realityKeyProblem(nil, e); msg != "" {
+			return http.StatusBadRequest, msg
+		}
+	}
+	if code, msg := s.gateEndpoint(ctx, e); code != 0 {
+		return code, msg
+	}
+	if msg := s.underlayCarrierProblem(e); msg != "" {
+		return http.StatusUnprocessableEntity, msg
+	}
+	// The carrier's probe and timers, when they change: only model.Validate judged them, at Apply, so
+	// "retry 10" was saved and then held every Apply back until the tunnel was found and fixed.
+	if cur := stored.EndpointByID(e.ID); cur == nil || !reflect.DeepEqual(cur.Carrier, e.Carrier) {
+		if err := model.CarrierSettingsProblem(e); err != nil {
+			return http.StatusUnprocessableEntity, err.Error()
+		}
+	}
+	// Enabled, an endpoint the core cannot load fails model.Validate and with it every Apply of the
+	// whole profile. Refuse it here, where the caller can still fix it, as the gate does.
+	if e.Enabled {
+		if p := model.EndpointParamProblem(&e); p != "" {
+			name := e.Name
+			if name == "" {
+				name = e.ID
+			}
+			return http.StatusUnprocessableEntity, fmt.Sprintf("%s (%s): %s. Save it disabled if you need to retain it as a draft.",
+				name, e.Protocol, p)
+		}
+	}
+	return 0, ""
 }
 
 // gateEndpoint refuses an ENABLED endpoint unless the host can execute the exact engine/protocol
@@ -439,21 +490,60 @@ func (s *Server) gateEndpoint(ctx context.Context, e model.Endpoint) (int, strin
 		return http.StatusUnprocessableEntity, err.Error() +
 			" Save it disabled if you need to retain it as a draft."
 	}
-	return s.gateCapabilities(e, requirements, s.capabilitySet(ctx, false))
+	set := s.capabilitySet(ctx, false)
+	code, msg := s.gateCapabilities(e, requirements, set)
+	if code != 0 && time.Since(set.ProbedAt) > gateReprobeAfter {
+		// The refusal says what to install. Someone who has just done it by hand was refused with the same
+		// words for as long as the observation is kept (capStaleAfter), so a "no" is only given on a fresh one.
+		code, msg = s.gateCapabilities(e, requirements, s.capabilitySet(ctx, true))
+	}
+	return code, msg
+}
+
+// gateReprobeAfter is how old an observation a refused save still trusts: enough for a bulk import full of
+// refused connections to look at the router once.
+const gateReprobeAfter = 5 * time.Second
+
+// routerMakesTunnels reports whether an Apply makes WayHop's own WireGuard and AmneziaWG tunnels as
+// interfaces of the router's. On OpenWrt that takes the firewall zone they join (NativeFirewallZone, set in
+// config.json only); without one the native planner refuses them (nativeplan), and WayHop runs them itself:
+// sing-box a WireGuard one, the engine plugin an AmneziaWG one. The demo's router is asked for nothing.
+func (s *Server) routerMakesTunnels() bool {
+	switch s.detectedPlatform() {
+	case platform.Keenetic:
+		return true
+	case platform.OpenWrt:
+		return s.config().NativeFirewallZone != ""
+	}
+	return false
+}
+
+// coreCarriesWireGuard reports whether sing-box runs a WireGuard connection here when the router does not.
+func (s *Server) coreCarriesWireGuard(set platform.CapabilitySet) bool {
+	return s.detectedPlatform() == platform.OpenWrt && !s.config().Demo &&
+		set.Usable(platform.CapEngineSingbox) && set.Usable(platform.CapProtocolPrefix+string(model.ProtoWireGuard))
 }
 
 // gateCapabilities is gateEndpoint's answer for an enabled endpoint whose requirements are known,
 // against set. The connection form asks it too (enginePluginOffers), so the panel offers exactly what
 // a save accepts.
 func (s *Server) gateCapabilities(e model.Endpoint, requirements []string, set platform.CapabilitySet) (int, string) {
+	// What WayHop runs itself on OpenWrt asks nothing of netifd: refused for a missing handler, a connection
+	// the next Apply would have brought up could not be saved, nor a running one edited.
+	if (e.Engine == model.EngineSingBox && e.Protocol == model.ProtoWireGuard && s.coreCarriesWireGuard(set)) ||
+		(e.Engine == model.EngineAmneziaWG && s.detectedPlatform() == platform.OpenWrt && !s.config().Demo && !s.routerMakesTunnels()) {
+		requirements = nil
+	}
 	// Get synthesizes unknown for an id this build does not evaluate. That is deliberate here: an
 	// enabled future operation must not bypass the gate through an absent matrix entry.
 	for _, requirement := range requirements {
 		cap := set.Get(requirement)
-		switch endpointActivationGateState(cap.State) {
-		case 0:
+		switch state := endpointActivationGateState(cap.State); {
+		case state == 0:
 			continue
-		case http.StatusServiceUnavailable:
+		case requirement == platform.CapEngineSingbox && cap.Reason == platform.ReasonBinaryNotRunnable && state != http.StatusServiceUnavailable:
+			return state, strings.TrimSuffix(cap.Detail, ".") + ". " + cap.Remedy
+		case state == http.StatusServiceUnavailable:
 			return http.StatusServiceUnavailable, "this host has not verified capability " + requirement +
 				", so enabling this connection would be a guess. Retry the capability check."
 		}
@@ -461,6 +551,7 @@ func (s *Server) gateCapabilities(e model.Endpoint, requirements []string, set p
 		if cap.Detail != "" {
 			msg += ": " + cap.Detail
 		}
+		msg = strings.TrimSuffix(msg, ".") + "."
 		if cap.Remedy != "" {
 			msg += " " + cap.Remedy
 		}
@@ -607,15 +698,25 @@ func (s *Server) handleDeleteEndpoint(w http.ResponseWriter, r *http.Request) {
 // "cp.cloudflare.com/x", one with a space): the core is handed it verbatim, every probe of every member
 // then fails and the group is taken for down. "" when it is fine, empty, or the stored group's own.
 func groupProbeURLProblem(p model.Profile, g model.Group) string {
-	if g.Test == nil || g.Test.URL == "" || config.HTTPURLWithHost(g.Test.URL) {
+	if g.Test == nil {
 		return ""
 	}
+	var stored []string
 	for _, old := range p.Groups {
-		if old.ID == g.ID && old.Test != nil && old.Test.URL == g.Test.URL {
-			return ""
+		if old.ID == g.ID && old.Test != nil {
+			stored = append([]string{old.Test.URL}, old.Test.Backup...)
 		}
 	}
-	return g.Test.URL
+	for i, u := range append([]string{g.Test.URL}, g.Test.Backup...) {
+		if i == 0 && u == "" || config.HTTPURLWithHost(u) || slices.Contains(stored, u) {
+			continue
+		}
+		if u == "" {
+			return " " // an empty backup is a mistake to name, not the default
+		}
+		return u
+	}
+	return ""
 }
 
 func (s *Server) handleUpsertGroup(w http.ResponseWriter, r *http.Request) {
@@ -625,18 +726,8 @@ func (s *Server) handleUpsertGroup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid group JSON")
 		return
 	}
-	// The form asks for five seconds at least. The server enforces it too: an interval of 1 would
-	// promise a probe through every member every second.
-	if g.Test != nil && g.Test.Interval != 0 && g.Test.Interval < minGroupProbeInterval {
-		writeErr(w, http.StatusBadRequest, fmt.Sprintf("the probe interval must be at least %d seconds", minGroupProbeInterval))
-		return
-	}
-	if other := duplicateGroupName(s.store.Profile(), g); other != "" {
-		writeErr(w, http.StatusBadRequest, fmt.Sprintf("A group named %q already exists. Choose another name, so the two can be told apart in every list.", other))
-		return
-	}
-	if u := groupProbeURLProblem(s.store.Profile(), g); u != "" {
-		writeErr(w, http.StatusBadRequest, fmt.Sprintf("the probe URL %q must be a full http:// or https:// address with a host and no spaces", u))
+	if msg := groupSaveProblem(s.store.Profile(), g); msg != "" {
+		writeErr(w, http.StatusBadRequest, msg)
 		return
 	}
 	saved, err := s.store.UpsertGroupAt(g, rev)
@@ -651,9 +742,80 @@ func (s *Server) handleUpsertGroup(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, savedRev[model.Group]{Object: g, Saved: saved})
 }
 
+// groupSaveProblem is why group g cannot be saved into p, or "": the form's save and an import that makes a
+// group ask the same.
+func groupSaveProblem(p model.Profile, g model.Group) string {
+	// The form asks for five seconds at least. The server enforces it too: an interval of 1 would
+	// promise a probe through every member every second.
+	// An hour at most: a stored 99999999 was a group that never probed again, so never switched.
+	if g.Test != nil && g.Test.Interval != 0 && (g.Test.Interval < minGroupProbeInterval || g.Test.Interval > maxGroupProbeInterval) &&
+		!groupKeepsStoredInterval(p, g) {
+		return fmt.Sprintf("the probe interval must be %d to %d seconds", minGroupProbeInterval, maxGroupProbeInterval)
+	}
+	if other := duplicateGroupName(p, g); other != "" {
+		return fmt.Sprintf("A group named %q already exists. Choose another name, so the two can be told apart in every list.", other)
+	}
+	if g.Test != nil && len(g.Test.Backup) > model.MaxHealthBackups {
+		return fmt.Sprintf("at most %d backup check addresses", model.MaxHealthBackups)
+	}
+	if u := groupProbeURLProblem(p, g); u != "" {
+		return fmt.Sprintf("the probe URL %q must be a full http:// or https:// address with a host and no spaces", u)
+	}
+	return ""
+}
+
 // duplicateGroupName is the name of another group that g's name repeats (trimmed, case aside), or "".
 // Only a name this write sets or changes is compared: two groups stored with one name before this
 // check stay saveable as they are.
+// duplicateListName is duplicateGroupName for routing lists: the dashboard, Set route and the bot
+// name lists by name, so two "Streaming unblock" could not be told apart. A list keeping the name it
+// already has is not refused, so lists that already share one stay editable.
+func duplicateListName(p model.Profile, rl model.RoutingList) string {
+	return duplicateName(p.RoutingLists, rl.ID, rl.Name, func(x model.RoutingList) (string, string) { return x.ID, x.Name })
+}
+
+// duplicateDeviceGroupName: a routing list's "Only these devices" picker names device groups, so two
+// "Kids" could not be told apart there either.
+func duplicateDeviceGroupName(p model.Profile, g model.DeviceGroup) string {
+	return duplicateName(p.DeviceGroups, g.ID, g.Name, func(x model.DeviceGroup) (string, string) { return x.ID, x.Name })
+}
+
+// duplicateName returns the name of another item already called name (case and outer spaces
+// ignored), or "" when there is none or the item with this id already has that name.
+func duplicateName[T any](items []T, id, name string, idName func(T) (string, string)) string {
+	key := strings.ToLower(strings.TrimSpace(name))
+	if key == "" {
+		return ""
+	}
+	other := ""
+	for _, it := range items {
+		iid, iname := idName(it)
+		if strings.ToLower(strings.TrimSpace(iname)) != key {
+			continue
+		}
+		if iid == id {
+			return ""
+		}
+		if other == "" {
+			other = iname
+		}
+	}
+	return other
+}
+
+// groupKeepsStoredInterval reports whether a save leaves a stored group's probe interval as it is.
+// The bounds judge what a save changes, like every other check at this boundary: applied to every
+// save, a group stored with 7200 before the upper bound existed could not be renamed or given a
+// member until its interval was changed too.
+func groupKeepsStoredInterval(p model.Profile, g model.Group) bool {
+	for i := range p.Groups {
+		if p.Groups[i].ID == g.ID {
+			return g.Test != nil && p.Groups[i].Test != nil && p.Groups[i].Test.Interval == g.Test.Interval
+		}
+	}
+	return false
+}
+
 func duplicateGroupName(p model.Profile, g model.Group) string {
 	key := strings.ToLower(strings.TrimSpace(g.Name))
 	if key == "" {
@@ -733,6 +895,10 @@ func (s *Server) handleUpsertRoutingList(w http.ResponseWriter, r *http.Request)
 	// Outbound follows the first candidate, and "fastest" with one tunnel is switched off: there is
 	// nothing to choose from, and the review says so instead of an error.
 	cur := s.store.Profile()
+	if other := duplicateListName(cur, rl); other != "" {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("A list named %q already exists. Choose another name, so the two can be told apart in every list.", other))
+		return
+	}
 	model.NormalizeRoutingList(&cur, &rl)
 	if !model.ValidRefreshHours(rl) {
 		writeErr(w, http.StatusBadRequest, fmt.Sprintf("refresh_hours must be 0 (default 24h) or %d–%d hours for a CIDR-source list (flash protection)", model.MinCIDRRefreshHours, model.MaxCIDRRefreshHours))
@@ -754,6 +920,10 @@ func (s *Server) handleUpsertRoutingList(w http.ResponseWriter, r *http.Request)
 	added := newManualEntries(&cur, rl)
 	if bad := badManualEntries(added); len(bad) > 0 {
 		writeErr(w, http.StatusBadRequest, badManualMessage(bad))
+		return
+	}
+	if e := newBroadEntry(&cur, rl); e != "" {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("Entry %q covers almost the whole internet. To send everything one way, change the default route instead, or choose the devices this list is for.", e))
 		return
 	}
 	rl.Manual = model.DedupManualEntries(rl.Manual)
@@ -795,6 +965,14 @@ func (s *Server) handleUpsertRoutingList(w http.ResponseWriter, r *http.Request)
 			return
 		}
 	}
+	// The tick this save adds has to work here; on "direct" and "block" it means nothing and is kept. A list
+	// that has it already stays editable, and Review says when it has nothing to work with.
+	if rl.OwnDNS && (stored == nil || !stored.OwnDNS) && model.ListDNSApplies(&rl) {
+		if why := s.listDNSProblem(r.Context(), &cur, &rl); why != "" {
+			writeErr(w, http.StatusBadRequest, listDNSRefusals[why])
+			return
+		}
+	}
 	saved, err := s.store.UpsertRoutingListAt(rl, rev)
 	if err != nil {
 		if isStale(err) {
@@ -818,6 +996,36 @@ func (s *Server) handleUpsertRoutingList(w http.ResponseWriter, r *http.Request)
 	// otherwise said "Saved" over entries that route nothing.
 	writeJSON(w, http.StatusOK, savedRev[model.RoutingList]{Object: rl, Saved: saved,
 		Unmatchable: unmatchableEntries(model.Profile{RoutingLists: []model.RoutingList{rl}})})
+}
+
+// newBroadEntry is the first typed prefix by which this save makes a list for ALL devices cover almost
+// the whole internet, or "". Such a list beat every other one: with "Block" the home had no internet, and
+// the router's own ping still answered, so a safe test passed. Import and feeds refuse the same width
+// (cidrfeed.TooBroad). A list for chosen devices may hold it: that is how one device is sent whole
+// through a tunnel. So may a list stored with it, which stays editable. The private and multicast
+// ranges are not the internet, whatever their width.
+func newBroadEntry(p *model.Profile, rl model.RoutingList) string {
+	everyone := func(scope string) bool { return scope == "" || scope == "all" }
+	if !everyone(rl.ScopeMode) {
+		return ""
+	}
+	entries := rl.Manual
+	for i := range p.RoutingLists {
+		if p.RoutingLists[i].ID == rl.ID && everyone(p.RoutingLists[i].ScopeMode) {
+			entries = newManualEntries(p, rl)
+		}
+	}
+	for _, e := range entries {
+		px, err := netip.ParsePrefix(strings.TrimSpace(e))
+		if err != nil {
+			continue
+		}
+		px = cidrfeed.Unmap4In6(px.Masked())
+		if a := px.Addr(); cidrfeed.TooBroad(px) && !a.IsPrivate() && !a.IsMulticast() {
+			return strings.TrimSpace(e)
+		}
+	}
+	return ""
 }
 
 // manualBadNamed is how many refused entries one answer names.
@@ -1004,6 +1212,10 @@ func (s *Server) handleUpsertDeviceGroup(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if other := duplicateDeviceGroupName(s.store.Profile(), g); other != "" {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("A device group named %q already exists. Choose another name, so the two can be told apart in every list.", other))
+		return
+	}
 	if err := s.store.UpsertDeviceGroup(g); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -1042,20 +1254,10 @@ func routingPresetsFor(p platform.Platform) []model.RoutingPreset {
 	for i := range presets {
 		if presets[i].DomainSource != "" {
 			presets[i].RequiresCore = true
-			// The catalog text describes KeeneticOS, where the resolver carries these feeds. Here
-			// the badge says "needs sing-box", so the description must not promise the opposite.
-			presets[i].Description = coreRequiredText.Replace(presets[i].Description)
 		}
 	}
 	return presets
 }
-
-// coreRequiredText rewrites the catalog's "no proxy core needed" sentences for a router where a
-// domain feed runs in the proxy core.
-var coreRequiredText = strings.NewReplacer(
-	"Resolver-carried, no proxy core needed.", "On this router it runs in the proxy core.",
-	"Carried by the router's own resolver — no proxy core needed.", "On this router it runs in the proxy core.",
-)
 
 func routingCatalogCached() ([]byte, string) {
 	routingCatalogOnce.Do(func() {
@@ -1176,6 +1378,7 @@ func (s *Server) handleRoutingStatus(w http.ResponseWriter, r *http.Request) {
 		Error  string `json:"error,omitempty"`
 		// Note states where the list's feeds leave when it is not where the row's dropdown reads: held
 		// back by a path that is down, or on the provider because the outbound has no link to bind to.
+		// Or that a device the list is for has another address now (movedDevices).
 		Note string `json:"note,omitempty"`
 	}
 	res := make([]st, len(prof.RoutingLists))
@@ -1185,8 +1388,9 @@ func (s *Server) handleRoutingStatus(w http.ResponseWriter, r *http.Request) {
 	// probe cap since each fetch holds a connection for longer.
 	sem := make(chan struct{}, 6)
 	var wg sync.WaitGroup
+	moved := movedDeviceNotes(movedDevices(&prof, desiredRoutingMode(s.config()), systemLANPairs()))
 	for i, rl := range prof.RoutingLists {
-		note := feedPathNote(s, rl)
+		note := cmp.Or(moved[rl.ID], feedPathNote(s, rl))
 		if rl.Source == "" {
 			res[i] = st{ID: rl.ID, OK: true, Note: note} // manual list — nothing to download
 			continue
@@ -1383,7 +1587,7 @@ func (s *Server) handleEndpointCheck(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error(), "checked_by": checkedByGenerator})
 			return
 		}
-		tmpf, err := os.CreateTemp("", "wayhop-check-*.json")
+		tmpf, err := os.CreateTemp("", endpointCheckPattern)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
@@ -1503,9 +1707,9 @@ func fastModeDomainWarning(p *model.Profile, mode string, kernelCarriesDomains b
 // endpoints WITHOUT saving them, so the user can pick which to import.
 func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		URL       string `json:"url"`
-		Text      string `json:"text"`
-		UserAgent string `json:"user_agent"`
+		URL       string  `json:"url"`
+		Text      string  `json:"text"`
+		UserAgent *string `json:"user_agent"` // absent: as stored, for the same link
 		// HWIDMode chooses the x-hwid (competitor gap 25): "off", "generate" (WayHop's own random ID,
 		// made once and kept), "custom" (HWID), or absent to keep the stored one.
 		HWIDMode string `json:"hwid_mode"`
@@ -1519,8 +1723,8 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	body.UserAgent = strings.TrimSpace(body.UserAgent)
-	if !validSubscriptionUserAgent(body.UserAgent) {
+	userAgent := strings.TrimSpace(sentOr(body.UserAgent, ""))
+	if !validSubscriptionUserAgent(userAgent) {
 		writeErr(w, http.StatusBadRequest, "user_agent must be printable ASCII, at most 256 characters")
 		return
 	}
@@ -1532,7 +1736,7 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 	if body.URL != "" {
 		u, perr := url.Parse(body.URL)
 		if perr != nil {
-			writeErr(w, http.StatusBadRequest, "bad url: "+perr.Error())
+			writeErr(w, http.StatusBadRequest, "bad url: "+redactSubscriptionError(perr.Error()))
 			return
 		}
 		if u.Scheme != "http" && u.Scheme != "https" {
@@ -1550,17 +1754,19 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 		cfgNow := s.config()
 		storedID := subImportStoredID(&cfgNow, body.Sub, body.URL)
 		// "new" with a link already stored is that subscription fetched again: with no User-Agent
-		// given it asks the way it is stored to, as a refresh would.
-		if body.Sub != nil && *body.Sub == "new" && body.UserAgent == "" && storedID != "new" {
-			if sub := cfgNow.SubByID(storedID); sub != nil {
-				body.UserAgent = sub.UserAgent
+		// given it asks the way it is stored to, as a refresh would. So does any import of the link
+		// already stored that says nothing about a User-Agent: it wiped the stored one, and a provider
+		// that answers by it sent every later refresh something else.
+		if userAgent == "" && storedID != "new" && (body.UserAgent == nil || body.Sub != nil && *body.Sub == "new") {
+			if sub := cfgNow.SubByID(storedID); sub != nil && sub.URL == body.URL {
+				userAgent = sub.UserAgent
 			}
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 		defer cancel()
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, body.URL, nil)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, "bad url: "+err.Error())
+			writeErr(w, http.StatusBadRequest, "bad url: "+redactSubscriptionError(err.Error()))
 			return
 		}
 		if hwid, err = s.subscriptionHWID(body.HWIDMode, body.HWID, body.URL, storedID); err != nil {
@@ -1571,10 +1777,10 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, code, err.Error())
 			return
 		}
-		setSubscriptionHeaders(req.Header, body.UserAgent, hwid, s.detectedPlatform())
+		setSubscriptionHeaders(req.Header, userAgent, hwid, s.detectedPlatform())
 		resp, err := s.subscriptionFetchClient().Do(req)
 		if err != nil {
-			writeErr(w, http.StatusBadGateway, "fetch failed: "+err.Error())
+			writeErr(w, http.StatusBadGateway, "fetch failed: "+redactSubscriptionError(err.Error())) // shown on the page: the link is a credential
 			return
 		}
 		defer resp.Body.Close()
@@ -1623,7 +1829,7 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 		// existed is off, and an operator's explicit choice is never overridden.
 		newSub := sub.URL != body.URL && sub.Prune == nil
 		relinked := sub.URL != "" && sub.URL != body.URL // its refresh status was the old link's
-		if newSub || sub.URL != body.URL || sub.UserAgent != body.UserAgent || sub.HWID != hwid {
+		if newSub || sub.URL != body.URL || sub.UserAgent != userAgent || sub.HWID != hwid {
 			if newSub {
 				on := true
 				sub.Prune = &on
@@ -1631,7 +1837,7 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 			if sub.URL != body.URL {
 				sub.TargetGroup = "" // the group belonged to the old subscription; the panel asks again
 			}
-			sub.URL, sub.UserAgent, sub.HWID = body.URL, body.UserAgent, hwid
+			sub.URL, sub.UserAgent, sub.HWID = body.URL, userAgent, hwid
 			if err := s.cfg.Save(); err != nil {
 				log.Printf("wayhop: could not persist subscription URL for auto-refresh: %v", err)
 				if created {
@@ -1662,18 +1868,10 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 		notes = []string{}
 	}
 	// XHTTP entries on a core without XHTTP are kept, disabled, and the preview says why once.
-	coreVer := s.coreVersion(s.config())
-	held := 0
-	for i := range eps {
-		if generator.XHTTPNeedsExtended(&eps[i], coreVer) {
-			eps[i].HoldXHTTP()
-			held++
-		}
+	if note := holdXHTTP(eps, s.coreVersion(s.config())); note != "" {
+		notes = append(notes, note)
 	}
-	if held > 0 {
-		notes = append(notes, fmt.Sprintf("%d XHTTP connection(s) will be added disabled: %s.", held,
-			generator.XHTTPNeedsExtendedReason(coreVer)))
-	} // A fetched subscription is previewed as its refresh will read it: the provider's info entries
+	// A fetched subscription is previewed as its refresh will read it: the provider's info entries
 	// (traffic left, expiry) are said instead of offered as connections, the stored include/exclude
 	// setting applies, and what it offers carries the subscription's origin, so a later refresh can
 	// tell its own endpoints from the operator's. Pasted text has no source and carries none.
@@ -1746,14 +1944,19 @@ func validSubscriptionUserAgent(ua string) bool {
 	return true
 }
 
+// fetchIdleTimeout is how long a fetch leaves its connection open; a variable for the test.
+var fetchIdleTimeout = 5 * time.Second
+
 func (s *Server) subscriptionFetchClient() *http.Client {
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
 	if !s.allowInternalFetch {
 		dialer.Control = blockInternalDial
 	}
 	return &http.Client{
-		Timeout:       15 * time.Second,
-		Transport:     &http.Transport{DialContext: dialer.DialContext},
+		Timeout: 15 * time.Second,
+		// A client is made for each fetch, so an idle connection is never used again: without a limit it
+		// stayed open, with its two goroutines, until the server chose to close it.
+		Transport:     &http.Transport{DialContext: dialer.DialContext, IdleConnTimeout: fetchIdleTimeout},
 		CheckRedirect: subscriptionRedirect, // capped; no Referer, no HWID to another host
 	}
 }
@@ -1847,10 +2050,12 @@ func blockInternalDial(_, address string, _ syscall.RawConn) error {
 	return nil
 }
 
-// handleBulkEndpoints upserts many endpoints at once (subscription import).
+// handleBulkEndpoints upserts many endpoints at once (a subscription, several files), with a new group of
+// them when one is asked for.
 func (s *Server) handleBulkEndpoints(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Endpoints []model.Endpoint `json:"endpoints"`
+		Group     *model.Group     `json:"group"`
 	}
 	if err := decodeJSONBody(r.Body, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON body")
@@ -1860,7 +2065,7 @@ func (s *Server) handleBulkEndpoints(w http.ResponseWriter, r *http.Request) {
 	// another save is merged again from what that save left, not written over it.
 	for attempt := 0; ; attempt++ {
 		p, gen := s.store.Snapshot()
-		status, out := s.bulkImport(r.Context(), p.Endpoints, body.Endpoints, gen)
+		status, out := s.bulkImport(r.Context(), p, body.Endpoints, body.Group, gen)
 		if status == http.StatusPreconditionFailed && attempt < 2 {
 			continue
 		}
@@ -1869,14 +2074,21 @@ func (s *Server) handleBulkEndpoints(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// bulkImport merges incoming into existing, read at generation gen, and saves the result only while
-// the profile is still at gen, returning the answer.
-func (s *Server) bulkImport(ctx context.Context, existing, incoming []model.Endpoint, gen uint64) (int, any) {
+// bulkImport merges incoming into the connections of p, read at generation gen, and saves the result (with
+// group, when asked for, holding them) only while the profile is still at gen, returning the answer.
+func (s *Server) bulkImport(ctx context.Context, p model.Profile, incoming []model.Endpoint, group *model.Group, gen uint64) (int, any) {
 	fail := func(code int, msg string) (int, any) { return code, map[string]any{"error": msg} }
+	existing := p.Endpoints
+	if group != nil {
+		group.Name = strings.TrimSpace(group.Name)
+		if msg := importGroupProblem(p, *group); msg != "" {
+			return fail(http.StatusBadRequest, msg) // before anything is saved
+		}
+	}
 	// Skip content-duplicate imports: re-fetching a subscription (fresh IDs each time)
 	// would otherwise pile up identical endpoints. An incoming endpoint whose ID already
 	// exists is an in-place update, not a dupe, and is kept (see importer.DedupeNew).
-	eps, dupes := importer.DedupeNew(existing, incoming)
+	eps, ids, dupes := importer.DedupeIDs(existing, incoming)
 
 	// An in-place update is the link's connection with what the user owns carried over
 	// (importer.Reimport), so the user's edits survive it. One whose link-derived part is
@@ -1961,6 +2173,10 @@ func (s *Server) bulkImport(ctx context.Context, existing, incoming []model.Endp
 			if p := model.EndpointParamProblem(&eps[i]); p != "" {
 				eps[i].Enabled = false
 				gated = append(gated, eps[i].Name+" ("+string(eps[i].Protocol)+"): "+p)
+			} else if p := model.RealityKeyProblem(&eps[i]); p != "" {
+				// Reality with no usable key would run as plain TLS against a Reality server.
+				eps[i].Enabled = false
+				gated = append(gated, eps[i].Name+" ("+string(eps[i].Protocol)+"): "+p)
 			}
 		}
 		// Said once, here, and not on every Apply: nothing about it can or need be changed.
@@ -1974,7 +2190,14 @@ func (s *Server) bulkImport(ctx context.Context, existing, incoming []model.Endp
 	// flash wear that an unauthenticated LAN client (or a large legit subscription) could trigger.
 	// Endpoints with no ID are skipped and surfaced, mirroring the prior per-endpoint behavior.
 	errs := []string{}
-	skipped, err := s.store.UpsertEndpointsIfGen(eps, gen)
+	var groups []model.Group
+	groupID := ""
+	if group != nil {
+		if g, ok := importGroup(p, eps, ids, *group); ok {
+			groups, groupID = []model.Group{g}, g.ID
+		}
+	}
+	skipped, err := s.store.UpsertEndpointsIfGen(eps, gen, groups...)
 	if err != nil {
 		if isStale(err) {
 			return http.StatusPreconditionFailed, staleBody("The connections")
@@ -1990,8 +2213,10 @@ func (s *Server) bulkImport(ctx context.Context, existing, incoming []model.Endp
 	for range skipped {
 		errs = append(errs, "skipped an endpoint with no id")
 	}
-	// saved is every connection written (added + updated), as before; the three counts say which.
-	return http.StatusOK, map[string]any{"saved": len(eps) - len(skipped), "added": added - len(skipped),
+	// saved is every connection written (added + updated), as before; the three counts say which. ids is
+	// where each entry sent is stored, and group the new group ("" when none of them is switched on).
+	return http.StatusOK, map[string]any{"ids": ids, "group": groupID,
+		"saved": len(eps) - len(skipped), "added": added - len(skipped),
 		"updated": updated, "unchanged": unchanged, "duplicates": dupes,
 		"errors": errs, "stored_disabled": gated, "notes": notes}
 }
@@ -2174,6 +2399,9 @@ func (s *Server) pbrCompileOptions(c config.Config) pbr.Options {
 	// domains renders nothing.
 	if platform.Detect() == platform.Keenetic {
 		opts.CollectDomainZones = true
+		// And an exit only the proxy core carries gets a TUN of the core's, which the same plane routes
+		// into: there is no TUN over all traffic underneath (pbr/coretun.go).
+		opts.CoreTuns = keeneticKernelPlaneCarriesLists(s.routingMode(c))
 	}
 	// A routing list in "fastest" mode gets its own mark and table, which the kernel elector re-points
 	// (listfastest.go), on both kernel planes. A profile without such a list compiles to the same
@@ -2231,6 +2459,7 @@ func (s *Server) genOptionsWithPlan(p *model.Profile, c config.Config) (generato
 		ClashAddr:   managedClashAddress(c),
 		ClashSecret: c.Clash.Secret,
 		CacheFile:   filepath.Join(filepath.Dir(c.SingBox.Config), "cache.db"),
+		NamesFile:   tunnelNamesFile(c),
 		// Default download outbound for remote rule-sets ("" = direct). On a censored WAN direct
 		// downloads fail/return block pages, and one failing rule-set aborts the whole core.
 		RuleSetDetour: c.RuleSetDetour,
@@ -2273,6 +2502,7 @@ func (s *Server) genOptionsWithPlan(p *model.Profile, c config.Config) (generato
 		return opts, nil
 	}
 	opts.Hybrid = true
+	opts.KernelLists = kernelLists(p, plan)
 	if mode == "fast" {
 		// "fast": no capture-all TUN. General LAN traffic stays on the kernel fast-path
 		// (no userspace-TUN tax → near-line-rate); ONLY the pbr kernel plane (IP/CIDR
@@ -2449,3 +2679,7 @@ func (s *Server) handleRoutingReorder(w http.ResponseWriter, r *http.Request) {
 
 // minGroupProbeInterval is the shortest probe interval a group may ask for, in seconds.
 const minGroupProbeInterval = 5
+
+// maxGroupProbeInterval is the longest, in seconds: a group probing less often than hourly does
+// not notice a dead member for hours.
+const maxGroupProbeInterval = 3600

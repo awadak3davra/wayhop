@@ -16,7 +16,8 @@ func TestValidate_CIDRSource(t *testing.T) {
 		}
 	}
 
-	invalid := []string{"ftp://x", "asn:", "asn:notanumber", "asn:13238,bad", "justtext"}
+	// QA-243: AS numbers are 1 to 4294967295.
+	invalid := []string{"ftp://x", "asn:", "asn:notanumber", "asn:13238,bad", "justtext", "asn:0", "asn:AS0", "asn:13238,4294967296"}
 	for _, src := range invalid {
 		p := mk(RoutingList{ID: "l", Name: "L", CIDRSource: src, Outbound: "direct", Enabled: true})
 		if err := p.Validate(); err == nil {

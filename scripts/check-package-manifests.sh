@@ -135,7 +135,7 @@ want pack-apk.sh 'apk: refuses to pack files that would install owned by nobody'
 
 # --- post-install seeds only what is absent, at 0600 --------------------------------------------
 for p in postinst postinst.apk postinst.entware; do
-  want "$p" "$p: seeds a config only when none exists" '\[ ! -f'
+  want "$p" "$p: seeds a config only when none exists" '\[ ! -s [^ ]*/config\.json'
   want "$p" "$p: the seeded config is 0600"            'chmod 0600'
 done
 want postinst         'ipk: post-install enables the service'      'enable'
@@ -249,6 +249,17 @@ if [ -f "$ROOT/.github/workflows/build.yml" ]; then
   else
     bad_ "the release workflow does not stage wayhop.keep, so the installer above would refuse to run"
   fi
+fi
+
+# The feed takes AmneziaWG from the newest awg-v* release, by a pattern over the tags; the tag awg.yml
+# demands comes from packaging/awg/VERSIONS. A pattern that misses that tag is silent: the feed keeps
+# serving the release before it.
+if [ -f "$ROOT/.github/workflows/feed.yml" ] && [ -f "$ROOT/packaging/awg/VERSIONS" ]; then
+  _ver="$ROOT/packaging/awg/VERSIONS"
+  _tag="awg-v$(sed -n 's/^AWG_KMOD_TAG="v\(.*\)"$/\1/p' "$_ver")-$(sed -n 's/^AWG_PKG_RELEASE="\(.*\)"$/\1/p' "$_ver")"
+  _pat="$(sed -n "s/.*grep -E '\([^']*awg-v[^']*\)'.*/\1/p" "$ROOT/.github/workflows/feed.yml" | head -n1)"
+  if [ -n "$_pat" ] && printf '%s\n' "$_tag" | grep -qE "$_pat"; then ok_ "feed: the AmneziaWG release this tree publishes ($_tag) is one the feed looks for"
+  else bad_ "the feed's pattern for AmneziaWG releases ($_pat) does not match $_tag, so the feed would never carry it"; fi
 fi
 
 # A run that asserted nothing is not a pass: it means the layout moved and every check above was

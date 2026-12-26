@@ -392,7 +392,7 @@ func TestMultiSub_SettingsNameTheirSubscription(t *testing.T) {
 		t.Fatalf("the first one changed too: %+v", c.Subscription)
 	}
 	for _, h := range []http.HandlerFunc{s.handleSubAutoRefresh, s.handleSubOptions, s.handleSubTarget, s.handleSubRename, s.handleSubRefreshNow} {
-		if code := call(h, `{"sub":"sub-nope"}`); code != http.StatusNotFound {
+		if code := call(h, `{"sub":"sub-nope","hours":12,"group":"","name":"x"}`); code != http.StatusNotFound {
 			t.Fatalf("unknown subscription = %d, want 404", code)
 		}
 	}

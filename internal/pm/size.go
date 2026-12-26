@@ -65,7 +65,13 @@ func parseApkSizes(out, pkg string) ([]PkgSize, error) {
 		Installed uint64 `json:"installed-size"`
 		Download  uint64 `json:"file-size"`
 	}
-	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &rows); err != nil {
+	// The runner returns stderr with stdout, and apk warns there about every repository whose index it
+	// does not have: one unreachable feed made the answer unreadable and the space check was skipped.
+	// The answer is the array that starts a line; whatever stands around it is not part of it.
+	if i := strings.Index("\n"+out, "\n["); i >= 0 {
+		out = out[i:]
+	}
+	if err := json.NewDecoder(strings.NewReader(out)).Decode(&rows); err != nil {
 		// An apk too old for `query --fields` prints a usage error here. That is "cannot answer",
 		// which is what ErrNoSizes says, and the caller then behaves exactly as it did before this
 		// file existed rather than blocking on a version of apk it did not expect.

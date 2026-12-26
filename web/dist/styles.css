@@ -91,7 +91,10 @@ button { color:inherit; font-family:inherit; }
 .main { flex:1; min-width:0; display:flex; flex-direction:column; }
 .topbar { position:sticky; top:0; z-index:40; height:var(--topbar-h); flex:none; display:flex; align-items:center; gap:12px;
   padding:0 24px; border-bottom:1px solid var(--divider); background:var(--topbar-bg); }
-.topbar .title { font-size:var(--fs-lg); font-weight:650; letter-spacing:var(--ls-tight); }
+.topbar .title { font-size:var(--fs-lg); font-weight:650; letter-spacing:var(--ls-tight); min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.topbar .btn, .topbar .pill, .routing-switch { flex:none; white-space:nowrap; }
+@media (max-width:1040px) { .topbar { gap:8px; padding:0 14px; } }
+@media (min-width:761px) and (max-width:940px) { .topbar:has(#applybtn:not([hidden])) #statuspill { display:none; } }
 .topbar .spacer { flex:1; }
 /* The routing switch: a label and a .toggle; amber while routing is off, like its banner. */
 .routing-switch { display:flex; align-items:center; gap:8px; font-size:var(--fs-control); font-weight:600; }
@@ -181,6 +184,9 @@ button { color:inherit; font-family:inherit; }
   line-height:1.25;
   transition:background var(--t) linear, border-color var(--t) linear, box-shadow var(--t) linear; }
 .btn:hover { background:var(--surface-hover); border-color:var(--divider-strong); }
+/* A link styled as a button is one box: inline, the dashboard's "Install sing-box" in a sentence
+   broke across two lines ("Установить sing-" / "box"), its background split in two. */
+a.btn { display:inline-block; }
 .btn-primary { background:var(--accent-solid); border-color:var(--accent-solid); color:#fff; }
 .btn-primary:hover { background:var(--accent-600); border-color:var(--accent-600); box-shadow:var(--shadow-active); }
 .btn-primary:active { background:var(--accent-active); border-color:var(--accent-active); box-shadow:none; }
@@ -452,9 +458,15 @@ details.form-adv > summary, details.import-adv > summary { cursor:pointer; color
 .exit-tile .exit-swatch { display:inline-block; width:12px; height:3px; border-radius:2px; flex:none; }
 .exit-tile .exit-rate-down { color:var(--err); }
 .exit-tile .exit-rate-down .exit-rate-v { font-weight:500; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-a.exit-tile { display:block; color:inherit; text-decoration:none; cursor:pointer; }
-a.exit-tile:hover { border-color:var(--accent); }
-a.exit-tile:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+a.exit-open { display:block; color:inherit; text-decoration:none; cursor:pointer; }
+.exit-tile:has(.exit-open:hover) { border-color:var(--accent); }
+a.exit-open:focus-visible { outline:2px solid var(--accent); outline-offset:4px; border-radius:4px; }
+/* The lists that go through this connection, each a link to it. */
+.exit-tile .exit-lists { display:flex; flex-wrap:wrap; gap:2px 8px; margin-top:8px; padding-top:7px; border-top:1px solid var(--divider); font-size:var(--fs-small); color:var(--ink-2); }
+.exit-tile .exit-lists .conn-link { max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.conn-link { white-space:nowrap; }
+.inspector > * { scroll-margin-top:72px; }
+.conn-host small { font-weight:400; color:var(--ink-2); }
 /* Health ring: a quiet 1px hairline (muted toward the card, not full-saturation) so "up/down" reads
    without shouting — green when the exit's endpoint is up, red when it's down. Inset = no layout shift;
    derived from --ok/--err via color-mix so it retints correctly in the light theme too. */
@@ -526,6 +538,8 @@ canvas.graph { width:100%; height:200px; display:block; background:var(--card-2)
 .rl-strip { display:flex; flex-wrap:wrap; gap:8px 10px; margin-top:6px; }
 .rl-chip { display:inline-flex; align-items:center; gap:6px; max-width:100%; padding:6px 11px; background:var(--card-2); border-radius:999px; font-size:var(--fs-control); }
 .rl-chip .rl-ico { flex:none; font-weight:700; }
+a.rl-chip-name { color:inherit; text-decoration:none; }
+a.rl-chip-name:hover { text-decoration:underline; }
 .rl-chip .rl-chip-name { font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:170px; }
 /* The chip NAME was capped with an ellipsis and the destination was not, so a long outbound name
    (a group can be called anything, and an endpoint name can arrive from a subscription) grew the chip
@@ -742,6 +756,13 @@ input[type=checkbox], input[type=radio] { accent-color:var(--accent); }
 .fr-step-t { font-size:var(--fs-control); font-weight:600; color:var(--ink); }
 .fr-step-d { font-size:var(--fs-small); color:var(--ink-3); line-height:1.5; }
 @media (max-width:560px) { .fr-steps { max-width:100%; } }
+.setup-steps { max-width:none; }
+.dash-previous { margin:0 0 var(--sp-4); }
+.setup-steps .fr-step { align-items:center; }
+.setup-steps .fr-step-body { flex:1 1 220px; }
+.setup-steps .fr-step.done { opacity:.7; }
+.setup-steps .fr-step.done .fr-num { background:var(--ok); }
+@media (max-width:560px) { .setup-steps .fr-step { flex-wrap:wrap; } .setup-steps .fr-step > .btn, .setup-steps .why-off-wrap { margin-left:36px; } }
 .row-between { display:flex; align-items:center; justify-content:space-between; }
 /* Section header — echoes a panel block-header: prominent title + muted
    description + right-aligned side actions. */
@@ -769,6 +790,14 @@ input[type=checkbox], input[type=radio] { accent-color:var(--accent); }
    in both themes; --ink-2 reads clearly while still staying quieter than body ink,
    so the muted-helper hierarchy is preserved. */
 .hint { font-size:var(--fs-small); color:var(--ink-2); margin-top:6px; }
+#routing-banner.ab-quiet { background:var(--card); border-color:var(--divider); }
+/* the "i" after a long explanation's first sentence, and what it opens */
+.info-i { display:inline-flex; align-items:center; justify-content:center; position:relative; width:16px; height:16px; padding:0; margin:0 2px;
+  border:1px solid var(--ink-2); border-radius:50%; background:none; color:var(--ink-2); font:600 11px/1 var(--font, inherit); cursor:pointer; vertical-align:baseline; }
+.info-i::after { content:""; position:absolute; inset:-10px; } /* a finger's target */
+.info-i:hover, .info-i[aria-expanded="true"] { color:var(--ink); border-color:var(--ink); }
+.info-pop { position:fixed; z-index:90; padding:10px 12px; border:1px solid var(--divider); border-radius:8px; background:var(--card); color:var(--ink);
+  box-shadow:0 8px 24px var(--backdrop); font-size:var(--fs-small); line-height:1.5; white-space:pre-line; overflow-wrap:anywhere; }
 /* Routing page — fixed-column "table" so the Route via / Download via dropdowns
    align in their own columns on every row, instead of flowing inline after the
    variable-width source text (which drifted them left/right by ~200px per row). */
@@ -1095,13 +1124,16 @@ input[type=checkbox], input[type=radio] { accent-color:var(--accent); }
 
   /* Failover member rows: on one line the name shrank to nothing beside latency, protocol and the
      order buttons (DS-002). Two lines: the name owns the first, latency and protocol the second. */
-  .check.member-row { display:grid; grid-template-columns:auto auto auto minmax(0,1fr) auto;
+  /* The second line's text column shrinks and wraps: it holds a whole status ("Не работает: не
+     установлено ядро…") as often as a latency, and sized auto it pushed the protocol badge past
+     the dialog's edge on a 375px phone. */
+  .check.member-row { display:grid; grid-template-columns:auto auto minmax(0,1fr) auto auto;
     column-gap:8px; row-gap:2px; align-items:center; }
   .check.member-row > input { grid-column:1; grid-row:1 / span 2; }
   .check.member-row > .insp-dot { grid-column:2; grid-row:1; }
   .check.member-row > .member-n { grid-column:3 / 5; grid-row:1; }
-  .check.member-row > .member-m { grid-column:3; grid-row:2; }
-  .check.member-row > .member-p { grid-column:4; grid-row:2; justify-self:start; min-width:0; }
+  .check.member-row > .member-m { grid-column:3; grid-row:2; min-width:0; }
+  .check.member-row > .member-p { grid-column:4; grid-row:2; justify-self:end; min-width:0; }
   .check.member-row > .member-ord { grid-column:5; grid-row:1 / span 2; }
 
   /* dimmed backdrop (tap to close) */
@@ -1254,6 +1286,7 @@ input[type=checkbox], input[type=radio] { accent-color:var(--accent); }
 .cs-preflight-hd { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
 .cs-preflight-title { font-weight:600; color:var(--ink); }
 .cs-preflight-reason { font-size:13px; line-height:1.45; }
+.cs-preflight-acts { display:flex; flex-wrap:wrap; gap:8px; }
 .cs-preflight-fix { padding:8px 10px; border-radius:var(--radius-sm); background:var(--card);
   color:var(--ink-2); font-size:13px; line-height:1.45; }
 .cs-preflight-tech { color:var(--ink-3); font-size:12px; }
@@ -1332,7 +1365,7 @@ input[type=checkbox], input[type=radio] { accent-color:var(--accent); }
 .cs-footer-row .cs-discard { margin-right:auto; }
 @media (max-width:560px) { .cs-footer-row { flex-wrap:wrap; } .cs-footer-row .cs-discard { margin-right:0; } }
 .cs-risk { color:var(--warn); font-size:var(--fs-small); font-weight:600; }
-.cs-group-impact { margin:-4px 0 6px; }
+.cs-group-impact { margin:8px 12px 0; }
 
 @media (max-width:560px) {
   .cs-undo-blocked { max-width:none; }
@@ -1937,6 +1970,8 @@ details.upd-storage > .upd-target { margin-top:var(--sp-2); }
   padding:9px 11px; border:1px solid var(--warn); border-radius:var(--radius-sm);
   background:var(--warn-bg); color:var(--ink-2); font-size:var(--fs-small); }
 .upd-remedy strong { color:var(--ink-1); font-size:var(--fs-control); }
+.upd-remedy .btn { align-self:flex-start; margin-top:6px; }
+.upd-remedy.upd-done { border-color:var(--ok); background:var(--ok-tint); }
 .upd-auto-note { padding-top:2px; }
 .upd-foot { margin-top:var(--sp-3); }
 
@@ -2197,6 +2232,9 @@ svg.ico { display:block; }
 .sys-tile[data-sys="thru"] { container-type:inline-size; }
 .sys-tile[data-sys="thru"] .sys-v { white-space:nowrap; font-size:clamp(12px,11cqw,var(--fs-stat)); }
 .sys-tile[data-sys="thru"] .sys-v small { font-size:max(var(--fs-caption), .68em); }
+/* Under this the smallest size no longer fits one line (five tiles beside the menu, 761-1100 px): the
+   unit ran over the tile's edge. */
+@container (max-width: 117px) { .sys-tile[data-sys="thru"] .sys-v { white-space:normal; } }
 /* A status chip must keep its natural width: squeezed to 55px by a flex parent, a pill reading just
    "Down" wrapped onto two lines. flex:none stops the squeeze; max-width and overflow-wrap above still
    handle the opposite case, a pill carrying a long URL. */
@@ -2508,7 +2546,7 @@ svg.ico { display:block; }
 .dns-fast-filter.on { border-color:var(--accent); background:var(--accent-tint); color:var(--accent-light); }
 .dns-fast-count { color:var(--ink-3); font-variant-numeric:tabular-nums; }
 .dns-fast-host-note, .dns-fast-empty { margin-bottom:var(--sp-2); }
-.dns-fast-list { min-width:0; }
+.dns-fast-list { min-width:0; container:dnsfast / inline-size; }
 .dns-fast-row { display:grid; grid-template-columns:12px minmax(170px,1fr) 84px minmax(116px,.62fr) minmax(112px,.58fr) 62px;
   gap:var(--sp-2); align-items:center; padding:10px 0; border-bottom:1px solid var(--divider); min-width:0; }
 .dns-fast-row { cursor:pointer; }
@@ -2561,6 +2599,22 @@ svg.ico { display:block; }
 .dns-fast-clock { margin-top:var(--sp-3); padding:var(--sp-3); border-left:3px solid var(--err); background:var(--err-tint); }
 .dns-fast-use-summary { display:flex; align-items:center; flex-wrap:wrap; gap:var(--sp-2); margin-bottom:var(--sp-4); font-size:var(--fs-lg); font-weight:650; }
 .dns-fast-use-error:empty { display:none; }
+/* The six columns need ~600px. The phone rule below keys on the window (760px), but beside the 220px
+   sidebar a 761-1000px window leaves the list 430-600px, and the rows pushed the whole DNS page
+   sideways (a 768px tablet: 112px off the edge). The list's own width picks the stacked rows. */
+@container dnsfast (max-width:600px) {
+  .dns-fast-row { grid-template-columns:12px minmax(0,1fr) auto; gap:6px var(--sp-2); padding:12px 0; }
+  .dns-fast-row > .dns-fast-dot { grid-column:1; grid-row:1; align-self:start; margin-top:12px; }
+  .dns-fast-name-cell { grid-column:2 / -1; grid-row:1; }
+  .dns-fast-row > .dns-fast-ping { grid-column:2; grid-row:2; }
+  .dns-fast-row > .dns-fast-transports, .dns-fast-row > .dns-fast-trust { display:none; }
+  .dns-fast-row > .dns-fast-action { grid-column:3; grid-row:2; }
+  .dns-fast-row > .dns-fast-details { grid-column:1 / -1; }
+  .dns-fast-row.unmeasured .dns-fast-name-cell { grid-column:2 / -1; }
+  .dns-fast-detail-transports { display:flex; margin-top:var(--sp-3); }
+  .dns-fast-transport-detail { display:flex; flex-wrap:wrap; gap:4px var(--sp-3); }
+  .dns-fast-detail-proto { flex-basis:34px; }
+}
 @media (max-width:760px) {
   .dns-fast-controls { width:100%; justify-content:flex-start; }
   .dns-fast-via { flex:1 1 220px; }

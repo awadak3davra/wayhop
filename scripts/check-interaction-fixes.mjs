@@ -16,6 +16,7 @@ const diagnostics = fs.readFileSync('web/dist/page-diagnostics.js', 'utf8');
 const dns = fs.readFileSync('web/dist/page-dns.js', 'utf8');
 // The failover-group dialogs and their member list moved to a route chunk with QA-149/QA-152.
 const failover = fs.readFileSync('web/dist/page-failover.js', 'utf8');
+const dashboard = fs.readFileSync('web/dist/page-dashboard.js', 'utf8');
 const failures = [];
 let checks = 0;
 
@@ -114,7 +115,7 @@ function tinyEl(tag, attrs = {}, ...children) {
     redactSecrets: (raw) => `safe:${raw}`,
     copyText: (value) => { copied.push(value); return Promise.resolve(false); },
   });
-  vm.runInContext(`${functionSource(connections, 'friendlyImportError')}; globalThis.run = friendlyImportError;`, context);
+  vm.runInContext(`${functionSource(connections, 'masqueTexts')}; ${functionSource(connections, 'skippedLines')}; ${functionSource(connections, 'friendlyImportError')}; globalThis.run = friendlyImportError; globalThis.lines = skippedLines;`, context);
   const box = context.run('unsupported secret-value', null);
   let button = null;
   walk(box, (n) => {
@@ -124,6 +125,33 @@ function tinyEl(tag, attrs = {}, ...children) {
   if (button) button.attrs.onclick();
   check(copied.length === 1 && copied[0] === 'safe:unsupported secret-value',
     'Copy technical details passes only redacted text to copyText', JSON.stringify(copied));
+  // The two sentences the importer has for a MASQUE connection must stay the ones the panel looks for,
+  // and they win over the generic "This connection format is not supported".
+  const go = fs.readFileSync('internal/importer/importer.go', 'utf8');
+  const said = [...go.matchAll(/errMASQUE(?:WARP)?\s*= errors\.New\("([^"]+)"\)/g)].map(m => m[1]);
+  check(said.length === 2, 'the importer has two answers to a MASQUE connection', String(said.length));
+  context.t = (s) => `tr:${s}`;
+  for (const s of said) {
+    let head = '', line = '';
+    walk(context.run(s, null), (n) => { if (n.attrs?.class === 'ie-msg') head = String(n.children[0]); });
+    check(/^tr:.*MASQUE/.test(head), 'an import error about MASQUE is shown in the panel language', head);
+    walk(context.lines([`line 3 (masque): ${s}`], 'x'), (n) => { if (n.tag === 'div') line = String(n.children[0]); });
+    check(/^safe:line 3 \(masque\): tr:.*MASQUE/.test(line), 'a skipped MASQUE line of a subscription too', line);
+  }
+  // A subscription's address in the link box is the usual mistake: said as what it is, with the way to its
+  // tab, and only where there is such a tab.
+  context.t = (s) => s;
+  const head = (b) => { let h = ''; walk(b, (n) => { if (n.attrs?.class === 'ie-msg') h = String(n.children[0]); }); return h; };
+  const toSub = (b) => { let x = null; walk(b, (n) => { if (n.tag === 'button' && n.children.includes('Open it on the Subscription tab')) x = n; }); return x; };
+  let opened = 0;
+  const web = context.run('unsupported scheme "https"', null, () => { opened++; });
+  toSub(web)?.attrs.onclick();
+  check(/web address/.test(head(web)) && opened === 1, 'a subscription address pasted as a link is told where it goes', head(web));
+  check(!toSub(context.run('unsupported scheme "https"', null)) && !toSub(context.run('unsupported scheme "foo"', null, () => {})),
+    'and the button stands only by a web address, where the tab is');
+  check(head(context.run('conf: missing [Peer] Endpoint', null)) === 'Required connection information is missing: [Peer] Endpoint'
+    && head(context.run('no uuid in the link', null)) === 'Required connection information is missing: uuid'
+    && head(context.run('vless: missing/invalid port', null)) === 'Required connection information is missing.', 'a link that lacks something is told what', head(context.run('no uuid in the link', null)));
 }
 
 // Exercise copyText itself in the router's real browser shape: plain HTTP means no Clipboard API.
@@ -201,7 +229,7 @@ check(functionSource(app, 'copyManualModal').includes('"aria-label": t("Text to 
     },
     askRun: (kind, value, body) => runs.push({ kind, value, body }),
   });
-  vm.runInContext(`${functionSource(app, 'askCard')}; globalThis.run = askCard;`, context);
+  vm.runInContext(`${functionSource(diagnostics, 'askCard')}; globalThis.run = askCard;`, context);
   const card = context.run();
   let input = null, askButton = null;
   walk(card, (n) => {
@@ -596,7 +624,8 @@ function languageContext({ dirty = false, confirmLeave = true, stored = 'auto' }
   // Saved AND resolved: the row names the interface the daemon will actually bind the socket to,
   // because an interface name is the only thing an operator can check against the router.
   row = rowFor({ download_via: 'external-nwg3', download_iface: 'nwg3', download_paths: PATHS });
-  check(/in force: through nwg3/.test(text(row)), 'a working choice names the bound interface', text(row));
+  // ... next to the connection's own name, which is what the operator chose it by.
+  check(/in force: through Home WG \(nwg3\)/.test(text(row)), 'a working choice names the connection and the bound interface', text(row));
 
   // Saved but NOT resolved — the failure this row exists to make visible.
   row = rowFor({ download_via: 'grp', download_iface: '', download_paths: PATHS });
@@ -641,8 +670,9 @@ function languageContext({ dirty = false, confirmLeave = true, stored = 'auto' }
   if (okChange) {
     okChange.node.value = 'grp';
     await okChange.fn();
-    check(toasts.length === 1 && toasts[0].kind === 'ok' && /nwg3/.test(toasts[0].msg),
-      'a choice that took effect names the interface it now uses', JSON.stringify(toasts));
+    // By name, the group's and the member's that carries it now, with the link it binds to.
+    check(toasts.length === 1 && toasts[0].kind === 'ok' && /Main, now Home WG \(nwg3\)/.test(toasts[0].msg),
+      'a choice that took effect names the connection that now carries it and its interface', JSON.stringify(toasts));
   }
 }
 
@@ -1143,19 +1173,9 @@ globalThis.row = healthRowEl;`, rowCtx);
   check(/pkg\.state === "catalog_error"/.test(managed), 'an unreadable catalog still explains itself');
   check(/pkg\.state === "channel_missing"/.test(managed), 'a missing repository still explains itself');
   check(/pkg\.state === "ahead"/.test(managed), 'an ahead package still explains itself');
-  // "current" was the last silent state, found on a live test router: an apk-owned sing-box at
-  // 1.12.17 against a 1.12.17-r1 catalog rendered "Installed as apk package sing-box · 1.12.17-r1."
-  // and stopped — no Update (right, there is nothing to update to), but also no Remove, no Roll back
-  // and no reason. The first fix stated the policy: the panel does not operate over a package manager
-  // that owns the binary. The policy itself was then wrong — the daemon has carried a tested `apk del`
-  // plan, its collateral list and its stop gate all along, and nothing led to them — so the row now
-  // says there is nothing to UPDATE and points at the actions it does offer.
-  check(/pkg\.state === "current"/.test(managed),
-    'an up-to-date package says why it offers no update');
-  const currentBranch = managed.slice(managed.indexOf('pkg.state === "current"'));
-  check(/nothing to update/.test(currentBranch) && /going back to an older build/.test(currentBranch),
-    'and names both halves: nothing to update, and where removing or rolling back happens',
-    currentBranch.slice(0, 200));
+  // "current": the state pill and the "Installed as" line say it; the row offers Remove and Roll back.
+  check(!/pkg\.state === "current"/.test(managed) && /Installed as \{0\} package/.test(managed) && /pmDelegation\(e, pmKind, pkg\.state === "behind" \? "owned" : "managed"\)/.test(managed),
+    'an up-to-date package is said once and keeps its Remove and Roll back');
   // The controls themselves, which is the half a sentence cannot stand in for. Every package-owned
   // row gets the delegation box — "owned" when the feed has something newer, "managed" when it does
   // not — and the mode that carries Update is the only one gated on being behind. This is the check
@@ -1365,7 +1385,7 @@ globalThis.run = setDefault;`, context);
 {
   const el = (tag, attrs = {}, ...children) => ({ tag, attrs, children: children.filter((c) => c != null) });
   const text = (n) => (n == null ? '' : typeof n !== 'object' ? String(n) : (n.children || []).map(text).join(''));
-  const context = vm.createContext({ el, t: (s, ...a) => s.replace(/\{(\d)\}/g, (_, i) => a[i]) });
+  const context = vm.createContext({ el, t: (s, ...a) => s.replace(/\{(\d)\}/g, (_, i) => a[i]), noSitesChosen: () => false, profileDirty: false, state: {} });
   vm.runInContext(`${functionSource(updater, 'installedNextStep')}\nglobalThis.run = installedNextStep;`, context);
 
   // The ordinary case: the daemon converged, so the thing that was dark is carried again.
@@ -1834,6 +1854,15 @@ globalThis.run = setDefault;`, context);
   check(scrub('exit 203.0.113.45') === 'exit 203.x.x.45', 'a public IPv4 keeps only its ends');
   check(scrub('client 192.168.1.77') === 'client 192.168.1.77', 'a LAN address is kept for debugging');
   check(scrub('id aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee') === 'id [uuid]', 'and a uuid is masked');
+  // A server's NAME has no shape to know it by, and an imported connection's id is its address with dashes:
+  // both went out in a report the page calls masked.
+  vm.runInContext(functionSource(diagnostics, 'maskServers') + '; globalThis.servers = maskServers;', context);
+  const eps = [{ server: 'My-Home.example.test' }, { server: '198.51.100.44', tls: { sni: 'front.example.test' } },
+    { server: '2001:db8::5', params: { peers: [{ server: 'second.example.test' }] } }, { server: '' }];
+  const hidden = context.servers('My-home.example.test down; vless-198-51-100-44-443 (front.example.test) at 198.51.100.44:443; [2001:db8::5]; second.example.test; 198.51.100.4', eps);
+  check(hidden === 'server1 down; vless-server2-443 (server3) at server2:443; [server4]; server5; 198.51.100.4', 'a server is hidden by name, by address and in an id', hidden);
+  check(context.servers('nothing here', []) === 'nothing here', 'a profile with no servers changes nothing');
+  check(/scrubText\(maskServers\(out/.test(functionSource(diagnostics, 'buildReport')), 'the masked report hides the servers');
 }
 
 // A daemon started with --listen host:PORT keeps serving that port, while Ports -> Web UI still holds
@@ -2055,8 +2084,7 @@ globalThis.run = setDefault;`, context);
 // 291-641 ms, and the page sent the operator to check an uplink the operator's own six successful probes had exercised.
 // The word "too" says what the sentence was for: the run where everything failed.
 {
-  const i = app.indexOf('const wan = rows.find(x => x.egress === "direct")');
-  const seg = app.slice(i, i + 1200);
+  const seg = functionSource(diagnostics, 'renderReachMatrix').split('const wan = rows.find(x => x.egress === "direct")')[1] || '';
   check(seg.includes('const tunnelsReach = rows.some(x => x.egress !== "direct" && x.reachable);'),
     'the WAN-failed note asks whether any exit reached the target');
   // The BRANCH, not the order of two strings in the file: inverting the ternary leaves both
@@ -2097,7 +2125,7 @@ globalThis.run = setDefault;`, context);
 //     calls that same group "Primary group". nameOf() resolves endpoint or group and falls back to
 //     the id, so a stale tag still renders something.
 {
-  const fn = functionSource(app, 'renderClientDests');
+  const fn = functionSource(diagnostics, 'renderClientDests');
   check(!fn.includes('(c.name ? c.name + " " : "") + "(" + c.ip + ")"'),
     'a nameless device is not wrapped in empty parentheses');
   check(fn.includes('c.name ? c.name + " (" + c.ip + ")" : c.ip'),
@@ -2217,7 +2245,7 @@ globalThis.run = setDefault;`, context);
   const ctx = { state, t: (x) => x, findEndpoint: (id) => (id === 'nl1' ? { name: 'Netherlands' } : undefined),
     findGroup: (id) => state.profile.groups.find((g) => g.id === id) };
   vm.createContext(ctx);
-  vm.runInContext(app.slice(from, to) + ';' + functionSource(app, 'exitLabel') + ';' + functionSource(app, 'exitsSummary') +
+  vm.runInContext(app.slice(from, to) + ';' + functionSource(app, 'exitLabel') + ';' + functionSource(dashboard, 'exitsSummary') +
     ';globalThis.__x = { nameOf, exitLabel, exitsSummary };', ctx);
   const { exitLabel, exitsSummary } = ctx.__x;
   ctx.fmtBytes = (n) => String(n);
@@ -2230,7 +2258,7 @@ globalThis.run = setDefault;`, context);
   const sum = exitsSummary({ 'grp-awg31 (nwg4)': 5, 'grp-awg31 (nwg5)': 7, direct: 3 });
   check(sum.startsWith('AWG31 12'), 'the byte summary keeps one total per group across switches', sum);
   // Both consumers must keep going through it: the summary line is where the id was actually seen.
-  check(app.split('exitLabel(').length - 1 >= 3,
+  check((app + dashboard).split('exitLabel(').length - 1 >= 3,
     'the per-connection row and the byte summary both use it');
 }
 
@@ -2242,7 +2270,7 @@ globalThis.run = setDefault;`, context);
 // "2026-08-20 07:11:02 FATAL start service: configure tun interface: invalid argument" — a line the
 // knowledge base has an entry for.
 {
-  const priv = app.slice(app.indexOf('function isPrivateIPv4'), app.indexOf('// askRun answers'));
+  const priv = diagnostics.slice(diagnostics.indexOf('function isPrivateIPv4'), diagnostics.indexOf('// askRun answers'));
   const cls = diagnostics.slice(diagnostics.indexOf('function looksLikeLogLine'), diagnostics.indexOf('// ── Flight recorder'));
   const ctx = vm.createContext({ state: { profile: {
     endpoints: [{ id: 'e1', name: 'Frankfurt VLESS' }], groups: [{ id: 'g1', name: 'Primary group' }] } } });
@@ -2262,6 +2290,267 @@ globalThis.run = setDefault;`, context);
   // The whitespace guard is what makes that true of a token that DOES carry the severity shape:
   // "ERROR:" is one word, and reading it as a log would run the analyzer over a single token.
   check(k('ERROR:') === 'unknown', 'including one that ends in a colon');
+  // QA-221: the server setup steps named a protocol in English beside its translated option.
+  {
+    const srv = fs.readFileSync('web/dist/page-server.js', 'utf8');
+    const pat = srv.slice(srv.indexOf('const SJ_PATTERNS = ['), srv.indexOf('const SJ_HINT_KEY'));
+    const fn = srv.slice(srv.indexOf('function sjText(s)'), srv.indexOf('// sjHint:'));
+    const tr = { 'Installing {0}': 'Установка {0}', 'Link: {0}': 'Ссылка: {0}', 'MTProto (Telegram proxy)': 'MTProto (прокси для Telegram)', 'simulated': 'имитация' };
+    const sj = new Function('L', 't', pat + fn + '; return sjText;')(s => s, (s, ...a) => (tr[s] || s).replace(/\{(\d)\}/g, (_, i) => a[+i]));
+    check(sj('Install AmneziaWG + MTProto (Telegram proxy)') === 'Установка AmneziaWG + MTProto (прокси для Telegram)'
+      && sj('Link: MTProto (Telegram proxy) (simulated)') === 'Ссылка: MTProto (прокси для Telegram) (имитация)'
+      && sj('Connect to 198.51.100.77') === 'Connect to 198.51.100.77',
+      'a setup step names each protocol as the picker does, translated; an address stays as it is');
+  }
+  // QA-222: after a set-up by password the server card said "Password login: not checked" beside
+  // "signed in for this session".
+  {
+    const srv = fs.readFileSync('web/dist/page-server.js', 'utf8');
+    const fn = srv.slice(srv.indexOf('function serverAccessPasswordOK(sv)'), srv.indexOf('function serverAccessLine(sv)'));
+    const mk = (res, ses) => new Function('serverAccessResult', 'sshSession', 'sshSessionKey', fn + '; return serverAccessPasswordOK;')(
+      new Map(res ? [['k', res]] : []), new Map(ses ? [['k', ses]] : []), () => 'k')({});
+    check(mk(null, { verified: true, mode: 'password' }) === true && mk(null, { verified: true, mode: 'key' }) === false
+      && mk(null, { mode: 'password' }) === false && mk({ ok: false, mode: 'password' }, { verified: true, mode: 'password' }) === false
+      && mk({ ok: true, mode: 'password' }, null) === true,
+      'a sign-in by password that a job accepted settles "Password login"; a failed later check still wins');
+    // QA-224: an IPv6 server read "root@2001:db8::5:22", the port lost in the address.
+    check(srv.includes('(sv.user || "root") + "@" + hostPort(sv.host, sv.port || 22)') && srv.includes('t("Checking {0}:{1}… {2} s", hostPort(cr.host), cr.port,'),
+      'a server address is shown with an IPv6 host in brackets before its port');
+    // QA-223: the server card behind the set-up and key dialogs kept its old state until the page was
+    // opened again, and Check access redrew it with route(), which closed its own dialog and the
+    // "Secure it" it had just offered. One card is redrawn in place; no server dialog calls route()
+    // on success any more.
+    check(srv.includes('if (v.ok) { c.remember(); serverCardRedraw(sv); }') && srv.includes('keyFile = v.result.filename || "wr-key";\n          c.remember(); serverCardRedraw(sv);')
+      && srv.includes('next.className = "btn btn-primary"; go.className = "btn";\n          serverCardRedraw(sv);')
+      && /async function serverCardRedraw\(sv\) \{[\s\S]{0,300}old\.replaceWith\(serverCard\(fresh\)\)/.test(srv)
+      && srv.includes('return el("div", { class: "card", "data-server": sv.id },'),
+      'a check, a set-up and a key install redraw the server card behind the dialog without closing it');
+  }
+  // QA-261: the Telegram bridge port was checked only by the daemon, in English (1.5 read as port 1).
+  check(fs.readFileSync('web/dist/page-telegram.js', 'utf8').includes('if (!checkFields([[f.port, !p || (Number.isInteger(n) && n >= 1024 && n <= 65535) ? "" : t("Enter a port from 1024 to 65535: the bridge runs without root.")]])) return;'),
+    'the Telegram bridge port is checked at its field before saving');
+  // QA-260: a group's tolerance above the core's uint16 was saved.
+  check(failover.includes('bad(tolerance, v => Number.isInteger(v) && v >= 0 && v <= 65535)) out.push([tolerance, t("Enter 0 to 65535 ms")]);'),
+    'a group\'s tolerance is refused above 65535 ms at its field');
+  // QA-259: leaving a page with unsaved edits asked with a native confirm().
+  {
+    const guard = functionSource(app, 'onHashChange');
+    check(!/[^.\w]confirm\(/.test(guard.replace(/\/\/[^\n]*/g, '')) && guard.includes('modalConfirm(t("You have unsaved changes on this page. Leave without saving?"), { danger: true')
+      && guard.includes('if (ok && _navGuardHash === from) { discardPageEdits(from); location.hash = to; }'),
+      'leaving a page with unsaved edits asks with the panel\'s dialog, not the browser\'s');
+  }
+  // QA-258: every confirmation that deletes, removes, replaces or stops starts on Cancel: danger,
+  // focusCancel, or an acknowledgement with nothing to do. A new one without it fails here.
+  {
+    const bad = [];
+    for (const f of fs.readdirSync('web/dist').filter(x => /\.js$/.test(x))) {
+      const s = fs.readFileSync('web/dist/' + f, 'utf8');
+      let i = 0;
+      while ((i = s.indexOf('modalConfirm(', i)) >= 0) {
+        let d = 0, j = i + 12;
+        for (; j < s.length; j++) { if (s[j] === '(') d++; else if (s[j] === ')') { d--; if (d === 0) break; } }
+        const call = s.slice(i, j + 1); i = j;
+        if (call.startsWith('modalConfirm(msg, opts)')) continue;
+        if (/delet|remov|discard|replac|reboot|revoke|uninstall|Stop it/i.test(call) && !/danger: |focusCancel: true|acknowledgeOnly: true/.test(call))
+          bad.push(f + ':' + s.slice(0, i).split('\n').length);
+      }
+    }
+    check(!bad.length, 'every destructive confirmation starts on Cancel', bad.join(', '));
+  }
+  // QA-257: deleting an API token asked with a focused "OK".
+  check(fs.readFileSync('web/dist/page-api.js', 'utf8').includes('stop working at once.", tk.name), { danger: true, okLabel: t("Delete") })) return;'),
+    'deleting an API token starts on Cancel and names the action');
+  // QA-255: tunnel passwords were plain text in the connection form.
+  {
+    const ctx = { t: s => s, el: tinyEl };
+    vm.runInNewContext(functionSource(conns, 'fInput') + functionSource(conns, 'fReveal') + '; this.f = fInput;', ctx);
+    const pw = ctx.f('f-password', 'Password', 'secret', { type: 'password' });
+    const plain = ctx.f('f-server', 'Server', 'x');
+    const find = (n, pred) => pred(n) ? n : (n.children || []).map(c => find(c, pred)).find(Boolean);
+    const inp = find(pw, n => n.tag === 'input'), btn = find(pw, n => n.tag === 'button');
+    check(inp && inp.attrs.type === 'password' && btn && find(plain, n => n.tag === 'button') === undefined
+      && ['trojan', 'anytls', 'shadowsocks', 'hysteria2', 'tuic'].every(p => new RegExp('proto === "' + p + '"\\) add\\([^\\n]*fInput\\("f-password", "Password", P\\.password, \\{ type: "password" \\}\\)').test(conns))
+      && conns.includes('fInput("f-obfspw", "Obfs password", P.obfs_password, { type: "password" })'),
+      'tunnel passwords in the connection form are masked with a Show button');
+    // QA-256: the WireGuard private key and pre-shared key too.
+    check(conns.includes('add(fSecretValidated("f-pk", "Private key", P.private_key')
+      && conns.includes('fSecretValidated("f-psk", "Pre-shared key (optional)", P.pre_shared_key')
+      && conns.includes('input.after(fReveal(input, label));'),
+      'a WireGuard private key and pre-shared key are masked with a Show button');
+  }
+  // QA-254: Settings' component-update summary counted components that are not installed.
+  check(app.includes('const cs = present ? all.filter(c => c.id === "self" || present.has(c.id)) : all;')
+    && app.includes('Promise.all([api.get("/api/updater/auto"), api.get("/api/updater/engines").catch(() => null)])'),
+    'the component-update summary in Settings counts only what is installed');
+  // QA-252: names were wrapped in English quotes in every language.
+  check(!/"“" \+|\+ "”"/.test(app) && app.includes('t("«{0}»", badHost)') && diagnostics.includes('el("span", {}, t("«{0}»", c.kind === "list"'),
+    'names are quoted the language\'s way, not with hard-coded English quotes');
+  // QA-251: the log's level filter missed WayHop's own wording for its problems.
+  {
+    const m = /const LOG_ERR = (\/[^\n]+\/i),\n\s+LOG_WARN = (\/[^\n]+\/i);/.exec(diag);
+    const ERR = m && eval(m[1]), WARN = m && eval(m[2]);
+    const errLines = ['store: cannot read /opt/x (permission denied); routing-list feeds will be fetched',
+      'apply-state: could not persist /opt/y (disk full)', 'apply-state: previous ledger blob z is unreadable', 'sing-box: ERROR [123] dial tcp: i/o timeout'];
+    const warnLines = ['SECURITY: panel authentication is DISABLED by --dev-no-auth', 'wayhop: ciadpi did not exit within 5s; starting anyway',
+      'pbr: flow-offload not applied - routing plane is up', 'sing-box: WARN [1] outbound/vless: retrying'];
+    const plain = ['wayhop 0.6.6 listening on 127.0.0.1:18215 (demo=true)', 'routing: 3 lists applied'];
+    check(m && errLines.every(l => ERR.test(l)) && warnLines.every(l => ERR.test(l) || WARN.test(l)) && plain.every(l => !ERR.test(l) && !WARN.test(l)),
+      'the log level filter knows how WayHop words its own errors and warnings', m ? '' : 'regex not found');
+  }
+  // QA-250: the log's Download did nothing until Load had been pressed.
+  check(diag.includes('async function downloadLog() {\n    if (!logLines) await loadLog();\n    if (!logLines) return;'),
+    'the log Download loads the log first instead of doing nothing');
+  // QA-249: an import's "Added 3 lists" read as done.
+  check(fs.readFileSync('web/dist/page-routing.js', 'utf8').includes('else if (n) toastSavedPendingApply(t("Added {0} lists", n));'),
+    'importing routing lists says they wait for Review and apply');
+  // QA-248: the HydraRoute import read an empty paste as an English toast, and names without a
+  // target as "not a valid name".
+  {
+    const rt = fs.readFileSync('web/dist/page-routing.js', 'utf8');
+    check(rt.includes('if (!text.value.trim()) return checkFields([[text, t("Paste a HydraRoute domain.conf or ip.list")]]);')
+      && rt.includes('no_target: L("names with no /target at the end of the line"),'),
+      'the HydraRoute import says an empty paste at its field and names a line with no target as such');
+  }
+  // QA-247: "Set aside" on a route hint was silent and could not be undone.
+  check(fs.readFileSync('web/dist/page-routing.js', 'utf8').includes('() => toast(t("Set aside: {0}", h.name || h.addrs.join(", ")), "ok",\n        { label: t("Undo"), onclick: () => post("/api/routehints/ignore", { key: h.key, restore: true }) })));'),
+    'setting a route hint aside says so and can be undone');
+  // QA-246: deleting a device group asked its question twice and toasted a bare "Deleted".
+  {
+    const rt = fs.readFileSync('web/dist/page-routing.js', 'utf8');
+    const del = functionSource(rt, 'delDeviceGroup');
+    check(del.includes('let msg = "";') && !/let msg = t\("Delete device group/.test(del)
+      && del.includes('toastSavedPendingApply(t("Deleted"));') && !del.includes('toast(t("Deleted"), "ok")'),
+      'a device group delete asks once and says it waits for Review and apply');
+  }
+  // QA-245: a device group's member showed its address twice, as the name and again under it.
+  check(app.includes('m.mac && m.ip ? el("div", { class: "sub" }, el("span", { class: "addr" }, m.ip)) : null),')
+    && !app.includes('[m.mac, m.ip].filter(Boolean).join(" · ")'),
+    'a device-group member says its address once');
+  // QA-241: with the daemon serving another port than the config's (--listen), saving any setting
+  // moved the panel at the next restart, unasked.
+  check(app.includes('const movedPort = next.ports.ui !== servingPort ? next.ports.ui : 0;')
+    && app.includes('if (!(portDrift && portUntouched && !movedHost)) return;\n        next.ports.ui = servingPort; pUI.value = String(servingPort); movedTo = "";')
+    && app.includes('next.listen = hostPort(hostNow, String(servingPort));'),
+    'a save that would move the panel off the port it serves asks first, and Keep keeps that port');
+  // QA-240: a budget of "1.5" MB went out as a float and came back as "invalid JSON body".
+  check(app.includes('const budgetErr = Number.isInteger(mb) && mb >= 0 && mb <= 10000000 ? "" : t("Enter a whole number of MB, from 0 to 10000000.");')
+    && app.includes('[allowedHosts, hostErr], [tpBudget, budgetErr],'),
+    'Settings checks the monthly budget is a whole number at its field before saving');
+  // QA-239: the ByeDPI strategy refusal read "ciadpi не примет такую стратегию: strategy word "reboot"
+  // is not a ciadpi flag". Every "strategy word/flag" sentence model/byedpi.go can return gets its own
+  // translation; a new shape there without one fails here.
+  {
+    const goSrc = fs.readFileSync('internal/model/byedpi.go', 'utf8');
+    const shapes = [...goSrc.matchAll(/fmt\.(?:Errorf|Sprintf)\("(strategy (?:word|flag) [^"\\]*(?:\\.[^"\\]*)*)"/g)]
+      .map(mm => JSON.parse('"' + mm[1] + '"').replace('%q', '"x"').replace('%s', 'disorder').replace('%s', 'it writes a file'));
+    const said = [];
+    const ctx = { t: (k, ...a) => { said.push(k); return 'T:' + k + (a.length ? '|' + a.join('|') : ''); } };
+    vm.runInNewContext(functionSource(conns, 'byedpiRefusalText') + '; this.f = byedpiRefusalText;', ctx);
+    const untranslated = shapes.filter(s => !String(ctx.f(s)).startsWith('T:'));
+    check(shapes.length >= 7 && untranslated.length === 0,
+      'every ByeDPI strategy refusal the daemon can return is translated', `shapes=${shapes.length} untranslated=${JSON.stringify(untranslated)}`);
+    check(ctx.f('strategy flag --cache-dump is not allowed: it writes a file').endsWith('|cache-dump|T:it writes a file'),
+      'a refused flag\'s reason is translated too');
+    check(ctx.f('strategy word "\\"1\\"" has a quote: words are passed as they are, so leave quotes out').endsWith('|"1"'),
+      'the word is shown as typed, not Go-quoted', ctx.f('strategy word "\\"1\\"" has a quote: x'));
+  }
+  // QA-238: a just-added ByeDPI connection named sing-box alone while its component was missing too.
+  check(conns.includes('byedpiPresent = present;')
+    && conns.includes('if (ep.engine === "byedpi" && byedpiPresent === false && (coreMissing || !st.fix))')
+    && conns.includes('t("sing-box and the ByeDPI component are not installed") : t("the ByeDPI component is not installed")'),
+    'the added card names the missing ByeDPI component beside sing-box');
+  // QA-237: "2 connections added to «Asia»" (Add to group, also after an import) read as done.
+  check(conns.includes('+ ". " + t("Saved. Takes effect after «Review and apply»."), "ok",\n  { label: t("Undo"), onclick: async () => {\n    const cur = findGroup(gid);'),
+    'adding connections to a group says it waits for Review and apply, beside its Undo');
+  // QA-236: the Use dialog's latency badge read "59 МС" (.badge capitalises).
+  check(dns.includes('result.ms ? el("span", { class: "badge", style: "text-transform:none" }, t("{0} ms", result.ms)) : null'),
+    'a latency in a badge keeps its unit in lower case');
+  // QA-235: Review named the default route by its rule id, "default".
+  check(app.includes('const isDefRule = ch.object_type === "rule" && (ch.id === "default" ||')
+    && app.includes(': isDefRule ? t("Default route") : (ch.object_name || ch.id);'),
+    'Review names the default route as the default route, not by its rule id');
+  // QA-233: the Telegram dialog issued a pairing code while the bot was switched off.
+  {
+    const tgSrc = fs.readFileSync('web/dist/page-telegram.js', 'utf8');
+    const src = tgSrc.slice(tgSrc.indexOf('const pairReason = () =>'), tgSrc.indexOf('testBtn.addEventListener("click"'));
+    const mk = model => new Function('t', 'model', src + '; return pairReason();')(s => s, model);
+    check(mk({ has_token: false, enabled: true }) === 'Save the bot token first.'
+      && /Switch the bot on first/.test(mk({ has_token: true, enabled: false }))
+      && mk({ has_token: true, enabled: true }) === '',
+      'a pairing code is offered only while the bot is on and has a token');
+  }
+  // QA-232: a full restore whose routing mode was declined showed the note as an error toast, which
+  // replaced the restore's own message, and the note itself in English.
+  {
+    const ruDict = JSON.parse(fs.readFileSync('web/i18n/ru.json', 'utf8'));
+    const key = "The backup's routing mode ({0}) was not restored; this router stays in {1} mode: {2}";
+    const go = fs.readFileSync('internal/server/backup.go', 'utf8');
+    check(app.includes('+ (r.routing_mode_note ? " " + hcText(r.routing_mode_note) : "") + noTLS, "ok");')
+      && !app.includes('if (r.routing_mode_note) toast(r.routing_mode_note, "err");')
+      && app.includes('L("' + key + '")') && !!ruDict[key]
+      && go.includes('"The backup\'s routing mode (%s) was not restored; this router stays in %s mode: %s"'),
+      'a declined routing mode is said in the restore\'s own toast, translated, not as an error toast that hides it');
+  }
+  // QA-231: Review said a resolver edit in the daemon's English ("dns_secure: route via changed; ...").
+  {
+    const src = app.slice(app.indexOf('const CS_DNS_FIELDS = {'), app.indexOf('function csRow(ch, onUndo, common)'));
+    const ru = { 'Route via': 'Маршрут через', 'Port': 'Порт', 'Added': 'Добавлено', 'Removed': 'Удалено', 'Position': 'Позиция', 'Server': 'Сервер' };
+    const f = new Function('L', 't', src + '; return csResolverEdit;')(s => s, s => ru[s] || s);
+    const multi = f({ before: 'dns_secure, dns_x, dns_y', after: 'dns_secure: port, route via changed; dns_x: added; dns_y: removed' });
+    const one = f({ before: 'dns_secure_bk', after: 'address changed' });
+    const order = f({ before: 'resolver order', after: 'changed' });
+    check(multi.after === 'dns_secure: Порт, Маршрут через; dns_x: Добавлено; dns_y: Удалено' && one.after === 'Сервер'
+      && order.before === '' && order.after === 'Позиция'
+      && app.includes('if (ch.object_type === "dns" && ch.field === "Resolvers") ch = Object.assign({}, ch, csResolverEdit(ch));'),
+      'Review names a resolver edit with the editor\'s own labels, in the user\'s language', JSON.stringify([multi, one, order]));
+  }
+  // QA-230: Undo of a connection delete appended it, so the saved profile differed from the applied one
+  // only in order: "awaiting apply" with nothing to review or discard. It goes back where it stood.
+  check(conns.includes('const at = (state.profile.endpoints || []).findIndex(x => x.id === e.id);')
+    && conns.includes('onclick: () => undoDelete(snap, before, at) }')
+    && conns.includes('await api.post("/api/endpoints" + (at >= 0 ? "?at=" + at : ""), ep);')
+    && conns.includes('const at = new Map((state.profile.endpoints || []).map((e, i) => [e.id, i]));')
+    && conns.includes('for (const s of mine.slice().sort((a, b) => at.get(a.id) - at.get(b.id))) {')
+    && conns.includes('await api.post("/api/endpoints?at=" + at.get(s.id), ep);'),
+    'Undo of a single or bulk connection delete puts each connection back at its old place');
+  // QA-229: the list editor, the device-group dialog and the exit-group dialog said "Saved X" or
+  // "Added X" as if done, while the change waits for Apply; every other Routing save says so.
+  check(fs.readFileSync('web/dist/page-routing.js', 'utf8').includes('toastSavedPendingApply(editing ? body.name : t("Added {0}", body.name));')
+    && app.includes('toastSavedPendingApply(editing ? dbody.name : t("Added {0}", dbody.name));')
+    && failover.includes('toastSavedPendingApply(edit ? out.name : t("Created {0}", out.name));')
+    && !/toast\(edit(?:ing)? \? t\("Saved \{0\}"/.test(app + failover + fs.readFileSync('web/dist/page-routing.js', 'utf8')),
+    'saving a list, a device group or an exit group says it waits for Review and apply');
+  // QA-227: a resolver row joined an IPv6 server and its port without brackets.
+  check(dns.includes('const addr = net ? ((s.server_port ? hostPort(s.server, s.server_port) : s.server) + (s.path || "")) : vpn'),
+    'a resolver row shows an IPv6 server with a port as [address]:port');
+  // QA-226: "Lists: 2 with a problem" named both lists and opened Routing searched for the first.
+  check(app.includes('item(listHref(RL.bad && RL.bad.length ? RL.bad.length === 1 && RL.bad[0] : deadExit && (deadExit.name || deadExit.id)), "err",'),
+    'the lists chip opens Routing searched for its one problem list, and whole when it names more than one');
+  // QA-225: the AmneziaWG install plan ended "…; it adds or changes netifd's AmneziaWG handler…" in
+  // English. The three netifd notes are fenced page texts, so they wait in the updater's dictionary.
+  {
+    const upd = fs.readFileSync('web/dist/page-updater.js', 'utf8');
+    const fence = (upd.match(/\/\* i18n:page-only \*\/\s*const UPDATER_NETIFD_TEXTS = \[([\s\S]*?)\];\s*\/\* \/i18n:page-only \*\//) || [])[1] || '';
+    const go = fs.readFileSync('internal/server/awgnetifd.go', 'utf8');
+    const notes = [...go.matchAll(/return "; ([^"]+)"(?: \+\s*\n\s*"([^"]+)")?/g)].map(m => '{0}; ' + m[1] + (m[2] || ''));
+    check(notes.length === 3 && notes.every(n => fence.includes(JSON.stringify(n))),
+      'every netifd note the daemon appends is a translatable template in the updater page', JSON.stringify(notes));
+  }
+  // QA-220: an IPv6 address and host:port were "could not tell what this is".
+  check(k('2001:4860:4860::8888') === 'ip' && k('fe80::1') === 'device' && k('fd00::42') === 'device',
+    'an IPv6 address is read as a public IP, or a device when it is link-local or unique local');
+  check(k('netflix.com:443') === 'url' && k('aa:bb:cc:dd:ee:ff') === 'device' && k('Frankfurt VLESS') === 'exit',
+    'host:port is read as an address to reach, and a MAC stays a device');
+  // And a URL's host is traced like a domain, so a list sending it through a dead exit is said.
+  const hostRe = /const host = kind === "domain" \? value : kind === "url" && \((\/.+\/i)\.exec\(value\) \|\| \[\]\)\[1\];/.exec(diagnostics);
+  check(!!hostRe && /if \(host\) \{\n      const traceBox/.test(diagnostics) && diagnostics.includes('"/api/diagnostics/trace?domain=" + encodeURIComponent(host)'),
+    'Ask the router traces the host of a URL as it traces a domain');
+  if (hostRe) {
+    const re = eval(hostRe[1]), h = v => (re.exec(v) || [])[1];
+    check(h('https://www.example.org/title/1') === 'www.example.org' && h('example.org:443') === 'example.org'
+      && h('http://1.1.1.1/x') === undefined && h('https://[2001:db8::1]/') === undefined,
+      'the traced host is the URL\'s domain, and an address is not traced as a domain');
+  }
 }
 
 
@@ -2295,8 +2584,15 @@ globalThis.run = setDefault;`, context);
   const fn = functionSource(updater, 'selfUpdate');
   check(fn.includes('const failed = t("Update failed: {0}", e.message)'),
     'the self-update failure sentence is composed once');
-  check(fn.includes('updRowErr(selfRow && selfRow.querySelector(".upd-detail"), failed)'),
+  check(fn.includes('at = row && row.querySelector(".upd-detail")') && fn.includes('updRowErr(at, failed)'),
     'and is written into the row, not only toasted');
+  // The toast said it in the reader's words; the line that stayed was the daemon's English.
+  const line = { replaceChildren(n) { this.kid = n; } };
+  new Function('el', 'errNode', functionSource(updater, 'updRowErr') + '; return updRowErr;')(() => line, m => 'said(' + m + ')')({ querySelector: () => null, appendChild() {} }, 'x');
+  check(line.kid === 'said(x)', 'a row says its failure in the reader\'s words', line.kid);
+  // A release archive takes minutes on a slow line, and the row said nothing meanwhile.
+  check(/at\.appendChild\(note\);[\s\S]*await api\.post\("\/api\/updater\/self\/install"/.test(fn) && fn.split('note.remove()').length === 3
+    && /at\.querySelectorAll\("\.upd-target-warn"\)\.forEach\(n => n\.remove\(\)\)/.test(fn), 'the row says an update is under way from the first moment');
   check(fn.includes('toast(failed, "err")'),
     'while the toast keeps saying the same thing');
   check(fn.includes('btn.closest(".upd-item")'),
@@ -2343,6 +2639,10 @@ globalThis.run = setDefault;`, context);
       load: (v) => { reloaded.push(v); return Promise.resolve(); },
       findingStatus: () => ['err', 'blocked'],
       hcText: (s) => String(s), // the daemon-text translator (app.js); identity here
+      invalidNode: (s) => 'SAID ' + s, errSaid: (s) => 'SAID ' + s,
+      nameOf: (id) => id, rlNameOf: (id) => (id === 'rl-1' ? 'Films' : ''),
+      reviewTargetByName: (id) => (id === 'rl-1' ? { hash: '#routing', id } : null),
+      reviewLink: (label, target) => el('a', { target }, label),
       ackedFindings: new Set(),
       updateActions: () => {},
       encodeURIComponent,
@@ -2392,6 +2692,14 @@ globalThis.run = findingRow;`, context);
   check(!/Remove /.test(text(row)),
     'a finding whose object has its own page gets no button here', text(row));
   check(!listeners.some((l) => l.type === 'click'), 'and nothing is wired');
+  // The validator's words go through the refusals' translator, and its object is a link under its own name.
+  check(/SAID routing list "rl-1": outbound "gone" does not resolve/.test(text(row)) && /SAID Routing list "rl-1" points at/.test(text(row)),
+    'a configuration that does not hold together is said in the panel\'s words', text(row));
+  const flat = (n) => (n && typeof n === 'object' ? [n, ...(n.children || []).flatMap(flat)] : []);
+  check(flat(row).some((n) => n.tag === 'a' && n.textContent === 'Films' && n.attrs.target && n.attrs.target.id === 'rl-1'),
+    'and the object at fault is a link to it, by name', text(row));
+  check(/await wordsFor\(plan && plan\.findings\)/.test(app) && /profile\.invalid"\)\) await errWords\(\)/.test(app),
+    'the review loads the refusals\' words before it shows such a finding');
 
   // The vocabulary is CLOSED. An action this panel does not implement must render nothing rather
   // than a button that does something approximate — a finding is data from the daemon, and a newer
@@ -2711,12 +3019,87 @@ globalThis.pi = pluralIndex; globalThis.tn = tn;`, context);
     check(at > 0, `${name}: the DNS rule row still carries an order control`);
     if (at < 0) continue;
     const handler = src.slice(at, at + 700);
-    check(/dnsSaveChain = dnsSaveChain\.then/.test(handler),
+    check(/return dnsQueue\(async \(\) => \{/.test(handler),
       `${name}: the DNS reorder serializes through dnsSaveChain instead of racing a concurrent save`);
     check(!/try \{ await dnsPut\(\); route\(\); \}/.test(handler),
       `${name}: the DNS reorder no longer PUTs directly from the click handler`);
-    check(/if \(r && r\.dns\) dnsState = r\.dns/.test(handler),
+    check(/if \(r && r\.dns\) dnsAdopt\(r\.dns\)/.test(handler),
       `${name}: the DNS reorder adopts the server echo like every other DNS write`);
+  }
+  // Review 18.12 (Fable), F4: the group member order is the configuration of an "in order" group, and
+  // ▲/▼ touch no field, so Escape dropped a new order without asking. F9: five daemon answers about a
+  // sing-box path still went to a toast reading "sing-box refused the configuration".
+  {
+    const mp = functionSource(failover, 'memberPicker');
+    check(/const order = el\("input", \{ type: "hidden"/.test(mp) && /order\.dispatchEvent\(new Event\("input", \{ bubbles: true \}\)\)/.test(mp)
+      && /const rows = \[\.\.\.box\.children\]\.filter\(r => r\._up\);/.test(mp),
+      'moving a group member is an edit the dialog sees, and the hidden order field is not counted as a row');
+    const kinds = app.slice(app.indexOf('const ERR_KINDS = ['), app.indexOf('function errHuman('));
+    const sbOwn = kinds.indexOf('[/^(?:the sing-box (?:config|binary)|a file that is not a sing-box config)');
+    check(sbOwn > 0 && sbOwn < kinds.indexOf('[/sing-box|decode config|FATAL\\[/i')
+      && app.includes('[/^the sing-box config|not a sing-box config is already at/, sbCfg], [/sing-box binary/, sbBin]'),
+      'the daemon\'s sing-box path answers are said at their fields in its own words, not as "refused the configuration"');
+  }
+  // QA-218, Ask the router: a list routed to a group never found the group's matrix row (it carries the
+  // member it resolved to as its egress), so the answer read "Reachable through 1 of 6 exits: WAN
+  // (direct)" in English with no word that the list's own exit is down. Run on the demo's answer.
+  {
+    const src = functionSource(diagnostics, 'askVerdict');
+    const run = new Function('t', 'nameOf', 'state', src + '; return askVerdict;')(
+      (s, ...a) => s.replace(/\{(\d)\}/g, (_, i) => a[+i]).replace('WAN (direct)', 'WAN-tr'), id => ({ auto: 'Auto (fastest)' })[id] || '',
+      { profile: { groups: [{ id: 'auto', name: 'Auto (fastest)' }] } });
+    const reach = { results: [{ egress: 'direct', name: 'WAN (direct)', reachable: true }, { egress: 'awg-example', name: 'AmneziaWG NL', reachable: false },
+      { egress: 'awg-example', name: '▣ Auto (fastest)', reachable: false }] };
+    const v = run({ connections: null, configured: [{ kind: 'list', id: 'streaming', outbound: 'auto' }] }, reach);
+    check(v && v.cls === 'err' && /Blocked through Auto \(fastest\), the exit it is routed to\. It opens through WAN-tr\./.test(v.text),
+      'Ask the router says a list routed to a group is blocked through that group, and names WAN in the user\'s language', JSON.stringify(v));
+    const w = run({ connections: null, configured: [] }, reach);
+    check(w && /exits: WAN-tr\.$/.test(w.text), 'the "reachable through N of M exits" answer names WAN in the user\'s language', JSON.stringify(w));
+  }
+  // Review 18.12 (Fable), F3: a refused Settings field hidden by the search or a filter gave no sign.
+  check(app.includes(`reveal: () => { const n = list.querySelector('[aria-invalid="true"]'); if (n && !n.offsetParent) { clearAll(); openFoldsAround(n); n.focus(); } },`)
+    && app.includes('if (fieldsOk) errBox.scrollIntoView({ block: "nearest" }); else if (sx) sx.reveal(); return; }')
+    && /\[\/sing-box binary\/, sbBin\]\]\)\) toast\(e\.message, "err"\);\n      else if \(sx\) sx\.reveal\(\);/.test(app),
+    'a refused Settings field the search or a filter hides is brought back into view, from the panel\'s check and from the daemon\'s');
+  // F5: a Telegram partial save (a chat's role or language, "New secret") marked the whole dialog clean.
+  {
+    const tgSrc = fs.readFileSync('web/dist/page-telegram.js', 'utf8');
+    check(!/dlg\.markClean\(\); \}/.test(tgSrc) && /if \(dlg && btn === save\) dlg\.markClean\(\);/.test(tgSrc)
+      && /const roleSelect = \(value, isGroup, isChannel\) => \{\n    const s = el\("select", \{ "data-nodirty": "" \}\);/.test(tgSrc)
+      && /const langSel = el\("select", \{ "data-nodirty": "",/.test(tgSrc),
+      'a chat role, a chat language or a new bridge secret saves only itself and leaves the unsaved form to "Close without saving?"');
+  }
+  // F6: the header asked /api/state 300 ms after a switch's optimistic flip and not after its write.
+  check(/\{ enabled: want \}, 0, "PATCH"\)\); \/\/ as toggleEndpoint\n    updateDirty\(\);/.test(app)
+    && /\{ enabled: want \}, 0, "PATCH"\)\);\n    updateDirty\(\); \/\/ as toggleRoutingList/.test(app),
+    'a list or connection switch re-reads the pending state once its write has landed');
+  // Review 18.12 (Fable), F7: an IPv6 panel address was joined to the port without brackets.
+  check(/listen: hostPort\(listen\.value\.trim\(\), String\(\+pUI\.value \|\| 0\)\),/.test(app)
+    && app.includes('!/^\\[?[0-9a-f:.]*:[0-9a-f:.]*\\]?$/i.test(lh)'),
+    'an IPv6 panel address is sent bracketed with its port, and the bracket form is accepted at the field');
+  // Review 18.12 (Fable), F1. The daemon leaves an empty `servers` or `rules` out of a save's answer,
+  // so after a save that does not redraw the next "Add rule" threw on dnsState.rules.slice(); the
+  // throw sat outside the step's try, so Add stayed disabled and the chain stayed rejected, and
+  // .then() on a rejected promise never runs: every later DNS save in the tab was skipped in silence.
+  check(/function dnsAdopt\(d\) \{ d\.servers = d\.servers \|\| \[\]; d\.rules = d\.rules \|\| \[\]; dnsState = d; \}/.test(app)
+    && !/dnsState = r\.dns/.test(app) && !/dnsState = r\.dns/.test(dns),
+    'every DNS answer is adopted through dnsAdopt, which puts back the lists the daemon left out when empty');
+  check(/function dnsQueue\(step\) \{ return dnsSaveChain = dnsSaveChain\.catch\(\(\) => \{\}\)\.then\(step\); \}/.test(app)
+    && !/dnsSaveChain = dnsSaveChain\.then/.test(app) && !/dnsSaveChain = dnsSaveChain\.then/.test(dns),
+    'every DNS write is queued through dnsQueue, so one step that threw cannot stop the saves after it');
+  {
+    // Behaviour: a step that throws, then a save, then an answer without `rules`.
+    let dnsSaveChain = Promise.resolve(), dnsState = null;
+    const fns = new Function('getChain', 'setChain', 'setState',
+      'function dnsQueue(step) { const p = getChain().catch(() => {}).then(step); setChain(p); return p; }' +
+      'function dnsAdopt(d) { d.servers = d.servers || []; d.rules = d.rules || []; setState(d); }' +
+      'return { dnsQueue, dnsAdopt };')(() => dnsSaveChain, p => { dnsSaveChain = p; }, d => { dnsState = d; });
+    let ran = false;
+    await fns.dnsQueue(() => { throw new Error('boom'); }).catch(() => {});
+    await fns.dnsQueue(() => { ran = true; });
+    fns.dnsAdopt({ enabled: true, servers: [{ tag: 'a' }] });
+    check(ran && Array.isArray(dnsState.rules) && dnsState.rules.length === 0 && dnsState.servers.length === 1,
+      'a DNS save still runs after an earlier step threw, and an answer without rules leaves an empty list');
   }
 }
 // Pasting a second link before the first parse answers must not resurrect the first. /api/import
@@ -2765,7 +3148,7 @@ globalThis.pi = pluralIndex; globalThis.tn = tn;`, context);
 // must carry the field through, exactly as it already does for cidr_source and format.
 {
   const routing = fs.readFileSync('web/dist/page-routing.js', 'utf8');
-  const save = routing.slice(routing.indexOf('async function save(btn)'), routing.indexOf('async function save(btn)') + 3000);
+  const save = routing.slice(routing.indexOf('async function save(btn)'), routing.indexOf('async function save(btn)') + 3600);
   check(save.length > 100, 'the routing-list editor still has a save function');
   check(/body\.domain_source = rl\.domain_source|body\.domain_source =/.test(save),
     'the list editor carries the domain feed through an edit instead of erasing it');
@@ -2815,7 +3198,12 @@ globalThis.pi = pluralIndex; globalThis.tn = tn;`, context);
 {
   const keep = conns.match(/hysteria2: \[([^\]]*)\]/);
   const kept = keep ? keep[1] : '';
-  check(['hop_ports', 'up_mbps', 'down_mbps', 'hop_interval', 'hop_interval_max', 'bbr_profile', 'obfs_min_packet_size', 'obfs_max_packet_size']
+  // hop_ports has a field of its own now: kept here too, it could not be cleared.
+  check(!kept.includes('"hop_ports"') && /g\("f-hop"\)\) p\.hop_ports = g\("f-hop"\);/.test(conns), 'hop ports are the form\'s, and an emptied field drops them', kept);
+  const hop = new Function('t', functionSource(conns, 'hopPortsError') + '; return hopPortsError;')(s => s);
+  check(['20000-50000', '443', '443, 20000-50000', ' 1 - 65535 '].every(v => !hop(v)) && ['0-10', '1-65536', '1-2-3', 'a', '443,', '20000:50000', '-5'].every(v => hop(v)),
+    'hop ports are ports and ranges, by commas');
+  check(['up_mbps', 'down_mbps', 'hop_interval', 'hop_interval_max', 'bbr_profile', 'obfs_min_packet_size', 'obfs_max_packet_size']
     .every(k => kept.includes(`"${k}"`)), 'an edited Hysteria2 keeps the params its form does not render', kept);
 }
 
@@ -2838,7 +3226,7 @@ globalThis.pi = pluralIndex; globalThis.tn = tn;`, context);
 // straight out the WAN. The switch now outranks every configuration verdict.
 {
   const context = vm.createContext({ t: (s) => s, state: { applyState: { routing: { enabled: false } } } });
-  vm.runInContext(`${functionSource(app, 'computeVerdict')}\nglobalThis.verdict = computeVerdict();`, context);
+  vm.runInContext(`${functionSource(app, 'foGroupNeedsCore')}\n${functionSource(app, 'exitsInUse')}\n${functionSource(app, 'coreWanters')}\n${functionSource(app, 'coreMissed')}\n${functionSource(app, 'setupLeft')}\n${functionSource(app, 'computeVerdict')}\nglobalThis.verdict = computeVerdict();`, context);
   check(context.verdict.word === 'Off' && /routing is off/.test(context.verdict.verdict),
     'routing switched off is what the dashboard hero says', JSON.stringify(context.verdict));
   check(/box\.dataset\.sig = sig;\s*paintHero\(\);/.test(app),
@@ -2859,7 +3247,7 @@ globalThis.pi = pluralIndex; globalThis.tn = tn;`, context);
 // QA-027: the Subscription tab showed "N line(s) skipped" and dropped the reasons the daemon returns
 // with each line (Shadow TLS, TUIC v4, a retired engine), so a refused proxy could not be explained.
 {
-  const fetchSrc = conns.slice(conns.indexOf('api.post("/api/subscription"'), conns.indexOf('"Fetch / Parse")'));
+  const fetchSrc = conns.slice(conns.indexOf('api.post("/api/subscription"'), conns.indexOf('"Get the list")'));
   check(/function skippedLines\(errors, summary\)[\s\S]{0,300}errors\.forEach\([\s\S]{0,80}redactSecrets/.test(conns),
     'skipped subscription lines are listed with their reasons, redacted');
   check((fetchSrc.match(/skippedLines\(r\.errors,/g) || []).length === 2,
@@ -2992,7 +3380,7 @@ globalThis.pi = pluralIndex; globalThis.tn = tn;`, context);
 {
   const tg = fs.readFileSync('web/dist/page-telegram.js', 'utf8');
   // Since UI review cycle 2 the gating goes through offWhy, which also shows the reason beside it.
-  check(/const pairReason = \(\) => model\.has_token \? "" :/.test(tg)
+  check(/const pairReason = \(\) => !model\.has_token \? t\("Save the bot token first\."\)/.test(tg)
     && (tg.match(/offWhy\(pairBtn, pairWhy, pairReason\(\)\)/g) || []).length === 2
     && /finally \{ offWhy\(pairBtn, pairWhy, pairReason\(\)\); \}/.test(tg),
     'a pairing code is offered only once a bot token is saved');
@@ -3004,7 +3392,7 @@ globalThis.pi = pluralIndex; globalThis.tn = tn;`, context);
   const routingSrc = fs.readFileSync('web/dist/page-routing.js', 'utf8');
   check(/api\.post\("\/api\/routing\/refresh", \{ id: body\.id \}\)/.test(routingSrc),
     'adding a preset fetches that list only');
-  check(/r\.errors && r\.errors\.length\) toast\(t\("\{0\} was added but its source could not be fetched: \{1\}"/.test(routingSrc),
+  check(/r\.errors && r\.errors\.length\) \{ await errWords\(\); toast\(t\("\{0\} was added but its source could not be fetched: \{1\}", p\.name, redactSecrets\(errSaid\(/.test(routingSrc),
     'and says so when its feed could not be fetched');
 }
 
@@ -3213,11 +3601,14 @@ globalThis.pi = pluralIndex; globalThis.tn = tn;`, context);
     });
     vm.runInContext(`${functionSource(updater, 'installLatest')}\n${functionSource(updater, 'installVersion')}\n`
       + 'globalThis.run = installLatest;', ictx);
-    const e = { id: 'tg-ws-proxy', name: 'Telegram bridge (tg-ws-proxy-rs)' };
+    const e = { id: 'tg-ws-proxy', name: 'Telegram bridge (tg-ws-proxy-rs)', installed: { present: true } };
     let btn = mkBtn();
     await ictx.run(e, btn);
     check(!btn.disabled && seen.posted === 0, 'a declined "Download and install…?" gives the Install button back',
       JSON.stringify({ disabled: btn.disabled, posted: seen.posted }));
+    // u1: a first install was just asked for by its button and is not asked about again.
+    await ictx.run({ id: 'tg-ws-proxy', name: 'Telegram bridge' }, mkBtn());
+    check(seen.posted === 1, 'a first install goes ahead without a second question', String(seen.posted));
     versions = async () => { throw new Error('GitHub answered 403'); };
     btn = mkBtn();
     await ictx.run(e, btn);
@@ -3248,7 +3639,7 @@ globalThis.pi = pluralIndex; globalThis.tn = tn;`, context);
   const path = functionSource(dns, 'dnsQueryPath');
   check(path.includes('dnsAnswersAll(dnsState, tun)') && !path.includes('servers.find(s => s.enabled)'),
     'the catch-all row is drawn from that reading', path.slice(path.indexOf('"★"') - 60, path.indexOf('"★"') + 80));
-  check(app.includes('dnsQueryPath(nat, !!(resp && resp.tun))'), 'and renderDNS hands it the plane GET /api/dns reports');
+  check(app.includes('dnsQueryPath(nat, !!(resp && resp.tun), resp && resp.lists)'), 'and renderDNS hands it the plane GET /api/dns reports');
 }
 
 // The IPv6 warning names the routes IPv6 leaves open. It said "the DNS redirect and refusals cover
@@ -3281,7 +3672,7 @@ globalThis.pi = pluralIndex; globalThis.tn = tn;`, context);
       // The lists' names come from the profile: nameOf names exits, and a stub that named lists here
       // hid the panel showing "cidr-telegram" where the list is called "Telegram networks".
       el, t: fmt, state: { profile: { rules: [], dns: {}, routing_lists: [{ id: 'srs', name: 'RU bundle' }, { id: 'yt', name: 'YouTube' }] } }, nameOf: (id) => id,
-      fetch: async (p) => ({ ok: true, json: async () => answers[p] }),
+      api: { get: async (p) => answers[p] },
     });
     vm.runInContext(`${functionSource(diagnostics, 'diagNowCard')}\nglobalThis.run = diagNowCard;`, context);
     const card = context.run();
@@ -3447,7 +3838,7 @@ globalThis.pi = pluralIndex; globalThis.tn = tn;`, context);
       && stored.querySelector('#f-mux-proto').attrs['aria-label'] === 'Multiplex Protocol',
     'the multiplex switch and protocol carry "Multiplex" in their accessible names',
     JSON.stringify([stored.querySelector('#f-mux').attrs, stored.querySelector('#f-mux-proto').attrs]));
-  const subSrc = src.slice(src.indexOf('api.post("/api/subscription"'), src.indexOf('"Fetch / Parse")'));
+  const subSrc = src.slice(src.indexOf('api.post("/api/subscription"'), src.indexOf('"Get the list")'));
   check(/if \(r\.notes && r\.notes\.length\) list\.appendChild\(skippedLines\(r\.notes, tn\("\{0\} note\|\{0\} notes", r\.notes\.length\)\)\);/.test(subSrc),
     "the subscription preview shows the importer's notes, through skippedLines (redacted)");
 }
@@ -3481,6 +3872,9 @@ globalThis.support = connectionProtocolSupport; globalThis.note = enginePluginNo
   check(context.support('amneziawg', items, { amneziawg: blocked }) === '' && context.support('amneziawg', items, {}) === '' &&
     context.note(blocked) === '/dev/net/tun is missing, so amneziawg-go cannot run.',
   'where the engine cannot run it either, AmneziaWG stays refused and the form says why', context.note(blocked));
+  check(context.support('wireguard', {}, { wireguard: { carried: true, core: true } }) === 'engine' && context.support('wireguard', items, { wireguard: { carried: true, core: true } }) === 'engine'
+    && context.note({ carried: true, core: true }) === "Runs inside sing-box, not as an interface of the router's own.",
+  'on OpenWrt a WireGuard connection sing-box runs is offered, and said to run there');
   const nativeItems = { ...items, 'native.operation.amneziawg.create': { state: 'supported' }, 'native.operation.amneziawg.remove': { state: 'supported' } };
   check(context.support('amneziawg', nativeItems, undefined) === 'native', 'a router that creates AmneziaWG itself is unchanged');
   const paint = functionSource(conns, 'manualForm');
@@ -3540,7 +3934,7 @@ globalThis.note = nativeSupportNote;`, context);
     'the public-key pins are saved from their box, so removing them clears them');
   const keyPins = functionSource(conns, 'fKeyPins');
   check(/if \(!v\) return null;/.test(keyPins) && /id: "f-pinkeys", value: v, readonly: "readonly"/.test(keyPins) &&
-    /onclick: \(\) => \{ inp\.value = ""; \}/.test(keyPins) && /t\("Remove"\)/.test(keyPins),
+    /onclick: \(\) => \{ inp\.value = "";/.test(keyPins) && /t\("Remove"\)/.test(keyPins),
     'the public-key pin box shows only a stored pin, read-only, with a Remove that empties it');
   check(/if \(pinsEl && pinsEl\.value\.trim\(\) === pinsEl\.defaultValue\) \{\s+\["pin_cert_sha256", "pin_cert_may_be_ca", "pin_cert_beside_chain", "pin_cert_may_be_ca_of", "pin_cert_beside_chain_of"\]\s+\.forEach\(k => \{ if \(T\[k\] !== undefined\) out\.tls\[k\] = T\[k\]; \}\);\s+if \(P\.pin_sha256\) p\.pin_sha256 = P\.pin_sha256;\s+\} else if \(pinsEl\) \{/.test(form),
     'a save that leaves the pin field as it was keeps the pins as stored, a legacy Hysteria pin in its parameter');
@@ -3707,7 +4101,7 @@ const oneLine = (src, name) => (src.match(new RegExp(`^const ${name} = .*;$`, 'm
     'the connection edit form saves with the revision of the connection it opened');
   const rlForm = functionSource(fs.readFileSync('web/dist/page-routing.js', 'utf8'), 'openRoutingList');
   check(/api\.post\("\/api\/routing", body, ifMatch\(rl\)\)/.test(rlForm), 'the routing list form saves with the list\'s revision');
-  for (const [src, name] of [[fs.readFileSync('web/dist/page-routing.js', 'utf8'), 'saveRoutingList'], [app, 'routeDestAction']]) {
+  for (const [src, name] of [[fs.readFileSync('web/dist/page-routing.js', 'utf8'), 'saveRoutingList'], [diagnostics, 'diagAddToList']]) {
     const body = functionSource(src, name);
     check(/keepRev\(rl, await api\.post\("\/api\/routing", rl, ifMatch\(rl\)\)\);/.test(body),
       `${name} sends the whole list only as it was saved, and keeps its revision`);
@@ -3726,7 +4120,7 @@ const oneLine = (src, name) => (src.match(new RegExp(`^const ${name} = .*;$`, 'm
     let rows = null, footer = null;
     const profile = { endpoints: [{ id: 'vless-de', name: 'DE', enabled: true }, { id: 'hy2', name: 'HY', enabled: true }], groups: [{ id: 'auto', name: 'Auto' }] };
     const context = vm.createContext({
-      el: formEl, t: (s) => s, toast: () => {}, state: { profile },
+      el: formEl, t: (s) => s, toast: () => {}, toastSavedPendingApply: () => {}, state: { profile },
       findEndpoint: (id) => profile.endpoints.find((e) => e.id === id), findGroup: (id) => profile.groups.find((g) => g.id === id),
       nameOf: (id) => ((profile.groups.find((g) => g.id === id) || {}).name || id),
       memberPicker: (r) => { rows = r; return formEl('div'); }, healthMap: {},
@@ -3771,18 +4165,21 @@ const oneLine = (src, name) => (src.match(new RegExp(`^const ${name} = .*;$`, 'm
       const sent = [];
       let footer = null, body = null;
       const context = vm.createContext({
-        el: formEl, t: (s) => s, toast: () => {}, asList: (v) => (Array.isArray(v) ? v : v ? [v] : []),
+        el: formEl, t: (s) => s, toast: () => {}, toastSavedPendingApply: () => {}, asList: (v) => (Array.isArray(v) ? v : v ? [v] : []),
         addKeeneticPolicies: (s) => s, routingOutboundSelect: (v) => formEl('select', { value: v }), rlFirstTunnel: () => 'direct',
-        rlDefaultExit: () => 'direct', rlMarkExits: (s) => s,
+        rlDefaultExit: () => 'direct', rlMarkExits: (s) => s, rlDirectNote: () => null,
         rlCached: () => 0, deviceGroups: () => [], openDeviceGroup: () => {}, rlUniqueId: (x) => x, rlSlug: (x) => x, $$: () => [],
         modal: (o) => { footer = o.footer; body = o.body; return { remove() {} }; },
         api: { post: async (url, b, h) => { sent.push({ url, b, h }); return {}; } }, loadProfile: async () => {}, route: () => {},
         ifMatch: () => ({}),
+        // The name check looks for another list under the same name; the list being edited is skipped.
+        state: { profile: { routing_lists: rl ? [{ id: rl.id, name: rl.name }] : [] } },
         // The tunnels/fastest block has its own step below; here it adds nothing to the body.
         fastestEditor: () => ({ node: formEl('div', {}), collect: () => '' }),
       });
       vm.runInContext(`${functionSource(routingSrc, 'openRoutingList')}
   ${/function rlKeepsFormat\(/.test(routingSrc) ? functionSource(routingSrc, 'rlKeepsFormat') : 'function rlKeepsFormat() { return false; }'}
+  ${/function rlDownloadWarn\(/.test(routingSrc) ? functionSource(routingSrc, 'rlDownloadWarn') : ''}
   globalThis.run = openRoutingList;`, context);
       context.run(rl);
       const source = findNode(body, (n) => n.tag === 'input' && n.attrs.placeholder === 'https://…/list.srs');
@@ -3827,6 +4224,45 @@ const oneLine = (src, name) => (src.match(new RegExp(`^const ${name} = .*;$`, 'm
     const saved = await form.save();
     check(saved && saved.source === both.source && JSON.stringify(saved.manual) === '["example.org","192.0.2.0/24","example.net"]',
       'a list with a URL and manual entries saves both, the manual ones as edited', JSON.stringify(saved));
+    // The tick for lookups through the list's own exit: sent as it stands, never for a direct list, and not
+    // offered where the daemon says the exit cannot have it (a saved one can still be cleared).
+    {
+      const formOf = async (rl, exits) => {
+        const sent = [];
+        let footer = null, body = null;
+        const context = vm.createContext({
+          el: formEl, t: (s) => s, toast: () => {}, toastSavedPendingApply: () => {}, asList: (v) => v || [],
+          addKeeneticPolicies: (s) => s, routingOutboundSelect: (v) => formEl('select', { value: v }), rlDefaultExit: () => 'direct', rlMarkExits: (s) => s, rlDirectNote: () => null,
+          rlCached: () => 0, deviceGroups: () => [], openDeviceGroup: () => {}, rlUniqueId: (x) => x, rlSlug: (x) => x, $$: () => [],
+          modal: (o) => { footer = o.footer; body = o.body; return { remove() {} }; }, errWords: async () => {}, errHuman: () => null,
+          api: { post: async (url, b) => { sent.push(b); return {}; }, get: async (url) => (url === '/api/dns' ? { list_exits: exits } : {}) },
+          loadProfile: async () => {}, route: () => {}, ifMatch: () => ({}), state: { profile: { routing_lists: [{ id: rl.id, name: rl.name }] } },
+          fastestEditor: () => ({ node: formEl('div', {}), collect: () => '' }), findEndpoint: () => null, findGroup: () => null,
+        });
+        vm.runInContext(`${functionSource(routingSrc, 'openRoutingList')}
+  ${functionSource(routingSrc, 'rlKeepsFormat')}
+  ${functionSource(routingSrc, 'rlDownloadWarn')}
+  globalThis.run = openRoutingList;`, context);
+        context.run(rl);
+        await new Promise((r) => setTimeout(r, 0));
+        const words = "Look up this list's names through its own exit";
+        const has = (n) => (n.children || []).includes(words);
+        const label = findNode(body, (n) => n.tag === 'label' && (n.children || []).some((c) => c && has(c)));
+        const save = footer.find((b) => b.children.includes('Save'));
+        return { tick: label.children[0], save: () => save.onclick({ currentTarget: save }).then(() => sent[0]) };
+      };
+      const list = { id: 'own', name: 'Own', manual: ['example.org'], outbound: 'auto', enabled: true };
+      const free = await formOf(list, { '': 'no', auto: '' });
+      check(!free.tick.disabled, 'the own-exit lookup tick is offered where the exit can have it');
+      free.tick.checked = true;
+      check((await free.save()).own_dns === true, 'and is sent with the list');
+      const no = await formOf(list, { '': '', auto: 'no resolver' });
+      check(no.tick.disabled === true && (await no.save()).own_dns === false, 'it is not offered where the daemon says the exit cannot have it');
+      const kept = await formOf({ ...list, own_dns: true }, { auto: 'no resolver' });
+      check(!kept.tick.disabled && (await kept.save()).own_dns === true, 'a saved tick survives an edit there and can be cleared');
+      const direct = await formOf({ ...list, own_dns: true, outbound: 'direct' }, {});
+      check((await direct.save()).own_dns === false, 'a direct list is saved without it');
+    }
     const urlOnly = open({ ...both, id: 'url', manual: [] }, () => {});
     check(!urlOnly.shown(), 'a URL-only list still shows only the URL');
     const urlSaved = await urlOnly.save();
@@ -3890,7 +4326,7 @@ const oneLine = (src, name) => (src.match(new RegExp(`^const ${name} = .*;$`, 'm
     'an OpenVPN profile with several remotes takes the form\'s server, port and transport into its first entry');
   check(/\["rule_sets", "domain_suffix", "domain", "geosite", "query_type"\]\.some\(k => asList\(o\[k\]\)\.some\(v => String\(v\)\.trim\(\)\)\)/.test(dns),
     'the DNS rule form counts every match condition the daemon counts');
-  check(/if \(r\.routing_mode_note\) toast\(r\.routing_mode_note, "err"\);/.test(app), 'a full restore that kept the routing mode says so');
+  check(/\+ \(r\.routing_mode_note \? " " \+ hcText\(r\.routing_mode_note\) : ""\) \+ noTLS, "ok"\);/.test(app), 'a full restore that kept the routing mode says so');
   const bulkSrc = conns.slice(conns.indexOf('api.post("/api/endpoints/bulk"'), conns.indexOf('"Add selected")'));
   check(/r\.added \?\? r\.saved/.test(bulkSrc) && /tn\(", \{0\} updated\|, \{0\} updated", r\.updated\)/.test(bulkSrc) &&
     /tn\(", \{0\} unchanged\|, \{0\} unchanged", r\.unchanged\)/.test(bulkSrc),
@@ -4172,8 +4608,9 @@ globalThis.filterRaw = dnsCheckText(DNS_FAST_FILTER_TEXT, "future_filter");`, ra
 
     // Click save with successful saveDNS
     await saveBtn.onclick();
-    check(savedMsg === 'Resolver saved' && savedQuiet === true,
-      'the Use dialog saves via saveDNS("Resolver saved", true)', `msg=${savedMsg}`);
+    // QA-236: named by the resolver ("Resolver saved. Saved. Takes effect…" said "saved" twice).
+    check(savedMsg === 'Cloudflare' && savedQuiet === true,
+      'the Use dialog saves via saveDNS(<the resolver\'s name>, true)', `msg=${savedMsg}`);
     check(apiCalls === 0, 'the Use dialog invokes zero direct API calls');
     check(fakeModal.closed === true, 'the Use dialog closes after a successful save');
     check(useCtx.dnsState.enabled === true && useCtx.dnsState.final === 'fast_cloudflare' && useCtx.dnsState.serve_clients === true,
@@ -4372,6 +4809,58 @@ globalThis.filterRaw = dnsCheckText(DNS_FAST_FILTER_TEXT, "future_filter");`, ra
   check(/const c = connChipCounts\(items, connStateOf\);/.test(conns), 'chips: the live chips count with connChipCounts');
   // Cache-busting: a chunk and its stylesheet are requested with the build in the URL.
   check(/s\.src = chunkURL\(name \+ "\.js"\);/.test(app) && /uiBuild\(\)\.then\(/.test(app), 'chunks: loadChunk asks for the build and puts it in the chunk URL');
+  // A page left open over an update must not run the new build's chunks with its old app.js.
+  {
+    const run = (opts) => {
+      const ctx = { applyInFlight: false, reloads: 0, ...opts };
+      ctx.location = { hash: '#dns', reload: () => ctx.reloads++ };
+      ctx.document = { querySelector: () => ctx.dialog || null };
+      ctx.hasUnsavedPageEdits = () => !!ctx.edits;
+      vm.createContext(ctx);
+      vm.runInContext('let uiBuildId = "", uiStale = false;' + functionSource(app, 'openEdits') + functionSource(app, 'uiBuildSeen') + ';globalThis.see = uiBuildSeen; globalThis.now = () => [uiBuildId, uiStale];', ctx);
+      ['wr-a', 'wr-a', '', 'wr-b'].forEach(ui => ctx.see({ ui }));
+      return ctx.now().join() + ' ' + ctx.reloads;
+    };
+    const got = [run({}), run({ dialog: {} }), run({ edits: true }), run({ applyInFlight: true })].join('; ');
+    check(got === 'wr-a,true 1; wr-a,true 0; wr-a,true 0; wr-a,true 0', 'chunks: a page of an earlier build loads itself again, unless something on it would be lost', got);
+    check(/if \(uiStale\) \{ location\.reload\(\); return; \}\s*route\(\);/.test(functionSource(app, 'onHashChange')), 'chunks: it does so at the next navigation then');
+  }
+  // The panel came back after a break (Wi-Fi, a restart, an update): what is typed stays.
+  {
+    const run = async (opts) => {
+      const ctx = { applyInFlight: false, reloads: 0, shown: 0, polls: [], ...opts };
+      ctx.location = { hash: '#settings', reload: () => ctx.reloads++ };
+      ctx.document = { querySelector: () => ctx.dialog || null, body: { appendChild: () => ctx.shown++ } };
+      ctx.hasUnsavedPageEdits = () => !!ctx.edits;
+      ctx.t = s => s;
+      ctx.el = () => ({ remove: () => ctx.shown-- });
+      ctx.setInterval = f => ctx.polls.push(f);
+      ctx.clearInterval = () => {};
+      ctx.setTimeout = f => f();
+      ctx.fetch = async () => ({ ok: true, json: async () => ({ ui: ctx.ui || 'wr-a' }) });
+      vm.createContext(ctx);
+      vm.runInContext('let uiBuildId = "wr-a", uiStale = false, wrReconnecting = false;' + ['openEdits', 'uiBuildSeen', 'showReconnect'].map(f => functionSource(app, f)).join('') + ';globalThis.go = showReconnect; globalThis.now = () => [uiStale, wrReconnecting];', ctx);
+      ctx.go();
+      await ctx.polls[0](); await ctx.polls[0]();
+      return ctx.now().join() + ' ' + ctx.shown + ' ' + ctx.reloads;
+    };
+    // A build that does not start is judged for two minutes, and "reload the page" was all the wait said.
+    {
+      const said = async (late, n) => {
+        const subs = [], c = { polls: [], document: { body: { appendChild() {} } }, t: s => s, el: (_, a, s) => { const e = { textContent: s }; if (a.style === 'margin-top:4px') subs.push(e); return e; },
+          setInterval: f => c.polls.push(f), clearInterval() {}, fetch: async () => { throw new TypeError('down'); } };
+        vm.createContext(c); vm.runInContext('let wrReconnecting = false;' + functionSource(app, 'showReconnect') + ';globalThis.go = showReconnect;', c);
+        c.go(late); for (let i = 0; i < n; i++) await c.polls[0]();
+        return subs[0].textContent.slice(0, 12);
+      };
+      const got = [await said('late', 19), await said('late', 20), await said('late', 60), await said(undefined, 59), await said(undefined, 60)].join('; ');
+      check(got === 'The panel wi; late; late; The panel wi; Still unreac', 'reconnect: an update that takes long says what the router does about it', got);
+    }
+    const got = [await run({}), await run({ edits: true }), await run({ dialog: {}, ui: 'wr-b' }), await run({ dialog: {}, applyInFlight: true })].join('; ');
+    check(got === 'false,true 1 1; false,false 0 0; true,false 0 0; false,true 1 1', 'reconnect: a page with unsaved edits or an open dialog is not loaded again', got);
+    check(/translateChrome\(\);[\s\S]*await ensureAuthenticated\(\)/.test(functionSource(app, 'init')), 'sign-in: the menu behind the form is translated first');
+    check(/if \(state\.health\) updateStatusPill\(\)/.test(functionSource(app, 'translateChrome')) && /loadHealth\(\)\.catch\(updateStatusPill\)/.test(functionSource(app, 'init')), 'sign-in: the panel does not say "offline" before the router was asked');
+  }
   check(/href: chunkURL\("page-telegram\.css"\)/.test(fs.readFileSync('web/dist/page-telegram.js', 'utf8')), 'chunks: the Telegram chunk stylesheet carries the build');
 }
 
@@ -4412,7 +4901,7 @@ globalThis.filterRaw = dnsCheckText(DNS_FAST_FILTER_TEXT, "future_filter");`, ra
     'the chain fold keeps the current and working members in view and folds the rest');
   check(/now\.open = was\.open/.test(functionSource(app, 'renderFailover')),
     'a card rebuilt by a reorder keeps its open "Show all" open');
-  const grid = functionSource(app, 'paintExitGrid');
+  const grid = functionSource(dashboard, 'paintExitGrid');
   check(/exits\.length > EXITS_VISIBLE/.test(grid) && /healthOrder\(/.test(grid) && /healthyHead\(/.test(grid),
     'the Dashboard exit grid orders a long list by health and folds past what works');
   check(/n\.hidden = !exitGridAll/.test(grid) && /aria-expanded/.test(grid),
@@ -4463,8 +4952,500 @@ globalThis.filterRaw = dnsCheckText(DNS_FAST_FILTER_TEXT, "future_filter");`, ra
   {
     const rt = fs.readFileSync('web/dist/page-routing.js', 'utf8');
     check(/if \(bad\[1\] === "CIDR "\) \{ fieldError\(cidrSrc, t\(/.test(rt), 'a bad CIDR source is said under its field with both forms');
-    check(/if \(dw < 0 \|\| dw > 86400\) return t\(/.test(rt) && /ms < 0 \|\| ms > 5000 \|\| pct < 0 \|\| pct > 500/.test(rt),
+    check(/if \(!Number\.isInteger\(dw\) \|\| dw < 0 \|\| dw > 86400\) return \[dwell, t\(/.test(rt)
+      && /ms < 0 \|\| ms > 5000\) return \[dms,/.test(rt) && /pct < 0 \|\| pct > 500\) return \[dpct,/.test(rt),
       'the fastest-tunnel dwell and thresholds are checked before Save');
+  }
+  // Settings, panel access: "300.1.1.1" was offered as the address to move the panel to; a bad
+  // allow-list entry and a bad panel address came back as English toasts.
+  check(/lh\.split\("\."\)\.every\(o => \+o <= 255\)/.test(app) && /\[allowedHosts, hostErr\]/.test(app)
+    && /\[\/\^allowed host \/, allowedHosts\], \[\/\^the panel address must be\/, listen\]/.test(app)
+    && /\[\/\^allowed host \(".\*\?"\) is not a host name\//.test(app),
+    'the panel address and allow-list are checked at their fields and the refusals are translated');
+  // Path to server, "Through a chosen provider channel": the shared list said "Add at least one
+  // connection" and "+ Add via connection" while it held provider channels.
+  {
+    const pc = fs.readFileSync('web/dist/page-connections.js', 'utf8');
+    check(/addBtn\.textContent = rWan\.checked \? t\("\+ Add channel"\)/.test(pc) && /f\.wanMode\(\) \? t\("Add at least one provider channel, or choose Direct/.test(pc),
+      'the provider-channel path names channels, not connections');
+    check(/retryL\.textContent = rWan\.checked \? t\("Try the first channel again every \(s\)"\)/.test(pc) && /move the tunnel to the next channel\./.test(pc),
+      'and so do its advanced settings');
+    // "abc" as the probe and a 10 s retry were saved and refused only at Apply.
+    check(/if \(f\.wantsVia\(\) && !checkFields\(f\.checks\(\)\)\) return;/.test(pc) && /\[\/carrier retry\/, f\.retry\]/.test(pc)
+      && /\[\/carrier retry \\d\+ out of range\//.test(app),
+      'the path probe and timers are checked at their fields before Save');
+    check(/wanPath \? t\("Provider channel"\) : t\("Via connection"\)/.test(pc), 'the path line calls a provider channel a channel');
+  }
+  check(/nm !== \(rl\.name \|\| ""\)\.trim\(\)\.toLowerCase\(\) && \(state\.profile\.routing_lists \|\| \[\]\)\.find\(x => x\.id !== rl\.id && \(x\.name \|\| ""\)\.trim\(\)\.toLowerCase\(\) === nm\)/.test(fs.readFileSync('web/dist/page-routing.js', 'utf8'))
+    && /const dup = \/\^A list named "\(\.\*\)" already exists\/\.exec\(e\.message\);/.test(fs.readFileSync('web/dist/page-routing.js', 'utf8'))
+    && /twin \? t\("Another list is already named \{0\}\.", twin\.name\.trim\(\)\)/.test(fs.readFileSync('web/dist/page-routing.js', 'utf8')),
+    'a routing list cannot take a name another list has');
+  check(!/if \(jsonErr && !errs\.length\) errBox\.appendChild/.test(app) && /\[coreOverride, jsonErr\]/.test(app),
+    'a bad core override is said once, at its field');
+  // fSecretValidated (QA-256) is fInputValidated with the input masked: the check as typed stays.
+  check(['f-pk", "Private key', 'f-ppk", "Peer public key', 'f-psk", "Pre-shared key (optional)'].every(s =>
+    fs.readFileSync('web/dist/page-connections.js', 'utf8').includes(`fInputValidated("${s}"`) || fs.readFileSync('web/dist/page-connections.js', 'utf8').includes(`fSecretValidated("${s}"`))
+    && fs.readFileSync('web/dist/page-connections.js', 'utf8').includes('const f = fInputValidated(id, label, value, ph, validate), input = f.querySelector("input");'),
+    'the WireGuard keys are checked as typed in the manual form');
+  check(/out\.push\(\[q\("f-mtu"\), num\("f-mtu", 576, 9200\)/.test(fs.readFileSync('web/dist/page-connections.js', 'utf8'))
+    && /out\.push\(\[q\("f-keepalive"\), num\("f-keepalive", 0, 65535\)/.test(fs.readFileSync('web/dist/page-connections.js', 'utf8')),
+    'a WireGuard MTU or keepalive out of range is said at its field');
+  check(/if \(q\("f-pbk"\)\) out\.push\(\[q\("f-pbk"\), v\("f-sec"\) === "reality" && !v\("f-pbk"\) \? t\("Enter the Reality public key from your provider\."\) : ""\]\);/.test(fs.readFileSync('web/dist/page-connections.js', 'utf8')),
+    'Reality without a public key is refused at its field (the generator would render plain TLS)');
+  {
+    const src = fs.readFileSync('web/dist/page-connections.js', 'utf8');
+    check(/function awgFieldRefused\(msg, root\)/.test(src) && (src.match(/!awgFieldRefused\(err\.message, form\.el\)/g) || []).length === 2,
+      'an AmneziaWG value the daemon refuses is said at its field, on add and on edit');
+    check(/for \(let i = 2; taken\(name\); i\+\+\) name = s\.name\.trim\(\) \+ " " \+ i;/.test(fs.readFileSync('web/dist/page-routing.js', 'utf8')),
+      'an imported list whose name is taken gets the first free number instead of a refusal');
+    check(/\/\^to use a different Bot API server, enter the bot token again\/\.test\(m\)\) \{ tokenInput\.dataset\.replacing = "1"; renderToken\(\); fieldError\(tokenInput,/.test(fs.readFileSync('web/dist/page-telegram.js', 'utf8')),
+      'a changed Bot API server without the token again is said at the token field');
+    check(/for \(let i = 2; taken\(name\); i\+\+\) name = said \+ " " \+ i;\n  const body = \{ id: p\.id, name,/.test(fs.readFileSync('web/dist/page-routing.js', 'utf8')),
+      'a preset whose name a list of the operator\'s own has gets the first free number');
+  }
+  {
+    const src = fs.readFileSync('web/dist/page-connections.js', 'utf8');
+    const body = src.slice(src.indexOf('const ipOk = ') + 'const ipOk = '.length, src.indexOf('const badAddr = '));
+    const ipOk = eval(body.trim().replace(/;$/, ''));
+    const verdicts = ['10.0.0.2/32', '10.0.0.2', 'fd00::2/128', '10.0.0.2/33', '300.0.0.1/32', 'abc', '10.0.0.2/32/1', 'fd00::2/129']
+      .map(a => a + '=' + ipOk(a)).join(' ');
+    check(verdicts === '10.0.0.2/32=true 10.0.0.2=true fd00::2/128=true 10.0.0.2/33=false 300.0.0.1/32=false abc=false 10.0.0.2/32/1=false fd00::2/129=false'
+      && /out\.push\(\[q\("f-addr"\), badAddr \?/.test(src), 'a WireGuard local address that is not an IP or prefix is said at its field', verdicts);
+  }
+  {
+    const m = app.match(/\[(\/\(\?:\^\|: \)enter a valid host[^\n]*?\/i),L\(/);
+    const re = m && eval(m[1]);
+    check(!!re && ['enter a valid host or IP address', 'enter a valid host, IP or http(s) URL', 'trace: enter a valid host or IP'].every(s => re.test(s)),
+      'the daemon\'s "enter a valid host, IP or http(s) URL" (Ask the router, reachability) is translated');
+    check(/if \(d\.kind === "error"\) \{ wrap\.appendChild\(el\("div", \{ class: "hint", style: "color:var\(--err\)" \}, errNode\(d\.message/.test(diagnostics),
+      'a diagnostics tool refusal is drawn through errNode, so it is translated');
+    const raw = ['web/dist/page-connections.js', 'web/dist/page-routing.js', 'web/dist/page-updater.js']
+      .filter(f => /el\("[a-z]+", \{[^}]*\}, (e|err)\.message\)|textContent = (e|err)\.message/.test(fs.readFileSync(f, 'utf8')));
+    check(!raw.length, 'no page draws a daemon error as raw text; each goes through errNode', raw.join(' '));
+  }
+  {
+    // A ru key the panel's own source names must exist in every language: check-i18n harvests t()
+    // literals, so strings i18nApply translates in the DOM ("can lock you out", "Checks and tools")
+    // stayed English in de/es/fr/... while ru had them.
+    const dir = 'web/i18n/';
+    const ru = JSON.parse(fs.readFileSync(dir + 'ru.json', 'utf8'));
+    const src = fs.readdirSync('web/dist').filter(f => /\.js$/.test(f) && !/^i18n/.test(f)).map(f => fs.readFileSync('web/dist/' + f, 'utf8')).join('\n');
+    const used = Object.keys(ru).filter(k => src.includes(JSON.stringify(k)) || src.includes('`' + k + '`') || src.includes("'" + k + "'"));
+    const gaps = fs.readdirSync(dir).filter(f => f.endsWith('.json') && f !== 'langs.json' && f !== 'ru.json').map(f => {
+      const d = JSON.parse(fs.readFileSync(dir + f, 'utf8'));
+      const miss = used.filter(k => !(k in d));
+      return miss.length ? f + ': ' + miss.slice(0, 3).join(' | ') + (miss.length > 3 ? ' (+' + (miss.length - 3) + ')' : '') : '';
+    }).filter(Boolean);
+    check(!gaps.length, 'every ru key the panel source names exists in every language', gaps.join('; '));
+  }
+  check(/disabledWithReason\(Object\.assign\(tpButton\("tunnel", e\.id, "btn", e\.name \|\| e\.id\), \{ _tpLive: \(\) => \{\}, title: "" \}\)/.test(fs.readFileSync('web/dist/page-connections.js', 'utf8')),
+    'a speed button that cannot measure carries the reason as its tip, not the measuring tip');
+  check(/_dirtyAsk = setTimeout\(\(\) => \{ if \(!applyInFlight\) refreshApplyState\(\); \}, 300\);/.test(functionSource(app, 'updateDirty')),
+    'a save that marks the profile dirty asks the daemon for the pending count at once, not at the next poll');
+  check(/const meta = SETTING_META\[r\.name\] \|\| SETTING_META\[r\.en\] \|\| \{\};/.test(app) && /r\.en = back\.get\(r\.name\) \|\| r\.name;/.test(app),
+    'settings metadata (lockout, browser-only, defaults) is found in every language, not only English');
+  check(/\/\^needs a source URL, a CIDR source\/\.test\(g\.refused\) \? t\("nothing in it can be imported"\)/.test(fs.readFileSync('web/dist/page-routing.js', 'utf8')),
+    'an import group with nothing usable says so in the user\'s language, not model.Validate\'s English');
+  // A kernel-zone match keeps the daemon's name (review 18.12, F8): badged "rule" it pointed at a rule
+  // that is not on the Rules list.
+  check(/const traceRow = c => el\("div"/.test(diagnostics) && /c\.kind === "list" \? t\("routing list"\) : c\.kind === "rule" \? t\("rule"\) : c\.kind\)/.test(diagnostics) && !/el\("span", \{ class: "badge", style: "margin-right:8px" \}, c\.kind\)/.test(diagnostics),
+    'Ask the router names a matching list by its name and says how it matched in the user\'s language');
+  check(/if \(r\.note\) wrap\.appendChild\(el\("div", \{ class: "hint", style: "margin-top:10px" \}, t\(r\.note\)\)\)/.test(diagnostics),
+    'the trace note (no live connection, unresolvable domain) is said in the user\'s language');
+  check(/if \(proto === "ssh" && q\("f-password"\)\) out\.push\(\[q\("f-password"\), v\("f-password"\) \|\| v\("f-ssh-key"\) \? "" : t\("Enter the password or paste the private key\."\)\]\);/.test(fs.readFileSync('web/dist/page-connections.js', 'utf8')),
+    'an SSH exit without a password or key is said at the field, not as the daemon\'s English toast');
+  check(/if \(\["wireguard", "amneziawg"\]\.includes\(proto\) && q\("f-pk"\)\) out\.push\(\[q\("f-pk"\), v\("f-pk"\) \? "" : t\("Enter the private key of this tunnel\."\)\]\);/.test(fs.readFileSync('web/dist/page-connections.js', 'utf8')),
+    'a WireGuard/AmneziaWG exit without a private key is said at the field');
+  check(/if \(proto === "snell" && q\("f-psk"\)\) out\.push\(\[q\("f-psk"\), v\("f-psk"\) \? "" : t\("Enter the pre-shared key from your provider\."\)\]\);/.test(fs.readFileSync('web/dist/page-connections.js', 'utf8')),
+    'a Snell exit without a PSK is said at the field');
+  {
+    const dnsSrc = fs.readFileSync('web/dist/page-dns.js', 'utf8');
+    check(/const plainErr = \(ty === "udp" \|\| ty === "tcp"\) && dnsState\.leak_proof/.test(dnsSrc)
+      && /const vpnErr = DNS_VPN_TYPES\[ty\] && o\.enabled && !\(vpnSel\.value \|\| \(ty === cur\.type && cur\.endpoint\)\)/.test(dnsSrc)
+      && /checkFields\(\[\[typeSel, plainErr\], \[vpnSel, vpnErr\],/.test(dnsSrc)
+      && /\[\/: plaintext \\w\+ is not allowed with leak protection\/, typeSel\], \[\/: choose the \\w\+ connection whose pushed resolvers it asks\/, vpnSel\]/.test(dnsSrc),
+      'a plaintext resolver under leak protection and a VPN resolver with no connection are said at their fields, not as English toasts');
+    check(/domain_suffix: dnsUniq\(sufIn\.value\.split\("\\n"\), x => x\.toLowerCase\(\)\)/.test(dnsSrc)
+      && /query_type: dnsUniq\(qtIn\.value\.split\(","\), x => x\.toUpperCase\(\)\)/.test(dnsSrc)
+      && /if \(!checkFields\(\[\[sufIn, matches \? "" : t\("A rule needs at least one match condition"\)\]\]\)\) return;/.test(dnsSrc),
+      'a DNS rule stores each suffix and query type once, and an empty rule is said at the suffix field');
+    {
+      const fn = dnsSrc.match(/function dnsUniq\(xs, key\) \{[\s\S]*?\n\}/)[0];
+      const dnsUniq = new Function(fn + '; return dnsUniq;')();
+      check(JSON.stringify(dnsUniq([' Example.com', 'example.com ', '', 'b.org'], x => x.toLowerCase())) === '["Example.com","b.org"]',
+        'dnsUniq keeps the first of equal entries and drops blanks');
+    }
+  }
+  {
+    const foSrc = fs.readFileSync('web/dist/page-failover.js', 'utf8');
+    check(/bad\(interval, v => Number\.isInteger\(v\) && v >= 5 && v <= 3600\)\) out\.push\(\[interval, t\("Enter a whole number of seconds from 5 to 3600"\)\]\)/.test(foSrc)
+      && /maxGroupProbeInterval = 3600/.test(fs.readFileSync('internal/server/profile.go', 'utf8')),
+      'a group probe interval above an hour is refused at its field and by the server');
+    check(/const interval = el\("input", \{ type: "number", min: "5", max: "3600",/.test(foSrc),
+      'the probe interval field carries the same hour as its max, so the spinner stops there');
+    check(/if \(!members\.length\) return firstBox \? checkFields\(\[\[firstBox, t\("Pick at least one member"\)\]\]\)/.test(foSrc),
+      'a group with no member is said under the member list, not as a toast');
+  }
+  check(/const tpBudget = el\("input", \{ type: "number", min: "0", max: "10000000",/.test(fs.readFileSync('web/dist/app.js', 'utf8'))
+    && /MonthlyBudgetMB > 10_000_000/.test(fs.readFileSync('internal/config/config.go', 'utf8')),
+    'the monthly budget field allows what the daemon allows (10 000 000 MB), not a tenth of it');
+  {
+    const appSrc = fs.readFileSync('web/dist/app.js', 'utf8');
+    check(/if \(enable\.checked && !checkFields\(\[\[hours, Number\.isInteger\(hv\) && hv >= 1 && hv <= 168 \? "" : t\("Enter 1 to 168 hours"\)\]\]\)\) return;/.test(appSrc)
+      && !/Math\.max\(1, Math\.min\(168, parseInt\(hours\.value, 10\) \|\| 24\)\)/.test(appSrc),
+      'a subscription refresh interval out of 1-168 h is said at its field, not quietly saved as 24, 168 or 1');
+  }
+  {
+    const rtSrc = fs.readFileSync('web/dist/page-routing.js', 'utf8');
+    check(/if \(fastErr\) return checkFields\(\[fastErr\]\);/.test(rtSrc)
+      && /return \[interval, t\("Measure every 30 to 600 seconds\."\)\]/.test(rtSrc)
+      && /return \[dwell, t\("Minimum time on a tunnel: 0 to 86400 seconds\."\)\]/.test(rtSrc)
+      // QA-244: with no device group yet, at the scope select (it was a toast).
+      && /return checkFields\(\[\[box \|\| scopeSel, t\("Pick at least one device group, or choose All devices"\)\]\]\)/.test(rtSrc)
+      && !/toast\(t\("Pick at least one device group/.test(rtSrc),
+      'the fastest-tunnel and device-scope refusals of the list dialog are said at their fields, not as toasts');
+  }
+  {
+    const svSrc = fs.readFileSync('web/dist/page-server.js', 'utf8');
+    check(/const need = \(\) => get\(\)\.length \? true : first\(\) \? checkFields\(\[\[first\(\), t\("Pick at least one option"\)\]\]\)/.test(svSrc)
+      && (svSrc.match(/if \(!picker\.need\(\)\) return;/g) || []).length === 2 && /if \(step === 1 && !picker\.need\(\)\) return;/.test(svSrc)
+      && !/return toast\(t\("Pick at least one option"\), "err"\)/.test(svSrc),
+      'the server wizard says an empty option list under the list, on Next, Preview and Run');
+    check(/if \(!\(st && st\.registered\) && !terms\.checked\) return checkFields\(\[\[terms, t\("Accept Cloudflare's terms first"\)\]\]\);/.test(fs.readFileSync('web/dist/page-connections.js', 'utf8')),
+      'WARP without the terms ticked is said at the terms box');
+  }
+  check(/if \(!host\) \{ checkFields\(\[\[input, t\("Enter an SNI to check"\)\]\]\); return; \}/.test(fs.readFileSync('web/dist/app.js', 'utf8')),
+    'the SNI Check with an empty box is said at the box');
+  check(/const twin = nm && nmKey !== String\(ep\.name \|\| ""\)\.trim\(\)\.toLowerCase\(\)/.test(fs.readFileSync('web/dist/page-connections.js', 'utf8'))
+    && /out\.push\(\[q\("f-name"\), twin \? t\("Another connection is already named \{0\}\.", twin\.name\) : ""\]\)/.test(fs.readFileSync('web/dist/page-connections.js', 'utf8')),
+    'a connection renamed to another connection\'s name is refused at the name field');
+  {
+    const svSrc = fs.readFileSync('web/dist/page-server.js', 'utf8');
+    const ctx = { L: (s) => s, t: (k, ...a) => '«' + k.replace(/\{(\d+)\}/g, (_, i) => a[+i]) + '»' };
+    const fn = new Function('L', 't', svSrc.slice(svSrc.indexOf('const SJ_FIXED'), svSrc.indexOf('// Reusable SSH-credentials block')) + '; return { sjText, sjHint };')(ctx.L, ctx.t);
+    check(fn.sjText('Read installed versions on 203.0.113.10') === '«Read installed versions on «203.0.113.10»»'
+      && fn.sjText('read sing-box + AmneziaWG (simulated)') === '«read sing-box + AmneziaWG» («simulated»)'
+      && fn.sjText('reachable — port 443 open · ping 42 ms') === '«reachable, port «443» open» · «ping 42 ms»'
+      && fn.sjText('Update sing-box on vps.example') === '«Update «sing-box» on «vps.example»»'
+      && fn.sjText('Install AmneziaWG + VLESS-Reality') === '«Installing «AmneziaWG» + «VLESS-Reality»»'
+      && fn.sjHint('Install ssh, or update the binary on the server manually.') === '«Install ssh, or update the binary on the server manually.»',
+      'a server job\'s step names, results and hints are translated, the ones with a host or a name by pattern');
+    check(/sjText\(st\.name\) \+ \(st\.detail \? " — " \+ sjText\(st\.detail\) : ""\)/.test(svSrc) && /sjHint\(st\.hint\)/.test(svSrc),
+      'the job steps are painted through sjText and sjHint');
+    const ruInit = fs.readFileSync('web/dist/i18n/ru.js', 'utf8'), ruPage = fs.readFileSync('web/dist/i18n/ru/page-server.js', 'utf8');
+    check(ruPage.includes('"Read installed versions on {0}"') && !ruInit.includes('"Read installed versions on {0}"')
+      && ruPage.includes('"Verify key-based login"') && !ruInit.includes('"Verify key-based login"'),
+      'the fenced server-job texts wait in the server page\'s dictionary, not the initial file (the page-only fence)');
+  }
+  {
+    // Public texts do not speak of censorship: the panel's and the daemon's user-facing strings say
+    // "filtered network" / "the provider blocks" instead (the repo's own ids and comments may keep it).
+    const uiDicts = fs.readdirSync('web/i18n').filter((f) => f.endsWith('.json')).map((f) => fs.readFileSync('web/i18n/' + f, 'utf8')).join('\n');
+    const userGo = ['internal/kb/kb.go', 'internal/changeset/changeset.go', 'internal/initserver/options.go'].map((f) => fs.readFileSync(f, 'utf8')).join('\n');
+    const goStrings = (userGo.match(/"(?:[^"\\]|\\.)*"/g) || []).join('\n');
+    check(!/censor|circumvent|цензур|обход блокиров/i.test(uiDicts) && !/censor|circumvent/i.test(goStrings),
+      'no user-facing text (dictionaries, knowledge base, change review, server options) speaks of censorship');
+  }
+  check(/else noteTxt = t\("«Test safely» tries it for a few minutes\.[^"]*«\{0\}» keeps it at once\.", saveBtn\.textContent\);/.test(fs.readFileSync('web/dist/app.js', 'utf8')),
+    'the review note names the save button by the label it has ("Apply without a test" under a connectivity warning)');
+  {
+    // A hint that sends the reader to a button or a field names it by the label it has (they named
+    // "Repair adoption" as «Восстановить принятие», a Failover "Cascades" section that does not exist…).
+    const ru = JSON.parse(fs.readFileSync('web/i18n/ru.json', 'utf8'));
+    const hintNames = (k, label) => (ru[k] || '').includes('«' + ru[label] + '»');
+    check(hintNames('Open Diagnostics and use Repair adoption for the affected native tunnel, then review again.', 'Repair adoption')
+      && hintNames('sing-box refused the configuration. The details name the part it did not accept; Diagnostics, Log analysis explains known errors.', 'Log analysis')
+      && hintNames('Turn on "No Chrome QUIC fingerprint" on the connection for the size to apply, or clear the size.', 'No Chrome QUIC fingerprint (Ed25519 servers)'.replace(/ \(.*\)$/, '')) === false
+      && (ru['Turn on "No Chrome QUIC fingerprint" on the connection for the size to apply, or clear the size.'] || '').includes('«' + ru['No Chrome QUIC fingerprint (Ed25519 servers)'].replace(/ \(.*\)$/, '') + '»')
+      && (ru['Paste the server\'s host key lines into the connection\'s Host keys: run ssh-keyscan -p <port> <server> where you trust the network, or read /etc/ssh/ssh_host_ed25519_key.pub on the server.'] || '').includes('«' + ru['Host keys (one per line, as ssh-keyscan prints them)'].replace(/ \(.*\)$/, '') + '»')
+      && hintNames('Choose "Block" (or "Keep the last tunnel") for this list, or switch the kill switch off.', 'Keep the last tunnel')
+      && hintNames('Check the carrier tunnel, or pick another one with Set up path on the Connections page.', 'Set up path')
+      && /"Check the carrier tunnel, or pick another one with Set up path on the Connections page\."/.test(fs.readFileSync('internal/server/underlay_diag.go', 'utf8')),
+      'the hints name the buttons and fields they send the reader to by the labels those have');
+    // The daemon's hints too (most are not translated yet): every \"Label\" one of them quotes is a
+    // label the panel has, or the start of one ("No Chrome QUIC fingerprint (Ed25519 servers)").
+    {
+      const labels = Object.keys(ru).map((k) => k.replace(/[.…]+$/, ''));
+      const known = new Set(labels);
+      const walk = (d) => fs.readdirSync(d, { withFileTypes: true }).flatMap((e) => e.isDirectory() ? walk(d + '/' + e.name)
+        : (e.name.endsWith('.go') && !e.name.endsWith('_test.go') ? [d + '/' + e.name] : []));
+      const notLabels = new Set(['ECH CONFIGS', 'No such process']); // a record name and an errno text, not controls
+      const strays = [];
+      for (const f of walk('internal/server')) {
+        for (const m of fs.readFileSync(f, 'utf8').matchAll(/On the [A-Za-z ]+ page turn on [^"\n]*?\\"([A-Z][^"\\{}%]{2,60})\\"/g)) {
+          const q = m[1].replace(/[.…]+$/, '');
+          if (!known.has(q) && !labels.some((k) => k.startsWith(q + ' (')) && !notLabels.has(q)) strays.push(q + ' in ' + f);
+        }
+        for (const m of fs.readFileSync(f, 'utf8').matchAll(/ with \\"([A-Z][^"\\{}%]{2,60})\\"/g)) {
+          const q = m[1].replace(/[.…]+$/, '');
+          if (!known.has(q) && !labels.some((k) => k.startsWith(q + ' (')) && !notLabels.has(q)) strays.push(q + ' in ' + f);
+        }
+      }
+      check(!strays.length, 'the daemon\'s "turn on …" hints name switches the panel has', strays.join('; '));
+      // "switch X off": the routing list's box reads "Fastest tunnel for this list", not "fastest tunnel".
+      const offStrays = [];
+      for (const f of walk('internal/server')) {
+        for (const m of fs.readFileSync(f, 'utf8').matchAll(/[Ss]witch \\"([^"\\]{2,60})\\" off/g)) {
+          if (!known.has(m[1])) offStrays.push(m[1] + ' in ' + f);
+        }
+      }
+      check(!offStrays.length, 'the daemon\'s "switch … off" hints name boxes the panel has', offStrays.join('; '));
+      // The server page is "Set up Server" (Настроить сервер) in the menu; the knowledge base still
+      // sent readers to an "Init-Server" page («Настройка сервера»).
+      check(!/Init-Server/.test(fs.readFileSync('internal/kb/kb.go', 'utf8'))
+        && !Object.entries(ru).some(([k, v]) => k !== 'Init Server' && /«Настройка сервера»/.test(String(v))),
+        'the hints name the server page as the menu does');
+      // The panel password is in Settings → Panel access (there is no Account section), and the
+      // port field is "Web UI" («Веб-интерфейс»), not «Веб-панель».
+      check(!/Settings → Account/.test(fs.readFileSync('web/dist/app.js', 'utf8'))
+        && /Settings → Panel access/.test(fs.readFileSync('web/dist/app.js', 'utf8'))
+        && /«Порты → Веб-интерфейс»/.test(ru['Which interface the panel answers on. Blank means all of them. The port is set under Ports → Web UI.'] || ''),
+        'the hints name the Settings sections and fields as they are titled');
+    }
+  }
+  {
+    // tn() takes the form pluralIndex() names and falls back to the LAST one: a Slavic translation
+    // with two forms ("{0} працэс|{0} працэсы") then read "5 працэсы". One form ("Процессов: {0}")
+    // or all three is right; two is not.
+    const twoForm = [];
+    for (const l of ['ru', 'uk', 'be']) {
+      const d = JSON.parse(fs.readFileSync(`web/i18n/${l}.json`, 'utf8'));
+      for (const [k, v] of Object.entries(d)) {
+        const f = String(v).split('|');
+        if (k.includes('|') && /\{0\}/.test(k) && f.length === 2 && f[0] !== f[1]) twoForm.push(l + ': ' + k.slice(0, 40));
+      }
+    }
+    check(!twoForm.length, 'a Slavic plural has one form or all three, never two', twoForm.join('; '));
+    const es = JSON.parse(fs.readFileSync('web/i18n/es.json', 'utf8'));
+    check(String(es['Skipped {0} info line from the provider:|Skipped {0} info lines from the provider:']).split('|').length === 2,
+      'the Spanish "info lines skipped" has a singular form (was "Omitidas 1 líneas")');
+  }
+  check(/\.check\.member-row \{ display:grid; grid-template-columns:auto auto minmax\(0,1fr\) auto auto;/.test(fs.readFileSync('web/dist/styles.css', 'utf8'))
+    && /\.check\.member-row > \.member-m \{ grid-column:3; grid-row:2; min-width:0; \}/.test(fs.readFileSync('web/dist/styles.css', 'utf8')),
+    'on a phone a member\'s status wraps in a shrinking column, so the protocol badge stays inside the dialog');
+  {
+    // The Settings intro named an "Apply button in the top bar"; the top bar's button reads
+    // "Review & Apply" («Проверить и применить»).
+    const app = fs.readFileSync('web/dist/app.js', 'utf8');
+    const ru = JSON.parse(fs.readFileSync('web/i18n/ru.json', 'utf8'));
+    const k = 'Save first, then Review & Apply in the top bar: only Apply changes the routing. Fields tagged ↻ take effect after WayHop restarts.';
+    check(app.includes(k) && (ru[k] || '').includes('«' + ru['Review & Apply'] + '»'),
+      'the Settings intro names the top bar\'s button by its label');
+  }
+  check(/\na\.btn \{ display:inline-block; \}/.test(fs.readFileSync('web/dist/styles.css', 'utf8')),
+    'a link styled as a button is one box, so it never breaks across lines in a sentence');
+  {
+    const rt = fs.readFileSync('web/dist/page-routing.js', 'utf8');
+    check(/function rlDownloadWarn\(dlSel\)/.test(rt) && /const dlWarn = rlDownloadWarn\(dlSel\);/.test(rt)
+      && /route \? null : rlDownloadWarn\(sel\),/.test(rt),
+      'the bulk "Set download…" dialog warns, as the list dialog does, when the chosen exit cannot carry the download');
+    // Every route select on the page marks the exits that cannot work here (rlMarkExits).
+    const routeSels = rt.match(/routingOutboundSelect\([^;]*?, true\)/g) || [];
+    const unmarked = (rt.match(/^.*routingOutboundSelect\([^\n]*, true\)[^\n]*$/gm) || []).filter((l) => !/rlMarkExits\(routingOutboundSelect\(/.test(l));
+    check(routeSels.length >= 4 && !unmarked.length, 'every route select on the Routing page marks the exits that need sing-box', unmarked.join(' | ').slice(0, 300));
+  }
+  check(/const sel = f\.addSel\(\);\s*return sel \? checkFields\(\[\[sel, msg\]\]\) : toast\(msg, "err"\);/.test(fs.readFileSync('web/dist/page-connections.js', 'utf8')),
+    'a path with no channel or connection added is said at the picker they are added from');
+  {
+    const sv = fs.readFileSync('web/dist/page-server.js', 'utf8'), dnsS = fs.readFileSync('web/dist/page-dns.js', 'utf8');
+    const add = functionSource(sv, 'openAddServer');
+    check(/if \(save\.disabled\) return;/.test(add) && /save\.disabled = true;/.test(add) && /finally \{ save\.disabled = false; \}/.test(add),
+      'Add a server is guarded in flight: a double-click sends one POST, not a second that asks "Replace it?"');
+    check((dnsS.match(/saveBtn\.onclick = async \(\) => \{\s*if \(saveBtn\.disabled\) return;/g) || []).length === 2,
+      'the DNS resolver and rule dialogs return early while a save is in flight');
+    const editEp = functionSource(fs.readFileSync('web/dist/page-connections.js', 'utf8'), 'openEditEndpoint');
+    check(/let saving = false;/.test(editEp) && /if \(saving\) return;/.test(editEp) && /finally \{ saving = false; if \(btn\) btn\.disabled = false; \}/.test(editEp),
+      'the connection editor\'s Save sends one POST per click burst, not a second refused as stale');
+    const rlBar = functionSource(fs.readFileSync('web/dist/page-routing.js', 'utf8'), 'rlFilterBar');
+    const appSrc = fs.readFileSync('web/dist/app.js', 'utf8');
+    check(/if \(rlFilterEntry !== routeEnteredAt\) \{ rlFilterEntry = routeEnteredAt; rlFilterState = \{ q: "", chip: "" \}; \}/.test(rlBar)
+      && rlBar.indexOf('rlFilterEntry !== routeEnteredAt') < rlBar.indexOf('const hq')
+      && /const same = routeKey === key;\s*routeKey = key;\s*if \(!same\) routeEnteredAt = gen;/.test(appSrc),
+      'the routing search and chip reset on a fresh visit (a Dashboard deep link no longer filters every later visit), but survive a redraw');
+    const diagSrc = fs.readFileSync('web/dist/page-diagnostics.js', 'utf8');
+    check(/btn\.title = off \? t\("The report is ready once the full check has run\."\) : "";/.test(functionSource(diagSrc, 'diagCopyOff'))
+      && !/hbat-copy[^\n]*\.disabled =/.test(diagSrc) && !/copyBtn\.disabled =/.test(diagSrc),
+      'Diagnostics "Copy report" says why it is off until the full check has run');
+    const cssSrc = fs.readFileSync('web/dist/styles.css', 'utf8');
+    const cqAt = cssSrc.indexOf('@container dnsfast (max-width:600px)');
+    check(/\.dns-fast-list \{[^}]*container:dnsfast \/ inline-size;/.test(cssSrc)
+      && cqAt > cssSrc.indexOf('.dns-fast-row { display:grid;') && cqAt > cssSrc.indexOf('.dns-fast-detail-transports { display:none; }')
+      && /@container dnsfast \(max-width:600px\) \{\s*\.dns-fast-row \{ grid-template-columns:12px minmax\(0,1fr\) auto;/.test(cssSrc)
+      // the block is closed and nothing stray closes early: a misplaced brace here once left the rows display:block on every width
+      && /\.dns-fast-detail-proto \{ flex-basis:34px; \}\n\}\n@media \(max-width:760px\) \{\n  \.dns-fast-controls/.test(cssSrc)
+      && /container:dnsfast \/ inline-size; \}\n\.dns-fast-row \{ display:grid;/.test(cssSrc),
+      'the DNS fastest-resolver rows stack by the list\'s own width, so a tablet beside the sidebar is not pushed sideways');
+    check(['app.js', 'page-connections.js', 'page-routing.js', 'page-dns.js', 'page-server.js', 'page-failover.js']
+      .every(f => !fs.existsSync('web/dist/' + f) || !/label: t\("Put back"\)/.test(fs.readFileSync('web/dist/' + f, 'utf8'))),
+      'every undo toast names its button "Undo" (Routing and DNS said "Put back" while the rest said "Undo")');
+    // "Secure defaults" on a DNS page nobody had used asked to replace its setup, and said that 0 rules
+    // would be deleted, "off -> ipv4_only" and that nothing can be undone "before the first Apply".
+    const dnsAsk = async (cur, appliedAt) => {
+      const asked = [], saved = [];
+      const src = fs.readFileSync('web/dist/page-dns.js', 'utf8');
+      const fmt = (s, ...a) => String(s).replace(/\{(\d)\}/g, (_, i) => a[i]);
+      const tpl = { enabled: true, strategy: 'ipv4_only', final: 'dns_secure', servers: [{ tag: 'dns_secure' }] };
+      const run = new Function('dnsState', 'state', 'api', 't', 'tn', 'csWord', 'modalConfirm', 'dnsRuleMatch', 'dnsQueue', 'dnsAdopt', 'saveDNSNow', 'toast',
+        functionSource(src, 'dnsUntouched') + functionSource(src, 'dnsSettingWord') + functionSource(src, 'applyDNSSecureDefaults') + 'return applyDNSSecureDefaults();');
+      await run(cur, { applyState: { applied_at: appliedAt } }, { get: async () => ({ dns: tpl }) }, fmt, (s, n) => fmt(s.split('|')[n === 1 ? 0 : 1], n),
+        s => ({ ipv4_only: 'IPv4 only' })[s] || s, async (msg, o) => { asked.push([msg, ...o.dependents].join('\n')); return true; },
+        r => r.id, async f => f(), d => saved.push(d), () => {}, m => { throw new Error(m); });
+      return { asked: asked[0] || '', saved: saved.length };
+    };
+    const blank = await dnsAsk({ enabled: false, servers: [], rules: [] }, 0);
+    const first = await dnsAsk({ enabled: true, servers: [{ tag: 'old' }], rules: [] }, 0);
+    const later = await dnsAsk({ enabled: true, servers: [{ tag: 'old' }], rules: [{ id: 'r1', server: 'old' }] }, 5);
+    check(blank.asked === '' && blank.saved === 1
+      && !/DNS rules? (is|are) deleted/.test(first.asked) && /cannot be undone/.test(first.asked) && first.saved === 1
+      && /IP strategy \(default → IPv4 only\)/.test(first.asked) && /\(none → dns_secure\)/.test(first.asked)
+      && /1 DNS rule is deleted/.test(later.asked) && /can be undone in Review & Apply/.test(later.asked) && !/cannot be undone/.test(later.asked),
+      'Secure defaults asks only where there is a DNS setup to replace, and says what is lost in the page\'s own words');
+    const bulkDel = functionSource(fs.readFileSync('web/dist/page-connections.js', 'utf8'), 'connBulkDelete');
+    check(!/This cannot be undone/.test(bulkDel) && /t\("Undo is offered right after\."\)/.test(bulkDel)
+      && /before = exitRefsSnapshotMany\(list\);[\s\S]{0,400}?const res = await run\(/.test(bulkDel)
+      && /\{ label: t\("Undo"\), onclick: async \(\) => \{[\s\S]*?await api\.post\("\/api\/endpoints\?at=" \+ at\.get\(s\.id\), ep\);[\s\S]*?await restoreExitRefs\(refsWithout\(before,/.test(bulkDel),
+      'deleting several connections offers Undo like deleting one, from a snapshot taken before the first delete');
+    const rlSrc = fs.readFileSync('web/dist/page-routing.js', 'utf8');
+    check(/await rlDeleteLists\(picked, new Set\(used\.map\(l => l\.id\)\)\);/.test(functionSource(rlSrc, 'rlBulkDelete'))
+      && /okLabel: used\.length \? t\("Remove from rules and delete"\)/.test(functionSource(rlSrc, 'rlBulkDelete'))
+      && /if \(await modalConfirm\(msg,/.test(functionSource(rlSrc, 'rlDeleteLists')),
+      'deleting several routing lists asks once, naming the DNS rules that use them, not a second dialog after the first');
+    const pickExit = functionSource(rlSrc, 'rlBulkPickExit');
+    check(/picked = route \? all : all\.filter\(hasSource\)/.test(pickExit)
+      && /t\("Left out, nothing to download \(entries typed in by hand\): \{0\}"/.test(pickExit)
+      && /skipNote \? el\("div", \{ class: "hint" \}, skipNote\) : null/.test(pickExit),
+      'the bulk "Set download" dialog counts only lists with a source and names the hand-typed ones it leaves out');
+    const addGrp = functionSource(fs.readFileSync('web/dist/page-connections.js', 'utf8'), 'connAddToGroup');
+    check(/const already = ids\.filter\(id => had\.includes\(id\)\)/.test(addGrp) && /t\("Already in it: \{0\}", already\.join\(", "\)\)/.test(addGrp),
+      'adding several connections to a group names the ones it already held, not just "1 connection added"');
+    const appJs = fs.readFileSync('web/dist/app.js', 'utf8');
+    check(/toastSavedPendingApply\(t\("Default route → \{0\}", g\.name\)\)/.test(functionSource(appJs, 'setDefault'))
+      && /toastSavedPendingApply\(to \? t\("Default route → \{0\}", toName\) : t\("Default route removed"\)\)/.test(functionSource(appJs, 'unsetDefault')),
+      'making or removing the default route says it is saved and waits for Review and apply, like every other staged save');
+    check(!/Discard all pending changes and restore the last applied configuration\?/.test(appJs)
+      && /modalConfirm\(t\("Every change waiting for Apply is dropped, and the settings go back to what was last applied\."\),\s*\{ danger: true, title: t\("Discard all changes\?"\)/.test(appJs),
+      '"Discard all changes?" asks once in its title; the body says what follows instead of asking it again');
+    check(/footer: \[el\("button", \{ class: "btn btn-ghost", type: "button", onclick: \(\) => back\.remove\(\) \}, t\("Cancel"\)\), save\]/
+      .test(functionSource(fs.readFileSync('web/dist/page-server.js', 'utf8'), 'openAddServer')),
+      '"Add a server" has Cancel beside Add, like the other forms that add something');
+    // functionSource stops at modal's destructured parameters ({ title, ... }), so slice the body by its neighbours.
+    const modalSrc = appJs.slice(appJs.indexOf('function modal({ title, body, footer, fixed })'), appJs.indexOf('/* ---------- share / QR'));
+    check(/if \(dirty && document\.contains\(back\) && changedSinceOpen\(\)\) \{/.test(modalSrc)
+      && /document\.body\.appendChild\(back\);\s*snapFields\(\);/.test(modalSrc)
+      && /return \[\.\.\.opened\.keys\(\)\]\.some\(n => !m\.contains\(n\)\);/.test(modalSrc)
+      && /back\.markClean = \(\) => \{ dirty = false; snapFields\(\); \};/.test(modalSrc),
+      'a dialog whose fields are back as they opened closes on Escape without "Close without saving?"; an added or removed field still counts');
+    const pcSrc = fs.readFileSync('web/dist/page-connections.js', 'utf8');
+    check(/const order = el\("input", \{ type: "hidden", value: "" \}\);\s*const addRow = el\("div", \{ class: "uf-ed-add" \}, addSel, addBtn, order\);/.test(pcSrc)
+      && /const o = ids\(\)\.join\(","\);\s*if \(order\.value !== o\) \{ order\.value = o; order\.dispatchEvent\(new Event\("input", \{ bubbles: true \}\)\); \}/.test(pcSrc),
+      'the path dialog keeps its hop order in a field, so moving or removing a hop asks before Escape drops it');
+    const dg = functionSource(appJs, 'openDeviceGroup');
+    check(/memSig\.value = JSON\.stringify\(members\); memWrap\.appendChild\(memSig\);/.test(dg)
+      && (dg.match(/renderMembers\(\); memEdited\(\);/g) || []).length === 3,
+      'a device group\'s members are a field: removing or picking one asks before Escape drops it');
+    check(/onclick: \(\) => \{ inp\.value = ""; inp\.dispatchEvent\(new Event\("input", \{ bubbles: true \}\)\); \}/.test(pcSrc),
+      'removing the server public-key pin counts as an edit of the connection dialog');
+    check(!/already used by WayHop/.test(appJs) && /if \(taken\) err = t\("Port \{0\} is already used by «\{1\}»\.", v, taken\[1\]\);/.test(appJs),
+      'the Web UI port conflict reads like every other port field ("already used by «Mixed»"), not "used by WayHop: Mixed"');
+    check(/\[sbBin, next\.singbox\.bin, \(cfg\.singbox \|\| \{\}\)\.bin\], \[sbCfg, next\.singbox\.config, \(cfg\.singbox \|\| \{\}\)\.config\]\]/.test(appJs)
+      && appJs.includes('p && p !== was && !/^(\\/|[A-Za-z]:[\\\\/])/.test(p) ? t("Enter a full path starting with /.")'),
+      'a relative sing-box binary or config path is said at its field, not as "sing-box refused the configuration"');
+    // Review 18.12 (Fable), F2: the checks judged the stored values too, so a Windows demo's C:\... config
+    // path, or an odd allow-list entry already in config.json, blocked every save of another field.
+    {
+      const okPath = (p, was) => !(p && p !== was && !/^(\/|[A-Za-z]:[\\/])/.test(p));
+      check(okPath('C:\\Users\\x\\singbox.json', 'C:\\Users\\x\\singbox.json') && okPath('/opt/sbin/sing-box', '/x') && okPath('D:/w/sb.json', '')
+        && !okPath('relative/x', '/opt/sbin/sing-box') && okPath('relative/x', 'relative/x'),
+        'a sing-box path is checked only when it changes, and a drive path counts as full');
+      check(/const hadHosts = new Set\(cfg\.allowed_hosts \|\| \[\]\);/.test(appJs) && /!hadHosts\.has\(h\) && /.test(appJs),
+        'only an added allow-list entry is checked, as the daemon does');
+      const bad = h => !/^[A-Za-z0-9._:[\]-]+$/.test(h) || /^[.-]|^:(?!:)/.test(h);
+      check(!bad('::1') && !bad('fd00::1') && !bad('[::1]:8088') && !bad('wayhop.home') && bad(':8088') && bad('.home') && bad('-x') && bad('http://a'),
+        'an IPv6 allow-list entry starting with "::" is accepted; a leading dot, dash or lone colon is not');
+    }
+    {
+      const kinds = appJs.slice(appJs.indexOf('const ERR_KINDS = ['), appJs.indexOf('function errHuman('));
+      const at = s => kinds.indexOf(s);
+      const generic = at('[/sing-box|decode config|FATAL\\[/i');
+      check(generic > 0 && ['[/sing-box binary (?:not found|is gone)/i', '[/sing-box (?:did not (?:re)?start|exited', '[/must be a full path/i']
+        .every(s => at(s) > 0 && at(s) < generic),
+        'a missing sing-box, one that did not start, and a relative path are humanized before the "sing-box refused the configuration" catch-all');
+      check(/noCore \? t\("sing-box is not installed, so it has no log\."\) : t\("No lines match\."\)/.test(functionSource(diagSrc, 'paintLog')),
+        'the Log card says sing-box is not installed instead of "No lines match. 0 of 0 lines"');
+      check(/h\.state === "down" \? \(\(exitState\(e\.id\) \|\| \{\}\)\.text \|\| t\("not answering"\)\)/.test(functionSource(appJs, 'testEndpoint')),
+        'a connection test that finds it down says why, as its row does ("Not working: the engine … is not installed"), not "not answering"');
+      // Review 18.12 (Fable), connections and routing.
+      const bulkDel2 = functionSource(pcSrc, 'connBulkDelete');
+      check(/try \{ await api\.post\("\/api\/endpoints\?at=" \+ at\.get\(s\.id\), ep\); \} catch \(err\) \{ failed\.set\(s\.id, err\.message\); \}/.test(bulkDel2)
+        && /await restoreExitRefs\(refsWithout\(before, new Set\(failed\.keys\(\)\)\)\)/.test(bulkDel2),
+        'the bulk-delete Undo puts each connection back on its own, so one refusal does not cost the others and the references theirs');
+      check(/if \(res\.failed\) \{ connStopped\(res, list\.length, res\.done \? undo\(res\.done\) : null\); return; \}/.test(bulkDel2)
+        && /function connStopped\(res, total, action\)/.test(pcSrc),
+        'a bulk delete that stops midway offers Undo for the connections it had already deleted');
+      {
+        const rw = new Function(functionSource(pcSrc, 'refsWithout') + '; return refsWithout;')();
+        const before = { groups: [{ id: 'g', members: ['a', 'b'] }, { id: 'h', members: ['b'] }], lists: [{ id: 'l1', outbound: 'a' }, { id: 'l2', outbound: 'b' }, { id: 'l3', outbound: 'a', candidates: ['a', 'b'] }],
+          rules: [{ id: 'r', outbound: 'b' }], carriers: [{ id: 'c', carrier: { paths: ['a', 'b'] } }], dnsServers: [{ tag: 's1', detour: 'b' }, { tag: 's2', detour: 'a' }], dnsRules: [{ id: 'd1', server: 's1' }, { id: 'd2', server: 's2' }] };
+        const out = rw(before, new Set(['b']));
+        check(rw(before, new Set()) === before && JSON.stringify(out.groups) === '[{"id":"g","members":["a"]}]' && out.lists.map(l => l.id).join() === 'l1'
+          && out.rules.length === 0 && out.carriers.length === 0 && out.dnsServers.map(s => s.tag).join() === 's2' && out.dnsRules.map(r => r.id).join() === 'd2',
+          'refsWithout leaves out exactly what names a connection that did not come back');
+      }
+      check(/await rlDeleteLists\(picked, new Set\(used\.map\(l => l\.id\)\)\);/.test(functionSource(rlSrc, 'rlBulkDelete'))
+        && /try \{ await del\(rl, !!\(detachIds && detachIds\.has\(rl\.id\)\)\); \}/.test(functionSource(rlSrc, 'rlDeleteLists'))
+        && !/detachAsked/.test(rlSrc),
+        'a list the bulk-delete dialog named with its DNS rules is deleted with detach (also out of switched-off rules); one it did not name is still asked about');
+      check(/if \(failed\.length\) \{ toast\(\(gone\.length \? what \+ "\. " : ""\) \+ t\("Refused: \{0\}", failed\.join\("; "\)\), "err", undo\); return; \}/.test(functionSource(rlSrc, 'rlDeleteLists'))
+        && /"err", undo \? \{ label: t\("Undo"\), onclick: undo \} : null\);/.test(functionSource(rlSrc, 'rlBulkSummary')),
+        'one refused list in a batch no longer drops the Undo of the lists that did change');
+      check(/if \(refused\.length\) toast\(\(n \? t\("Added \{0\} lists", n\) \+ "\. " : ""\) \+ t\("Refused: \{0\}", refused\.join\("; "\)\), "err"\);/.test(rlSrc),
+        'a partly failed list import says which lists were refused instead of ending on "Added N lists"');
+      check(/if \(!fastCb\.checked\) \{ body\.fastest = Object\.assign\(\{\}, rl\.fastest, \{ enabled: false \}\); return ""; \}/.test(functionSource(rlSrc, 'fastestEditor')),
+        'with "Fastest tunnel" unticked the hidden fine-tuning fields are not validated; the stored block is kept switched off');
+      check(/if \(!can && !holds\) fastCb\.checked = false;/.test(functionSource(rlSrc, 'fastestEditor')) && /fastCb\.disabled = !can && !holds;/.test(functionSource(rlSrc, 'fastestEditor')),
+        'a list that blocks and has one tunnel left keeps the box ticked and open to untick: saving another change does not drop the block unseen');
+    }
+  }
+  // Network tools: an empty host was a toast.
+  check(/const run = f => \(\) => target\.value\.trim\(\) \? f\(\) : checkFields\(\[\[target, t\("Enter a host, IP or URL"\)\]\]\)/.test(diag)
+    && (diag.match(/run\(\(\) => runDiag/g) || []).length === 4,
+    'every network tool says an empty host at the host field');
+  // A resolver tagged "reject" was the same value as a rule's Block.
+  check(/o\.tag === "reject" \? t\("The tag \\"reject\\" means Block in the rules/.test(dns) && /\[\/\^dns server tag "reject" \/, tagIn\]/.test(dns),
+    'a resolver cannot take the tag "reject", said at the tag field');
+  check(/\(state\.profile\.device_groups \|\| \[\]\)\.find\(x => x\.id !== g\.id && \(x\.name \|\| ""\)\.trim\(\)\.toLowerCase\(\) === nm\)/.test(app)
+    && /const dup = \/\^A device group named "\(\.\*\)" already exists\/\.exec\(e\.message\);/.test(app),
+    'a device group cannot take another group\'s name, said at the name field');
+  check(/for \(const k of \["endpoints", "groups", "routing_lists", "rules", "device_groups"\]\)/.test(app),
+    'a device group\'s name is not translated as if it were UI text');
+  // Device groups: a bad MAC/IP was a toast, and a dash MAC was listed as typed.
+  check(/return fieldError\(manIn, t\("\{0\} is neither a MAC/.test(app) && /mac: v\.toLowerCase\(\)\.replace\(\/-\/g, ":"\)/.test(app),
+    'a device-group address is checked at its field and a MAC kept in colon form');
+  check(/checkFields\(\[\[name, !nm \? t\("Name required"\) : twin \? [^\]]+\], \[manIn, members\.length \? "" : t\("Add at least one device"\)\]\]\)/.test(app),
+    'a device group without a name or a device is said at the field');
+  // A bad download mirror was listed under the form with the mirrors field unmarked.
+  check(/\[mirrorsTA, badMirror \? t\("Component download mirror is not a URL: "\) \+ badMirror : ""\]/.test(app),
+    'a mirror that is not a URL is said at the mirrors field');
+  check(/\[coreRestart, cr && !/.test(app) && /\[wdURL, next\.watchdog\.notify_url && !isHTTPUrl/.test(app),
+    'the core restart time and the webhook URL are said at their fields');
+  check(!/function validateSettingsClient/.test(app) && /\[clashCtl, next\.clash\.controller && !isHostPort/.test(app),
+    'no settings check is repeated in a list under the form; the Clash controller is said at its field');
+  // Log analysis showed the knowledge base's catch-all engine as a badge reading "any".
+  check(/e\.engine && e\.engine !== "any" \? el\("span"/.test(fs.readFileSync('web/dist/page-diagnostics.js', 'utf8')),
+    'a log finding about every engine shows no "any" badge');
+  // Restore from file: "Left as on this router: listen, data_dir, singbox, demo" named config keys.
+  check(/t\("Left as on this router: \{0\}\.", r\.kept\.map\(k => secretNames\[k\] \|\| k\)/.test(app) && /listen: t\("Listen host"\)/.test(app),
+    'a restore names the settings it kept by their labels, not config keys');
+  // Server page: a pasted public key or fragment went to the server and came back as "could not sign
+  // in"; the note under a new server kept saying "check access" after access had been checked.
+  {
+    const sp = fs.readFileSync('web/dist/page-server.js', 'utf8');
+    check(/\/\^\(ssh-\|ecdsa-\|sk-\)\/\.test\(kv\) \? t\("That is a public key/.test(sp) && /-----BEGIN \[A-Z0-9 \]\*PRIVATE KEY-----/.test(sp),
+      'an SSH key that is not a whole private key is said at the key field');
+    check(/serverJustAdded === sv\.id && !sv\.hardened \? serverNextNote\(sv\)/.test(functionSource(sp, 'serverCard')),
+      'a server that is secured already is not told to be secured next');
+    check(/serverStep\(sv\) !== "access"\s*\? t\("Access works\. Next: secure it/.test(functionSource(sp, 'serverNextNote')),
+      'the new-server note follows the card step once access is checked');
   }
   // Three Settings refusals were written in English, one of them as a toast.
   check(/\[\/\^offload_devices entry \(".\*\?"\) must be\//.test(app) && /\[\/\^throughput budget and WAN idle threshold/.test(app)
@@ -4481,6 +5462,932 @@ globalThis.filterRaw = dnsCheckText(DNS_FAST_FILTER_TEXT, "future_filter");`, ra
     check(/d = new URL\(d\)\.hostname/.test(dg) && /d = d\.split\(c\)\[0\]/.test(dg)
       && /e\.message\.includes\("a valid domain is required"\) \? t\(/.test(dg), 'the domain trace takes a pasted address by its host');
   }
+  // The move to the panel's HTTPS address accepted an echo of the nonce, which any server the name
+  // leads to receives and can send back; it now needs the router's keyed answer.
+  {
+    const mv = functionSource(app, 'moveToHTTPS');
+    check(/if \(!a\.url \|\| !a\.answer\) return false;/.test(mv) && /\(await r\.json\(\)\)\.a !== a\.answer\) return false;/.test(mv)
+      && !/\.n !== a\.nonce/.test(mv), 'the HTTPS move needs the router\'s answer, not an echo of the nonce');
+    const pa = fs.readFileSync('web/dist/page-api.js', 'utf8');
+    check(/"Remove the certificate\? The panel goes back to plain http\. [^"]+"\), \{ danger: true, okLabel: t\("Remove"\) \}/.test(pa)
+      && /"Switch HTTPS off\? The panel stays on plain HTTP\. [^"]+"\), \{ danger: true, okLabel: t\("Switch off"\) \}/.test(pa),
+      'the panel HTTPS confirmations name their action instead of OK');
+    // The router forgets the DuckDNS name and token, and deletes an own key: the question says so first.
+    // A name from the name service is kept (tls/name-service.json), so its question does not.
+    check(/modalConfirm\(service \? t\("Switch HTTPS off\? The panel stays on plain HTTP\."\)\s*: t\("[^"]*WayHop forgets the DuckDNS name and token/.test(pa)
+      && /Remove the certificate\?[^"]*its key are deleted from the router/.test(pa),
+      'switching the panel HTTPS off says what the router forgets');
+    // The full backup carries the panel certificate and its key: the hint says so, and a restore says
+    // whether the certificate came back.
+    check(app.includes('t("The backup file contains your connection secrets (keys, passwords) and the panel certificate\'s key')
+      && /if \(r\.panel_tls_available\) await loadChunk\("page-api"\)\.then\(\(\) => panelTLSRestoreAsk\(parsed\.panel_tls, r\.panel_tls_available\)/.test(app)
+      && /p\.panel_tls === "restored"\) toast\(t\("The panel's HTTPS certificate was restored too\."\)/.test(pa)
+      && /await modalConfirm\(t\("The backup also holds the panel's HTTPS certificate for \{0\}/.test(functionSource(pa, 'panelTLSRestoreAsk'))
+      && /okLabel: t\("Restore the certificate"\)/.test(functionSource(pa, 'panelTLSRestoreAsk')), // "Put it back" is already another button's
+      'the backup names the panel key and a restore offers the certificate before it puts it back');
+    // A certificate that ran out since the backup was made was left out in silence, and the card called
+    // the file "everything" though the rest of Settings, the bot and the subscriptions are not in it.
+    check(/r\.panel_tls_left_out \? " " \+ await loadChunk\("page-api"\)\.then\(\(\) => panelTLSLeftOut\(r\.panel_tls_left_out\)/.test(app)
+      && /hcText\(r\.routing_mode_note\) : ""\) \+ noTLS, "ok"\)/.test(app)
+      && /e\.code === "kept" \? t\(/.test(functionSource(pa, 'panelTLSLeftOut')) && /e\.at \? new Date\(e\.at\)/.test(functionSource(pa, 'panelTLSLeftOut')),
+      'a restore says why the backup\'s certificate is not offered');
+    check(!app.includes('Full backup (everything)') && (app.match(/notInFull\(\)/g) || []).length === 2
+      && app.includes('t("Not in this file: the panel password, the other settings of this page'), 'the full backup says what it leaves out, on the card and before a restore');
+    check(/telegram: t\("Telegram bot"\), panel_tls: t\("Panel HTTPS"\), listen:/.test(app) && /note\("telegram", /.test(fs.readFileSync('internal/server/config.go', 'utf8')),
+      'an imported settings file names the bot and the panel HTTPS it did not bring');
+    check(/row\.dataset\.of === of\) return;/.test(functionSource(app, 'paintKernelRow')) && /\|\| routingIsOff\(\);/.test(functionSource(app, 'paintKernelRow')) && /paintKernelRow\(\);/.test(functionSource(app, 'refreshApplyState')),
+      'the kernel-routing row is read again when what is applied changes');
+    check(/pattern: setup \? [^\n]*\n\s*title: setup \? t\("Letters, digits, dot, dash or underscore/.test(functionSource(app, 'showAuthGate')),
+      'the first password screen says which user names fit');
+    // Sign out also forgets the remembered sign-in (DELETE /api/auth/resume), even with a session that
+    // ran out; the plain page drops its own before it moves to HTTPS; sign out everywhere else re-keys.
+    check(/api\.post\("\/api\/auth\/logout", \{\}\); \} catch \{[^}]*\}\n\s*await fetch\("\/api\/auth\/resume", \{ method: "DELETE" \}\)/.test(functionSource(app, 'signOut'))
+      && /await fetch\("\/api\/auth\/resume", \{ method: "DELETE" \}\)[^\n]*\n\s*location\.replace\(a\.url/.test(functionSource(app, 'moveToHTTPS'))
+      && /if \(r\.csrf_token\) authCSRFToken = r\.csrf_token/.test(pa), 'signing out leaves no remembered sign-in behind');
+    // Two tabs of one browser: the other tab signed in again, so this one's CSRF token is stale. The
+    // refused save is sent once more with the current token, and only once.
+    {
+      const sent = [], context = vm.createContext({
+        authCSRFToken: 'old', ensureAuthenticated: async () => { context.authCSRFToken = 'new'; },
+        fetch: async (p, o) => { sent.push(o.headers); return { status: o.headers['X-WayHop-CSRF'] === context.accept ? 200 : 403 }; },
+      });
+      vm.runInContext(`${functionSource(app, 'authRequestHeaders')}; ${functionSource(app, 'signedInAgain')}; ${functionSource(app, 'fetchChange')};`, context);
+      const save = async accept => {
+        sent.length = 0; context.accept = accept; context.authCSRFToken = 'old';
+        const r = await context.fetchChange('/api/config', { method: 'PUT', headers: context.authRequestHeaders({ 'If-Match': 'r1' }, true), body: '{}' });
+        return r.status + ' ' + sent.map(h => h['X-WayHop-CSRF'] + '/' + h['If-Match']).join(' ');
+      };
+      const [stale, live, refused] = [await save('new'), await save('old'), await save('never')];
+      check(stale === '200 old/r1 new/r1' && live === '200 old/r1' && refused === '403 old/r1 new/r1',
+        'a save refused for a stale CSRF token is sent again once with the current one', [stale, live, refused].join(' | '));
+      check((app.match(/await fetchChange\(p, \{/g) || []).length === 3, 'post, put and del all go through fetchChange');
+      // The session ended: the request is sent once more after the sign-in it met. Not one a wrong password
+      // was the answer to, not the sign-out, and not a change whose sign-in came much later.
+      let clock = 0, gates = 0, took = 0;
+      const answer = (status, code) => ({ status, clone() { return this; }, json: async () => ({ code }) });
+      const ended = vm.createContext({ authCSRFToken: '', Date: { now: () => clock }, codes: [],
+        ensureAuthenticated: async () => { gates++; clock += took; ended.authCSRFToken = 'new'; },
+        fetch: async (p, o) => { sent.push(o.headers['X-WayHop-CSRF'] || '-'); return ended.codes.length ? answer(401, ended.codes.shift()) : answer(200); } });
+      vm.runInContext(`${functionSource(app, 'authRequestHeaders')}; ${functionSource(app, 'signedInAgain')}; ${functionSource(app, 'fetchChange')};`, ended);
+      const change = async (p, codes, ms) => { sent.length = 0; gates = 0; took = ms; ended.codes = codes; return (await ended.fetchChange(p, { headers: {} })).status + ' ' + sent.join() + ' ' + gates; };
+      const over = [await change('/api/groups', ['AUTH_REQUIRED'], 5000), await change('/api/groups', ['AUTH_REQUIRED', 'AUTH_REQUIRED'], 5000),
+        await change('/api/tokens', ['AUTH_INVALID_CREDENTIALS'], 0), await change('/api/auth/logout', ['AUTH_REQUIRED'], 0), await change('/api/groups', ['AUTH_REQUIRED'], 3600000)].join(' | ');
+      check(over === '200 -,new 1 | 401 -,new 1 | 401 - 0 | 401 - 0 | 401 - 1', 'a request that met an ended session is sent once more after the sign-in', over);
+      check(/return await signedInAgain\(r, Infinity\) \? fetch\(p, o\) : r;/.test(functionSource(app, 'fetchRead')) && /const r = await fetchRead\(p\);/.test(app), 'what a page reads is asked again after the sign-in');
+      check(/await waitForAuthentication\(\);\s*const r = await fetchRead\("\/api\/netdiag\/stream/.test(functionSource(diagnostics, 'runDiagStream')), 'a ping meets the sign-in form, not "authentication is required"');
+      check(!/\bfetch\(/.test(diagnostics) && /if \(!health\) rows\.appendChild\(row\(t\("How traffic is carried"\), t\("unknown"\)\)\);/.test(diagnostics), 'an answer that did not come is not read as a stopped core');
+      const text = vm.createContext({ t: (s, ...a) => s.replace(/\{(\d)\}/g, (_, i) => a[i]) });
+      vm.runInContext(`${functionSource(app, 'fmtDur')}; ${functionSource(app, 'setupWindowClosedText')}; ${functionSource(app, 'authErrorText')};`, text);
+      check(text.authErrorText({ message: 'x', data: { code: 'AUTH_RATE_LIMITED', retry_after: 299 } }, 'F') === 'Too many attempts. Try again in 5 min.'
+        && text.authErrorText({ message: 'invalid credentials', data: { code: 'AUTH_INVALID_CREDENTIALS' } }, 'F') === 'Wrong username or password.'
+        && text.authErrorText({ message: 'x' }, 'F') === 'x', 'the sign-in form says how long the lockout lasts, in the reader\'s language');
+    }
+    // A download was a plain link: with a session that had ended it saved nothing and said nothing.
+    {
+      const saved = [], said = [];
+      const env = vm.createContext({ URL: { createObjectURL: (b) => 'blob:' + b, revokeObjectURL() {} }, setTimeout() {}, location: { hostname: '[fd77::1]' }, waitForAuthentication: async () => {},
+        document: { body: { appendChild() {} } }, el: (tag, a) => ({ ...a, click() { saved.push(a.href + ' ' + a.download); }, remove() {} }), toast: (m, k) => said.push(k + ' ' + m),
+        handleAuthAPIError: (e) => e, apiErr: async () => new Error('refused'), fetchRead: async (p) => ({ ok: p === '/ok', blob: async () => p }) });
+      vm.runInContext(functionSource(app, 'saveFile') + '; globalThis.run = saveFile;', env);
+      const btn = {};
+      await env.run(btn, '/ok', 'wayhop-backup'); await env.run(btn, '/no', 'wayhop-backup');
+      check(saved.length === 1 && /^blob:\/ok wayhop-backup-fd771-\d{4}-\d\d-\d\d\.json$/.test(saved[0]) && said.join() === 'err refused' && btn.disabled === false,
+        'a file is saved after the sign-in it met, or the refusal is said', saved.join('|') + ' ' + said.join());
+      check(!fs.readdirSync('web/dist').filter((f) => f.endsWith('.js')).some((f) => /href: "\/api\//.test(fs.readFileSync('web/dist/' + f, 'utf8'))), 'no download is a bare link to the daemon');
+      check(/if \(!parsed \|\| !\(parsed\.wayhop_backup > 0\)\)/.test(app) && /parsed\.ports && !parsed\.wayhop_backup\) \{[^\n]*This is a settings file/.test(app), 'a backup of another version is left to the daemon to name, and a settings file is told apart');
+      const lives = [];
+      const box = { children: [], appendChild() {} };
+      const show = vm.createContext({ $: () => box, document: { getElementById: () => null, documentElement: { style: {} } }, errNode: (m) => m, t: (m) => m, setTimeout: (f, ms) => lives.push(ms),
+        el: (tag, a, m) => ({ textContent: String(m), querySelector: () => null, appendChild() {}, remove() {} }) });
+      vm.runInContext(functionSource(app, 'toast') + '; globalThis.run = toast;', show);
+      show.run('Saved', 'ok'); show.run('x'.repeat(200), 'ok'); show.run('x'.repeat(2000), 'ok');
+      check(lives.join() === '4200,12000,20000', 'a long message stays long enough to be read', lives.join());
+      check(app.indexOf('t("Full backup (connections, groups, lists)")') < app.indexOf('t("Settings file (only this page)")'), 'the full backup comes before the settings file');
+    }
+    // "Remember this browser": asked at sign-in, used before the form is shown, managed in Settings.
+    const gate = functionSource(app, 'showAuthGate'), ens = functionSource(app, 'ensureAuthenticated');
+    check(/addEventListener\("focus", onReturn\)/.test(gate) && /removeEventListener\("focus", onReturn\)/.test(gate) && /if \(now\.passwordless \|\| \(now\.authenticated && now\.csrf_token\)\)/.test(gate),
+      'the sign-in form goes when another tab has signed in');
+    check(/t\("Remember this browser for 30 days"\)/.test(gate) && /password: password\.value, remember: remember\.checked/.test(gate)
+      && ens.indexOf('"/api/auth/resume"') > 0 && ens.indexOf('"/api/auth/resume"') < ens.indexOf('showAuthGate(status)'),
+      'a remembered browser is let in before the sign-in form');
+    check(/danger: true, okLabel: t\("Forget"\)/.test(pa) && /if \(b\.current\) location\.reload\(\)/.test(pa)
+      && /"\/api\/auth\/signout-others"/.test(pa), 'remembered browsers can be forgotten one by one and all at once');
+    // What the daemon refuses in Panel access and at sign-in is said in the reader's language: "invalid
+    // credentials" was the first thing a Russian panel answered. The patterns are held against the Go text.
+    const said = new Function('t', 'setupWindowClosedText', 'fmtDur', functionSource(app, 'authErrorText') + '; return authErrorText;')((s) => 't:' + s, () => 'closed', String);
+    check(said({ data: { code: 'AUTH_INVALID_CREDENTIALS' }, message: 'invalid credentials' }, 'f') === 't:Wrong username or password.'
+      && said({ data: { retry_after: 60 }, message: 'too many login attempts; try again later' }, 'f').startsWith('t:Too many attempts.')
+      && said(null, 'f') === 'f' && /minlength: setup \? "12" : null/.test(gate) && /pattern: setup \?/.test(gate),
+      'the sign-in form says a refusal in the reader\'s language');
+    const kinds = [];
+    new Function('ERR_KINDS', 'L', pa.slice(pa.indexOf('ERR_KINDS.unshift('), pa.indexOf(']);', pa.indexOf('ERR_KINDS.unshift(')) + 3))({ unshift: (...k) => kinds.push(...k) }, (s) => s);
+    const goText = ['internal/server/auth.go', 'internal/server/apitoken.go', 'internal/config/config.go']
+      .map((f) => fs.readFileSync(f, 'utf8')).join('\n');
+    check(kinds.length === 4 && ['the current password is not correct', 'too many attempts; try again in', 'must be a name under', 'is not a DuckDNS token']
+      .every((s) => goText.includes(s)) && ['the current password is not correct', 'too many attempts; try again in 60 s', 'panel_tls.acme.domain "foo" must be a name under duckdns.org',
+        'panel_tls.acme.token is not a DuckDNS token (36 characters)'].every((s, i) => kinds.findIndex(([re]) => re.test(s)) === i),
+      'the refusals of the Panel access forms are translated');
+    check(!/toLocale(?:Date|Time)?String\(\)/.test(pa), 'dates in Panel access follow the panel\'s language, not the browser\'s');
+    check((pa.match(/shownLabel\((?:t\("DuckDNS (?:name|token)"\)|label)\)/g) || []).length === 3, 'the fields of the panel certificate say what goes into them');
+    // An own certificate: every refusal the daemon sends has its sentence, and a picked file is read
+    // whatever Windows made of it.
+    {
+      const codes = [...fs.readFileSync('internal/server/panelowncert.go', 'utf8').matchAll(/ownRefusal\((?:"\w+"|f\.field), "(\w+)"/g)].map((m) => m[1]);
+      const said = pa.slice(pa.indexOf('const PANEL_OWN_REFUSALS'), pa.indexOf('const PANEL_OWN_CONFLICTS'));
+      check(codes.length > 10 && codes.every((c) => said.includes('\n  ' + c + ': "')), 'every refusal of an own certificate has its sentence', codes.filter((c) => !said.includes('\n  ' + c + ': "')).join());
+      const read = new Function('btoa', 'TextDecoder', functionSource(pa, 'pemFileText') + '; return pemFileText;')(btoa, TextDecoder);
+      const pem = '-----BEGIN CERTIFICATE-----\nMAA=\n-----END CERTIFICATE-----\n', u16 = Buffer.from('\ufeff' + pem, 'utf16le');
+      const der = (...head) => new Uint8Array([0x30, 0x82, 1, 0, ...head, ...new Array(80).fill(7)]);
+      const kind = (b) => { const m = /^-----BEGIN ([A-Z ]+)-----\n([\s\S]+)\n-----END \1-----\n$/.exec(read(b)); return m && Buffer.from(m[2], 'base64').equals(Buffer.from(b)) && !/.{65}/.test(m[2]) && m[1]; };
+      check(read(new Uint8Array(Buffer.from(pem))) === pem && read(new Uint8Array(u16)) === pem && read(new Uint8Array(u16.swap16())) === pem, 'a certificate file saved as UTF-16 is read');
+      check(kind(der(0x30, 0x82)) === 'CERTIFICATE' && kind(der(2, 1, 0)) === 'PRIVATE KEY' && kind(new Uint8Array([0x30, 0x77, 2, 1, 1, 4, 32])) === 'PRIVATE KEY'
+        && read(der(2, 1, 3)) === '', 'a binary certificate or key is read, a .pfx is told apart');
+    }
+    // How an update of WayHop ended was one English sentence with an exit code in it, on every panel.
+    {
+      const page = fs.readFileSync('web/dist/page-updater.js', 'utf8'), ru = JSON.parse(fs.readFileSync('web/i18n/ru.json', 'utf8'));
+      const show = new Function('el', 't', functionSource(page, 'updLastUpdate') + '; return updLastUpdate;')(
+        (tag, a, ...kids) => tag + '(' + kids.flat().filter(Boolean).join('|') + ')', (s, ...a) => (ru[s] || s).replace(/\{(\d)\}/g, (_, n) => a[n]));
+      const failed = { last_update_note: 'The update to 0.5.8 failed.', last_update: { reason: 'the package manager exited 1' }, last_update_log: ['ERROR: IO error'],
+        last_update_words: [{ tpl: 'The update to {0} failed at {1}.', args: ['0.5.8', '12:00'] }, { tpl: 'The previous version was put back.' }] };
+      const said = show(failed);
+      check(/0\.5\.8.*12:00/.test(said) && !/The (update|previous)/.test(said) && /details\(.*exited 1.*ERROR: IO error/.test(said), 'how an update ended is said in the panel\'s language, with the log under it', said);
+      // The page came back while the package manager was still at work, said nothing and offered the update again.
+      const timers = [], pills = [], box = () => ({ innerHTML: 'old', kids: [], appendChild(n) { this.kids.push(n); } });
+      const under = new Function('statusPill', 'el', 't', 'setTimeout', 'clearTimeout', 'paintUpdVerdict', 'const UPD_UNDER_WAY = "";' + functionSource(page, 'updSelfUnderWay') + '; return updSelfUnderWay;')(
+        (k, s) => { pills.push(s); return s; }, (tag, a, s) => s, (s) => s, (f, ms) => timers.push([f, ms]), () => {}, () => {});
+      const p = { state: box(), acts: box(), vbox: box(), item: { isConnected: true } }; let asked = 0;
+      const rec = { check: () => { asked++; return { then() {} }; } };
+      under(p, rec, { current: '0.5.7' }); timers[0][0](); p.item.isConnected = false; timers[0][0]();
+      check(p.acts.innerHTML === '' && !p.acts.kids.length && pills[0] === 'Updating…' && rec.underWay === '0.5.7' && asked === 1 && timers[0][1] === 3000,
+        'an update under way is said, offers no second one and is asked about until it ends');
+      const row = functionSource(page, 'selfUpdateRow');
+      // The page reloaded at the old daemon's last answer and left the browser's own error page.
+      const seen = [], follow = (recs) => new Function('updRows', 'updReconnect', functionSource(page, 'updFollowSelf') + '; return updFollowSelf;')(recs, () => seen.push('overlay'))();
+      await follow(new Map([['wayhop', { check: async function () { seen.push('row'); this.underWay = '0.5.7'; } }]]));
+      await follow(new Map([['wayhop', { check: async () => { seen.push('no supervisor'); } }]]));
+      check(seen.join() === 'row,no supervisor,overlay' && /if \(r\.restarting\) await updFollowSelf\(\);/.test(functionSource(page, 'selfUpdate')), 'the page stays while the old daemon still answers', seen.join());
+      check(row.indexOf('if (s.update_pending) { updSelfUnderWay(p, rec, s); return; }') > 0 && row.indexOf('s.update_pending') < row.indexOf('s.native_managed')
+        && /rec\.underWay && s\.current !== rec\.underWay && !openEdits\(\)\) \{ location\.reload\(\)/.test(row) && /rec\.underWay && isNetworkError\(e\)\) \{ updReconnect\(\)/.test(row)
+        && /showReconnect\(t\("The new version may not have started/.test(functionSource(page, 'updReconnect')),
+        'the row waits for the update, through the restart');
+      check(show({ last_update_note: 'As sent.' }) === 'div(span(As sent.))' && page.split('updLastUpdate(s)').length === 4, 'both kinds of install show it', show({ last_update_note: 'As sent.' }));
+    }
+    // Firefox lets letters into a number field, which then reads as empty: a mistyped MTU became "automatic".
+    {
+      const typed = [], doc = { execCommand: (c, _, s) => typed.push(c + ' ' + s) };
+      const digitsOnly = new Function('document', functionSource(app, 'digitsOnly') + '; return digitsOnly;')(doc);
+      const stopped = (data, type = 'number') => { let n = 0; digitsOnly({ target: { type }, data, preventDefault: () => n++ }); return n === 1; };
+      check(!stopped('5') && !stopped(null) && !stopped('x', 'text') && ['x', 'e', '-', '.', '14x0'].every((s) => stopped(s)) && typed.length === 0,
+        'a number field takes digits only');
+      check(stopped(' 1420 ') && stopped('\u06f1\u06f9') && stopped('\u0668') && typed.join() === 'insertText 1420,insertText 19,insertText 8',
+        'a pasted number with spaces and Persian or Arabic digits go in as digits');
+      check(/document\.addEventListener\("beforeinput", digitsOnly\)/.test(app), 'the number field rule holds on every page');
+    }
+    // One lost answer ended the questions, and "Getting the certificate" stayed on the page for good.
+    {
+      const timers = [], none = () => ({});
+      const status = new Function('el', 't', 'lang', 'api', 'setTimeout', functionSource(pa, 'panelHTTPSStatus') + '; return panelHTTPSStatus;')(
+        none, (s) => s, () => 'en', { get: () => Promise.reject(new Error('lost')) }, (f) => timers.push(f));
+      status({ isConnected: true, replaceChildren: none }, { mode: 'acme', renewal: { working: true } }, 0);
+      timers.shift()();
+      await new Promise((r) => setImmediate(r));
+      check(timers.length === 1, 'the certificate status keeps asking after a lost answer');
+    }
+    // A subscription names its connections, and one word of 500 letters made these pages scroll sideways.
+    check(/class: "name", style: "overflow-wrap:anywhere"/.test(fs.readFileSync('web/dist/page-routing.js', 'utf8'))
+      && (fs.readFileSync('web/dist/page-diagnostics.js', 'utf8').match(/"diag-now-v", style: "overflow-wrap:anywhere"/g) || []).length === 2
+      && (fs.readFileSync('web/dist/page-updater.js', 'utf8').match(/"(?:upd-verdict-s|hint upd-usage)", style: "overflow-wrap:anywhere"/g) || []).length === 3,
+      'a name of one long word stays inside its box');
+    // The card said "about a minute" for good after Save, whatever DuckDNS answered, and "Renew now"
+    // toasted an error for an empty answer.
+    // el() had an "html" property that wrote innerHTML. Nothing used it, and every name, link and log
+    // line in the panel comes from a server or a subscription: no builder may take markup.
+    check(!/innerHTML/.test(functionSource(app, 'el')), 'el() takes no markup');
+    const st = functionSource(pa, 'panelHTTPSStatus');
+    check(/rn\.working \|\| !carries\.length && !rn\.last_error/.test(st) && /box\.isConnected\) api\.get\("\/api\/panel\/tls"\)/.test(st)
+      && /duckdns update rejected/.test(functionSource(pa, 'panelHTTPSReason')), 'the HTTPS card follows the attempt and names the usual reasons');
+  }
+  // The daemon's refusals in the panel's language (page-errors.js). Every text there is compiled the way
+  // the panel compiles it and run against what the Go source can send, so a refusal reworded in Go fails
+  // here instead of quietly going back to English.
+  {
+    const app = fs.readFileSync('web/dist/app.js', 'utf8'), words = fs.readFileSync('web/dist/page-errors.js', 'utf8');
+    const fill = (s, ...a) => s.replace(/\{(\d)\}/g, (_, n) => a[n]);
+    const kinds = new Function('t', 'L', 'nameOf', 'state', app.slice(app.indexOf('const ERR_KINDS = ['), app.indexOf('function errHuman(')) + '; return ERR_KINDS;')(
+      fill, (s) => s, (s) => s, {});
+    const appKinds = kinds.length;
+    const rows = new Function('t', 'L', 'nameOf', 'rlNameOf', 'ERR_KINDS', words + '\nreturn REFUSALS;')(fill, (s) => s, (s) => s, () => '', kinds);
+    // goSaid: every string expression of the daemon as it could arrive: a joined "a" + x + "b" as one text,
+    // with "abc" for x and for a %s, "\"abc\"" for a %q and 5 for a %d.
+    const joined = (code) => {
+      const c = code.trim();
+      if (!/^\+[^;{}]*\+$|^\+$/.test(c)) return null;
+      let depth = 0;
+      for (const ch of c) { if (ch === '(') depth++; if (ch === ')' && --depth < 0) return null; if (ch === ',' && !depth) return null; }
+      return depth ? null : c === '+' ? '' : 'abc';
+    };
+    const goSaid = [];
+    const readGo = (d) => {
+      for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+        const p = `${d}/${e.name}`;
+        if (e.isDirectory()) { readGo(p); continue; }
+        if (!p.endsWith('.go') || p.endsWith('_test.go')) continue;
+        let text = null, code = '';
+        const end = () => { if (text !== null) goSaid.push(text + (/^\s*\+/.test(code) ? 'abc' : '')); text = null; };
+        for (const [tok] of fs.readFileSync(p, 'utf8').matchAll(/\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\\n])*"|`[^`]*`|'(?:\\.|[^'\\\n])+'|[^"'`/]+|./g)) {
+          if (/^\/[/*]/.test(tok)) continue;
+          if (!/^["`]/.test(tok)) { code += tok; continue; }
+          const raw = tok[0] === '`' ? tok.slice(1, -1) : tok.slice(1, -1).replace(/\\(u[0-9a-fA-F]{4}|.)/g, (_, x) => ({ n: '\n', t: '\t' })[x] || (x[0] === 'u' ? String.fromCharCode(parseInt(x.slice(1), 16)) : x));
+          const s = raw.replace(/%[+#]?[a-z%]/g, (v) => ({ '%q': '"abc"', '%d': '5', '%%': '%' })[v] || 'abc');
+          const glue = text === null ? null : joined(code);
+          if (glue === null) { end(); text = (/[\w)\]]\s*\+\s*$/.test(code) ? 'abc' : '') + s; } else text += glue + s;
+          code = '';
+        }
+        end();
+      }
+    };
+    readGo('internal');
+    const lost = [], shadowed = [], unfilled = [];
+    for (const [say, ...texts] of rows) {
+      for (const text of texts) {
+        const piece = text.replace(/…$/, '').split(/\{\d\}/).sort((a, b) => b.length - a.length)[0];
+        const re = kinds.find(([, f]) => f.of === text)[0];
+        const sent = goSaid.filter((s) => s.includes(piece) && re.test(s));
+        if (!sent.length) lost.push(text);
+        else if (!sent.some((s) => { const hit = kinds.find(([r]) => r.test(s)); return typeof hit[1] === 'function' && hit[1].of === text; })) shadowed.push(text);
+        if ([...say.matchAll(/\{\d\}/g)].some(([n]) => !text.includes(n))) unfilled.push(text);
+      }
+    }
+    check(rows.length > 100 && kinds.length > appKinds + 200 && goSaid.length > 5000, 'the refusals and the daemon\'s texts are read', `${rows.length} ${kinds.length} ${goSaid.length}`);
+    check(!lost.length, 'every refusal page-errors.js translates is one the daemon sends', lost.join(' | '));
+    check(!shadowed.length, 'no general rule answers before a refusal\'s own sentence', shadowed.join(' | '));
+    // A value ends at its quotation mark: a longer text that only begins and ends like a refusal is another one.
+    const answer = (s) => { const hit = kinds.find(([re]) => re.test(s)); return hit ? (typeof hit[1] === 'function' ? hit[1](s.match(hit[0])) : hit[1]) : ''; };
+    check(answer('rule "lan": source interface "br-guest" not found') === '' && /«nl».*203\.0\.113\.1|203\.0\.113\.1.*«nl»/.test(answer('endpoint "nl": "nl" also reaches server 203.0.113.1 through provider channels; one route')),
+      'a refusal\'s value does not run into the words after it', answer('rule "lan": source interface "br-guest" not found') + ' | ' + answer('endpoint "nl": "nl" also reaches server 203.0.113.1 through provider channels; one route'));
+    check(!unfilled.length, 'a sentence about a refusal uses only values the daemon names', unfilled.join(' | '));
+    // Every broken reference the validator names has its sentence: they block every Apply until fixed.
+    const refs = goSaid.filter((s) => /^(?:group|rule|routing list|endpoint|dns server) "abc": .*(?:does not resolve|is disabled|targets a disabled endpoint)$/.test(s));
+    check(refs.length >= 12 && refs.every((s) => answer(s)), 'every broken reference has its sentence', refs.length + ' ' + refs.filter((s) => !answer(s)).join(' | '));
+    check(answer('tv now has the address 10.77.0.55, and this list knows it at 10.77.0.10')
+      === 'tv now has the address 10.77.0.55, but this list knows it at 10.77.0.10. Enter the new address in the device group, then apply.'
+      && /errNode\(say\)/.test(functionSource(app, 'paintRoutingStatus')),
+      'a routing list says in words which device moved, and where', answer('tv now has the address 10.77.0.55, and this list knows it at 10.77.0.10'));
+    // The failure card of an Apply and of the routing switch: whatever the daemon answers there has its
+    // sentence. Left out are the answers the panel gives its own card to, by their code, and what no
+    // caller of the panel shows.
+    const ownCard = /applyCode(Busy|RevStale|AckRequired|Blocked|RoutingOff|WindowChanged|RollbackOutstanding)\b/;
+    const unsaid = [], ruWords = JSON.parse(fs.readFileSync('web/i18n/ru.json', 'utf8'));
+    for (const f of ['apply', 'applyoff', 'routingswitch']) {
+      const src = fs.readFileSync(`internal/server/${f}.go`, 'utf8');
+      for (const [block] of src.matchAll(/applyError\{Status:[\s\S]*?\n\t*(?:\}|[^\n]*\}\n)/g)) {
+        if (ownCard.test(block)) continue;
+        for (const [, text] of block.matchAll(/(?:Message|Remedy):\s*"((?:[^"\\]|\\.)*)"/g)) if (!/ $/.test(text) && !answer(text) && !(text in ruWords)) unsaid.push(text);
+      }
+    }
+    check(!unsaid.length, 'the failure card says every refusal of an Apply and of the routing switch in the panel\'s language', unsaid.join(' | '));
+    check(answer('the sing-box core could not be applied; the previous configuration was restored') === 'Not applied: sing-box core.'
+      && answer('the kernel routing plane could not be applied; routing stays off') === 'Not applied: kernel routing plane.'
+      && /errNode\(msg\)/.test(functionSource(app, 'showApplyError')),
+      'the failure card names the step that did not apply, in words', answer('the sing-box core could not be applied; the previous configuration was restored'));
+    // The fence takes a daemon text that is a dictionary key out of the initial dictionary, where other pages need it.
+    const keys = new Set(fs.readdirSync('web/i18n').filter((f) => f !== 'langs.json').flatMap((f) => Object.keys(JSON.parse(fs.readFileSync(`web/i18n/${f}`, 'utf8')))));
+    const taken = rows.flatMap(([say, ...texts]) => texts.filter((x) => x !== say && keys.has(x)));
+    check(!taken.length, 'no daemon text in page-errors.js is a dictionary key of its own', taken.join(' | '));
+    // The words come with the first refusal, are not waited for longer than 2 s, and no shown error waits for them.
+    const wait = new Function('loadChunk', 'setTimeout', functionSource(app, 'errWords') + functionSource(app, 'apiErr') + '; return { errWords, apiErr };');
+    const asked = [], refusal = (status) => ({ status, statusText: 'x', json: async () => ({ error: 'no' }) });
+    const stuck = wait((n) => { asked.push(n); return new Promise(() => {}); }, (f, ms) => { if (ms === 2000) f(); });
+    const said = await stuck.apiErr(refusal(409));
+    const gone = await wait(() => Promise.reject(new Error('gone')), () => {}).apiErr(refusal(400));
+    await stuck.apiErr(refusal(401));
+    check(said.message === 'no' && said.status === 409 && gone.message === 'no' && asked.join() === 'page-errors', 'a refusal loads its words once, and is said without them when they do not come');
+    let put = null, arrive;
+    const env = {};
+    const node = new Function('t', 'hcText', 'errHuman', 'el', 'errWords', 'env', `with (env) { ${functionSource(app, 'errNode')}; return errNode; }`)(
+      (s) => s, (s) => s, (s) => (env.REFUSALS ? { text: 'said', raw: s } : null), (tag, a, ...kids) => ({ tag, kids, replaceWith: (n) => { put = n; } }), () => ({ then: (f) => { arrive = f; } }), env);
+    const first = node('raw text');
+    arrive();
+    const nothing = put;
+    env.REFUSALS = [];
+    arrive();
+    check(first.kids[0] === 'raw text' && nothing === null && put.kids[0].kids[0] === 'said', 'an error stands as it came until its words arrive, then is said in them');
+  }
+}
+
+// Names come from subscriptions and devices: none of them finds something of JavaScript's own in the
+// dictionary, is filled in as a placeholder, or is translated where it is marked as a name.
+{
+  const words = { Down: 'Не работает', '«{0}» goes through «{1}»': '«{0}» идёт через «{1}»', '{0} of {1}': '{0} из {1}|{0} из {1}' };
+  const own = app.match(/^const DICTS = [\s\S]*?\n(?=\n)/m)[0];
+  const env = new Function('window', 'lang', 'pluralIndex', 'NodeFilter', 'document', 'i18nUserNames',
+    `${own}${app.match(/^const i18nIsName = .*$/m)[0]}\n${functionSource(app, 't')}\n${functionSource(app, 'tn')}\n${functionSource(app, 'i18nApply')}; return { t, tn, i18nApply };`);
+  const text = (nodeValue, name) => ({ nodeValue, parentElement: { closest: () => (name ? {} : null) } });
+  const nodes = [text('Down', true), text('Down', false), text(' constructor ', false)];
+  const { t, tn, i18nApply } = env({ WR_DICTS: { ru: words } }, () => 'ru', () => 0, { SHOW_TEXT: 4 },
+    { createTreeWalker: () => { let i = 0; return { nextNode: () => nodes[i++] || null }; } }, () => null);
+  const odd = ['constructor', '__proto__', 'toString', 'hasOwnProperty'].filter((n) => t(n) !== n);
+  check(!odd.length, 'a name that is also a property of every object is shown as it is', odd.join(', '));
+  check(t('«{0}» goes through «{1}»', 'A{1}', '$& $1') === '«A{1}» идёт через «$& $1»' && tn('{0} of {1}', 1, '{0}') === '1 из {0}',
+    'a name with a placeholder or a replacement pattern in it is put in as it is', t('«{0}» goes through «{1}»', 'A{1}', '$& $1'));
+  i18nApply({ querySelectorAll: () => [] });
+  check(nodes.map((n) => n.nodeValue).join('|') === 'Down|Не работает| constructor ', 'a text marked as a name is not translated', nodes.map((n) => n.nodeValue).join('|'));
+}
+
+// Updating a connection from a new file: the preview says what changes without a key, a problem or an
+// unchanged file leaves nothing to press, and Update saves the text that was previewed at its revision.
+{
+  const text = (n) => (n == null ? '' : typeof n !== 'object' ? String(n) : (n.children || []).map(text).join(''));
+  const show = new Function('t', 'el', 'errNode', 'redactSecrets', 'hostPort', functionSource(connections, 'updatePreview') + '\nreturn updatePreview;')(
+    (s, ...a) => s.replace(/\{(\d)\}/g, (_, i) => a[i]), tinyEl, (s) => 'said:' + s, (s) => s, new Function(functionSource(app, 'hostPort') + '\nreturn hostPort;')());
+  const pre = (o) => Object.assign({ was: { protocol: 'amneziawg', server: '192.0.2.10', port: 51820 }, now: { protocol: 'amneziawg', server: '2001:db8::7', port: 443 },
+    new_keys: true, changed: ['MTU'], kept: [], same_server: [], unchanged: false }, o);
+  const said = text(show(pre({ kept: ['pin'], same_server: ['<b>Other</b>'] })));
+  check(said.includes('192.0.2.10:51820 → [2001:db8::7]:443') && said.includes('Keys: new') && said.includes('Also changes: MTU')
+    && said.includes('pinned stays') && said.includes('<b>Other</b>') && said.includes('are overwritten'), 'an update preview names the addresses, the keys, the settings and what stays', said);
+  check(text(show(pre({ now: { protocol: 'vless', server: '192.0.2.10', port: 51820 } }))).includes('AMNEZIAWG 192.0.2.10:51820 → VLESS 192.0.2.10:51820'), 'another protocol is named even at the same address');
+  const bad = text(show(pre({ problem: 'no core' })));
+  check(bad.includes('said:no core') && !bad.includes('are overwritten'), 'a refused update says why and promises nothing', bad);
+  check(text(show(pre({ unchanged: true }))).includes('nothing to update'), 'the same file has nothing to update');
+  const src = functionSource(connections, 'openUpdateFrom');
+  check(/go\.disabled = !!\(pre\.problem \|\| pre\.unchanged\);/.test(src) && /if \(mine !== gen\) return;\s*shown = \{ text, pre \};/.test(src),
+    'only the newest preview, with nothing against it, can be saved');
+  check(/api\.post\(path, \{ link: text \}, \{ "If-Match": pre\.rev \}\)/.test(src) && /undoUpdate\(snap, saved\.rev\)/.test(src),
+    'an update saves the previewed text at the previewed revision, and Undo follows');
+  check(/isExternal \|\| e\.engine === "byedpi" \? null\s*: el\("button"[^\n]*openUpdateFrom\(e\)/.test(functionSource(connections, 'exitPanelFor')),
+    "a router's own tunnel and ByeDPI have no update from a file");
+}
+
+// Importing several files: read one after the other, one that is already here cannot be ticked, one that
+// cannot be read is named and does not stop the rest, and what is ticked goes in one save with its group.
+{
+  const text = (n) => (n == null ? '' : Array.isArray(n) ? n.map(text).join('') : typeof n !== 'object' ? String(n) : (n.textContent || '') + (n.children || []).map(text).join(''));
+  const fill = (s, ...a) => s.replace(/\{(\d)\}/g, (_, i) => a[i]);
+  const posts = [], saved = [], toasts = [];
+  let reading = 0, most = 0;
+  const api = { post: async (p, body) => {
+    posts.push([p, body]);
+    if (p === '/api/endpoints/bulk') return { added: 2, ids: ['x', 'x-2'], group: 'grp-eu' };
+    if (body.text === 'bad') throw Object.assign(new Error('unsupported PrivateKey'), { status: 400 });
+    return { endpoints: [{ id: 'x', name: 'N' + body.text, protocol: 'wireguard', server: '192.0.2.1', port: 1 }], have: [body.text === 'mine' ? 'Home' : ''], errors: [], notes: [] };
+  } };
+  const boxes = (sel, root) => { const out = []; walk(root, (n) => { if (n.attrs && 'data-subpick' in n.attrs && !(sel.includes(':checked') && !n.checked) && !(sel.includes(':not(:disabled)') && n.disabled)) out.push(n); }); return out.map((n) => Object.assign(n, { value: n.attrs.value })); };
+  const node = (tag, attrs, ...kids) => { const n = tinyEl(tag, attrs, ...kids); n.removeAttribute = (k) => { delete n.attrs[k]; }; n.focus = () => {}; if (tag === 'select') n.value = kids[0].attrs.value; return n; };
+  const make = new Function('t', 'tn', 'el', '$$', 'api', 'toast', 'redactSecrets', 'hostPort', 'checkFields', 'fieldFromServer', 'friendlyImportError', 'skippedLines',
+    connections.match(/const IMPORT_FILE_KB = [^\n]*/)[0] + '\n' + connections.match(/const IMPORT_FILES_MAX = [^\n]*/)[0] + '\n'
+    + ['readImportFile', 'fileLabel', 'pickBar', 'pickRow', 'bulkAdd', 'importFilesView'].map((n) => functionSource(connections, n)).join('\n') + '\nreturn { fileLabel, importFilesView };')(
+    fill, (s, n) => fill(s.split('|')[n === 1 ? 0 : 1], n), node, boxes, api, (m) => toasts.push(m), (s) => 'safe', (h, p) => h + ':' + p,
+    (pairs) => pairs.every(([, m]) => !m), () => false, () => ({ querySelector: () => ({ textContent: 'not supported' }) }), () => node('div', {}));
+  const file = (name, body, size = 10) => ({ name, size, text: async () => { most = Math.max(most, ++reading); await new Promise((r) => setTimeout(r, 0)); reading--; if (body === null) throw new Error('NotFoundError'); return body; } });
+  const settle = async (view) => { for (let i = 0; i < 400 && /Reading file/.test(text(view)); i++) await new Promise((r) => setTimeout(r, 1)); };
+
+  const view = make.importFilesView([file('a.conf', '1'), file('b.conf', '2'), file('m.conf', 'mine'), file('bad\u202e.conf', 'bad'), file('big.conf', '3', 300 * 1024), file('dir', null)],
+    async (...a) => { saved.push(a); }, () => true);
+  await settle(view);
+  const ticks = boxes('', view), said = text(view);
+  check(most === 1 && posts.length === 4, 'files are read one after the other, and one too large or unreadable is not sent', JSON.stringify([most, posts.length]));
+  check(ticks.length === 3 && ticks[0].checked && ticks[1].checked && !ticks[2].checked && ticks[2].disabled && said.includes('already here as «Home»') && said.includes('2 of 2 selected'),
+    'a file whose connection is already here is named and cannot be ticked', said);
+  check(said.includes('3 files could not be imported') && said.includes('bad.conf: not supported') && said.includes('big.conf: The file is larger than 256 KB') && said.includes('dir: The file could not be read.') && !said.includes('PrivateKey'),
+    'files that cannot be read are listed with the reason, redacted', said);
+  let tick = null, name = null, go = null;
+  walk(view, (n) => { if (n.tag === 'input' && n.attrs.type === 'checkbox' && !('data-subpick' in n.attrs) && !n.attrs['aria-label']) tick = n; if (n.attrs?.type === 'text') name = n; if (n.tag === 'button') go = n; });
+  tick.checked = true; tick.listeners.change();
+  await go.onclick();
+  check(posts.length === 4, 'a group without a name is not sent');
+  name.value = ' EU ';
+  await go.onclick();
+  const [path, body] = posts[4] || [];
+  check(path === '/api/endpoints/bulk' && posts.length === 5 && body.endpoints.length === 2 && body.group.name === 'EU' && body.group.type === 'urltest' && body.group.interrupt_on_switch === true && !('id' in body.group),
+    'the ticked connections and their group go in one save', JSON.stringify(posts.slice(4)));
+  check(saved.length === 1 && saved[0][0] === 'Imported 2 connections. Created EU' && saved[0][1].join() === 'x,x-2' && saved[0][2] === true,
+    'the import ends on the connections as they were stored', JSON.stringify(saved));
+
+  posts.length = 0;
+  const many = make.importFilesView(Array.from({ length: 53 }, (_, i) => file(i + '.conf', String(i))), () => {}, () => true);
+  await settle(many);
+  check(posts.length === 50 && text(many).includes('At most 50 files are read at once: the last 3 were left out.'), 'at most 50 files are read, and the rest is said', posts.length);
+  posts.length = 0;
+  const gone = make.importFilesView([file('a.conf', '1'), file('b.conf', '2')], () => {}, () => false);
+  await new Promise((r) => setTimeout(r, 20));
+  check(posts.length === 1 && !boxes('', gone).length, 'closing the dialog stops the reading');
+  check(make.fileLabel('a\u202egnp.\nconf\u0000') === 'agnp.conf' && [...make.fileLabel('x'.repeat(5000))].length === 77 && make.fileLabel('\u200b') === '?', 'a file name is shown without direction marks, and cut');
+
+  const src = functionSource(connections, 'openAddConnection');
+  check(/if \(files\.length === 1\) \{ ta\.value = await files\[0\]\.text\(\); parse\(\); return; \}/.test(src), 'one file is imported as it always was');
+  check(/const gen = \+\+parseGen;/.test(src) && /\(\) => gen === parseGen && back\.isConnected/.test(src), 'a newer paste or a closed dialog ends an import of several files');
+  check(/takeFiles\(back, files => \{ show\("paste"\); panels\.paste\.onFiles\(files\); \}\)/.test(src), 'files dropped on any tab of the dialog are imported');
+  check(/const r = await bulkAdd\(chosen\);\s*await subImported\(r\.summary, r\.ids\);/.test(src), 'the next step after a subscription import names the connections as stored');
+}
+
+{
+  const ruInit = fs.readFileSync('web/dist/i18n/ru.js', 'utf8');
+  for (const label of ['Local address', 'Obfs password', 'Peers']) {
+    check(ruInit.includes(JSON.stringify(label) + ':'), `Review can name the setting ${label} before any page is opened`);
+  }
+  check(/ch\.after === "\(structured value\)" \? t\("contents updated"\)/.test(app), 'a nested setting that changed is said without the placeholder');
+}
+
+{
+  // The Dashboard's list strip: painted from the lists' status, then again with every health poll.
+  const chip = { cls: {}, ico: { style: {} }, note: {}, classList: { contains: () => false }, getAttribute: () => 'video',
+    querySelector(s) { return s === '.rl-ico' ? this.ico : this.note; } };
+  const env = { dead: false, polls: 0 };
+  const strip = new Function('env', 'chip', `
+    const document = { querySelector: () => chip, querySelectorAll: () => [chip], getElementById: () => null }, t = s => s, dashHealth = {};
+    const api = { get: async () => { env.polls++; return [{ id: 'video', ok: true }]; } };
+    const state = { profile: { routing_lists: [{ id: 'video', name: 'Video', outbound: 'nl' }] } };
+    const dashListExitDead = () => env.dead, dashExitReason = () => 'tunnel is down', paintDashHealth = () => {};
+    let dashListStatus = null;
+    ${functionSource(dashboard, 'paintDashRouting')}
+    ${functionSource(dashboard, 'paintDashLists')}
+    return { paintDashRouting, paintDashLists, dashHealth };`)(env, chip);
+  strip.paintDashLists();
+  check(chip.ico.textContent === undefined, 'nothing is painted before the lists were read');
+  await strip.paintDashRouting();
+  check(chip.ico.textContent === '✓' && strip.dashHealth.lists.ok === 1, 'a list whose exit is not known dead is green');
+  env.dead = true; strip.paintDashLists();
+  check(chip.ico.textContent === '✕' && chip.note.textContent === 'exit not working' && strip.dashHealth.lists.bad.join() === 'Video', 'its exit found dead turns it red');
+  env.dead = false; strip.paintDashLists();
+  check(chip.ico.textContent === '✓' && chip.note.textContent === '' && env.polls === 1, 'an exit that came back turns it green, with no new request');
+  // What goes through a connection, on its tile: the lists aimed at it, at a group that picked it (any
+  // member while the choice is not known), a list kept on its fastest tunnel, and the default route.
+  {
+    const env = { failoverState: { elected: { auto: 'nl' } }, state: { fastestInfo: null, profile: {
+      groups: [{ id: 'auto', members: ['de', 'nl'] }, { id: 'outer', members: ['auto'] }],
+      routing_lists: [{ id: 'a', name: 'A', outbound: 'de', enabled: true }, { id: 'b', outbound: 'auto', enabled: true }, { id: 'c', outbound: 'outer', enabled: true },
+        { id: 'd', outbound: 'de', enabled: false }, { id: 'e', outbound: 'auto', enabled: true }],
+      rules: [{ default: true, outbound: 'nl' }] } } };
+    const lists = new Function('env', `const { failoverState, state } = env, t = s => s, findGroup = id => state.profile.groups.find(g => g.id === id);
+      ${functionSource(dashboard, 'exitLists')}; return id => exitLists(id).map(l => l.id || l.label).join(' ');`)(env);
+    check(lists('de') === 'a' && lists('nl') === 'b c e everything else', 'a tile names the lists that go through its connection', lists('de') + ' | ' + lists('nl'));
+    env.state.fastestInfo = { lists: [{ id: 'e', active: true, applied: true, current: 'de' }] };
+    check(lists('de') === 'a e' && lists('nl') === 'b c everything else', 'a list kept on its fastest tunnel is named there', lists('de') + ' | ' + lists('nl'));
+    env.failoverState.elected = {};
+    check(lists('de') === 'a b c e', 'without a known choice every member is named', lists('de'));
+  }
+  check(/dashboardTick\(\)/.test(functionSource(app, 'refreshPills')) && /paintDashLists\(\);/.test(functionSource(dashboard, 'dashboardTick')), 'every health poll repaints the strip');
+}
+
+// An engine plugin that did not come up has no message in its row: the banner under an Apply listed it as an
+// empty line.
+{
+  const src = app.match(/const applyProblemText = p => \{[\s\S]*?\n\};/)[0];
+  const text = new Function('state', 'findEndpoint', 'hcText', 't', src + ' return applyProblemText;')(
+    { profile: {} }, id => (id === 'nl' ? { name: 'Amsterdam' } : undefined), s => '<' + s + '>', s => s);
+  check(text({ id: 'nl', reason: 'why' }) === 'Amsterdam: <why>', 'an Apply problem names the connection and the reason');
+  check(text({ id: 'gone', needs_binary: true }) === 'gone: needs binary', 'one with no reason says a binary is missing');
+  check(/p\.message \|\| applyProblemText\(p\)/.test(app), 'the banner writes it');
+}
+
+// The first hour: the steps left before WayHop carries a site, judged from what the page already knows.
+{
+  const env = { state: { applyState: { routing: { restorable: false } }, health: { singbox: { available: false } }, profile: {} } };
+  const steps = new Function('env', `const { state } = env, t = s => s, foGroupNeedsCore = g => g.members[0] === 'vless', location = {}, openReviewChanges = 0, setupMode = 0, el = () => 0;
+    ${functionSource(dashboard, 'setupSteps')}; return () => { const s = setupSteps(); return s && s.map(x => x.id + (x.done ? '+' : x.wait ? '-' : '')).join(' '); };`)(env);
+  const p = env.state.profile, rs = env.state.applyState.routing;
+  check(steps() === 'add sites- apply-', 'an empty router starts with a connection', steps());
+  p.endpoints = [{ id: 'vless', enabled: false }];
+  check(steps() === 'add+ core on- sites- apply-', 'a connection saved off for want of the core asks for the core, then to be switched on', steps());
+  env.state.health.singbox.available = true;
+  check(steps() === 'add+ on sites- apply-', 'with the core there it only has to be switched on', steps());
+  p.endpoints[0].enabled = true; p.routing_lists = [{ enabled: true, outbound: 'direct' }];
+  check(steps() === 'add+ sites apply-', 'a direct list is not a choice of sites', steps());
+  p.routing_lists.push({ enabled: true, outbound: 'vless' });
+  check(steps() === 'add+ sites+ apply', 'then Apply is open', steps());
+  rs.proxy_only = true; rs.suggest_mode = 'fast';
+  check(steps() === 'add+ sites+ mode apply', 'a mode that routes no device is a step of its own', steps());
+  env.state.health.singbox.available = false; p.endpoints = [{ id: 'wg', enabled: true }]; rs.suggest_mode = 'hybrid';
+  check(steps() === 'add+ sites+ mode apply', 'KeeneticOS routes the lists in hybrid without sing-box', steps());
+  rs.suggest_core = true;
+  check(steps() === 'add+ core sites+ mode apply', 'OpenWrt needs it there', steps());
+  rs.restorable = true;
+  check(steps() === null, 'the card is gone after the first kept Apply');
+  check(/state\.applyState\.previous/.test(functionSource(dashboard, 'paintSetup')) && /openReviewChanges\(\)/.test(functionSource(dashboard, 'previousLine')), 'then the way back to the settings before the last Apply takes its place, through the review');
+  check(/api\.post\("\/api\/dns\/server\/test", o\)/.test(dns) && /r\.result === "silent"/.test(dns), 'a DNS server is asked once before it is saved');
+}
+
+// ── u1: settings that cut the panel off or stop everything ──
+{
+  const api = fs.readFileSync('web/dist/page-api.js', 'utf8'), routing = fs.readFileSync('web/dist/page-routing.js', 'utf8');
+  const settings = functionSource(app, 'renderSettings'), fill = (s, ...a) => s.replace(/\{(\d)\}/g, (_, i) => a[i]);
+  const mini = (tag, attrs, ...kids) => {
+    const n = { tag, attrs: attrs || {}, kids: kids.filter((k) => k != null), hidden: !!(attrs && 'hidden' in attrs) };
+    n.text = () => n.kids.map((k) => (typeof k === 'string' ? k : k.text ? k.text() : '')).join('');
+    return n;
+  };
+  // Access through KeenDNS on a panel nobody signs in to: the box cannot be ticked; ticked already, a warning.
+  const row = new Function('el', 't', 'disabledWithReason', functionSource(api, 'proxyAccessRow') + '; return proxyAccessRow;')(
+    mini, fill, (r, why, fix) => ({ off: true, why, fix: fix && fix.label }));
+  const open = { passwordless: true, configured: false };
+  const off = row('row', { checked: false }, open), on = row('row', { checked: true }, open);
+  check(off.off && /has no password/.test(off.why) && off.fix === 'Set a password' && on.tag === 'div' && /has no password/.test(on.text()),
+    'without a password the box for KeenDNS is off with the reason, or warned about where it is on already');
+  check(row('row', { checked: false }, { configured: true }) === 'row' && row('row', { checked: false }, null) === 'row'
+    && row('row', { checked: false }, { configured: true, bypass: true }).fix === null, 'with a password the box is as it was');
+  const opened = /Summary: ("[^"]+"),\s*Detail:\s*("[^"]+"),\s*Fix:\s*("[^"]+")/.exec(fs.readFileSync('internal/server/proxyhdr.go', 'utf8'));
+  check(opened && opened.slice(1).every((s) => app.includes('  L(' + s + '),')), 'the full check\'s row about an open panel can be translated');
+  check(/proxyRow\(el\("label", [^\n]*trustProxy/.test(settings) && !/they get the sign-in page/.test(app), 'Settings draws the box through it');
+  // The refusals of a port, an address and a target land at their own fields.
+  const pairs = [...settings.matchAll(/\[(\/(?:[^\/\\\n]|\\.)+\/i?), (\w+)\]/g)].map((m) => [new Function('return ' + m[1])(), m[2]]);
+  const field = (msg) => (pairs.find(([re]) => re.test(msg)) || [])[1];
+  const texts = { 'ports.ui: port 8080 is already in use on this router, choose another one': 'pUI',
+    'ports.ui: WayHop could not open port 80 on this router, choose another one': 'pUI',
+    'the panel address must be one your computer can open, and 127.0.0.1 opens on the router only: leave it empty': 'listen',
+    'failsafe target: 192.0.2.1 is inside your home, so it cannot show whether the internet works. Use 1.1.1.1': 'fsTarget' };
+  check(Object.entries(texts).every(([msg, f]) => field(msg) === f), 'each refusal is said at its field', Object.keys(texts).map(field).join(' '));
+  check(/\\bentr\(y\|ies\)\\b/.test(functionSource(routing, 'openRoutingList')), 'a too broad entry is said under the entries');
+  // The fail-safe target that did not answer: one line under its field, gone with the next save.
+  {
+    let line = null;
+    const input = { value: ' ping.example.com ', parentNode: { querySelector: () => line }, after: (n) => { line = n; line.remove = () => { line = null; }; } };
+    const note = new Function('el', 't', functionSource(api, 'fsTargetNote') + '; return fsTargetNote;')(mini, fill);
+    note(input, true); note(input, true);
+    const said = line && line.text();
+    note(input, undefined);
+    check(/^ping\.example\.com does not answer/.test(said) && line === null, 'a silent target is said under the field', String(said));
+    check(/fsTargetNote\(fsTarget, r\.failsafe_silent\)/.test(settings), 'and Settings hands it the answer of the save');
+  }
+  // Reset: a copy first, the routing mode kept, the bridge it switched off named.
+  {
+    const seen = [];
+    const reset = new Function('env', 'el', 't', 'const { modalConfirm, api, toast, route } = env; ' + functionSource(api, 'resetSettings') + '; return resetSettings;')({
+      modalConfirm: async (msg, o) => { seen.push(msg, o.extra); return true; }, route: () => {}, toast: (m) => seen.push(m),
+      api: { post: async () => ({ telegram_bridge_disabled: true }) } }, mini, fill);
+    await reset();
+    check(/the routing mode/.test(seen[0]) && /onclick: e => saveFile\(e\.currentTarget, "\/api\/config\/export\?secrets=1", "wayhop-settings"\)/.test(functionSource(api, 'resetSettings')) && seen[1].kids[0].attrs.type === 'button' && /Telegram bridge was switched off/.test(seen[2]),
+      'the reset offers the settings first and says the bridge went off', JSON.stringify(seen[2]));
+  }
+  // The routing mode that leaves devices at home without lists says so as soon as it is chosen.
+  const left = /const mode = routeMode[^\n]+\n\s+homeLeftOut\.hidden = !\((.+)\);/.exec(settings);
+  const shown = left && new Function('verified', 'set', 'routeMode', 'cfg', 'state', left[0].replace('homeLeftOut.hidden = !', 'return '));
+  const at = (platform, value, gateway, misses) => !!shown(true, { platform }, { value }, { gateway }, { applyState: { routing: { mixed_misses: misses } } });
+  check(shown && at('openwrt', 'mixed') && at('openwrt', '') && !at('openwrt', '', true) && !at('openwrt', 'fast') && !at('keenetic', 'mixed'),
+    'mixed, or no choice that means mixed, warns on OpenWrt');
+  check(shown && ['mixed', 'tun', ''].every((m) => at('keenetic', m, false, true)) && !at('keenetic', 'hybrid', false, true) && !at('keenetic', 'tun'),
+    'on KeeneticOS it warns when the lists are more than its own routes can say');
+  check(!/derives the safe/.test(app) && /label\.replace\(modeMixed, /.test(settings), 'and KeeneticOS names that mode by what it does there');
+  // IPv6 only on a router without IPv6; the demo switch only in the demo.
+  check(/noV6\.hidden = strat\.value !== "ipv6_only" \|\| !resp \|\| resp\.ipv6 !== false/.test(functionSource(app, 'renderDNS')), 'IPv6 only is warned about without IPv6');
+  check(/if \(cfg\.demo\) view\.appendChild\([^\n]*\n[^\n]*t\("Demo mode"\)/.test(settings), 'the demo card is shown only in the demo');
+  const refusal = new Function('t', functionSource(dns, 'dnsRuleRefusal') + '; return dnsRuleRefusal;')(fill);
+  check((refusal('This DNS rule would block every site. Add a site or a list to it.') || [])[0] === 'suf', 'a rule that blocks every site is refused under its sites');
+  // The key box of the server page opens with the download of the key it is about.
+  const harden = functionSource(server, 'openHarden');
+  check(/keySaved\(false\);\s*dlBtn\.onclick = \(\) => \{ downloadText\(keyFile, installedKey\); keySaved\(true\); \}/.test(harden)
+    && /savedCb\.disabled = !yes/.test(harden) && /if \(!yes\) \{ savedCb\.checked = false; lockBtn\.style\.display = "none"; \}/.test(harden),
+    'the key counts as saved only after its download, and a new key starts over');
+  check(/oneWarn\.hidden = members\.length !== 1 \|\| !!findGroup\(members\[0\]\)/.test(functionSource(failover, 'groupDialog')), 'a group with one connection says that it has no reserve');
+  // Questions about what one click undoes are gone.
+  check(!/modalConfirm/.test(functionSource(app, 'signOut')) && !/modalConfirm/.test(functionSource(dns, 'dnsBulkDelete')) && !/holds until the next failure\.", /.test(conns)
+    && !/danger: true/.test(functionSource(app, 'restartService')), 'signing out, deleting DNS rules and choosing a path ask nothing; the restart is not red');
+}
+
+// --- long explanations: the first sentence stays, the rest opens at the "i" ---
+{
+  const end = new Function(functionSource(app, 'sentenceEnd') + '; return sentenceEnd;')();
+  const first = (s) => s.slice(0, end(s));
+  check(first('How LAN traffic is routed here. Fast keeps the tunnels and lets the rest pass.') === 'How LAN traffic is routed here.', 'a long hint is cut after its first sentence');
+  check(first('Limit this list to certain devices, e.g. the TV and the console of the kids. All devices is the default here.') === 'Limit this list to certain devices, e.g. the TV and the console of the kids.'
+    && first('Nur für bestimmte Geräte, z. B. Fernseher und Konsole. Alle Geräte sind der Standard hier.') === 'Nur für bestimmte Geräte, z. B. Fernseher und Konsole.', 'not after an abbreviation');
+  check(first('局域网流量的路由方式就是这样决定的，请先阅读这里的说明。其余流量走内核快速路径而不经过用户空间代理，吞吐量更高，也更省电。') === '局域网流量的路由方式就是这样决定的，请先阅读这里的说明。', 'Chinese has its own full stop');
+  check(end('One sentence that goes on and on for more than a hundred and ten characters and never stops before its very end.') === 0, 'a single sentence stays whole');
+  const brief = functionSource(app, 'briefly');
+  check(/"aria-describedby": id/.test(brief) && /el\("span", \{ id, hidden: "" \}/.test(brief) && /"aria-expanded": "false"/.test(brief), 'the rest stays in the page for a search and a screen reader');
+  check(/\(\?:full\|qp-warn\|qp-ok\|err\)/.test(functionSource(app, 'el')), 'a warning, or a text marked full, is never cut');
+  for (const [file, text] of [['page-connections.js', 'TCP only, no UDP (calls, games)'], ['page-server.js', 'Step 1 installs a fresh SSH key'], ['page-routing.js', 'Feeds and rule sets leave through this connection'], ['page-diagnostics.js', 'What WayHop and sing-box printed since they started']])
+    check(new RegExp('class: "hint full[^"]*"[^;]{0,80}t\\("' + text.replace(/[()]/g, '\\$&')).test(fs.readFileSync('web/dist/' + file, 'utf8')), 'what can cost something is said in full: ' + text);
+}
+
+// --- u2: the first hour of a new user ---
+{
+  const routing = fs.readFileSync('web/dist/page-routing.js', 'utf8');
+  const fmt = (s, ...a) => String(s).replace(/\{(\d)\}/g, (_, i) => a[+i]);
+  const said = (n) => (n == null ? '' : typeof n !== 'object' ? String(n) : (n.children || []).map(said).join(' '));
+  const nodes = (n, ok) => { const out = []; walk(n, (x) => { if (ok(x)) out.push(x); }); return out; };
+  const acts = (n) => nodes(n, (x) => x.tag === 'button' || x.tag === 'a').map((x) => (/btn-primary/.test(x.attrs.class) ? '*' : '') + said(x) + (x.attrs.href ? ' ' + x.attrs.href : ''));
+  const el = (tag, attrs, ...kids) => { const n = formEl(tag, attrs || {}, ...kids.filter((c) => c != null)); n.hidden = !!attrs && 'hidden' in attrs; return n; };
+  const base = (extra) => ({ el, t: fmt, tn: (k, n, ...a) => fmt(k.split('|')[n === 1 ? 0 : 1], n, ...a), encodeURIComponent, ...extra });
+  const load = (ctx, src) => { const c = vm.createContext(base(ctx)); vm.runInContext(src, c); return c; };
+  const ep = (id, more) => ({ id, name: id.toUpperCase(), enabled: true, engine: 'singbox', protocol: 'vless', ...more });
+
+  // B1: the card after an add leads to choosing the sites; Exit groups only from two connections on, quiet.
+  {
+    const card = (profile, more = {}) => {
+      const c = load({ state: { profile, health: { singbox: { available: more.core !== false } } }, exitState: () => ({}), findEndpoint: (id) => profile.endpoints.find((e) => e.id === id), findGroup: () => null },
+        `let connJustAdded = 'a', connJustMany = ${JSON.stringify(more.many || null)}, byedpiPresent = null;
+        ${oneLine(conns, 'connCouldGroup')}\n${oneLine(conns, 'chooseSitesLink')}\n${functionSource(conns, 'connGroupGuess')}\n${functionSource(app, 'foGroupNeedsCore')}
+        ${functionSource(conns, 'connectionNextStep')}\nglobalThis.run = connectionNextStep;`);
+      const n = c.run(profile.endpoints[0]);
+      return { acts: acts(n).join(' | '), text: said(n) };
+    };
+    const one = card({ endpoints: [ep('a')], groups: [] }), two = card({ endpoints: [ep('a'), ep('b')], groups: [] });
+    check(one.acts === '*Choose sites #routing | Close', 'after the first connection the one button leads to choosing the sites', one.acts);
+    check(two.acts === '*Choose sites #routing | Open Exit groups #failover | Close', 'with two connections Exit groups is the quiet second one', two.acts);
+    check(card({ endpoints: [ep('a')], groups: [] }, { core: false }).acts === '*Install sing-box #updater | Choose sites #routing | Close', 'a missing engine is still installed first');
+    const off = card({ endpoints: [ep('a', { enabled: false })], groups: [] }, { core: false });
+    check(/^\*Install sing-box #updater/.test(off.acts) && /Saved switched off: .*then turn the connection on/.test(off.text), 'one saved switched off for want of sing-box says so and leads to the install', off.text + off.acts);
+    const many = card({ endpoints: [ep('a'), ep('b')], groups: [{ id: 'g', members: ['a', 'b'] }] }, { many: { ids: ['a', 'b'], msg: 'Imported 2 connections' } });
+    check(/^Imported 2 connections/.test(many.text) && many.acts === '*Choose sites #routing | Close', 'an import of several gets the same card, with no group to make when they are in one', many.text + many.acts);
+    const sub = conns.slice(conns.indexOf('async function subImported('), conns.indexOf('const fetchBtn = '));
+    check(/if \(groups\.length \|\| connCouldGroup\(\)\) steps\.appendChild\(grp\);/.test(sub) && /chooseSitesLink\("btn btn-primary"\)/.test(sub), 'a subscription ends on the same step');
+  }
+
+  // B4, B5: the empty Routing page and the catalogue.
+  {
+    const opened = [];
+    const c = load({ openRoutingCatalog: () => opened.push('catalogue'), openRoutingList: (x) => opened.push('form:' + x) },
+      `${functionSource(app, 'emptyState')}\n${functionSource(routing, 'rlEmptyState')}\nglobalThis.run = rlEmptyState;`);
+    const n = c.run(), buttons = nodes(n, (x) => x.tag === 'button');
+    buttons.forEach((b) => b.attrs.onclick ? b.attrs.onclick() : b.onclick());
+    check(/btn-primary/.test(buttons[0].attrs.class) && !/btn-primary/.test(buttons[1].attrs.class) && opened.join() === 'catalogue,form:null',
+      'the empty Routing page opens the ready-made lists first, the own list second', opened.join());
+    check(/card\.appendChild\(rlEmptyState\(\)\);/.test(functionSource(app, 'renderRouting')), 'the Routing page draws it');
+    const cat = functionSource(routing, 'openRoutingCatalog');
+    check(/if \(!document\.querySelector\("#toasts \.toast\.err"\)\) toastSavedPendingApply\(/.test(cat) && !/t\("kernel"\)/.test(cat), 'closing the catalogue says that the added lists wait for Apply');
+  }
+
+  // With nothing switched on a new list falls to "Direct": the form says so, at the exit it chose.
+  {
+    const sel = { value: 'direct', on: null, addEventListener: (_, f) => { sel.on = f; } }, state = { profile: { endpoints: [ep('nl', { enabled: false })] } };
+    const n = load({ state }, 'globalThis.f = ' + functionSource(routing, 'rlDirectNote') + ';').f(sel);
+    check(n.hidden === false && /goes out directly/.test(said(n)) && acts(n).join() === 'Open Connections #connections', 'a list chosen while no connection is on is said to go directly', said(n));
+    sel.value = 'block'; sel.on(); check(n.hidden === true, 'a block list is not warned about');
+    sel.value = 'direct'; state.profile.endpoints[0].enabled = true; sel.on(); check(n.hidden === true, 'nor a direct one chosen on purpose, with a connection on');
+    check((routing.match(/rlDirectNote\(routeSel\)/g) || []).length === 2, 'the catalogue and the list form both say it');
+  }
+
+  // B2.2: the Routing page says that no list works while the mode only offers a proxy.
+  {
+    const state = { applyState: {} };
+    const n = load({ state }, `${functionSource(routing, 'rlProxyOnlyNote')}\nglobalThis.n = rlProxyOnlyNote();`).n;
+    const was = n.hidden;
+    state.applyState = { routing: { enabled: true, proxy_only: true } }; n._live();
+    check(was === true && n.hidden === false && acts(n).join() === 'Choose how lists work #settings?q=Routing%20mode', 'the note appears once /api/state says proxy only, and leads to the mode', acts(n).join());
+    state.applyState = { routing: { enabled: true } }; n._live();
+    check(n.hidden === true && /view\.appendChild\(rlProxyOnlyNote\(\)\);/.test(functionSource(app, 'renderRouting')), 'and goes with it');
+  }
+
+  // B3: nothing set up is not a fault, and "no sites chosen" has a way out.
+  {
+    const verdict = (profile, routing, singbox = {}) => load({ state: { profile, health: { singbox }, applyState: { routing } }, isNativeOnly: () => false, dashExitDead: () => false, findEndpoint: (id) => profile.endpoints.find((e) => e.id === id) },
+      `${functionSource(app, 'foGroupNeedsCore')}\n${functionSource(app, 'exitsInUse')}\n${functionSource(app, 'coreWanters')}\n${functionSource(app, 'coreMissed')}\n${functionSource(app, 'noSitesChosen')}\n${functionSource(app, 'routeGap')}\n${functionSource(app, 'setupLeft')}\n${functionSource(app, 'computeVerdict')}\nglobalThis.v = computeVerdict();`).v;
+    const none = verdict({ endpoints: [], routing_lists: [], rules: [] }, { enabled: true });
+    const half = verdict({ endpoints: [ep('nl', { enabled: false })] }, { enabled: true, restorable: false }, { available: false });
+    check(half.word === 'NOT SET UP' && /not finished yet/.test(half.verdict), 'half way through the setup it is not OFFLINE either', JSON.stringify(half));
+    check(verdict({ endpoints: [ep('nl')], routing_lists: [{ outbound: 'nl' }] }, { enabled: true, restorable: true }, { available: false }).word === 'OFFLINE', 'a missing core after an Apply is still OFFLINE');
+    check(none.word === 'NOT SET UP' && none.level === 'offline' && /as usual/.test(none.verdict), 'a new install reads as not set up, not as offline', JSON.stringify(none));
+    check(verdict({ endpoints: [ep('a')] }, { enabled: true }).word === 'OFFLINE', 'a stopped core with a connection is still a fault');
+    const open = verdict({ endpoints: [ep('a')] }, { enabled: true }, { running: true });
+    check(open.word === 'UNPROTECTED' && open.href === '#routing' && /No sites/.test(open.sub), 'a connection with no list leads to choosing the sites', JSON.stringify(open));
+    const proxy = verdict({ endpoints: [ep('a')] }, { enabled: true, proxy_only: true }, { running: true });
+    check(proxy.word === 'PROXY ONLY' && proxy.href === '#settings?q=Routing%20mode', 'the proxy-only mode links to its setting', JSON.stringify(proxy));
+    check(/v\.href \? el\("a", \{ href: v\.href \}, v\.hrefText\)/.test(functionSource(app, 'paintHero')), 'the hero draws that link');
+    check(!/NO CHANGES/.test(app), 'the header pill says not set up too');
+  }
+
+  check(/routeY = window\.scrollY/.test(functionSource(app, 'route')) && /if \(routeY && !window\.scrollY\) window\.scrollTo\(0, routeY\)/.test(functionSource(app, 'route')),
+    'a redraw of the same page keeps the place the reader was at');
+
+  // B10: a stopped core has three causes, and Diagnostics does not send the person back.
+  {
+    const dash = functionSource(app, 'paintCoreNotice');
+    check(/paintCoreNotice\(true\)/.test(functionSource(app, 'renderDashboard')) && /paintCoreNotice\(\)/.test(functionSource(app, 'loadHealth')) && /coreDownPolls < 2/.test(dash),
+      'the card about a stopped core follows the health poll, and one poll during an Apply does not bring it');
+    check(/keenetic_names_\|fast_path/.test(app) && /INSTALL_SIMPLE/.test(app), 'Review leads to the guide when names need dnsmasq');
+    check(/absent \? act\("#updater", t\("Install sing-box"\)\)\s*: profileDirty \? el\("button"[\s\S]{0,120}openReviewChanges\(\)[\s\S]{0,60}: act\("#diagnostics", t\("Open Diagnostics"\)\)/.test(dash),
+      'not installed, waiting for Apply and stopped each get their own button');
+    const eps = [ep('a'), ep('off', { enabled: false }), ep('w', { protocol: 'wireguard' }), ep('x', { engine: 'external' }), ep('spare')];
+    const want = load({ state: { profile: { endpoints: eps, routing_lists: eps.slice(0, -1).map((e) => ({ outbound: e.id })).concat({ outbound: 'spare', enabled: false }) }, health: { singbox: { available: false } } }, findEndpoint: (id) => eps.find((e) => e.id === id) },
+      `${functionSource(app, 'foGroupNeedsCore')}\n${functionSource(app, 'exitsInUse')}\n${functionSource(app, 'coreWanters')}\nglobalThis.v = coreWanters().map(e => e.id).join();`).v;
+    check(want === 'a', 'only the switched-on connections that something uses and that need sing-box are named', want);
+    // sing-box given up on: no alarm for a connection nothing uses, nor while the router runs without it.
+    const missed = (profile, singbox, applyState) => load({ state: { profile, health: { singbox }, applyState }, isNativeOnly: () => false, findEndpoint: (id) => profile.endpoints.find((e) => e.id === id) },
+      `${functionSource(app, 'foGroupNeedsCore')}\n${functionSource(app, 'exitsInUse')}\n${functionSource(app, 'coreWanters')}\n${functionSource(app, 'coreMissed')}\nglobalThis.v = coreMissed();`).v;
+    const on = { routing: { enabled: true } }, gone = { available: false };
+    const via = (list) => ({ endpoints: [ep('a'), ep('x', { engine: 'external' })], groups: [{ id: 'g', members: ['a', 'x'] }], ...list });
+    check(missed(via({}), gone, on) === false && missed(via({ routing_lists: [{ outbound: 'x' }] }), gone, on) === false, 'without sing-box a connection that nothing uses is not a fault');
+    check(missed(via({ routing_lists: [{ outbound: 'g' }] }), gone, on) === true && missed(via({ dns: { enabled: true, servers: [{ detour: 'a' }] } }), gone, on) === true
+      && missed(via({ routing_lists: [{ outbound: 'a', enabled: false }] }), gone, on) === false, 'one behind a list, a group or a DNS server is');
+    check(missed(via({ routing_lists: [{ outbound: 'a' }] }), gone, { ...on, core_guard: { engaged: true } }) === false
+      && missed(via({ routing_lists: [{ outbound: 'a' }] }), gone, { routing: { enabled: false } }) === false, 'nor while the router runs without it or routing is off');
+    check(missed(via({}), { available: true }, on) === true, 'an installed core that stopped is still a fault');
+    check(/t\("The proxy engine is not running"\), row: "core"/.test(diagnostics), 'the Diagnostics problem opens its own check, not the Dashboard');
+  }
+
+  // B6: the answer "opens through the VPN" has a button.
+  {
+    const run = (profile, trace, results, entry = 'example.org') => {
+      const env = { posts: [], toasts: [], hash: '' };
+      const c = load({ state: { profile }, findGroup: (id) => (profile.groups || []).find((g) => g.id === id), location: { set hash(v) { env.hash = v; } },
+        api: { post: async (p, b) => { env.posts.push([p, JSON.parse(JSON.stringify(b))]); return {}; } }, keepRev: () => {}, ifMatch: () => ({}), updateDirty: () => {}, toast: () => {}, toastSavedPendingApply: (m) => env.toasts.push(m) },
+      `${['diagAddToList', 'diagListPicker', 'diagNewList', 'askSendButton'].map((f) => functionSource(diagnostics, f)).join('\n')}\nglobalThis.run = askSendButton;`);
+      return { env, state: c.state, n: c.run(entry, trace, { results }) };
+    };
+    const shut = { egress: 'direct', reachable: false }, nl = { egress: 'nl', name: 'NL', reachable: true };
+    const lists = [{ id: 'l', name: 'Mine', outbound: 'nl', manual: ['a.example'] }, { id: 'dead', name: 'Dead', outbound: 'de' }, { id: 'kids', outbound: 'nl', scope_mode: 'only' }];
+    const eps = [ep('nl'), ep('de')];
+    const hit = run({ endpoints: eps, routing_lists: lists }, { configured: [], connections: [] }, [shut, nl]);
+    const [send, add] = nodes(hit.n, (x) => x.tag === 'button'), sel = nodes(hit.n, (x) => x.tag === 'select')[0];
+    check(said(send) === 'Send example.org through the VPN' && nodes(sel, (x) => x.tag === 'option').map(said).join() === 'Mine,New list',
+      'a site that opens only through a connection is offered to the lists that use it', said(hit.n));
+    sel.value = 'l'; send.onclick(); await add.onclick();
+    check(hit.env.posts.length === 1 && hit.env.posts[0][1].manual.join() === 'a.example,example.org' && hit.env.toasts.length === 1 && send.textContent === 'Added, waits for Apply',
+      'it is added to the chosen list and said to wait for Apply', JSON.stringify(hit.env));
+    const fresh = run({ endpoints: eps, routing_lists: [] }, null, [shut, nl]);
+    nodes(fresh.n, (x) => x.tag === 'button')[0].onclick();
+    check(fresh.env.hash === '#routing' && JSON.stringify(fresh.state.newList) === '{"name":"example.org","manual":["example.org"],"outbound":"nl"}', 'with no list the form opens with the site and the connection filled in', JSON.stringify(fresh.state.newList));
+    check(/if \(state\.newList\) \{ openRoutingList\(null, state\.newList\); state\.newList = null; \}/.test(functionSource(app, 'renderRouting')) && /Object\.assign\(\{ id: ""[^\n]*\}, fill\);/.test(functionSource(routing, 'openRoutingList')), 'Routing opens that form');
+    const no = [run({ endpoints: eps }, null, [{ egress: 'direct', reachable: true }, nl]), run({ endpoints: eps }, null, [shut, { egress: 'nl', reachable: false }]),
+      run({ endpoints: eps }, { configured: [{ kind: 'list', id: 'l', outbound: 'de' }] }, [shut, nl]), run({ endpoints: eps, rules: [{ default: true, outbound: 'nl' }] }, null, [shut, nl])];
+    check(no.every((x) => x.n === null), 'no button where it opens directly, opens nowhere, or something routes it already');
+    check(/href: "#diagnostics" \}, t\("A site does not open\?"\)/.test(functionSource(app, 'paintDashHealth')), 'the Dashboard has the way to that question');
+  }
+
+  // B7, B8, B9: the first Review, the note beside the buttons, and what a kept Apply says.
+  {
+    const src = `${functionSource(app, 'noSitesChosen')}\n${functionSource(app, 'routeGap')}\n`;
+    const first = (profile) => load({ state: { profile }, exitLabel: (o) => ({ nl: 'My VPN' })[o] || o }, `${src}${functionSource(app, 'firstApplyList')}\nglobalThis.n = firstApplyList();`).n;
+    const full = said(first({ endpoints: [ep('nl', { name: 'My VPN' }), ep('off', { enabled: false })], routing_lists: [{ id: 'yt', name: 'YouTube', outbound: 'nl' }] }));
+    check(full === 'Connections: My VPN. Lists: YouTube → My VPN.', 'the first Review names the connections and where each list goes', full);
+    const bare = first({ endpoints: [ep('nl')], routing_lists: [] });
+    check(/No sites are sent/.test(said(bare)) && acts(bare).join() === 'Choose sites #routing', 'and says that no site is chosen yet', said(bare));
+    check(/if \(pending\) body\.appendChild\(firstApplyList\(\)\);/.test(app) && !/baseline to compare against/.test(app), 'it does not speak of a baseline');
+    const banner = (profile, more = {}) => {
+      const host = { dataset: {}, hidden: true, children: [], setAttribute() {}, removeAttribute() {}, appendChild(x) { this.children.push(x); }, set textContent(_) { this.children = []; } };
+      const c = load({ document: { getElementById: () => host }, state: { profile, applyPhase: 'applied', applyProblems: [], applyState: { routing: {} } }, profileDirty: !!more.dirty, setApplyPhase: () => {}, applyStageText: (s) => s, routingIsOff: () => false },
+        `${src}${functionSource(app, 'renderApplyBanner')}\nglobalThis.run = renderApplyBanner;`);
+      c.run();
+      return host;
+    };
+    const ok = banner({ endpoints: [ep('nl')], routing_lists: [{ id: 'yt', outbound: 'nl' }] });
+    check(!ok.hidden && /Saved and working on the router\. Reopen the site/.test(said(ok)) && acts(ok).join() === 'Check a site #diagnostics,Close', 'a kept Apply says to reopen the site, with a way to check it', said(ok));
+    check(/No sites are sent/.test(said(banner({ endpoints: [ep('nl')], routing_lists: [] }))), 'and that no site goes through the VPN when none does');
+    check(banner({ endpoints: [ep('nl')] }, { dirty: true }).hidden, 'it goes when something new waits');
+    check((app.match(/setApplyPhase\("applied", first \? 0 : 10000\)/g) || []).length === 2, 'after the first Apply it stays until it is closed');
+  }
+
+  // B15: Add waits for the router's answer instead of refusing a good link a second after the paste.
+  {
+    const btn = el('button', {}, 'Add'), say = el('div', {});
+    say.replaceChildren = (...k) => { say.children = k; };
+    let form = { busy: true, verified: false }, fire = null, why = 'not checked';
+    const c = load({}, `${functionSource(conns, 'gateAdd')}\nglobalThis.run = gateAdd;`);
+    c.run(btn, { onSupport: (fn) => { fire = fn; fn(); }, support: () => form, supportError: () => why }, say);
+    check(btn.disabled === true && btn.textContent === 'Checking your router…' && said(say) === '', 'while the check runs Add is off and says why', btn.textContent + said(say));
+    form = { busy: false, verified: true }; why = ''; fire();
+    check(btn.disabled === false && btn.textContent === 'Add' && said(say) === '', 'the answer turns it on');
+    form = { busy: false, verified: false, retry: () => {} }; why = 'could not check'; fire();
+    check(btn.disabled === true && /could not check/.test(said(say)) && acts(say).join() === 'Retry', 'a failed check has Retry beside it', said(say));
+    form = { busy: false, verified: true, needsCore: true }; why = 'needs sing-box'; fire();
+    check(btn.disabled === true && /needs sing-box/.test(said(say)), 'one the daemon would refuse as it is stays refused', said(say));
+    form.note = 'VLESS needs sing-box'; why = ''; fire();
+    check(btn.disabled === false && btn.textContent === 'Save switched off' && said(say) === 'VLESS needs sing-box', 'a pasted link that lacks only sing-box is saved switched off, not lost', btn.textContent + said(say));
+    const form2 = functionSource(conns, 'manualForm');
+    check(/saved \? t\("This saved or imported type is retained/.test(form2) && /t\("This router cannot run \{0\}: \{1\}"/.test(form2) && /manualForm\(ep, true\)/.test(functionSource(conns, 'openEditEndpoint'))
+      && /enabled: ep\.enabled !== false && !needsCore, params/.test(form2) && /if \(needsCore && saved && ep\.enabled !== false\) return/.test(form2)
+      && /protocolCheckBusy = false; protoRetry\.disabled = false; onSupport\(\);/.test(form2), '"retained" is said of a stored connection only, and the button hears every answer');
+  }
+
+  // B11: the Add dialog leads with what a provider gives.
+  {
+    const add = functionSource(conns, 'openAddConnection');
+    check(/const tabKeys = \[\["paste", L\("Link or file"\)\], \["sub", "Subscription"\], \["manual", L\("Fill in by hand"\)\], \["warp",/.test(add), 'the tabs start with the link or file and the subscription');
+    check(/url\), targetField, adv,\s*el\("div", \{ style: "display:flex;gap:10px" \}, fetchBtn\)/.test(add) && /const adv = el\("details", \{ class: "form-adv"[^}]*\}, el\("summary", \{\}, t\("Advanced"\)\),[\s\S]{0,260}ua,[\s\S]{0,200}hw,[\s\S]{0,120}ta\)\);/.test(add)
+      && /if \(s && \(s\.user_agent \|\| s\.hwid\)\) adv\.open = true;/.test(add), 'the subscription tab asks for the address; the rest is folded, open when it is in use');
+    check(!/under Paste link/.test(conns), 'no hint names a tab that is not there');
+  }
+
+  // B12: after an install the next step follows the state.
+  {
+    const step = (profile, dirty) => { const c = load({ state: { profile }, profileDirty: dirty, openReviewChanges: () => {} }, `${functionSource(app, 'noSitesChosen')}\n${functionSource(updater, 'installedNextStep')}\nglobalThis.n = installedNextStep(['NL'], false, false);`); return acts(c.n).join() + ' / ' + said(c.n); };
+    const aimed = { routing_lists: [{ outbound: 'nl' }] };
+    check(/^\*Choose sites #routing \//.test(step({}, true)), 'after installing sing-box with no list the next step is the sites', step({}, true));
+    check(/^\*Review & Apply \/.*to start NL/.test(step(aimed, true)), 'with something waiting it is Review & Apply', step(aimed, true));
+    check(/^ \/.*next time the configuration is applied/.test(step(aimed, false)), 'with nothing waiting it offers no button', step(aimed, false));
+    const offStep = load({ state: { profile: { endpoints: [{ id: 'nl', name: 'NL', enabled: false }] } }, profileDirty: true, noSitesChosen: () => true, lang: () => 'ru' }, `${functionSource(app, 'usedByText')}\n${functionSource(updater, 'installedNextStep')}\nglobalThis.n = installedNextStep([usedByText('NL (off)')], false, false);`).n;
+    check(acts(offStep).join() === '*Open Connections #connections' && /turn your connection on/.test(said(offStep)), 'after the install a connection saved switched off is turned on next', said(offStep));
+    check(/coreWanters\(\)\.length \? null : el\("div", \{ class: "desc" \}/.test(functionSource(app, 'renderUpdater')), '"nothing installed is normal" is not said above a missing engine');
+  }
+
+  // B14, B13 and the words.
+  {
+    const panel = functionSource(conns, 'exitPanelFor');
+    check(/box\.hidden = st\.kind !== "down" \|\| !!st\.fix \|\| core\.running === false && foGroupNeedsCore/.test(panel) && panel.indexOf('box._live = ') > panel.indexOf('causeLine(e)') && /!isExternal && e\.engine !== "byedpi"\) \{\s*const box/.test(panel),
+      'a connection that is down offers the update from a file where its cause is said');
+    check(/\{ label: t\("Turn it on"\), onclick: async \(\) => \{\s*await toggleEndpoint\(ep\);/.test(panel) && /t\("Use in WayHop"\)/.test(panel), 'a router tunnel taken into use is turned on from its notice');
+    check(/tn\("\{0\} connection\|\{0\} connections", items\.length\)/.test(app) && /t\("Connections: \{0\} of \{1\} working", up, eps\.length\)/.test(app) && !/Select an exit|Add as exit"/.test(conns), 'Connections and the Dashboard say connection, not exit');
+    check(/t\("At least 12 characters\."\)/.test(functionSource(app, 'showAuthGate')) && !/Argon2id/.test(functionSource(app, 'showAuthGate')), 'the first password screen speaks plainly');
+    check(!/or route everything/.test(app), 'the first-run steps promise only what the panel can do');
+  }
+}
+// --- end u2 ---
+
+// --- the walk of a new user from an empty router to the first Apply (24.12) ---
+{
+  const app = fs.readFileSync('web/dist/app.js', 'utf8'), dash = fs.readFileSync('web/dist/page-dashboard.js', 'utf8'), conn = fs.readFileSync('web/dist/page-connections.js', 'utf8');
+  const routing = fs.readFileSync('web/dist/page-routing.js', 'utf8'), upd = fs.readFileSync('web/dist/page-updater.js', 'utf8');
+  const from = (src, a, b) => { const i = src.indexOf(a), j = src.indexOf(b, i); if (i < 0 || j < 0) throw new Error('moved: ' + a); return src.slice(i, j); };
+  // The first step opens the dialog, and one connection is turned on where the step is.
+  const run = (eps, sb) => {
+    const state = { applyState: { routing: {} }, profile: { endpoints: eps }, health: { singbox: sb } };
+    const seen = [];
+    const steps = new Function('state', 't', 'foGroupNeedsCore', 'setupAdd', 'setupOn', 'setupMode', 'openReviewChanges', 'el', 'location',
+      from(dash, 'function setupSteps() {', '// setupAdd opens') + 'return setupSteps();')(
+      state, s => s, () => true, () => seen.push('add'), (b, e) => seen.push('on ' + e.length), () => {}, () => {}, () => ({}), { set hash(h) { seen.push(h); } });
+    return { steps, seen, step: id => steps.find(x => x.id === id) };
+  };
+  let r = run([], { available: true });
+  r.step('add').go();
+  check(r.seen.join() === 'add', 'the first setup step opens the add dialog, not a page with one more button', r.seen.join());
+  r = run([{ id: 'a', enabled: false }], { available: true });
+  r.step('on').go({});
+  check(r.seen.join() === 'on 1' && !r.step('core'), 'a connection saved switched off is turned on from its setup step', r.seen.join());
+  r = run([{ id: 'a', enabled: false }], { available: true, start_failed: true });
+  check(r.step('core') && r.step('core').title === 'sing-box does not start' && r.step('on').wait === 'sing-box does not start', 'a sing-box that cannot start is a setup step of its own', JSON.stringify(r.steps.map(x => [x.id, x.title, x.wait])));
+  r = run([{ id: 'a', enabled: false }], { available: false });
+  check(r.step('core') && r.step('core').title === 'Install sing-box', 'a missing sing-box is still the step to install it');
+
+  check(/errorBox\.textContent = errSaid\(authErrorText\(error, t\("Authentication failed\."\)\)\)/.test(app), 'a refusal on the password screen is said in the reader language');
+  check(/core\.reason_code === "BINARY_NOT_RUNNABLE"/.test(conn), 'the connection form knows a core that is installed and cannot start');
+  check(/_unfetched\$\/\.test\(f\.id/.test(app) && /\{ enabled: false \}, 0, "PATCH"\)/.test(app), 'a list whose feed never came can be switched off in Review');
+
+  // A component that cannot start outranks "up to date" in the summary of the page.
+  const verdict = new Function('updRows', 't', from(upd, 'function updVerdict() {', '\nasync function ').split('\n}\n')[0] + '\n}\nreturn updVerdict();');
+  const v = verdict(new Map([['sing-box', { id: 'sing-box', state: 'current', managed: true, broken: 'why' }]]), (s, ...a) => s.replace(/\{(\d)\}/g, (_, i) => a[i]));
+  check(v.level === 'err' && /does not start/.test(v.word) && /why/.test(v.sub), 'Components leads with a core that cannot start', JSON.stringify(v));
+
+  // The dialog of ready-made lists may be closed while a feed is still being fetched.
+  check(/if \(adding\) loadProfile\(\)\.then\(redraw\)/.test(routing) && /finally \{ adding--; if \(!document\.contains\(back\)\) redraw\(\); \}/.test(routing), 'the Routing page is drawn again after an add that outlived the dialog');
+  check(!/runs in the proxy core\./.test(fs.readFileSync('internal/server/profile.go', 'utf8')), 'ready-made lists carry the catalogue text, which has a translation');
+}
+
+// --- a list's source that is asked for through the list's own connection (24.12) ---
+{
+  const app = fs.readFileSync('web/dist/app.js', 'utf8'), words = fs.readFileSync('web/dist/page-errors.js', 'utf8');
+  const kinds = app.slice(app.indexOf('const ERR_KINDS = ['), app.indexOf('// errNode renders an error message'));
+  const said = new Function('t', 'L', 'state', 'nameOf', kinds + words.replace('"use strict";', '') + 'return errSaid;')(
+    (s, ...a) => s.replace(/\{(\d)\}/g, (_, i) => a[i]), s => s, { profile: {} }, x => x);
+  const both = 'refresh "yt" domains: Get "https://example.com/x": dial tcp: i/o timeout; through "NL 1": ';
+  const lead = "The list's source opens neither directly nor through «NL 1».";
+  const mem = said(both + 'not enough free memory to start a proxy core for it: 30 MB free, 64 MB needed');
+  check(mem === lead + ' The router has too little free memory to download it that way.', 'a source that opens neither way says what stopped the connection', mem);
+  const start = said(both + 'the proxy core did not start: start sing-box: fork/exec: no such file or directory');
+  check(start === lead + ' sing-box failed to start', 'a helper core that did not start is not called a refused configuration', start);
+  const two = said(both + 'dial tcp: connect: connection refused; through "DE": its interface is not up');
+  check(two.startsWith("The list's source opens neither directly nor through «NL 1», «DE». The server refused the connection"), 'every way that was tried is named', two);
+  const pair = said('refresh "yt": x: EOF; through "NL 1": no answer came through it\nrefresh "yt" domains: x: EOF; through "NL 1": no answer came through it');
+  check(pair === lead + ' Nothing came back through it. Check this connection.', 'a list with two sources names its connection once', pair);
+  check(!/neither/.test(said('refresh "yt" domains: Get "https://example.com/x": dial tcp: i/o timeout')), 'a source tried only directly is not said to have been tried twice');
+  check(/list\.some\(f => f && f\.no_way\)\) await errWords\(\);/.test(app), 'the list rows have the words for a both-ways error before they are painted');
+  check(/f\.through \? t\("downloaded \{0\} through «\{1\}»"/.test(app), 'the list row says which connection brought its source');
+}
+
+// --- a link of Review to the page that is already open (25.12) ---
+{
+  const app = fs.readFileSync('web/dist/app.js', 'utf8');
+  const open = (hash, dirty) => {
+    const seen = [], location = { get hash() { return hash; }, set hash(h) { seen.push(h); } };
+    new Function('location', 'hasUnsavedPageEdits', 'route', 'findEndpoint', 'seen', 'let focusTarget, selectedExitId;'
+      + functionSource(app, 'goPage') + functionSource(app, 'dashOpenItem') + '; dashOpenItem("b"); seen.push(selectedExitId, focusTarget.id);')(
+      location, () => dirty, () => seen.push('drawn'), (id) => ({ id }), seen);
+    return seen.join();
+  };
+  check(open('#dashboard') === '#connections,b,b', 'a link to a connection opens its page', open('#dashboard'));
+  check(open('#connections') === 'drawn,b,b', 'a link to a connection on its own page selects it there', open('#connections'));
+  check(open('#connections', true) === 'b,b', 'unsaved edits of the page are not lost to a link', open('#connections', true));
+  const stats = (state) => {
+    const said = [];
+    new Function('healthMap', 'exitState', 'el', 't', 'div', functionSource(app, 'paintStats') + '; paintStats(div, { id: "a", enabled: true });')(
+      { a: { probes: 0 } }, () => ({ kind: state }), (tag, a, s) => s, (s) => s, { appendChild: (s) => said.push(s) });
+    return said.join();
+  };
+  check(stats('checking') === 'checking…' && stats('down') === '', 'a connection said not to work is not "checking…" as well', stats('down'));
+}
+
+// --- routing cannot be switched on because sing-box is not installed (25.12) ---
+{
+  const app = fs.readFileSync('web/dist/app.js', 'utf8');
+  const gone = new Function('return ' + /const coreGone = (s => .*);/.exec(app)[1])();
+  const real = 'core: sing-box binary not found (/usr/bin/sing-box) — the config was not written because nothing would run it';
+  check(gone(real) && gone('routing could not be switched back on: ' + real) && !gone('') && !gone(undefined) && !gone('core: exit status 1'), 'a missing sing-box is told from other causes');
+  check(fs.readFileSync('internal/server/applyexec.go', 'utf8').includes('"sing-box binary not found (%s)'), 'the daemon still says it in those words');
+  const banner = functionSource(app, 'renderRoutingSwitch'), card = functionSource(app, 'showApplyError');
+  const paused = new Function(oneLine(app, 'guardPaused') + '; return guardPaused;')();
+  const guardGo = fs.readFileSync('internal/server/corefreeform.go', 'utf8');
+  check(paused(['list "a" is blocked (kill switch)', 'connections only sing-box carries are paused ("nl", "de 2")']) === 'nl, de 2' && paused([]) === ''
+    && guardGo.includes('"connections only sing-box carries are paused ("') && guardGo.includes('"DNS servers only '), 'the line about running without sing-box names what is paused');
+  check(/g\.reason === "absent" && !g\.error && !rerouted/.test(banner) && /quiet && noCoreHidden\(\) === seen/.test(banner), 'it can be put away only while no list or name lost its way through the VPN');
+  check(/coreGone\(r\.error\) \? el\("a", \{ class: "btn btn-primary btn-sm", href: "#updater" \}, t\("Install sing-box"\)\)/.test(banner)
+    && /errNode\(r\.error\)/.test(banner), 'the banner leads to installing it, in the reader\'s words');
+  check(/spec\.noCore\) acts\.appendChild\(el\("a", \{ class: "btn btn-primary btn-sm", href: "#updater" \}/.test(card), 'so does the card');
+  const made = [], node = (tag, a, ...kids) => { const n = { a, kids: kids.flat(), childNodes: [], style: {}, dataset: {}, appendChild(k) { n.kids.push(k); n.childNodes.push(k); } }; made.push(n); return n; };
+  new Function('$', 'el', 't', 'a11yClick', 'hideApplyError', 'errNode', 'errSaid', 'spec', card + '; showApplyError(spec);')(
+    () => node('div'), node, (s) => s, (n) => n, () => {}, (s) => s, () => 'another cause', { note: 'said by the caller', noCore: true, review: false });
+  check(made.some(n => n.a && n.a.class === 'hint ae-note' && n.kids.join() === 'said by the caller'), 'a sentence of the panel is not taken for a daemon text');
+  check(!/note: (?:d|data)\.remedy/.test(app) && (app.match(/errSaid\((?:d|data)\.remedy\)/g) || []).length === 3, 'the daemon\'s remedy still comes in the reader\'s words');
 }
 
 if (failures.length) {

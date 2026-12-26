@@ -203,6 +203,16 @@ func (d *XHTTPDownload) check(mode string) error {
 	return s.check(mode, where)
 }
 
+// RealityKeyProblem says why a connection set to TLS "reality" cannot work: its public key is missing
+// or is not 32 bytes of base64, and the generator then renders plain TLS for a Reality server. The
+// bulk import and a subscription's new entries store such a connection disabled with this reason.
+func RealityKeyProblem(e *Endpoint) string {
+	if e == nil || e.TLS == nil || e.TLS.Type != "reality" || realityPublicKey(strings.TrimSpace(e.TLS.PublicKey)) {
+		return ""
+	}
+	return "the Reality public key is missing or is not base64 of 32 bytes, so the connection could only fall back to plain TLS"
+}
+
 // realityPublicKey reports a REALITY public key: 32 bytes in any base64 alphabet, with or without
 // padding (the generator writes it as sing-box reads it).
 func realityPublicKey(s string) bool {

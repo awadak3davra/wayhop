@@ -187,7 +187,7 @@ func TestAnApplyOutlivesTheBotsStop(t *testing.T) {
 	h := newHarness(t, owner)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // the bot is stopping
-	h.bot.applyTest(ctx, h.bot.chatView("en", owner), &Message{MessageID: 5, Chat: Chat{ID: owner.ID, Type: "private"}}, "r1", "Sam")
+	h.bot.applyTest(ctx, h.bot.chatView("en", owner), &Message{MessageID: 5, Chat: Chat{ID: owner.ID, Type: "private"}}, confirmation{arg: "r1"}, "Sam")
 	h.be.mu.Lock()
 	defer h.be.mu.Unlock()
 	if len(h.be.applied) != 1 || h.be.applied[0] != "r1" {
@@ -257,22 +257,28 @@ func TestAGroupsSettingsAreAnOwnersToChange(t *testing.T) {
 
 // A Keep or Roll back press is handled even when the groups' share of the handlers is taken:
 // Telegram does not send a press again, and the test Apply rolls back by itself when nobody answers.
-// Any other press from a group is dropped then.
+// Any other press from a group is dropped then, and so is a decision from a group that may not decide:
+// it is always refused, and a member could send such presses in a loop. The panel makes no group an
+// owner; a config.json written by hand can.
 func TestADecisionPressIsNeverDropped(t *testing.T) {
-	h := newHarness(t, owner, viewerGroup)
+	ownerGroup := viewerGroup
+	ownerGroup.ID, ownerGroup.Role = viewerGroup.ID-1, roleOwner
+	h := newHarness(t, owner, viewerGroup, ownerGroup)
 	for i := 0; i < cap(h.bot.groupSem); i++ {
 		h.bot.groupSem <- struct{}{}
 	}
-	press := func(data string) Update {
+	press := func(chat int64, data string) Update {
 		return Update{CallbackQuery: &CallbackQuery{ID: "q9", From: User{ID: owner.ID, FirstName: "Sam"}, Data: data,
-			Message: &Message{MessageID: 99, Chat: Chat{ID: viewerGroup.ID, Type: "group", Title: "Family"}}}}
+			Message: &Message{MessageID: 99, Chat: Chat{ID: chat, Type: "group", Title: "Family"}}}}
 	}
-	h.bot.dispatch(context.Background(), press(cbStatus))
+	h.bot.dispatch(context.Background(), press(ownerGroup.ID, cbStatus))
+	h.bot.dispatch(context.Background(), press(viewerGroup.ID, cbKeep+"w1"))
+	h.bot.dispatch(context.Background(), press(viewerGroup.ID, cbRollback+"w1"))
 	h.bot.wg.Wait()
 	if n := len(h.api.callsTo("answerCallbackQuery")); n != 0 {
-		t.Fatalf("an ordinary press was handled with the groups' share taken (%d answers)", n)
+		t.Fatalf("a press that decides nothing was handled with the groups' share taken (%d answers)", n)
 	}
-	h.bot.dispatch(context.Background(), press(cbKeep+"w1"))
+	h.bot.dispatch(context.Background(), press(ownerGroup.ID, cbKeep+"w1"))
 	h.bot.wg.Wait()
 	h.bot.actions.Wait()
 	if n := len(h.api.callsTo("answerCallbackQuery")); n == 0 {

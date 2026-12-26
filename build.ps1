@@ -28,6 +28,13 @@ if ($gitOK) {
 } else { $commit = "unknown" }
 $vp = "wayhop/internal/version"
 $ld = "-s -w -X $vp.Version=$ver -X $vp.Commit=$commit -X $vp.Date=$bdate -X $vp.Dirty=$dirty"
+# The panel's name service, as in scripts/buildinfo.sh: only when WAYHOP_NAMESERVICE is set.
+if ($env:WAYHOP_NAMESERVICE) {
+  if ($env:WAYHOP_NAMESERVICE -cnotmatch '^https://[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?(:[0-9]{1,5})?$') {
+    throw "WAYHOP_NAMESERVICE must be https://host[:port] with no path"
+  }
+  $ld += " -X wayhop/internal/panelacme.DefaultNameService=$($env:WAYHOP_NAMESERVICE)"
+}
 $dist = Join-Path $root "dist"
 New-Item -ItemType Directory -Force $dist | Out-Null
 

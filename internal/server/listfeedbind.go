@@ -1,16 +1,20 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
 
+	"wayhop/internal/cidrfeed"
 	"wayhop/internal/model"
 	"wayhop/internal/netdiag"
 	"wayhop/internal/pbr"
@@ -30,7 +34,10 @@ import (
 // leaves the router unable to install anything; a list feed with no path leaves the router with the
 // list it already has. So a feed never quietly takes the provider's path:
 //
-//   - No via, or "direct": the ordinary path. That is what the operator asked for.
+//   - "direct": the ordinary path. That is what the operator asked for.
+//   - No via, here or profile-wide: the ordinary path too, but nobody asked for it. When the source does
+//     not open there, the feed is asked for once more through the list's own exit (fetchFeed). A first
+//     Apply waits for its feeds, so with GitHub blocked by the provider it never came.
 //   - A tunnel: the socket is bound to its link. A tunnel that is switched off or gone, or one that
 //     does not answer, fails the refresh. The list keeps its last-good content, the failure is reported
 //     on the Routing page, and the list is asked again on the next hourly tick.
@@ -161,6 +168,16 @@ func (s *Server) feedEndsInDirect(via string) bool {
 type feedDialNote struct {
 	dialed  atomic.Bool
 	unbound atomic.Bool
+	// exit is the connection a feed came through because its source did not open directly.
+	exit atomic.Pointer[string]
+}
+
+// through is the ID of that connection, "" when every feed came the ordinary way.
+func (n *feedDialNote) through() string {
+	if id := n.exit.Load(); id != nil {
+		return *id
+	}
+	return ""
 }
 
 type feedDialNoteKey struct{}
@@ -228,6 +245,190 @@ func (s *Server) listFetchClientNoting(via string, note *feedDialNote) *http.Cli
 	}
 }
 
+// feedPass is what one refresh learns on its way, for the lists still to come: a host that did not answer
+// is not waited for again, whichever way it was asked. A blocked host costs ten seconds a time, and a
+// manual refresh has sixty for every list together. Used by one goroutine.
+type feedPass map[string]error
+
+type feedPassKey struct{}
+
+func withFeedPass(ctx context.Context) context.Context {
+	return context.WithValue(ctx, feedPassKey{}, feedPass{})
+}
+
+// maxFeedExits is how many members of a group one feed is asked for through.
+const maxFeedExits = 3
+
+// bothWaysError is a feed that came neither directly nor through its list's exit.
+type bothWaysError struct {
+	source string
+	direct error
+	exits  []string // "through "NL": why"
+}
+
+func (e *bothWaysError) Error() string {
+	return e.direct.Error() + "; " + strings.Join(e.exits, "; ")
+}
+
+func (e *bothWaysError) Unwrap() error { return e.direct }
+
+// failedBothWays are the sources in a refresh error that opened neither way.
+func failedBothWays(err error) []string {
+	switch e := err.(type) {
+	case nil:
+		return nil
+	case *bothWaysError:
+		return []string{e.source}
+	case interface{ Unwrap() []error }:
+		var out []string
+		for _, one := range e.Unwrap() {
+			out = append(out, failedBothWays(one)...)
+		}
+		return out
+	}
+	return failedBothWays(errors.Unwrap(err))
+}
+
+// fetchFeed runs one feed's fetch the way the rule at the top of this file says, and a second time
+// through the list's own exit when nobody chose a way and the source did not open directly.
+func (s *Server) fetchFeed(ctx context.Context, rl model.RoutingList, source string, fetch func(context.Context, *http.Client) error) error {
+	via := s.feedVia(rl)
+	iface, err := s.feedIface(via)
+	if err != nil {
+		return err
+	}
+	note := feedDialNoteOf(ctx)
+	if via != "" {
+		return feedFetchError(iface, fetch(ctx, s.listFetchClientNoting(via, note)))
+	}
+	pass, _ := ctx.Value(feedPassKey{}).(feedPass)
+	host := feedHost(source)
+	direct := pass[host]
+	if direct == nil {
+		direct = fetch(ctx, s.listFetchClientNoting(via, note))
+		if !cidrfeed.PathMatters(direct) {
+			return direct // it came, or the feed itself is at fault
+		}
+		if pass != nil && cidrfeed.NoAnswer(direct) {
+			pass[host] = direct
+		}
+	}
+	exits := s.feedExits(rl)
+	if len(exits) == 0 || s.config().Demo || refuseFarHost(host) != nil {
+		return direct
+	}
+	both := &bothWaysError{source: source, direct: direct}
+	for _, e := range exits {
+		if ctx.Err() != nil {
+			break
+		}
+		key := e.ID + "\x00" + host
+		err := pass[key]
+		if err == nil {
+			err = s.fetchThroughExit(ctx, e, note, fetch)
+			var unusable *feedExitError
+			if !cidrfeed.PathMatters(err) && !errors.As(err, &unusable) {
+				if err == nil && note != nil {
+					note.exit.Store(&e.ID)
+				}
+				return err
+			}
+			if pass != nil && ctx.Err() == nil && (unusable != nil || cidrfeed.NoAnswer(err)) {
+				pass[key] = err
+			}
+		}
+		both.exits = append(both.exits, fmt.Sprintf("through %q: %v", cmp.Or(e.Name, e.ID), err))
+	}
+	if len(both.exits) == 0 {
+		return direct // out of time before the second way was tried
+	}
+	return both
+}
+
+// feedHost is the host a feed is fetched from.
+func feedHost(source string) string {
+	source = strings.TrimSpace(source)
+	if strings.HasPrefix(source, "asn:") {
+		source = cidrfeed.RIPEstatBase
+	}
+	u, err := url.Parse(source)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(u.Hostname())
+}
+
+// feedExits are the connections a list's traffic leaves through, in the order to try: the one it names,
+// or its group's members, those that are up first, as the rule for a group's link has it. A list that
+// goes direct, is blocked or is sent to an access policy has none.
+func (s *Server) feedExits(rl model.RoutingList) []*model.Endpoint {
+	p := s.store.Profile()
+	var out []*model.Endpoint
+	seen := map[string]bool{}
+	var walk func(id string)
+	walk = func(id string) {
+		if seen[id] {
+			return
+		}
+		seen[id] = true
+		if e := p.EndpointByID(id); e != nil && e.Enabled {
+			out = append(out, e)
+		} else if g := p.GroupByID(id); g != nil {
+			for _, m := range g.Members {
+				walk(m)
+			}
+		}
+	}
+	walk(rl.Outbound)
+	if s.monitor != nil && len(out) > 1 {
+		down := func(e *model.Endpoint) int {
+			if s.monitor.MemberHealth([]string{e.ID})[0].Alive {
+				return 0
+			}
+			return 1
+		}
+		slices.SortStableFunc(out, func(a, b *model.Endpoint) int { return down(a) - down(b) })
+	}
+	return out[:min(len(out), maxFeedExits)]
+}
+
+// feedLinkUp reports a network device that is there and up; a variable for the tests.
+var feedLinkUp = func(name string) bool {
+	i, err := net.InterfaceByName(name)
+	return err == nil && i.Flags&net.FlagUp != 0
+}
+
+// fetchThroughExit fetches through one connection: bound to its link, through the running core where it
+// carries the connection, else through a core started for it.
+func (s *Server) fetchThroughExit(ctx context.Context, e *model.Endpoint, note *feedDialNote, fetch func(context.Context, *http.Client) error) error {
+	if link := pbr.KernelDevice(e, s.appliedKernelDevices()); link != "" {
+		if !feedLinkUp(link) {
+			return feedExitErrorf("its interface is not up")
+		}
+		return fetch(ctx, s.listFetchClientNoting(e.ID, note))
+	}
+	if note != nil {
+		note.dialed.Store(true)
+	}
+	if exit, err := s.throughputCoreExit(*e); err == nil {
+		return farFetchError(fetch(ctx, feedProxyClient(exit.port, exit.user, exit.password)))
+	}
+	if e.Protocol == model.ProtoWireGuard && s.coreHolds(e.ID) {
+		// Two clients with one key take the server from each other, and the other one is the house's.
+		return feedExitErrorf("the running proxy core holds this connection and has no port to ask it through")
+	}
+	return s.fetchThroughCore(ctx, e, fetch)
+}
+
+// coreHolds reports a connection the running core was given.
+func (s *Server) coreHolds(id string) bool {
+	if s.singbox == nil || !s.singbox.Running() {
+		return false
+	}
+	base := s.committedRevision()
+	return base == nil || base.Desired == nil || base.Desired.Profile.EndpointByID(id) != nil
+}
+
 // feedFetchError names a bound fetch that never got an answer as the path being down, as opposed to the
 // feed itself failing: a tunnel that does not answer says nothing about the feed. An HTTP error is the
 // feed's own answer, so it stays what it is.
@@ -270,7 +471,7 @@ func (s *Server) feedResolver(via string, bind func(network, address string, c s
 			if iface, err := s.feedIface(via); err == nil && iface != "" && !publicResolverAddr(address) {
 				address = feedLookupResolvers[int(next.Add(1)-1)%len(feedLookupResolvers)]
 			} else if err == nil && iface == "" {
-				address = s.routerResolverAddr(address) // the core guard may refuse every name (coreguardrecovery.go)
+				return s.dialLookup(ctx, network, address)
 			}
 			d := net.Dialer{Timeout: 5 * time.Second, Control: bind}
 			return d.DialContext(ctx, network, address)

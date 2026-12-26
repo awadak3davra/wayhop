@@ -366,7 +366,10 @@ const DIST = 'web/dist';
 // in English (tunnel ping notes, a shallow group, lists nothing carries, the resolver note) now have
 // translations. The split keeps every daemon text in the initial dictionary, since hcText can show it
 // on any page, so they cannot wait for Diagnostics' own file.
-const BUDGET = 266 * 1000 + 12105 + 4200 + 4000 + 400 + 100 + 300 + 200 + 200 + 800 + 500 + 200 + 2300 + 2700 + 800 + 300 + 600 + 500 + 2000;
+// +2000 B, the owner's decision of 18.12 (297947 B locally, 258 B left): the QA loop after 0.6.6 fixed thirty
+// defects in the initial pages and had no room left for the next ones (Review's resolver edits in
+// words, among them). Taken for those, not spent ahead.
+const BUDGET = 266 * 1000 + 12105 + 4200 + 4000 + 400 + 100 + 300 + 200 + 200 + 800 + 500 + 200 + 2300 + 2700 + 800 + 300 + 600 + 500 + 2000 + 2000;
 
 const gz = (buf) => zlib.gzipSync(buf, { level: 9 }).length;
 

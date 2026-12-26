@@ -65,35 +65,31 @@ const routingOffRemedy = "Switch routing on first (it restores the last applied 
 // applyMu.
 func (s *Server) failApplyFromOff(ctx context.Context, ops applyExecOps, off *routingOffRecord,
 	base, m *executionMaterializationV1, rev string, mutated bool, stage string, cause error) *applyError {
-	s.recordFailure(rev, cause)
 	msg := "the saved configuration could not be applied to switch routing on: " + cause.Error()
-	removed := true
+	// An unfinished Apply this one went ahead over is still there, whatever this one did.
+	left := s.startedOver()
+	removed := left == nil
 	if mutated && !s.config().Demo {
 		s.setStage("rollback")
-		var errs []error
-		var baseRev *appliedRevision
-		if base != nil {
-			baseRev = &appliedRevision{Rev: off.Rev, Materialization: *base}
-		}
-		// The attempt's native objects back to the kept set (and plugins, core and plane with them);
-		// the routes that brings back for the kept tunnels go with the removal below.
-		if _, err := s.rollbackTo(ctx, ops, baseRev, m); err != nil {
-			errs = append(errs, fmt.Errorf("undo the attempt: %w", err))
-		}
-		attempt := &appliedRevision{Rev: rev, Materialization: *m}
-		held, err := s.removeRoutingAndDNS(ctx, ops, attempt, off.Leftover, s.committedRevision())
-		if err != nil {
-			errs = append(errs, err)
-		}
+		attempt := &appliedRevision{Rev: rev, At: time.Now().Unix(), Materialization: *m}
+		held, err := s.undoSwitchOnLocked(ctx, ops, off, base, attempt, off.runRevs(s.committedRevision())...)
 		off = withKillSwitchHeld(off, held)
-		if err := errors.Join(errs...); err != nil {
-			removed = false
+		if err == nil && left != nil {
+			held, err = s.undoSwitchOnLocked(ctx, ops, off, base, left, off.runRevs(s.committedRevision())...)
+			off = withKillSwitchHeld(off, held)
+		} else if err != nil {
+			left = attempt
+		}
+		removed = err == nil
+		if err != nil { // switching off again, or the next start, retries it
 			msg += "; removing what it installed failed as well: " + err.Error()
 		} else {
+			left = nil
 			msg += " — what it installed was removed, so the router keeps routing on its own"
 		}
 		s.markKernelPlane(kernelPlaneUnknown)
 	}
+	s.recordFailureLeaving(rev, cause, left)
 	s.publishRoutingOff(withRoutingError(off, msg), false)
 	log.Printf("routing: %s", msg)
 	rolledBack := removed
@@ -112,15 +108,74 @@ func (s *Server) failApplyFromOff(ctx context.Context, ops applyExecOps, off *ro
 		RolledBack: &rolledBack, Remedy: remedy}
 }
 
+// undoSwitchOnLocked returns the router to the off state after attempt, an Apply that was to switch
+// routing on: its native objects back to base, what the off state keeps, then the routing of revs (which
+// ran before) and of attempt removed as switching off does.
+//
+// attempt's kernel plane is left to that removal. It replaced the off state's hold of the kill-switched
+// lists with its own, and taken down with the native objects it took that along, so those lists went to
+// the provider until the removal had run. The hold is the one of the first of revs, not attempt's: a
+// saved configuration without the kill switch, which never ran, ended the hold when it failed.
+func (s *Server) undoSwitchOnLocked(ctx context.Context, ops applyExecOps, off *routingOffRecord,
+	base *executionMaterializationV1, attempt *appliedRevision, revs ...*appliedRevision) (held bool, err error) {
+	var errs []error
+	var baseRev *appliedRevision
+	if base != nil {
+		baseRev = &appliedRevision{Rev: off.Rev, Materialization: *base}
+	}
+	native := attempt.Materialization
+	native.Kernel = executionKernelArtifactV1{Action: ExecutionEnsureAbsent, Retire: []string{}}
+	// The routes this brings back for the kept tunnels go with the removal below.
+	if _, err := s.rollbackTo(ctx, ops, baseRev, &native); err != nil {
+		errs = append(errs, fmt.Errorf("undo the attempt: %w", err))
+	}
+	held, err = s.removeRoutingAndDNS(ctx, ops, append(append([]*appliedRevision{}, revs...), attempt)...)
+	if err != nil {
+		errs = append(errs, err)
+	}
+	s.flushStaleFlows(attempt.Materialization.kernelPlan(), nil)
+	return held, errors.Join(errs...)
+}
+
+// removeForOffLocked is removeRoutingAndDNS(revs) for the off state off, undoing first an Apply that is
+// still unfinished on the router: one with switch_on that a restart cut short or whose removal failed, or
+// one cut short over the Test that ran when routing went off. Only the switch's own revisions were
+// removed, so its routes and marks stayed in force with routing "off", and what it wrote to OpenWrt's UCI
+// kept routing from being switched on again. Caller holds applyMu.
+func (s *Server) removeForOffLocked(ctx context.Context, ops applyExecOps, off *routingOffRecord, revs ...*appliedRevision) (held bool, err error) {
+	cut := s.unfinishedApply()
+	if cut == nil {
+		return s.removeRoutingAndDNS(ctx, ops, revs...)
+	}
+	var capture *executionNativeCaptureV1
+	if off.Leftover != nil {
+		// Two revisions may have tunnels here; which of them are there only the router says.
+		desired, err := s.captureDesiredSnapshot()
+		if err == nil {
+			_, capture, err = s.captureForApply(ctx, desired)
+		}
+		if err != nil {
+			log.Printf("routing: undoing an unfinished Apply without the router's own tunnel list: %v", err)
+		}
+	}
+	held, err = s.undoSwitchOnLocked(ctx, ops, off, routingOffBaseline(off, s.committedRevision(), capture), cut, revs...)
+	if err == nil {
+		s.clearInFlight()
+		log.Printf("routing: an Apply of %s that did not finish was undone", cut.Rev)
+	}
+	return held, err
+}
+
 // rollbackLiveToOffLocked undoes live, a Test that switched routing on from the off state, by switching
 // routing off again: the Test becomes the off state's leftover (its tunnels kept, retired by the next
-// switch-on as any leftover Test's are) and the DNS chain in force is kept for that switch-on. It is
+// switch-on as any leftover Test's are), the kill switch's hold is the saved configuration's again
+// (LeftoverUndone) and the DNS chain in force is kept for that switch-on. It is
 // routingOffLocked without closing the fail-safe window, whose own rollback this may be. The removal
 // failing leaves routing off with the reason, as switching off does. Caller holds applyMu.
 func (s *Server) rollbackLiveToOffLocked(ctx context.Context, live *appliedRevision, mark *liveFromOff, by string) error {
 	s.setStage("routing_off")
 	committed := s.committedRevision()
-	off := &routingOffRecord{At: time.Now().Unix(), By: by, Leftover: live}
+	off := &routingOffRecord{At: time.Now().Unix(), By: by, Leftover: live, LeftoverUndone: true}
 	if committed != nil {
 		off.Rev = committed.Rev
 	}
@@ -133,7 +188,7 @@ func (s *Server) rollbackLiveToOffLocked(ctx context.Context, live *appliedRevis
 	defer s.kickNativeResolver()
 	defer s.kickFakeIP()
 	if !s.config().Demo {
-		held, rmErr := s.removeRoutingAndDNS(ctx, s.productionExecOps(), live, committed)
+		held, rmErr := s.removeForOffLocked(ctx, s.productionExecOps(), off, off.runRevs(committed)...)
 		err := errors.Join(rmErr, keepErr)
 		s.markKernelPlane(kernelPlaneUnknown)
 		if held {

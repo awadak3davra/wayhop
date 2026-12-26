@@ -4,14 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"wayhop/internal/config"
 	"wayhop/internal/failover"
+	"wayhop/internal/health"
 	"wayhop/internal/model"
 	"wayhop/internal/speedtest"
 )
@@ -171,6 +174,34 @@ func TestThroughputRunBindsBudgetsAndRecords(t *testing.T) {
 	s.throughputNowOf = func() time.Time { return time.Now().AddDate(0, 1, 1) }
 	if _, used, _ := s.throughputUsage(s.throughputNow(), throughputSettings(s.config())); used != 0 {
 		t.Fatalf("the month did not roll: used=%d", used)
+	}
+}
+
+// The demo's figure is synthetic, and it measured a tunnel the demo shows as not running: "↓ 66 Mbit/s"
+// under "Not working". It refuses the way a router does: no interface for a stopped adopted tunnel.
+func TestDemoThroughputRefusesATunnelShownDown(t *testing.T) {
+	s, seen := throughputServer(t, nil)
+	p := throughputProfile()
+	p.Endpoints = append(p.Endpoints, model.Endpoint{ID: "awg", Name: "AmneziaWG NL", Engine: model.EngineExternal,
+		Protocol: model.ProtoAmneziaWG, Params: map[string]any{"interface": "awg-example"}, Enabled: true})
+	if err := s.store.Replace(p); err != nil {
+		t.Fatal(err)
+	}
+	s.cfg.Demo = true
+	s.monitor = health.NewMonitor(nil, s.store, nil, true)
+	s.monitor.SetNotRunning(map[string]bool{"awg": false})
+
+	s.runThroughputScope(context.Background(), throughputRequest{Scope: "tunnel", ID: "awg"})
+	if len(seen.ids) != 0 {
+		t.Fatalf("a tunnel the demo shows as not running was measured: %v", seen.ids)
+	}
+	if st := s.throughput.tunnels["awg"]; st.Reason != reasonNoInterface || st.SuccessAt != 0 {
+		t.Fatalf("state: %+v", st)
+	}
+	// One the demo shows working is still measured.
+	s.runThroughputScope(context.Background(), throughputRequest{Scope: "tunnel", ID: "nl"})
+	if len(seen.ids) != 1 || seen.ids[0] != "nl" {
+		t.Fatalf("a working demo tunnel was not measured: %v", seen.ids)
 	}
 }
 
@@ -484,4 +515,39 @@ func TestElectionPolicyOfGroupsAndLists(t *testing.T) {
 	if got := (model.FastestPolicy{}).ElectionFor(model.RoutingList{ID: "work", Name: "Work"}); got != model.ElectionLatency {
 		t.Fatalf("an ordinary list elects by %q", got)
 	}
+}
+
+// The operator's own test file can be a signed link. Whatever a run made of it, GET /api/throughput
+// (a read-only API token reads it) and the journal name the host alone.
+func TestThroughputKeepsNoSignedLink(t *testing.T) {
+	const link = "https://files.example/private/abc123/100Mb.bin?sig=topsecret"
+	refused := fmt.Sprintf("Get %q: dial tcp 192.0.2.1:443: connect: connection refused", link)
+	s, _ := throughputServer(t, func(string) (speedtest.DownloadResult, error) {
+		return speedtest.DownloadResult{Source: "custom", URL: link, Attempts: []speedtest.SourceAttempt{{Source: "custom", URL: link, Error: refused}}},
+			errors.New("download failed: " + refused)
+	})
+	s.runThroughputScope(context.Background(), throughputRequest{Scope: "tunnel", ID: "nl"})
+	clean := func(what string, v any) {
+		t.Helper()
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(b), "topsecret") || strings.Contains(string(b), "abc123") {
+			t.Errorf("%s carries the link: %s", what, b)
+		}
+		if !strings.Contains(string(b), "files.example") || !strings.Contains(string(b), "connection refused") {
+			t.Errorf("%s no longer says what failed: %s", what, b)
+		}
+	}
+	rec := httptest.NewRecorder()
+	s.handleThroughput(rec, httptest.NewRequest(http.MethodGet, "/api/throughput", nil))
+	clean("the answer", json.RawMessage(rec.Body.Bytes()))
+	clean("the record", s.throughput.tunnels["nl"])
+
+	// A journal an older version wrote is cleaned as it is read.
+	old := throughputTunnelState{At: 1, Error: refused, Latest: speedtest.DownloadResult{URL: link, Attempts: []speedtest.SourceAttempt{{URL: link, Error: refused}}},
+		Success: speedtest.DownloadResult{URL: link}, Media: speedtest.DownloadResult{URL: link}, Sources: map[string]throughputSourceCell{"custom": {Error: refused}}}
+	s.restoreThroughputJournal(throughputJournalState{Tunnels: map[string]throughputTunnelState{"nl": old}})
+	clean("the restored record", s.throughput.tunnels["nl"])
 }

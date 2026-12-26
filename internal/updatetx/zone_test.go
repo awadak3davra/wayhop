@@ -19,7 +19,7 @@ func TestNoteIsWrittenInTheGivenZone(t *testing.T) {
 	for _, result := range []string{"rolled_back", "failed"} {
 		r := Result{Result: result, To: "v0.5.8", Reason: "the new build does not stay running", At: at.Unix()}
 		n := r.Note(at.Add(time.Minute))
-		if want := "at 2026-10-30 22:20 (" + localtz.Label(at) + "):"; !strings.Contains(n, want) {
+		if want := "at 2026-10-30 22:20 (" + localtz.Label(at) + ")."; !strings.Contains(n, want) {
 			t.Errorf("%s: note %q, want it to say %q", result, n, want)
 		}
 	}

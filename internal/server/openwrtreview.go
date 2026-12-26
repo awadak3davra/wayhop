@@ -27,8 +27,10 @@ const (
 	findingNamesUnheld    = "kill_switch.names_unheld"
 	findingOffloadNoReset = "kill_switch.offload_no_reset"
 	findingGuardLarge     = "kill_switch.guard_large"
-	findingResetNoModule  = "routing_list.fastest_reset_unavailable"
-	openwrtReviewReadTime = 5 * time.Second
+	// findingGuardRemoteOver: a kill-switched remote list the guard has no room for.
+	findingGuardRemoteOver = "kill_switch.guard_remote_over"
+	findingResetNoModule   = "routing_list.fastest_reset_unavailable"
+	openwrtReviewReadTime  = 5 * time.Second
 )
 
 // openwrtRuleReader reads `ip rule show` and `ip -6 rule show`. A variable so tests answer with a
@@ -90,6 +92,7 @@ func (s *Server) openwrtPlaneFindings(ctx context.Context, cfg config.Config, pr
 	}
 	out = append(out, s.fastDNSReview(ctx, cfg, prof, plan)...)
 	out = append(out, guardSizeFindings(plan, s.guardRemoteCount(plan))...)
+	out = append(out, guardRemoteOverFindings(s.guardRemoteOver(plan))...)
 	out = append(out, s.namesHoldFindings(cfg, plan)...)
 	out = append(out, killSwitchResolverFindings(cfg, prof)...)
 	out = append(out, resetUnavailableFindings(prof)...)
@@ -140,7 +143,7 @@ func killSwitchResolverFindings(cfg config.Config, prof *model.Profile) []PlanFi
 			Severity: platform.SeverityPrivacy, Reason: platform.ReasonModeConflict, Blocks: platform.BlocksNothing,
 			Detail: fmt.Sprintf("the list %q holds domain names under a kill switch, and WayHop does not answer the home network's DNS: "+
 				"the router's resolver looks those names up through its own upstreams, by the provider when those are the provider's", rl.ID),
-			Remedy: "On the DNS page turn on the DNS plane with \"Serve clients\", so the list's names are asked of WayHop alone and " +
+			Remedy: "On the DNS page turn on \"Answer clients through these encrypted resolvers\", so the list's names are asked of WayHop alone and " +
 				"fail while the tunnel is down. Or keep the list to addresses (CIDR), or switch the kill switch off.",
 		})
 	}
@@ -436,6 +439,20 @@ func guardSizeFindings(plan *pbr.Plan, remote int) []PlanFinding {
 			"content changes: with a feed that updates daily that is a large write to flash every day, and a load that needs several MB of memory", n, ksGuardCeiling),
 		Remedy: "Aggregate the list, take a smaller feed, or update it less often. Lists without a kill switch are not copied.",
 	}}
+}
+
+// guardRemoteOverFindings refuses the remote lists the guard would leave out: with no copy there they go
+// to the provider from the network's start until WayHop has started, and whenever its table is lost.
+// KeeneticOS refuses its own bound the same way (findingBackstopCap).
+func guardRemoteOverFindings(over []string) []PlanFinding {
+	var out []PlanFinding
+	for _, id := range over {
+		out = append(out, PlanFinding{
+			ID: findingGuardRemoteOver, Setting: "kill switch", Item: id, // one card for all of them; its text is findingTemplate's
+			Severity: platform.SeverityBlocked, Reason: platform.ReasonPlatformUnsupported, Blocks: platform.BlocksApply,
+		})
+	}
+	return out
 }
 
 // resetUnavailableFindings says when "reset connections on switch" cannot work:

@@ -19,7 +19,8 @@
 //
 // Each language is SPLIT by page. i18n/<lang>.js (loaded up front) holds every key except those only a
 // route chunk can show; i18n/<lang>/page-<name>.js holds those, and app.js's loadChunk() loads it just
-// before its chunk (window.WR_I18N_PAGES lists the chunks that have one). One language's whole
+// before its chunk (window.WR_I18N_PAGES lists the chunks that have one). review.js has no chunk: it is
+// what only Review & Apply shows, and comes when that opens. One language's whole
 // dictionary had grown to 184 KB gzip in ru, more than app.js, and most of it described pages the
 // visitor had not opened. Which keys may wait is decided by splitPlan() in i18n-harvest.mjs, the same
 // harvest check-i18n.mjs reads; a key in doubt stays in the initial file. Because the split follows

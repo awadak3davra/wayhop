@@ -37,25 +37,45 @@ log "key installed into authorized_keys"
 `, user)
 }
 
-// HardenLockdownScript disables SSH password authentication and ensures pubkey
-// auth is on, then reloads sshd. DESTRUCTIVE: only safe once a working key is
-// installed and saved. Also drops a sshd_config.d override so cloud-init images
-// don't silently re-enable passwords.
+// HardenLockdownScript switches every password sign-in of sshd off, checks what sshd then has in force,
+// and reloads it. DESTRUCTIVE: only safe once a working key is installed and saved.
+//
+// Three settings ask for the same password: PasswordAuthentication, and keyboard-interactive under its
+// new and its old name (through PAM). sshd takes the first value it reads, so the block goes to the top
+// of the file, before an Include or a Match, and into a drop-in that sorts before cloud-init's. A config
+// sshd refuses, or one that leaves a password on, is put back as it was.
 const HardenLockdownScript = `#!/bin/sh
 set -e
 log() { echo "[wayhop-harden] $*"; }
 SSHD=/etc/ssh/sshd_config
+DROP=/etc/ssh/sshd_config.d/00-wayhop-hardening.conf
 [ -f "$SSHD" ] || { echo "WR_HARDEN_ERR=no sshd_config"; exit 1; }
-cp "$SSHD" "$SSHD.wayhop.bak" 2>/dev/null || true
-sed -i 's/^[#[:space:]]*PasswordAuthentication.*/PasswordAuthentication no/' "$SSHD"
-grep -q '^PasswordAuthentication no' "$SSHD" || echo 'PasswordAuthentication no' >> "$SSHD"
-sed -i 's/^[#[:space:]]*PubkeyAuthentication.*/PubkeyAuthentication yes/' "$SSHD"
-grep -q '^PubkeyAuthentication yes' "$SSHD" || echo 'PubkeyAuthentication yes' >> "$SSHD"
-if [ -d /etc/ssh/sshd_config.d ]; then
-  printf 'PasswordAuthentication no\nPubkeyAuthentication yes\n' > /etc/ssh/sshd_config.d/00-wayhop-hardening.conf
+cp -p "$SSHD" "$SSHD.wayhop.bak"
+back() { cat "$SSHD.wayhop.bak" > "$SSHD"; rm -f "$DROP"; echo "WR_HARDEN_ERR=$1"; exit 1; }
+for o in PasswordAuthentication KbdInteractiveAuthentication ChallengeResponseAuthentication; do
+  sed -i "s/^[[:space:]]*$o[[:space:]=].*/$o no/" "$SSHD"
+done
+sed -i 's/^[[:space:]]*PubkeyAuthentication[[:space:]=].*/PubkeyAuthentication yes/' "$SSHD"
+if ! grep -q '^# WayHop: key-only sign-in' "$SSHD"; then
+  printf '# WayHop: key-only sign-in\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nChallengeResponseAuthentication no\nPubkeyAuthentication yes\n' > "$SSHD.wr"
+  cat "$SSHD" >> "$SSHD.wr"
+  cat "$SSHD.wr" > "$SSHD"
+  rm -f "$SSHD.wr"
 fi
-if command -v sshd >/dev/null 2>&1; then sshd -t || { echo "WR_HARDEN_ERR=sshd config test failed"; exit 1; }; fi
-( systemctl reload sshd || systemctl reload ssh || service ssh reload || service sshd reload ) 2>/dev/null || true
+if [ -d /etc/ssh/sshd_config.d ]; then
+  printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\nChallengeResponseAuthentication no\nPubkeyAuthentication yes\n' > "$DROP"
+fi
+BIN=$(command -v sshd || echo /usr/sbin/sshd)
+if [ -x "$BIN" ]; then
+  "$BIN" -t || back "sshd config test failed"
+  EFF=$("$BIN" -T 2>/dev/null | tr 'A-Z' 'a-z') || EFF=""
+  if printf '%s\n' "$EFF" | grep -qE '^(passwordauthentication|kbdinteractiveauthentication|challengeresponseauthentication) yes'; then
+    back "sshd still accepts a password with these settings"
+  fi
+fi
+if ! ( systemctl reload sshd || systemctl reload ssh || service ssh reload || service sshd reload || rc-service sshd reload || kill -HUP "$(cat /run/sshd.pid)" ) >/dev/null 2>&1; then
+  log "sshd could not be told to reload; a server that starts sshd per connection needs none"
+fi
 echo "WR_HARDEN_OK=1"
 log "password auth disabled; pubkey auth enforced"
 `

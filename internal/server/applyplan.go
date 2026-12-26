@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,6 +22,7 @@ import (
 	"wayhop/internal/binstore"
 	"wayhop/internal/changeset"
 	"wayhop/internal/config"
+	"wayhop/internal/core"
 	"wayhop/internal/dnsaudit"
 	"wayhop/internal/generator"
 	"wayhop/internal/keenetic"
@@ -67,6 +69,11 @@ type PlanFinding struct {
 	// field) writes it this way, so the panel can translate the sentence and the value apart: a
 	// sentence composed here reached the Russian panel in English (review cycle 2, H-01).
 	Args []string `json:"args,omitempty"`
+	// Tech is the composed account behind a translated Detail, for "Technical details".
+	Tech string `json:"tech,omitempty"`
+	// fold keeps apart findings of one id whose cause is not the same: an entry says one reason for all of
+	// its items.
+	fold string
 }
 
 // fillArgs puts args into a {0}, {1}… template.
@@ -109,6 +116,8 @@ type Finding struct {
 	DetailTpl string   `json:"detail_tpl,omitempty"`
 	RemedyTpl string   `json:"remedy_tpl,omitempty"`
 	Args      []string `json:"args,omitempty"`
+	// Tech is the first finding's PlanFinding.Tech.
+	Tech string `json:"tech,omitempty"`
 }
 
 // hard reports whether the finding refuses Apply outright.
@@ -244,7 +253,7 @@ func (s *Server) capabilitySet(ctx context.Context, refresh bool) platform.Capab
 
 // forgetCapabilities drops the cached evaluation, so the next reader probes the host. An engine installed
 // or removed from Components changes what a connection save may accept; a cached answer would refuse a
-// save right after installing sing-box as "the sing-box core is not installed" for up to five minutes.
+// save right after installing sing-box as "sing-box is not installed" for up to five minutes.
 func (s *Server) forgetCapabilities() {
 	s.caps.mu.Lock()
 	s.caps.set.ProbedAt = time.Time{}
@@ -277,9 +286,13 @@ func (s *Server) runtimeFacts(ctx context.Context) platform.RuntimeFacts {
 	// connection save was stored disabled and Apply refused "core unavailable", while the generator's
 	// longer probe of the same binary succeeded.
 	if bin := strings.TrimSpace(c.SingBox.Bin); bin != "" {
-		if st, err := os.Stat(bin); err == nil && !st.IsDir() && st.Mode()&0o111 != 0 {
-			if v := s.coreVersion(c); v != "" {
+		if st, err := os.Stat(core.Located(bin)); err == nil && !st.IsDir() {
+			if st.Mode()&0o111 == 0 {
+				rt.SingboxStartError = coreCauseMode
+			} else if v := s.coreVersion(c); v != "" {
 				rt.SingboxRunnable, rt.SingboxVersion = true, v
+			} else {
+				rt.SingboxStartError = s.coreStartError()
 			}
 		}
 	}
@@ -357,6 +370,22 @@ func (s *Server) buildPlan(ctx context.Context, refresh bool) (Plan, error) {
 	plan.Window = s.planWindow()
 	plan.Platform = s.planPlatform()
 	return plan, nil
+}
+
+// refProblemFinding is one broken reference as a finding. Two causes stay two entries: under the first one's
+// sentence a list whose exit is only switched off was told to look for a missing exit, and a rule, which no
+// page shows, lost its button.
+func refProblemFinding(rp model.RefProblem) PlanFinding {
+	err := model.RefProblemError(rp)
+	return PlanFinding{
+		ID: "profile.invalid", Setting: "profile", Severity: platform.SeverityBlocked,
+		Reason: platform.ReasonSavedValueIncompat, Blocks: platform.BlocksApply,
+		Detail: rp.Message,
+		Remedy: invalidProfileRemedy(err),
+		Item:   invalidProfileItem(err),
+		Fix:    invalidProfileFix(err),
+		fold:   fmt.Sprintf("%t %t %s", rp.Missing, rp.Kind == "rule", rp.Target),
+	}
 }
 
 // invalidProfileRemedy picks the way out that fits the FAILURE, not the average of all failures.
@@ -448,10 +477,10 @@ func (s *Server) rawFindings(ctx context.Context, desired DesiredSnapshot, capse
 		// Validate stops at the first failure; one finding per reference lets the review list every
 		// broken object at once instead of one per round trip.
 		//
-		// These fold into a single entry by ID (see foldFindings): the first one keeps its Detail,
-		// Remedy and Fix, and every one contributes its Item, so the entry reads "3 items" and lists
-		// them. Emitting them separately rather than teaching the fold about counts keeps the counting
-		// in the one place that already does it.
+		// Those with one cause, the same missing or switched-off exit, fold into a single entry (see
+		// foldFindings): the first one keeps its Detail, Remedy and Fix, and every one contributes its
+		// Item, so the entry reads "3 items" and lists them. Emitting them separately rather than teaching
+		// the fold about counts keeps the counting in the one place that already does it.
 		problems := model.CollectRefProblems(prof)
 		if len(problems) == 0 {
 			// Not a reference fault (a rule with no matcher, a bad CIDR): there is one error and it is
@@ -460,15 +489,7 @@ func (s *Server) rawFindings(ctx context.Context, desired DesiredSnapshot, capse
 		}
 		emitted := 0
 		for _, rp := range problems {
-			refErr := model.RefProblemError(rp)
-			raw = append(raw, PlanFinding{
-				ID: "profile.invalid", Setting: "profile", Severity: platform.SeverityBlocked,
-				Reason: platform.ReasonSavedValueIncompat, Blocks: platform.BlocksApply,
-				Detail: rp.Message,
-				Remedy: invalidProfileRemedy(refErr),
-				Item:   invalidProfileItem(refErr),
-				Fix:    invalidProfileFix(refErr),
-			})
+			raw = append(raw, refProblemFinding(rp))
 			emitted++
 		}
 		if emitted == 0 {
@@ -484,7 +505,10 @@ func (s *Server) rawFindings(ctx context.Context, desired DesiredSnapshot, capse
 	}
 	raw = append(raw, s.fastestFindings(&prof)...)
 	raw = append(raw, s.openwrtPlaneFindings(ctx, cfg, &prof)...)
+	raw = append(raw, s.killSwitchUnheldFindings(cfg, &prof)...)
 	raw = append(raw, s.keeneticFastReview(cfg, &prof)...)
+	raw = append(raw, s.keeneticModeReview(cfg, &prof)...)
+	raw = append(raw, s.keeneticNamesReview(cfg, &prof)...)
 	// Preflight (routing mode / offload / protocols / DNS-path coherence) against the same host
 	// facts the apply path uses.
 	raw = append(raw, evaluatePlanFindings(capset, s.preflightFor(cfg, prof, s.planCapabilities(capset), s.offloadObservation(ctx).State))...)
@@ -492,6 +516,11 @@ func (s *Server) rawFindings(ctx context.Context, desired DesiredSnapshot, capse
 	coreRuns := s.datapathRequiresCore(cfg, prof)
 	if f, ok := coreStopsFinding(coreRuns, s.appliedCoreRuns()); ok {
 		raw = append(raw, f)
+	}
+	if base := s.appliedBaseline(); base != nil && base.Desired != nil {
+		if f, ok := homeLeftOutFinding(base.Desired.Config, cfg, &prof, s.reviewPlatform(cfg)); ok {
+			raw = append(raw, f)
+		}
 	}
 	// Block QUIC is a core route rule: a plan that runs no core has nowhere to apply it, and saying
 	// nothing would let the operator believe QUIC is blocked.
@@ -514,10 +543,17 @@ func (s *Server) rawFindings(ctx context.Context, desired DesiredSnapshot, capse
 		})
 	}
 	raw = append(raw, s.endpointFindings(prof, capset)...)
-	raw = append(raw, unfetchedFeedFindings(&prof)...)
+	raw = append(raw, unfetchedFeedFindings(&prof, s.feedOpensNoWay)...)
 	raw = append(raw, sourceFailureFindings(&prof, s.sourceFailureFor)...)
+	if coreRuns {
+		raw = append(raw, movedDeviceFindings(movedDevices(&prof, desiredRoutingMode(cfg), systemLANPairs()))...)
+		raw = append(raw, s.coreFirewallFindings(ctx, desiredRoutingMode(cfg))...)
+	}
 	raw = append(raw, s.dnsPortFindings(cfg, prof)...)
 	raw = append(raw, s.dnsPlaneFindings(cfg, prof)...)
+	raw = append(raw, s.dnsReviewFindings(cfg, &prof, coreRuns)...)
+	raw = append(raw, listDNSFindings(&prof)...)
+	raw = append(raw, s.upstreamHeldFindings(cfg, &prof)...)
 	raw = append(raw, tlsFragmentFindings(&prof, desiredRoutingMode(cfg))...)
 	if coreRuns { // a core-free plane (OpenWrt fast, all kernel-routable) holds no lists in a core
 		raw = append(raw, coreInlineSizeFindings(&prof, desiredRoutingMode(cfg))...)
@@ -643,10 +679,15 @@ func openwrtFastCoreFree(plan *pbr.Plan, prof *model.Profile, mode string, nativ
 // nothing, so the native compiler refuses it ("CIDR source has no reviewed CIDR cache") — correctly,
 // but at Apply, in the compiler's words, one screen after the one that caused it. The same fact
 // belongs in the review, where it is one click from the button that fixes it.
-func unfetchedFeedFindings(p *model.Profile) []PlanFinding {
+//
+// noWay (Server.feedOpensNoWay) says that button was already pressed and the source opens neither
+// directly nor through the list's connection. Pressing it again helps nobody, so the review names the
+// way on instead. It still refuses: the list would be applied empty.
+func unfetchedFeedFindings(p *model.Profile, noWay func(*model.RoutingList, string) bool) []PlanFinding {
 	var out []PlanFinding
 	for i := range p.RoutingLists {
 		rl := &p.RoutingLists[i]
+		saidNoWay := false // one source of a list with two says it for both: the words are the same
 		if !rl.Enabled {
 			continue
 		}
@@ -658,8 +699,13 @@ func unfetchedFeedFindings(p *model.Profile) []PlanFinding {
 				Detail: "This list routes by an IP feed that has not been downloaded yet, so it currently matches nothing.",
 				Remedy: "Click «↻ Refresh sources» on the Routing page, then review again.",
 			})
+			if noWay(rl, rl.CIDRSource) {
+				saidNoWay = true
+				f := &out[len(out)-1]
+				f.Detail, f.Remedy, f.fold = feedNoWayDetail, feedNoWayRemedy, "no_way"
+			}
 		}
-		if rl.DomainSource != "" && len(rl.DomainCache) == 0 {
+		if rl.DomainSource != "" && len(rl.DomainCache) == 0 && !(saidNoWay && noWay(rl, rl.DomainSource)) {
 			out = append(out, PlanFinding{
 				ID: "list.domain_unfetched", Setting: "routing list", Item: listName(rl),
 				Severity: platform.SeverityBlocked, Reason: platform.ReasonSavedValueIncompat,
@@ -667,10 +713,19 @@ func unfetchedFeedFindings(p *model.Profile) []PlanFinding {
 				Detail: "This list routes by a domain feed that has not been downloaded yet, so it currently matches nothing.",
 				Remedy: "Click «↻ Refresh sources» on the Routing page, then review again.",
 			})
+			if noWay(rl, rl.DomainSource) {
+				f := &out[len(out)-1]
+				f.Detail, f.Remedy, f.fold = feedNoWayDetail, feedNoWayRemedy, "no_way"
+			}
 		}
 	}
 	return out
 }
+
+const (
+	feedNoWayDetail = "This list's source opens neither directly nor through the list's own connection, so the list is still empty and matches nothing. The error is on the list's row on the Routing page."
+	feedNoWayRemedy = "Switch the list off for now and apply without it. When the connection works, switch the list on again and click «↻ Refresh sources». You can also choose another way in its «Download via»."
+)
 
 // sourceFailureFindings names an enabled list whose rule-set source (the "From URL" .srs/.json) failed
 // its last reachability probe. By design the daemon does not download such a source: the generator
@@ -871,6 +926,26 @@ func (s *Server) pluginBinaryPresent(name string) bool {
 	return err == nil
 }
 
+// firstPeerOnly is said of a tunnel with several [Peer] sections that KeeneticOS runs as its own: WayHop
+// writes the router the first (keenetic.WireguardCommands). Its own engine calls them all.
+func firstPeerOnly(e model.Endpoint, name string, userspace map[string]nativeplan.UserspaceEndpoint) *PlanFinding {
+	_, more := model.PeersAfterFirst(&e)
+	if _, own := userspace[e.ID]; len(more) == 0 || own || !e.OwnsResource() {
+		return nil
+	}
+	f := &PlanFinding{
+		ID: "endpoint.peers.first_only", Setting: "servers", Item: name,
+		Requested: "all servers", Effective: "the first server",
+		Severity: platform.SeverityDegraded, Reason: platform.ReasonFeatureWouldBeDropped, Blocks: platform.BlocksFeature,
+		Detail: "This connection has several servers ([Peer] sections), and the router's own tunnel is given only the first: the networks behind the others are not reached.",
+		Remedy: "Import the other servers as connections of their own.",
+	}
+	if e.Protocol == model.ProtoAmneziaWG {
+		f.Remedy = "Set the connection's AmneziaWG engine to amneziawg-go, which calls them all, or import the other servers as connections of their own."
+	}
+	return f
+}
+
 // openWrtUserspaceMoves is the review's view of nativeplan.MoveError on OpenWrt, from the applied
 // plan: an endpoint the router's own AmneziaWG ran that the userspace lane would now take, or one the
 // lane ran that the native writer would now take back. Both run it on one device name, which is why
@@ -937,6 +1012,16 @@ func (s *Server) awgUserspaceInstalled() bool {
 		return stored
 	}
 	return false
+}
+
+// externalNotUp reports that a router's own interface a connection uses is absent or switched off here:
+// the Apply's capture (captureExecutionHostFactsFrom) would stop at it. Only a router is asked.
+func (s *Server) externalNotUp(iface string) bool {
+	if p := s.detectedPlatform(); s.config().Demo || (p != platform.OpenWrt && p != platform.Keenetic) {
+		return false
+	}
+	o, err := s.probeInterface(context.Background(), iface)
+	return err != nil || o.Index <= 0 || !o.AdminUp
 }
 
 func (s *Server) endpointFindings(prof model.Profile, capset platform.CapabilitySet) []PlanFinding {
@@ -1130,6 +1215,15 @@ func (s *Server) endpointFindings(prof model.Profile, capset platform.Capability
 				})
 				continue
 			}
+			// First: a tunnel the router does not have has no identity to repair either.
+			if s.externalNotUp(iface) {
+				out = append(out, PlanFinding{
+					ID: "endpoint.external.missing", Setting: "native tunnel", Item: name(e),
+					Severity: platform.SeverityBlocked, Reason: platform.ReasonInterfaceMissing,
+					Blocks: platform.BlocksApply,
+				})
+				continue
+			}
 			if keeneticHost {
 				// A tunnel run outside KeeneticOS has no NDM identity to capture; the Apply capture
 				// proves instead that no NDM interface owns its link (validKeeneticAdoptEvidence).
@@ -1143,6 +1237,9 @@ func (s *Server) endpointFindings(prof model.Profile, capset platform.Capability
 				}
 			}
 		case model.EngineSingBox:
+			if f := firstPeerOnly(e, name(e), userspace); f != nil && keeneticHost {
+				out = append(out, *f)
+			}
 			// The core itself is judged once by core.unavailable; here only a protocol the (usable)
 			// core cannot carry is worth a separate entry.
 			if !capset.Usable(platform.CapEngineSingbox) {
@@ -1158,6 +1255,9 @@ func (s *Server) endpointFindings(prof model.Profile, capset platform.Capability
 				})
 			}
 		case model.EngineAmneziaWG:
+			if f := firstPeerOnly(e, name(e), userspace); f != nil && keeneticHost {
+				out = append(out, *f)
+			}
 			if move, ok := moves[e.ID]; ok {
 				// The Apply would be refused by the planner (nativeplan.MoveError); say it here, where it
 				// is one click from the fix - and, when the operator changed nothing, what did.
@@ -1180,25 +1280,30 @@ func (s *Server) endpointFindings(prof model.Profile, capset platform.Capability
 			// router's module or the awg tools, and the operator should know it is not native.
 			if u, ok := userspace[e.ID]; ok {
 				if !s.awgUserspaceInstalled() {
+					detail, remedy := userspaceNotInstalled(u, s.detectedPlatform())
 					out = append(out, PlanFinding{
 						ID: "endpoint.engine.amneziawg_go", Setting: "engine", Item: name(e),
 						Requested: "amneziawg-go", Effective: "not started",
 						Severity: platform.SeverityBlocked, Reason: platform.ReasonMissingBinary,
 						Blocks: platform.BlocksFeature,
-						Detail: "This connection runs on WayHop's userspace AmneziaWG because " + u.Reason +
-							", and amneziawg-go is not installed, so it cannot come up.",
-						Remedy: "Install AmneziaWG 3 (amneziawg-go) through the Updater, or disable the connection.",
+						Detail: detail, Remedy: remedy,
 					})
 					continue
 				}
-				out = append(out, PlanFinding{
+				f := PlanFinding{
 					ID: "endpoint.amneziawg.userspace", Setting: "engine", Item: name(e),
 					Requested: "native AmneziaWG", Effective: "amneziawg-go",
 					Severity: platform.SeverityDegraded, Reason: u.Code, Blocks: platform.BlocksNothing,
 					Detail: "This connection runs on WayHop's userspace AmneziaWG (amneziawg-go) because " + u.Reason +
 						". It works, with less throughput than a native tunnel.",
 					Remedy: u.Remedy,
-				})
+				}
+				if keeneticHost {
+					if detail, remedy, ok := keeneticNativeFirst(u, true); ok {
+						f.Detail, f.Remedy = detail, remedy
+					}
+				}
+				out = append(out, f)
 				continue
 			}
 			// Set to run on amneziawg-go where no native lane carries it - the generic path, the demo:
@@ -1215,6 +1320,37 @@ func (s *Server) endpointFindings(prof model.Profile, capset platform.Capability
 					})
 				}
 				continue
+			}
+			// WayHop runs it itself on OpenWrt, on the kernel module or on amneziawg-go, as the plugin
+			// decides. netifd's handler or the awg tools say nothing of that: with them and no module, the
+			// review was silent and the connection did not come up.
+			if s.detectedPlatform() == platform.OpenWrt && !s.config().Demo && !s.routerMakesTunnels() {
+				d := plugin.AWGDecision(s.awgHostProbe(), false, e)
+				why, _, _ := strings.Cut(d.Reason, ";")
+				switch {
+				case d.Path == awg.PathUserspace && !s.awgUserspaceInstalled():
+					out = append(out, PlanFinding{
+						ID: "endpoint.engine.amneziawg_go", Setting: "engine", Item: name(e),
+						Requested: "amneziawg-go", Effective: "not started",
+						Severity: platform.SeverityBlocked, Reason: platform.ReasonMissingBinary,
+						Blocks: platform.BlocksFeature,
+						Detail: "This connection runs on WayHop's userspace AmneziaWG because " + why +
+							", and amneziawg-go is not installed, so it cannot come up.",
+						Remedy: "Install AmneziaWG 3 (amneziawg-go) through the Updater, or disable the connection.",
+					})
+				case d.Path == awg.PathUnavailable:
+					out = append(out, PlanFinding{
+						ID: "endpoint.engine.amneziawg", CapabilityID: platform.CapEngineAmneziaWG,
+						Setting: "engine", Item: name(e), Requested: "amneziawg", Effective: "not started",
+						Severity: platform.SeverityBlocked, Reason: platform.ReasonMissingBinary,
+						Blocks: platform.BlocksFeature,
+						Detail: "This connection cannot come up: " + why + ".",
+						Remedy: "Install AmneziaWG (the awg tools or the platform package), or disable the connection.",
+					})
+				}
+				if d.Path != awg.PathKernel {
+					continue
+				}
 			}
 			if capset.Usable(platform.CapEngineAmneziaWG) || s.pluginBinaryPresent("awg") || s.pluginBinaryPresent("awg-quick") {
 				continue
@@ -1290,7 +1426,7 @@ func (s *Server) awgTransitionFindings(prof model.Profile, capset platform.Capab
 	userspace map[string]nativeplan.UserspaceEndpoint, moves map[string]string) []PlanFinding {
 	var out []PlanFinding
 	p := s.detectedPlatform()
-	nativePlan := p == platform.OpenWrt || p == platform.Keenetic
+	nativePlan := s.routerMakesTunnels()
 	running := s.awgRunningOnUserspace()
 	var probe awg.Probe
 	if len(running) > 0 {
@@ -1497,14 +1633,14 @@ func (s *Server) planPlatform() planPlatform {
 	return out
 }
 
-// foldFindings groups the raw findings by (id, severity, blocks) — the id already names the code and
-// setting — names the affected objects in items[] and applies the acknowledgement policy: a hard
+// foldFindings groups the raw findings by (id, severity, blocks), and by cause where one id has several (fold):
+// the id already names the code and setting. It names the affected objects in items[] and applies the acknowledgement policy: a hard
 // blocker is never acknowledgeable, a feature-level finding needs one, and everything else —
 // privacy findings included — is informational. Blockers come first, then acknowledgements, then
 // notes. (This said "a feature-level OR PRIVACY finding needs one" long after the code stopped
 // asking for a privacy signature; the reasoning for that is spelled out at the branch below.)
 func foldFindings(raw []PlanFinding, acked func(id string) bool) []Finding {
-	type key struct{ id, severity, blocks string }
+	type key struct{ id, severity, blocks, fold string }
 	order := make([]key, 0, len(raw))
 	groups := make(map[key]*Finding, len(raw))
 	// argsOf: per group, each item's own args. One finding class can name a different value per object
@@ -1520,9 +1656,9 @@ func foldFindings(raw []PlanFinding, acked func(id string) bool) []Finding {
 		// A privacy finding is INFORMATION: the configuration works exactly as asked and discloses
 		// something while doing it. It is not promoted to "blocks a feature": demanding a signature per
 		// disclosure the operator never asked to change adds checkboxes, not information.
-		k := key{f.ID, severity, blocks}
+		k := key{f.ID, severity, blocks, f.fold}
 		item := f.Item
-		if item == "" && f.Setting != "" && f.Setting != f.ID {
+		if item == "" && f.Setting != "" && f.Setting != f.ID && f.Tech == "" {
 			item = f.Setting
 		}
 		if len(f.Args) > 0 {
@@ -1565,7 +1701,7 @@ func foldFindings(raw []PlanFinding, acked func(id string) bool) []Finding {
 			AckRequired: blocks == platform.BlocksFeature && severity != platform.SeverityPrivacy,
 			Title:       title, Detail: detail, Remedy: remedy, Count: 1, Items: []string{},
 			Fix:       f.Fix,
-			DetailTpl: detailTpl, RemedyTpl: remedyTpl,
+			DetailTpl: detailTpl, RemedyTpl: remedyTpl, Tech: f.Tech,
 		}
 		if detailTpl != "" || remedyTpl != "" {
 			g.Args = f.Args
@@ -1791,6 +1927,8 @@ func findingTemplate(f PlanFinding) (code, title, detail, remedy string) {
 		return "PROFILE_INVALID", "The configuration is invalid",
 			"At least one enabled configuration object is incomplete or inconsistent.",
 			"Correct or disable the affected object, then review again."
+	case f.ID == "endpoint.peers.first_only":
+		return "TUNNEL_FIRST_SERVER_ONLY", "Only the first server is used", f.Detail, f.Remedy
 	case f.ID == "dns.port_busy":
 		return "DNS_PORT_BUSY", "The DNS port is taken",
 			"Answering devices needs this port on the router, and another program already holds it, so sing-box would not start.",
@@ -1803,10 +1941,50 @@ func findingTemplate(f PlanFinding) (code, title, detail, remedy string) {
 		return "DNS_SERVE_CLIENTS_NOT_WIRED", "Devices do not ask WayHop's resolver",
 			"WayHop answers on the address shown, but it does not change dnsmasq on OpenWrt, so devices keep the router's own upstreams.",
 			"In DHCP and DNS, forward to the address shown and ignore the resolv file, or switch answering devices off."
+	case f.ID == "dns.serve_clients.other_upstreams":
+		return "DNS_SERVE_CLIENTS_OTHER_UPSTREAMS", "The router also asks other DNS servers",
+			"The router's dnsmasq passes names to WayHop, but to the servers shown as well, and takes whichever answer comes. Such names bypass your DNS rules and encrypted DNS, and those under a kill switch can be looked up by the provider.",
+			"In LuCI under DHCP and DNS, turn on \"Ignore resolv file\" and leave WayHop's address as the only DNS forwarding."
 	case f.ID == "dns.serve_clients.still_forwarded":
 		return "DNS_SERVE_CLIENTS_STILL_FORWARDED", "dnsmasq still forwards to WayHop's resolver",
 			"Answering devices is being switched off, but OpenWrt's dnsmasq forwards to the address shown and ignores its own upstreams, so after this Apply every lookup in the house would fail.",
 			"In DHCP and DNS, remove the forward to the address shown and use the resolv file again, then apply; or keep answering devices on."
+	case f.ID == "dns.rule.takes_every_name":
+		return "DNS_RULE_TAKES_EVERY_NAME", "A DNS rule takes every name",
+			"A DNS rule uses a list in which some rules are IP addresses alone. A name being looked up has no address yet, so the DNS rule takes every name at home, not only the list's: Block refuses them all, and a DNS server set in the rule is asked for each of them first.",
+			"Use a list of names in the DNS rule, or type the names into the rule. Keep the list with addresses for routing."
+	case f.ID == "dns.list_own.idle":
+		return "LIST_DNS_NOT_WORKING", "A list's names are not looked up through its exit",
+			"The list asks for that, and here it cannot be done: the list is for some devices only or holds no names, DNS management or answering clients is off, or no resolver can be asked through that exit. The list's names are looked up like all others.",
+			"Open the list on the Routing page: the tick says what is missing. Or clear the tick."
+	case f.ID == "dns.rule.local_loop":
+		return "DNS_RULE_LOCAL_LOOP", "Names go round between WayHop and the router",
+			"These names are sent to the router's own resolver (Device resolver). It passes every name to WayHop, WayHop asks it again, and nobody answers: the names do not open on any device.",
+			"On the DNS page choose another DNS server for them. Or, in LuCI under DHCP and DNS, give the router's resolver a server of its own for these names."
+	case f.ID == findingDeviceMoved:
+		return "DEVICE_ADDRESS_CHANGED", "A device has a new address",
+			"The device group knows the device by its old address. The proxy core tells devices by their address alone, so the group's lists no longer apply to this device there, and they apply to whichever device gets the old address.",
+			"Open the device group, enter the new address, then apply. To keep the address from changing again, reserve it for the device in the router's DHCP settings."
+	case f.ID == findingFirewallUncopied:
+		return "FIREWALL_RULE_NOT_KEPT", "A firewall rule does not reach the proxy core",
+			"The proxy core takes the devices' traffic before the router's firewall sees it. WayHop keeps the core off what the firewall blocks, but not for the rule shown: it uses an IP set or a limit. What it blocks goes through the core.",
+			"Write the devices or addresses into the rule itself instead of the IP set."
+	case f.ID == findingFirewallNoWay:
+		return "FIREWALL_NO_WAY_OUT", "The firewall keeps this network off the provider, the proxy core does not",
+			"The router's firewall does not forward the network shown to the provider, but the proxy core carries its traffic all the same: what your lists send directly leaves by the provider.",
+			"To keep the network off the provider, send the default route to a tunnel with a kill switch. Otherwise allow forwarding from it to wan in the firewall (LuCI: Network, Firewall)."
+	case f.ID == "dns.resolver_loop":
+		return "DNS_RESOLVER_LOOP", "DNS waits for a tunnel that waits for DNS",
+			"The DNS server shown looks up the names of your connections' servers, and it is itself reached through a connection whose server is given by name. After a restart neither can start: no tunnel, and no DNS through it.",
+			"Add an encrypted DNS server given by its IP address (DNS over HTTPS or TLS), or enter the connection's server as an IP address. If the core override sets default_domain_resolver, name a server there that needs no tunnel."
+	case f.ID == "dns.rule.rebind":
+		return "DNS_RULE_REBIND", "Private addresses may be dropped from the answers",
+			"A DNS rule asks an office resolver for these names. If they lead to private addresses, the router's dnsmasq removes them from the answer (rebind protection), and the names do not open on your devices.",
+			"In LuCI under DHCP and DNS, add the names to the domains that may answer with private addresses (rebind_domain)."
+	case f.ID == "dns.upstream_in_kill_switch":
+		return "DNS_UPSTREAM_IN_KILL_SWITCH", "The router reaches a kill-switched address through the provider",
+			"The router's own resolver asks the DNS server shown, and a list under a kill switch holds its address. The list covers your devices' traffic, not the router's own questions, so these leave through the provider.",
+			"On the DNS page turn on \"Answer clients through these encrypted resolvers\" and let the router's resolver ask WayHop, or give it another DNS server."
 	case f.ID == "endpoint.credential":
 		return "Connection has no credential", "Connection cannot authenticate",
 			"An enabled connection is missing the secret its protocol authenticates with.",
@@ -1974,6 +2152,10 @@ func findingTemplate(f PlanFinding) (code, title, detail, remedy string) {
 		return "CORE_UNAVAILABLE", "The proxy core is unavailable",
 			"This datapath needs the configured sing-box core, but it cannot be run.",
 			"Install or repair the configured sing-box core, or choose a native-only datapath."
+	case f.ID == "endpoint.external.missing":
+		return "NATIVE_TUNNEL_MISSING", "The router's own tunnel is not running",
+			"This connection goes through a tunnel that the router itself runs, and no such tunnel is running on this router now. It may be switched off or deleted, or these settings may come from another router.",
+			"Turn the tunnel on in the router's settings, or switch this connection off on the Connections page."
 	case f.ID == "endpoint.external.keenetic_identity":
 		return "NATIVE_ADOPTION_INCOMPLETE", "Native Keenetic tunnel needs re-adoption",
 			"An enabled native exit predates the captured KeeneticOS ownership and NDM identity required for safe Apply.",
@@ -2047,6 +2229,38 @@ func findingTemplate(f PlanFinding) (code, title, detail, remedy string) {
 		return "CORE_OVERRIDE_INVALID", "The core override cannot be applied",
 			"The core override in config.json is not one WayHop can apply.",
 			"Correct the core override in Settings, or clear it."
+	case f.ID == findingKeeneticUncarried:
+		return "KEENETIC_NOT_ROUTED", "KeeneticOS cannot route part of this",
+			"KeeneticOS routes by address. It cannot tell what a rule matches by name, country set or port, what a remote rule-set list holds, or which devices a group without addresses means, and nothing else on the router carries that: it goes to the provider.",
+			"Put the addresses and names into a routing list (its own entries or a text feed) and send that list to the connection."
+	case f.ID == findingKeeneticProxyLimit:
+		return "KEENETIC_PROXY_LIMIT", "Too many proxy exits for KeeneticOS",
+			"On KeeneticOS lists can use at most 8 proxy connections and groups at once. Past that a list goes to the provider, and a list under a kill switch is blocked.",
+			"Put several proxy connections into one group and send the lists to the group."
+	case f.ID == findingKeeneticFirst:
+		return "KEENETIC_FIRST_TUNNEL", "A list keeps its first tunnel",
+			"To choose the fastest tunnel for a list, KeeneticOS needs two or more WireGuard or AmneziaWG connections. The list goes through its first tunnel.",
+			"For a choice among proxies put them into a group and send the list to the group."
+	case f.ID == findingKeeneticMixed:
+		return "KEENETIC_MIXED_GROUP", "A group's proxies are not used for lists",
+			"The group has WireGuard or AmneziaWG connections and proxies. On KeeneticOS a list sent to it goes through the WireGuard and AmneziaWG connections only: the proxies do not take over when those are down.",
+			"Put the proxies into a group of their own and send the list there."
+	case f.ID == findingKeeneticDefault:
+		return "KEENETIC_DEFAULT_PROXY", "Traffic no list names goes to the provider",
+			"The default route is a proxy. KeeneticOS sends a proxy only what a routing list or an address rule names; all other traffic leaves by the provider.",
+			"Name what should use the proxy in routing lists."
+	case f.ID == findingKeeneticListsMiss:
+		return "KEENETIC_LISTS_UNROUTED", "Your lists do not reach your devices in this mode",
+			"In this routing mode KeeneticOS carries only lists of addresses, for all devices, into its own WireGuard and AmneziaWG connections. A list or rule here has site names, chosen devices, a downloaded rule set or a proxy connection, so the devices at home go past all of them.",
+			"In Settings, Routing mode, choose the mode that ends with (hybrid)."
+	case f.ID == findingKeeneticNamesNoTool:
+		return "KEENETIC_NAMES_NO_DNSMASQ", "Site names need dnsmasq on this router",
+			"KeeneticOS routes by address. WayHop learns the addresses of the sites in a list from dnsmasq, and it is not installed.",
+			"Install the package dnsmasq-full from Entware and let it answer the router's DNS, or switch the list off. Lists of addresses work without it."
+	case f.ID == findingKeeneticNamesNotRead:
+		return "KEENETIC_NAMES_PAST_DNSMASQ", "Site names do not reach WayHop on this router",
+			"dnsmasq is installed, but it does not answer the router's DNS or does not read WayHop's file, so WayHop does not learn the addresses of the sites in the list and they go to the provider.",
+			"Let dnsmasq answer the router's DNS and read the folder /opt/etc/dnsmasq.d, then review again. Lists of addresses work without it."
 	case f.ID == "kernel_plane.fallback":
 		return "KERNEL_RULE_FALLBACK", "Rules use the userspace fallback",
 			"The kernel plane cannot carry these rules, so the TUN handles them instead.",
@@ -2067,6 +2281,10 @@ func findingTemplate(f PlanFinding) (code, title, detail, remedy string) {
 		return "LIST_OVERLAP_HANDOFF", "A domain list shares addresses with another list",
 			"The shared addresses follow the other list; the domain list's own names keep their exit through sing-box.",
 			"Nothing is required."
+	case strings.HasPrefix(f.Setting, findingFakeIPOverlap+":"):
+		return "LIST_FAKEIP_OVERLAP", "One site is in a FakeIP list and in another list",
+			"A FakeIP list gives its sites addresses of their own, and another list names one of them too.",
+			"Keep each name in one list, or turn FakeIP on for both."
 	case strings.HasPrefix(f.Setting, findingSharedCDN+":"):
 		return "LIST_SHARED_CDN", "A direct domain list resolves to shared CDN addresses",
 			"A list sent direct acts on addresses, and these addresses serve many other sites.",
@@ -2075,6 +2293,10 @@ func findingTemplate(f PlanFinding) (code, title, detail, remedy string) {
 		return "KILLSWITCH_BACKSTOP_CAP", "The kill switch backstop would exceed its cap",
 			"The kill-switched lists need more blackhole routes than the backstop may hold.",
 			"Make the kill-switched lists smaller, or raise kill_switch_backstop_max in config.json."
+	case f.ID == findingGuardRemoteOver:
+		return "KILLSWITCH_LIST_TOO_LARGE", "A kill-switched list does not fit into the kill switch",
+			"The kill switch keeps its own copy of at most 100000 addresses and prefixes of downloaded lists, and these do not fit beside the others. While the router boots, and whenever the routing rules are lost, their traffic would go to the provider.",
+			"Take a smaller source for one of the kill-switched lists, or switch the kill switch off for the group of one of them."
 	case f.Setting == findingBackstopNear:
 		return "KILLSWITCH_BACKSTOP_NEAR_CAP", "The kill switch backstop is close to its cap",
 			"The kill-switched lists use most of the routes the backstop may hold.",
@@ -2083,6 +2305,34 @@ func findingTemplate(f PlanFinding) (code, title, detail, remedy string) {
 		return "KILLSWITCH_DNS_INTERCEPT", "A kill-switched list of names needs DNS interception",
 			"A list of names is routed by the addresses the router's resolver learns; a device asking its own resolver walks past it.",
 			"Turn on DNS interception with encrypted DNS refused, or make the list one of addresses only."
+	case f.ID == findingHeldExemption:
+		return "KILLSWITCH_OVER_DEVICE", "A kill switch outranks a device sent past the VPN",
+			"A list sends chosen devices past the VPN, and some of its addresses are also in a list under a kill switch. For those addresses the kill switch decides: the devices use the VPN there too, and get no answer while it is down.",
+			"Nothing is required if that is what you want. Otherwise take the shared addresses out of one of the lists."
+	case f.ID == findingDefaultUnheld:
+		return "KILLSWITCH_DEFAULT_UNHELD", "The kill switch does not hold the default route",
+			"The router's kernel holds the addresses of lists and rules, not \"everything else\": while the proxy core is not running, and always in fast mode or on KeeneticOS, the traffic no list names leaves by the provider.",
+			"Put what must never leave by the provider into a routing list with its addresses, or accept that the default route is not held."
+	case f.ID == findingCoreOnly:
+		return "KILLSWITCH_CORE_ONLY", "KeeneticOS cannot hold a kill-switched rule or list",
+			"KeeneticOS routes and blocks by address. What a rule matches by name, country set or port, and what a remote rule-set list holds, it cannot tell, so that traffic would leave by the provider past the kill switch.",
+			"Put the addresses and names into a routing list (its own entries or a text feed) instead, or switch the kill switch off for its group."
+	case f.ID == findingModeUnheld:
+		return "KILLSWITCH_MODE_UNHELD", "The kill switch is not enforced in this routing mode",
+			"In this routing mode WayHop installs nothing in the router's kernel that holds the traffic: while the proxy core is not running it goes to the provider.",
+			"In Settings set the routing mode to hybrid."
+	case f.ID == findingDirectMember:
+		return "KILLSWITCH_DIRECT_MEMBER", "A kill switch keeps the provider's connection out of a group",
+			"The group has the provider's own connection among its members, and a kill switch covers it. The kill switch wins: the group uses its tunnels only.",
+			"Take the direct connection out of the group, or switch the kill switch off."
+	case f.ID == findingDeviceMACOnly:
+		return "KILLSWITCH_DEVICE_MAC_ONLY", "The proxy core cannot tell a device by its MAC address",
+			"The proxy core carries this list or rule, so the device never gets the proxy here. On OpenWrt the kill switch blocks what the device sends to the addresses named here. Its traffic to domain names leaves by the provider.",
+			"Give the device a fixed IP address and add it next to the MAC address, or send the list to a WireGuard or AmneziaWG connection."
+	case f.ID == findingDeviceV4Only:
+		return "KILLSWITCH_DEVICE_V4_ONLY", "The kill switch does not cover a device's IPv6",
+			"A device is known by its IPv4 address alone. Nothing tells which IPv6 traffic is that device's, so its IPv6 to the kill-switched destinations leaves by the provider.",
+			"Add the device's MAC address."
 	case f.Setting == findingBackstopBypass:
 		return "KILLSWITCH_BYPASS_OVERLAP", "A tunnel server is inside a kill-switched list",
 			"The router reaches it; a LAN device connecting to it directly is blocked by the kill switch.",
@@ -2091,6 +2341,10 @@ func findingTemplate(f PlanFinding) (code, title, detail, remedy string) {
 		return "KILLSWITCH_BACKSTOP_SCOPED", "A kill switch for some devices only cannot be enforced on KeeneticOS",
 			"The kill switch's backstop holds traffic by interface, not by device: while KeeneticOS rebuilds its firewall and while the router boots, a device-scoped kill-switched list or source-matching rule would reach the provider.",
 			"Apply the list or rule to all devices, or switch the kill switch off for its group."
+	case strings.HasPrefix(f.Setting, findingKillSwitchNoPlane+":") || f.ID == findingKillSwitchNoPlane:
+		return "KILLSWITCH_NO_PLANE", "The kill switch cannot be enforced in this routing mode",
+			"KeeneticOS sends these lists by an ordinary route here, and nothing holds the traffic when it is gone: while the tunnel is off, or not up yet after a reboot, it would go to the provider.",
+			"In Settings set the routing mode to «All traffic passes through WayHop» (hybrid); it needs ipset and iptables from Entware. Or switch the kill switch off for the group."
 	case f.Setting == findingKillSwitchNeedsOpt || f.ID == findingKillSwitchNeedsOpt:
 		return "KILLSWITCH_NEEDS_OPT", "The kill switch needs the Entware volume",
 			"If /opt does not mount after a reboot there is no kill switch: the router sends the kill-switched traffic and its DNS by the provider.",
@@ -2111,6 +2365,10 @@ func findingTemplate(f PlanFinding) (code, title, detail, remedy string) {
 		return "DNS_PATH_MISMATCH", "DNS and traffic use different exits",
 			"At least one routing list resolves names through a different exit from its traffic.",
 			"Align the DNS and traffic detours for the affected routing lists."
+	case f.ID == findingHomeLeftOut:
+		return "HOME_LEFT_OUT", "Your lists will stop working at home",
+			"In this mode devices at home do not use your lists and tunnels. Only apps set up to use the router's proxy do.",
+			"If you do not want that, choose another routing mode in Settings."
 	case f.Setting == "routing_mode" || strings.HasPrefix(f.ID, "routing_mode="):
 		return "ROUTING_MODE_UNAVAILABLE", "Routing mode cannot work as requested",
 			"The selected routing mode is not fully supported by this router.",
@@ -2189,12 +2447,16 @@ func (s *Server) preflightFor(c config.Config, prof model.Profile, caps platform
 	keenetic := platform.Platform(caps.Platform) == platform.Keenetic
 	carries := keenetic && keeneticKernelPlaneCarriesLists(in.RoutingMode)
 	var live func(string) []netip.Prefix
+	var devices map[string]string // the devices NDM gives its tunnels, as Apply compiles with them
 	if carries {
 		live = s.liveSetMembers()
+		devices = s.reviewKeeneticDevices(&prof)
 	}
-	review := append(keeneticKillSwitchPreflight(c, prof, carries), keeneticOverlapPreflight(prof, carries, live)...)
+	review := append(keeneticKillSwitchPreflight(c, prof, carries, devices), keeneticOverlapPreflight(prof, carries, live, devices)...)
 	if carries {
 		review = append(review, leakedFlowsFinding(s.leaks.counts())...)
+	} else if keenetic {
+		review = append(review, keeneticKillSwitchNoPlane(prof)...)
 	}
 	for _, u := range review {
 		dup := false
@@ -2202,6 +2464,9 @@ func (s *Server) preflightFor(c config.Config, prof model.Profile, caps platform
 			dup = dup || have.Setting == u.Setting
 		}
 		if !dup {
+			if u.Note == nil {
+				u.Note = &platform.Note{} // the finding template's texts
+			}
 			out = append(out, u)
 		}
 	}
@@ -2270,6 +2535,11 @@ func evaluatePlanFindings(capset platform.CapabilitySet, pf []platform.Unsupport
 		if strings.HasPrefix(f.Setting, findingOverridden+":") {
 			f.Blocks = platform.BlocksApply // a kill switch is never acknowledgeable away
 		}
+		if strings.HasPrefix(f.Setting, findingKillSwitchNoPlane+":") {
+			f.Item = strings.TrimPrefix(f.Setting, findingKillSwitchNoPlane+":")
+			f.ID = findingKillSwitchNoPlane
+			f.Blocks = platform.BlocksApply
+		}
 		if strings.HasPrefix(f.Setting, findingBackstopScoped+":") {
 			f.Item = strings.TrimPrefix(f.Setting, findingBackstopScoped+":")
 			f.ID = findingBackstopScoped
@@ -2278,6 +2548,17 @@ func evaluatePlanFindings(capset platform.CapabilitySet, pf []platform.Unsupport
 		// so its DNS finding is advice (dnsPathUnsupported), never a refusal.
 		if _, policy := model.NDMPolicyName(f.Requested); policy && strings.HasPrefix(f.Setting, "dns_path:") {
 			f.Blocks = platform.BlocksNothing
+		}
+		if strings.HasPrefix(f.Setting, findingFakeIPOverlap+":") {
+			f.Blocks = platform.BlocksFeature // one site, not the plane: a tick, not a refusal
+		}
+		// Reason and Remedy are composed English, and the panel showed them so in every language.
+		if n := u.Note; n != nil {
+			f.Tech, f.Detail, f.Remedy, f.Args = f.Detail, n.Text, n.Remedy, n.Args
+			f.Requested, f.Effective = "", ""
+			if n.Item != "" {
+				f.Item = n.Item
+			}
 		}
 		out = append(out, f)
 	}
@@ -2458,9 +2739,12 @@ func (s *Server) kernelPlaneFindings(cfg *config.Config, prof *model.Profile, nd
 	if err != nil {
 		return nil
 	}
-	var shadowed []PlanFinding
+	shadowed := heldExemptionFindings(prof, plan)
+	if s.detectedPlatform() == platform.Keenetic {
+		return append(keeneticPlaneFindings(mode, prof, plan, warns, opts.Devices), shadowed...)
+	}
 	if mode == "hybrid" && !opts.CollectDomainZones {
-		shadowed = blockNamesShadowedFindings(prof, plan)
+		shadowed = append(shadowed, blockNamesShadowedFindings(prof, plan)...)
 	}
 	if len(warns) == 0 {
 		return shadowed
@@ -2488,7 +2772,14 @@ func (s *Server) kernelPlaneFindings(cfg *config.Config, prof *model.Profile, nd
 				Blocks:    platform.BlocksFeature,
 			})
 		}
-		return out
+		return append(out, shadowed...)
+	}
+
+	// A list that leaves through a proxy connection has no other way than the core: nothing fell back.
+	// The note was the first thing a new user with one VLESS link read about a setup that works.
+	warns = slices.DeleteFunc(warns, func(w pbr.Warning) bool { return w.ProxyExit })
+	if len(warns) == 0 {
+		return shadowed
 	}
 
 	// hybrid: the kernel routes what it can and the capture-all TUN carries the rest, so this IS
@@ -2582,6 +2873,7 @@ func blockNamesShadowedFindings(prof *model.Profile, plan *pbr.Plan) []PlanFindi
 // it reads the store, the record and the cached capability probe.
 func (s *Server) handleApplyPlan(w http.ResponseWriter, r *http.Request) {
 	refresh := r.URL.Query().Get("refresh") == "1" || r.URL.Query().Get("refresh") == "true"
+	s.learnDNSLists(r.Context())
 	plan, err := s.buildPlan(r.Context(), refresh)
 	if err != nil {
 		writeErrNoStore(w, http.StatusServiceUnavailable, "the plan could not be built: "+err.Error())

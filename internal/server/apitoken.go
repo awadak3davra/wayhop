@@ -27,6 +27,8 @@ const (
 	apiScopeRead    = "read"
 	apiScopeWrite   = "write"
 	apiTokenNameMax = 40
+
+	apiTokenPrincipal = "token:" // before the token's name in authPrincipalContextKey
 )
 
 type routeInfo struct {
@@ -45,6 +47,12 @@ func bearerToken(r *http.Request) (token string, present bool) {
 		return "", false
 	}
 	return strings.TrimSpace(rest), true
+}
+
+// byAPIToken reports a request requireAuth let in for its token. A user name holds no colon.
+func byAPIToken(r *http.Request) bool {
+	principal, _ := r.Context().Value(authPrincipalContextKey{}).(string)
+	return strings.HasPrefix(principal, apiTokenPrincipal)
 }
 
 func apiTokenHash(raw string) string {
@@ -127,17 +135,16 @@ func (s *Server) handleTokenCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	bufferAuthBody(r)
-	s.auth.loginMu.Lock()
-	defer s.auth.loginMu.Unlock()
 	if !s.auth.configured() {
 		writeAuthError(w, http.StatusForbidden, AuthCodeSetupRequired, "set a panel password first: without one every request is let in and a token means nothing")
 		return
 	}
 	ip := s.authClientIP(r)
-	if !s.auth.throttle(r.Context(), ip) {
-		writeAuthError(w, http.StatusTooManyRequests, AuthCodeRateLimited, "too many attempts; try again later")
+	if wait := s.auth.admit(r.Context(), ip); wait > 0 {
+		writeRateLimited(w, wait)
 		return
 	}
+	defer s.auth.loginMu.Unlock()
 	var req apiTokenCreateRequest
 	dec := json.NewDecoder(io.LimitReader(r.Body, authCredentialMaxBytes+1))
 	dec.DisallowUnknownFields()

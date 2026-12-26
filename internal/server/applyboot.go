@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"log"
+	"os"
 	"path/filepath"
 	"strconv"
 	"time"
@@ -83,6 +84,7 @@ func (s *Server) StartApply(ctx context.Context, startupConfigPath string) {
 	if s.detectedPlatform() == platform.Keenetic && !s.config().Demo && s.nativeOperations == nil {
 		s.nativeOperations = keeneticProductionNativeOperations()
 	}
+	s.adoptInFlightOnBoot()
 	if live := s.liveRevision(); live != nil {
 		// A daemon restart leaves the Test plane's flows behind. After a reboot the table holds only
 		// flows the committed plane marked, which the flush judges consistent and keeps.
@@ -99,8 +101,10 @@ func (s *Server) StartApply(ctx context.Context, startupConfigPath string) {
 	if s.monitor != nil {
 		s.monitor.SetNativeInterfaceResolver(s.currentNativeInterfaceBindings)
 		s.monitor.SetKernelGroupResolver(s.selfSwitchingGroups)
+		s.monitor.SetNameNotFound(s.tunnelNameMissing)
 	}
 	s.removeStaleCoreTemps()
+	s.settlePanelFiles()
 	s.noteCoreLeftoverRecord()
 	s.reapStrayCore()
 	s.reapStrayPlugins()
@@ -127,9 +131,13 @@ func (s *Server) StartApply(ctx context.Context, startupConfigPath string) {
 	go s.listFailoverLoop(ctx)
 	// The core's "in order" groups: selectors the daemon moves in order (coreorder.go).
 	go s.coreOrderLoop(ctx)
+	// The router's own firewall over the core's capture, after each fw4 reload (corefirewall.go).
+	go s.coreFirewallLoop(ctx)
 	// Carried tunnels' carrier failover (underlay.go): KeeneticOS only, idle without a carrier.
 	go s.underlayLoop(ctx)
 	go s.coreRestartLoop(ctx)
+	// The servers of WireGuard connections inside the core that are called by name (tunnelnames.go).
+	go s.tunnelNamesLoop(ctx)
 	// The addresses of kill-switched names on the nft plane, on a faster timer than the reconcile
 	// pass (killswitchlearn.go). Idle wherever there is no such plan.
 	go s.learnNamesLoop(ctx)
@@ -170,8 +178,8 @@ func (s *Server) reapStrayCore() {
 }
 
 // removeStaleCoreTemps deletes what a crash left beside the live core config: a half-written
-// replacement of the config or of its fail-safe copies (.bak, .good), and the candidate `sing-box
-// check` was validating. Each is a full config with endpoint keys that nothing else would ever remove.
+// replacement of the config or of its fail-safe copies (.bak, .good), and the candidates `sing-box
+// check` was validating, an Apply's and a connection check's. Each is a full config with endpoint keys that nothing else would ever remove.
 // It runs before converge, the HTTP server, the watchdog and the update loop exist, so no write there
 // is in flight.
 func (s *Server) removeStaleCoreTemps() {
@@ -183,6 +191,7 @@ func (s *Server) removeStaleCoreTemps() {
 		atomicfile.RemoveStale(p)
 	}
 	atomicfile.RemoveStaleMatching(filepath.Dir(live), coreCheckStagePrefix+"*")
+	atomicfile.RemoveStaleMatching(os.TempDir(), endpointCheckPattern)
 }
 
 // convergeOnBoot re-executes the committed materialization: the adapters are idempotent (NDM blocks
@@ -425,7 +434,7 @@ func (s *Server) rollbackLiveOnBootOnce(ctx context.Context, live *appliedRevisi
 		}
 		return true, nil
 	}
-	if plane, err := s.rollbackTo(ctx, s.productionExecOps(), s.rollbackBase(), &live.Materialization); err != nil {
+	if plane, err := s.rollbackLiveLocked(ctx, live); err != nil {
 		// Keep the record and mark it with how far it got: the reconcile loop must keep the plane the
 		// rollback left rather than reinstall the Test's over a committed one, or the committed one
 		// under the Test's core; and Keep must not save a half-undone Test.
@@ -507,7 +516,12 @@ func (s *Server) reconcileKernelPlane(ctx context.Context) {
 	// Also read under the lock: a rollback that failed while this tick waited marks the record before
 	// it lets go of applyMu, and a baseline read before that still named the Test it was undoing.
 	base := s.supervisedBaseline()
-	if base == nil || !base.Materialization.known() || base.Materialization.Kernel.Action != ExecutionEnsurePresent {
+	if base == nil || !base.Materialization.known() {
+		return
+	}
+	// Last, with the plane back in place, and before applyMu is let go.
+	defer s.reconcileCoreRules(ctx, base.Materialization.Core)
+	if base.Materialization.Kernel.Action != ExecutionEnsurePresent {
 		return
 	}
 	ops := s.productionExecOps()

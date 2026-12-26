@@ -3,7 +3,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/tls"
 	"flag"
 	"fmt"
 	"io"
@@ -78,8 +80,9 @@ func main() {
 	// First, before anything can spawn a child: see loaderenv.go for why a static daemon must not
 	// hand Entware's library path to the firmware binaries it runs.
 	dropInheritedLoaderPath()
+	useEntwareRoots()
 	// The panel's log view reads WayHop's own lines from memory (internal/logring).
-	log.SetOutput(io.MultiWriter(os.Stderr, logring.Daemon))
+	log.SetOutput(logring.Entries(io.MultiWriter(os.Stderr, logring.Daemon)))
 	// Before anything resolves a name: the core guard may need WayHop's own lookups to leave dnsmasq.
 	server.InstallRouterResolver()
 	var (
@@ -99,12 +102,30 @@ func main() {
 		return
 	}
 
-	// Non-daemon subcommands: `wayhop import <link>`, `wayhop gen <link>`, `wayhop routing-off`.
+	// Non-daemon subcommands: `wayhop import <link>`, `wayhop gen <link>`, `wayhop routing-off`,
+	// `wayhop reset-password`.
 	if args := flag.Args(); len(args) > 0 {
 		if args[0] == "routing-off" {
 			// Needs --config, which runTool's subcommands do not.
 			if err := runRoutingOff(*configPath); err != nil {
 				log.Fatalf("routing-off: %v", err)
+			}
+			return
+		}
+		if args[0] == "reset-password" {
+			path := installedConfig(*configPath)
+			flag.Visit(func(f *flag.Flag) {
+				if f.Name == "config" {
+					path = *configPath
+				}
+			})
+			run := runResetPassword
+			if len(args) > 1 && args[1] == "stopped" { // from its own script, resetScript
+				run = func(path string) error { return storeNewPassword(path, os.Stdout) }
+			}
+			if err := run(path); err != nil {
+				fmt.Fprintln(os.Stderr, "wayhop reset-password:", err)
+				os.Exit(1)
 			}
 			return
 		}
@@ -208,6 +229,11 @@ func main() {
 	// coalesce their writes under it.
 	ramdir.Shared.Configure(int64(cfg.Flash.RAMBudgetMB)<<20, int64(cfg.Flash.MinFreeMB)<<20)
 	if !cfg.Demo {
+		if os.Geteuid() == 0 {
+			if err := binstore.ClaimRunDir(binstore.DefaultRunDir); err != nil {
+				log.Printf("wayhop: %v", err)
+			}
+		}
 		if rd := ramdir.MustResolveOrLog(cfg.Flash.RuntimeDir); rd != "" {
 			atomicfile.SetRAMDirs(rd, binstore.DefaultRunDir)
 		}
@@ -235,6 +261,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("server store: %v", err)
 	}
+	leaveTerminal()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -280,15 +307,17 @@ func main() {
 	go supervise(ctx, "route hints", srv.RouteHintLoop)          // sites that hang directly: counted in RAM, checked a few times an hour
 	srv.StartTelegram(ctx)                                       // the Telegram bot, when enabled in Settings (off by default)
 	go supervise(ctx, "auto update", srv.AutoUpdateLoop)         // opt-in binary update, serialized with Apply
+	go supervise(ctx, "panel certificate", srv.PanelACMELoop)    // the panel's own certificate, when WayHop obtains it
 	// The Telegram bridge (tg-ws-proxy) on the LAN, when enabled (off by default); the shutdown below
 	// waits for its loop before StopAll.
 	bridgeDone := srv.StartTelegramBridge(ctx)
 	// Crash-restart supervision for sing-box (+ best-effort engine plugins).
 	wdDone := make(chan struct{})
 	go func() { srv.Watchdog().Run(ctx); close(wdDone) }()
+	handler := srv.Handler() // one chain for both listeners: their rate limits and sessions are shared
 	httpSrv := &http.Server{
 		Addr:              cfg.Listen,
-		Handler:           srv.Handler(),
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second, // bounds a slow-HEADERS slowloris
 		// The panel's own requests carry a few hundred bytes of headers. The default of 1 MiB let one
 		// request line hold a megabyte of path, which the daemon then parsed, cleaned and logged.
@@ -306,19 +335,32 @@ func main() {
 	// as soon as Shutdown begins.
 	httpSrv.RegisterOnShutdown(srv.BeginShutdown)
 
+	// The panel's port also answers TLS (splitlisten.go): plain requests go to httpSrv, TLS to this
+	// server, with the certificate in service at the handshake (none yet: the handshake fails and plain
+	// HTTP is unaffected).
+	samePortTLS := panelTLSServer(srv, handler, httpSrv, srv.PanelTLSConfig())
+	// The full identity, not just the version: a router running a build nobody can trace back to a
+	// commit is exactly what the audit found, and the log is where an operator looks first.
+	log.Printf("wayhop %s listening on %s (demo=%v)", version.Get(), cfg.Listen, cfg.Demo)
+	ln, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		log.Fatalf("http server: %v", err)
+	}
+	// A bound on how many connections are held open, per client and in all, before the split, so a
+	// connection that has not said which protocol it speaks counts too.
+	plainLn, tlsLn := server.SplitTLS(server.LimitConns(ln), samePortTLS.TLSConfig)
 	go func() {
-		// The full identity, not just the version: a router running a build nobody can trace back to a
-		// commit is exactly what the audit found, and the log is where an operator looks first.
-		log.Printf("wayhop %s listening on %s (demo=%v)", version.Get(), cfg.Listen, cfg.Demo)
-		ln, err := net.Listen("tcp", cfg.Listen)
-		if err != nil {
-			log.Fatalf("http server: %v", err)
-		}
-		// ListenAndServe with a bound on how many connections are held open, per client and in all.
-		if err := httpSrv.Serve(server.LimitConns(ln)); err != nil && err != http.ErrServerClosed {
+		if err := httpSrv.Serve(plainLn); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("http server: %v", err)
 		}
 	}()
+	go func() {
+		// The listener hands over connections already wrapped in tls.Server: Serve, not ServeTLS.
+		if err := samePortTLS.Serve(tlsLn); err != nil && err != http.ErrServerClosed {
+			log.Printf("panel HTTPS on %s stopped: %v; the panel stays on plain HTTP", cfg.Listen, err)
+		}
+	}()
+	tlsSrv := servePanelTLS(cfg, srv, handler, httpSrv)
 
 	<-ctx.Done()
 	log.Println("shutting down…")
@@ -332,6 +374,10 @@ func main() {
 	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = httpSrv.Shutdown(shutCtx)
+	_ = samePortTLS.Shutdown(shutCtx)
+	if tlsSrv != nil {
+		_ = tlsSrv.Shutdown(shutCtx)
+	}
 	// Wait for the watchdog to stop ticking before tearing down the engine: an in-flight tick could
 	// otherwise (re)start sing-box right after we Stop it, orphaning a process that keeps the listen
 	// ports bound. tick() is fast, so this returns promptly.
@@ -342,6 +388,7 @@ func main() {
 	// running handler's context, and there is no WriteTimeout, so this is the only
 	// backstop for that apply-vs-shutdown race.
 	_ = sb.Shutdown()
+	srv.CleanupCoreAtExit()
 	// The bridge's loop too, for the same reason as the watchdog: a sync in flight could start a
 	// bridge after StopAll below. StopAll also closes the manager, so a handler that outlived the
 	// HTTP shutdown and syncs the bridge later starts nothing.
@@ -354,6 +401,74 @@ func main() {
 		log.Printf("store: flush feed caches: %v", err)
 	}
 	writebehind.FlushAll()
+}
+
+// servePanelTLS puts config.PanelTLS's certificate in service. The panel's own port then answers
+// TLS beside plain HTTP (which stays: the update verifier, the installers and the init scripts reach
+// the daemon on it), and panel_tls.listen, when set, adds an HTTPS-only port of its own. A
+// certificate that does not load, or a port that cannot be bound, leaves the panel as it was with a
+// log line: a renewal gone wrong must not lock the operator out. nil when there is no separate port.
+func servePanelTLS(cfg *config.Config, srv *server.Server, handler http.Handler, plain *http.Server) *http.Server {
+	t := cfg.PanelTLS
+	if t == nil {
+		return nil
+	}
+	if t.ACME == nil {
+		// The panel's own port serves it (SplitTLS above). Files that cannot be used yet are looked at
+		// again by PanelACMELoop, which puts them in service with no restart; a certificate WayHop obtains
+		// itself goes into service there too.
+		if pc, err := server.LoadPanelCert(t.Cert, t.Key); err != nil {
+			log.Printf("panel HTTPS is off: %v; the panel stays on plain HTTP (%s) until the files can be used", err, cfg.Listen)
+		} else {
+			srv.SetPanelCert(pc)
+			log.Printf("panel HTTPS on %s for %v", cfg.Listen, pc.Names())
+		}
+	}
+	// A separate port, when asked for, serves whatever is in service at the handshake.
+	if t.Listen == "" {
+		return nil
+	}
+	ln, err := net.Listen("tcp", t.Listen)
+	if err != nil {
+		log.Printf("panel HTTPS on %s is off: %v; it stays on the panel's own port (%s)", t.Listen, err, cfg.Listen)
+		return nil
+	}
+	ts := panelTLSServer(srv, handler, plain, srv.PanelTLSConfig())
+	log.Printf("panel HTTPS on %s too", t.Listen)
+	go func() {
+		if err := ts.Serve(tls.NewListener(server.LimitConns(ln), ts.TLSConfig)); err != nil && err != http.ErrServerClosed {
+			log.Printf("panel HTTPS on %s stopped: %v", t.Listen, err)
+		}
+	}()
+	return ts
+}
+
+// panelTLSServer is an HTTPS server for the panel with the plain server's bounds.
+func panelTLSServer(srv *server.Server, handler http.Handler, plain *http.Server, conf *tls.Config) *http.Server {
+	ts := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: plain.ReadHeaderTimeout,
+		MaxHeaderBytes:    plain.MaxHeaderBytes,
+		IdleTimeout:       plain.IdleTimeout,
+		TLSConfig:         conf,
+		// A browser that does not trust the certificate yet, a handshake while no certificate is in
+		// service, or a plain-HTTP request to a TLS-only port fails the handshake: net/http logs each
+		// one, which says nothing an operator can act on. Everything else it logs (a handler that
+		// panicked, above all) still reaches the log.
+		ErrorLog: log.New(handshakeNoiseFilter{}, "", 0),
+	}
+	ts.RegisterOnShutdown(srv.BeginShutdown)
+	return ts
+}
+
+// handshakeNoiseFilter drops net/http's TLS handshake error lines and passes the rest to the log.
+type handshakeNoiseFilter struct{}
+
+func (handshakeNoiseFilter) Write(p []byte) (int, error) {
+	if !bytes.Contains(p, []byte("TLS handshake error")) {
+		log.Print(string(p))
+	}
+	return len(p), nil
 }
 
 // supervise runs a background loop that parses content from remote providers. A panic in one is

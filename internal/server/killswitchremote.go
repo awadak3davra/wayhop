@@ -37,7 +37,8 @@ import (
 
 // ksGuardRemoteMax bounds the remote prefixes the guard copies, all lists together: one list at the
 // fast plane's own bound (fastRemoteMaxCIDRs). The boot copy on flash is then a few MB at most. A
-// list past it is left out of the guard and logged; Review says when the guard is large.
+// list past it is left out of the guard and logged; Review refuses it (guardRemoteOverFindings), and
+// says when the guard is large.
 const ksGuardRemoteMax = fastRemoteMaxCIDRs
 
 // ksGuardFileMax bounds the boot copy read back.
@@ -167,6 +168,30 @@ func (s *Server) guardRemoteCount(plan *pbr.Plan) int {
 		n += len(g.CIDRs)
 	}
 	return n
+}
+
+// guardRemoteOver is the lists refreshGuardRemote would leave out of plan's guard, from the content the
+// daemon has now and in the same order (Review).
+func (s *Server) guardRemoteOver(plan *pbr.Plan) []string {
+	if s == nil || plan == nil {
+		return nil
+	}
+	fresh := s.guardRemoteFresh(plan.GuardedRemoteLists())
+	ids := make([]string, 0, len(fresh))
+	for id := range fresh {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	var over []string
+	total := 0
+	for _, id := range ids {
+		if n := len(fresh[id].CIDRs); total+n <= ksGuardRemoteMax {
+			total += n
+			continue
+		}
+		over = append(over, id)
+	}
+	return over
 }
 
 func sameGuardRemote(a, b map[string]pbr.GuardRemote) bool {

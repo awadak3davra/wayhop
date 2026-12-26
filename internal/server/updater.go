@@ -44,6 +44,9 @@ func (s *Server) handleUpdaterEngines(w http.ResponseWriter, r *http.Request) {
 		// would stop working. Populated for the core only — the other entries have no equivalent
 		// question yet (a plugin is used by the connection that names it, which the row already says).
 		UsedBy []string `json:"used_by,omitempty"`
+		// StartError is why the installed core does not start on this router: "up to date" was all the
+		// page said about a build that cannot run here.
+		StartError string `json:"start_error,omitempty"`
 		// AWG is the AmneziaWG 3 component's own block (awgcomponent.go): the one engine whose
 		// "needed here" depends on the configured connections, not only on the router.
 		AWG *awgComponentStatus `json:"awg,omitempty"`
@@ -73,6 +76,9 @@ func (s *Server) handleUpdaterEngines(w http.ResponseWriter, r *http.Request) {
 			CarriedByKernel: e.Provides != "" && caps.Native[e.Provides]}
 		if e.Role == "core" {
 			it.UsedBy = coreUsers
+			if it.Installed.Present && s.coreVersion(s.config()) == "" {
+				it.StartError = s.coreStartError()
+			}
 		}
 		if e.Role == "socks-plugin" {
 			it.UsedBy = engineUsers(prof, model.Engine(e.ID))
@@ -597,6 +603,9 @@ func (s *Server) selfStatus(parent context.Context) map[string]any {
 	}
 	out["package_manager"] = string(s.updater.PMKind())
 	s.selfUpdateReport(out)
+	if out["update_pending"] == true {
+		return out // the package manager may be at work itself, and what it says now is not the answer
+	}
 	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
 	if exe, exeErr := os.Executable(); exeErr == nil {
@@ -662,7 +671,12 @@ func (s *Server) handleSelfUpdate(w http.ResponseWriter, r *http.Request) {
 		Version string `json:"version"`
 	}
 	_ = decodeJSONBody(r.Body, &body)
-	code, out := s.selfInstall(r.Context(), body.Version)
+	// The update is the router's own work from here. It went with the request, so a phone that locked its
+	// screen or lost the Wi-Fi during the download ended it, and the page came back with no word of it.
+	code, out := s.selfInstall(context.WithoutCancel(r.Context()), body.Version)
+	if tag, _ := out["version"].(string); tag != "" && r.Context().Err() != nil {
+		s.selfUpdateUnheard(tag, fmt.Sprint(out["error"]))
+	}
 	writeJSON(w, code, out)
 }
 
@@ -723,7 +737,7 @@ func (s *Server) selfInstall(parent context.Context, tag string) (int, map[strin
 		if errors.As(err, &nm) || errors.Is(err, errUpdateInFlight) {
 			return fail(http.StatusConflict, err.Error()) // policy: PM-owned (upgrade via opkg/apk), or one update at a time
 		}
-		return fail(http.StatusBadGateway, err.Error())
+		return http.StatusBadGateway, map[string]any{"error": err.Error(), "version": tag}
 	}
 	out := map[string]any{"installed": installed, "restarting": restarting}
 	if note != "" {
@@ -753,14 +767,13 @@ func (s *Server) selfAutoRefusal(parent context.Context) (int, string) {
 
 // handleSelfAuto toggles background auto-update of WayHop itself.
 func (s *Server) handleSelfAuto(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Enabled bool `json:"enabled"`
-	}
-	if err := decodeJSONBody(r.Body, &body); err != nil {
-		writeErr(w, http.StatusBadRequest, "bad body")
+	var body enabledBody
+	if err := decodeJSONBody(r.Body, &body); err != nil || body.Enabled == nil {
+		writeErr(w, http.StatusBadRequest, enabledBodyWanted)
 		return
 	}
-	if body.Enabled {
+	enabled := *body.Enabled
+	if enabled {
 		if code, msg := s.selfAutoRefusal(r.Context()); code != 0 {
 			writeErr(w, code, msg)
 			return
@@ -768,7 +781,7 @@ func (s *Server) handleSelfAuto(w http.ResponseWriter, r *http.Request) {
 	}
 	s.cfgMu.Lock()
 	prev := s.cfg.Updater
-	s.cfg.Updater.AutoUpdate = body.Enabled
+	s.cfg.Updater.AutoUpdate = enabled
 	// The component setting is what the updater reads (compupdate.go); a fresh map, so a config
 	// snapshot taken before this write keeps the old one.
 	comps := make(map[string]config.ComponentUpdate, len(prev.Components)+1)
@@ -776,8 +789,7 @@ func (s *Server) handleSelfAuto(w http.ResponseWriter, r *http.Request) {
 		comps[k] = v
 	}
 	cu := comps[compSelfID]
-	on := body.Enabled
-	cu.Auto = &on
+	cu.Auto = &enabled
 	comps[compSelfID] = cu
 	s.cfg.Updater.Components = comps
 	err := s.cfg.Save()
@@ -789,7 +801,7 @@ func (s *Server) handleSelfAuto(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "save failed: "+err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"auto_update": body.Enabled})
+	writeJSON(w, http.StatusOK, map[string]any{"auto_update": enabled})
 }
 
 // autoInstall is one unattended install of tag, the newer release the loop found; it reports whether

@@ -205,7 +205,7 @@ func (adapter *exactKeeneticKernelAdapter) teardownHolding(
 	if !validExecutionKernelIpsetArtifact(artifact) {
 		return errExactKernelArtifact
 	}
-	hookErr := removeKeeneticPBRHook()
+	hookErr := removeKeeneticPBRHookKeeping(true)
 	program, kept := keeneticTeardownProgramHolding(artifact, plan)
 	if !kept {
 		// A program that does not carry the backstop's teardown as this build renders it (an older

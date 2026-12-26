@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"wayhop/internal/awg"
+	"wayhop/internal/ndmrci"
 )
 
 // Capabilities is the platform capability probe — which VPN/proxy protocols this router can
@@ -366,7 +367,7 @@ func hasComponent(loweredVersion, comp string) bool {
 	if comp == "" {
 		return false
 	}
-	unwrapped := ndmcWrap.ReplaceAllString(loweredVersion, "")
+	unwrapped := unwrapNDMC(loweredVersion)
 	for _, tok := range strings.FieldsFunc(unwrapped, func(r rune) bool {
 		return r == ',' || r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == ':'
 	}) {
@@ -377,10 +378,33 @@ func hasComponent(loweredVersion, comp string) bool {
 	return false
 }
 
-// ndmcWrap matches ndmc's line wrapping: a newline plus the indentation that continues the line.
-// Removing it rejoins both a name broken mid-token (`nathelper-\n   sip`) and a list broken between
-// names (`ddns,\n   dhcpd`), which are the two shapes a live Keenetic prints.
-var ndmcWrap = regexp.MustCompile(`\n[ \t]+`)
+// unwrapNDMC rejoins ndmc's line wrapping: an indented line that is not a `key: value` line of its
+// own continues the one above it. That rejoins both a name broken mid-token (`nathelper-\n   sip`)
+// and a list broken between names (`ddns,\n   dhcpd`), the two shapes a live Keenetic prints.
+//
+// Every newline followed by indentation used to be removed, and the line after the list is indented
+// too when no blank line parts them, as in the layout ndmrci.Text gives an RCI answer: the last
+// component was glued to the next key (`wireguard` + `ndw3:` read as the token `wireguardndw3`), and
+// a router whose list ends in `wireguard` was told it has no WireGuard component.
+func unwrapNDMC(text string) string {
+	var b strings.Builder
+	for i, line := range strings.Split(text, "\n") {
+		continues := i > 0 && line != "" && (line[0] == ' ' || line[0] == '\t') && !ndmcKeyLine.MatchString(line)
+		if continues {
+			b.WriteString(strings.TrimLeft(line, " \t"))
+			continue
+		}
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(line)
+	}
+	return b.String()
+}
+
+// ndmcKeyLine is a line that starts its own `key:`; a wrapped list's continuation never does (a
+// component name holds no colon, and its first comma comes before any).
+var ndmcKeyLine = regexp.MustCompile(`^[ \t]*[^\s:,]+:([ \t]|$)`)
 
 // ndmHasInterfaceType reports whether the (lowercased) `ndmc show interface` text declares an
 // interface of the given type (e.g. type "Wireguard"). NDM prints "type: Wireguard" / "type =
@@ -462,14 +486,14 @@ func DetectCapabilitiesObservedContext(ctx context.Context) (Capabilities, []str
 		return decideOpenWrt(in), probeErrors
 	case Keenetic:
 		// Both ndmc calls belong to one observation and therefore share one five-second budget. Each
-		// command is independently output/pipe bounded by runCapabilityProbeCommand as well.
+		// command is independently output/pipe bounded by runCapabilityCommandBounded as well.
 		probeCtx, cancel := context.WithTimeout(ctx, capabilityProbeCommandTimeout)
 		defer cancel()
 		var err error
-		if in.ndmcVersion, err = runCapabilityProbeCommand(probeCtx, "ndmc", "-c", "show version"); err != nil || strings.TrimSpace(in.ndmcVersion) == "" {
+		if in.ndmcVersion, err = probeNDM(probeCtx, "show version"); err != nil || strings.TrimSpace(in.ndmcVersion) == "" {
 			probeErrors = append(probeErrors, "Keenetic component capability probe failed")
 		}
-		if in.ndmcInterface, err = runCapabilityProbeCommand(probeCtx, "ndmc", "-c", "show interface"); err != nil || strings.TrimSpace(in.ndmcInterface) == "" {
+		if in.ndmcInterface, err = probeNDM(probeCtx, "show interface"); err != nil || strings.TrimSpace(in.ndmcInterface) == "" {
 			probeErrors = append(probeErrors, "Keenetic interface capability probe failed")
 		}
 		return decideKeenetic(in), probeErrors
@@ -496,6 +520,12 @@ const (
 	capabilityProbeCommandTimeout     = 5 * time.Second
 	capabilityProbeCommandOutputLimit = 64 << 10
 	capabilityProbeCommandWaitDelay   = 250 * time.Millisecond
+
+	// `show interface` prints every interface with its peers, about a kilobyte each: a router with
+	// several Wi-Fi segments, or a WireGuard server with a few dozen peers, passes 64 KiB, and over
+	// the bound every native capability of the router read as unknown. The same bound as the server's
+	// own read of that list; only what NDM prints is held.
+	capabilityProbeNDMOutputLimit = 1 << 20
 )
 
 // Fixed sentinels keep command paths, OS errors, and command output out of API-facing observations.
@@ -519,11 +549,32 @@ func runCmdTimeout(d time.Duration, name string, args ...string) string {
 	return out
 }
 
-func runCapabilityProbeCommand(ctx context.Context, name string, args ...string) (string, error) {
-	return runCapabilityCommandBounded(
-		ctx, capabilityProbeCommandTimeout, capabilityProbeCommandOutputLimit,
-		capabilityProbeCommandWaitDelay, name, args...,
-	)
+// ndmRCIURL is where probeNDM reads what ndmc cannot; a variable so a test can stand in for it.
+var ndmRCIURL = ndmrci.ParseURL
+
+// probeNDM reads one `show ...` through ndmc and, when ndmc fails (on recent KeeneticOS it can fail
+// to start from the Entware environment), through the router's local RCI, rendered in ndmc's layout
+// so decideKeenetic reads it unchanged. Without this a router whose ndmc does not start lost every
+// native protocol it has.
+func probeNDM(ctx context.Context, command string) (string, error) {
+	out, err := runCapabilityCommandBounded(ctx, capabilityProbeCommandTimeout, capabilityProbeNDMOutputLimit,
+		capabilityProbeCommandWaitDelay, "ndmc", "-c", command)
+	if err == nil && strings.TrimSpace(out) != "" {
+		return out, nil
+	}
+	// No ndmc at all is not KeeneticOS: nothing to read anywhere else.
+	if _, lerr := exec.LookPath("ndmc"); lerr != nil || ctx.Err() != nil {
+		return out, err
+	}
+	raw, rerr := ndmrci.Parse(ctx, ndmRCIURL, command, capabilityProbeNDMOutputLimit)
+	if rerr != nil {
+		return out, err
+	}
+	text, refused, terr := ndmrci.Text(raw)
+	if terr != nil || refused {
+		return out, err
+	}
+	return text, nil
 }
 
 // runCapabilityCommandBounded runs an argv-only command with bounded wall time, retained output and

@@ -154,6 +154,8 @@ EOF
   printf '# wayhop-restore key=1 count=2\ncreate wr_bypass_4 hash:net family inet\nadd wr_bypass_4 203.0.113.0/24\ncreate wr_ru_4 hash:net family inet\n' \
     > "$ROOT/opt/etc/ndm/wayhop-policy.ipset"
   printf 'create wr_ks_4 hash:ip family inet timeout 86400\n' > "$ROOT/opt/etc/ndm/wayhop-learned.ipset"
+  mkdir -p "$ROOT/tmp/wayhop"
+  for _s in wayhop/rules.srs wayhop-policy-hook.stamp wayhop-backstop.ready wayhop-backstop.ready.due wayhop-update.log other.stamp; do : > "$ROOT/tmp/$_s"; done
   printf 'ipset=/example.com/wr_ru_4,wr_ru_6\nserver=/example.org/127.0.0.1#5353\n' > "$ROOT/opt/etc/dnsmasq.d/wayhop-policy.conf"
   printf 'server=192.0.2.53\n' > "$ROOT/opt/etc/dnsmasq.d/other.conf"
   printf '#!/bin/sh\necho "S56dnsmasq $*" >> "$STUB_LOG"\n' > "$ROOT/opt/etc/init.d/S56dnsmasq"
@@ -270,6 +272,7 @@ grep -q 'no WayHop binary or config' "$WORK/out" && ok "says the routing switch 
 
 echo "== idempotent =="
 : > "$STUB_LOG"
+[ "$(ls "$ROOT/tmp" | tr '\n' ' ')" = "other.stamp wayhop-update.log " ] && ok "the stamps in RAM are gone, the update log and foreign files stay" || bad "stamps in RAM left" "$(ls "$ROOT/tmp")"
 run_uninstall || bad "second run exits 0"
 if grep -qE 'rule del|ipset destroy| -D ' "$STUB_LOG"; then bad "second run deletes nothing" "$(cat "$STUB_LOG")"; else ok "second run deletes nothing"; fi
 if [ "$(cat "$IP_STATE/rules-4")" = "$want4" ]; then ok "second run leaves the foreign rules"; else bad "second run changed rules"; fi
@@ -277,6 +280,8 @@ if grep -q '^S56dnsmasq restart' "$STUB_LOG"; then bad "second run leaves dnsmas
 
 echo "== the binary switches routing off first =="
 mkroot k2 with_binary
+for f in wayhop.new wayhop.bak.new wayhop.bak.gz.new wayhop.bak.tmp wayhop.rb .wayhop.new; do echo half > "$ROOT/opt/sbin/$f"; done
+echo half > "$ROOT/opt/etc/init.d/S99wayhop.new"
 run_uninstall || bad "uninstall exits 0" "$(cat "$WORK/out")"
 order="$(grep -E '^(S99wayhop|wayhop) ' "$STUB_LOG" | tr '\n' '|')"
 if [ "$order" = "S99wayhop stop|wayhop --config $ROOT/opt/etc/wayhop/config.json routing-off|" ]; then
@@ -287,6 +292,8 @@ if [ "$(cat "$IP_STATE/rules-4")" = "$want4" ] && [ ! -e "$ROOT/opt/etc/ndm/netf
   ok "the shell cleanup still runs after it"
 else bad "shell cleanup after routing-off"; fi
 if [ ! -e "$ROOT/opt/sbin/wayhop" ]; then ok "the binary removed after it ran"; else bad "the binary removed"; fi
+left="$(find "$ROOT/opt/sbin" "$ROOT/opt/etc/init.d" -name '*wayhop*')"
+if [ -z "$left" ]; then ok "what an interrupted update left beside it removed too"; else bad "staging files left" "$left"; fi
 
 echo "== routing-off fails =="
 mkroot k3 with_binary
@@ -399,6 +406,34 @@ printf '%s' "$MAIN_CHAINED" > "$MAIN"; printf '# by hand\nserver=198.51.100.53\n
 dns_run
 [ "$(cat "$UP")" = "$(printf '# by hand\nserver=198.51.100.53\n')" ] && ok "an upstream file written by hand since stays" || bad "removed a file WayHop did not write" "$(cat "$UP" 2>&1)"
 [ "$(cat "$MAIN")" = "$(printf '%s' "$MAIN_BEFORE")" ] && ok "its main config is still restored" || bad "main config not restored" "$(cat "$MAIN")"
+
+# The package's own pre-remove script, its /opt moved under the work directory.
+echo "== opkg pre-remove =="
+P="$WORK/pkg"
+prerm() { # <what> <PKG_UPGRADE> <args...>: runs prerm.entware against a fresh tree
+  _w="$1"; _u="$2"; shift 2
+  rm -rf "$P"; mkdir -p "$P/opt/etc/init.d" "$P/opt/etc/wayhop" "$P/opt/etc/dnsmasq.d" "$P/opt/etc/ndm/netfilter.d" "$P/opt/sbin"
+  echo '{}' > "$P/opt/etc/wayhop/config.json"
+  : > "$P/opt/etc/dnsmasq.d/wayhop-policy.conf"; : > "$P/opt/etc/dnsmasq.d/wayhop-panel.conf"
+  : > "$P/opt/etc/ndm/netfilter.d/50-wayhop-policy.sh"
+  for _n in opt/etc/init.d/S99wayhop opt/etc/init.d/S56dnsmasq opt/sbin/wayhop; do
+    printf '#!/bin/sh\necho "%s $*" >> "%s/calls"\n' "${_n##*/}" "$P" > "$P/$_n"; chmod +x "$P/$_n"
+  done
+  sed "s#/opt/#$P/opt/#g" "$HERE/../feed/prerm.entware" > "$P/prerm"
+  PKG_UPGRADE="$_u" "$TEST_SH" "$P/prerm" "$@" || bad "$_w: exits 0"
+}
+for _case in "the upgrade argument|0|upgrade 0.6.8-1" "PKG_UPGRADE=1|1|remove"; do
+  _rest="${_case#*|}"
+  # shellcheck disable=SC2086  # the arguments are split on purpose
+  prerm "$_case" "${_rest%%|*}" ${_rest#*|}
+  if grep -q 'routing-off' "$P/calls" || [ ! -e "$P/opt/etc/dnsmasq.d/wayhop-policy.conf" ] || [ ! -e "$P/opt/etc/ndm/netfilter.d/50-wayhop-policy.sh" ]; then
+    bad "an upgrade told by ${_case%%|*} keeps the routing and the tunnels up" "$(cat "$P/calls")"
+  else ok "an upgrade told by ${_case%%|*} keeps the routing and the tunnels up"; fi
+done
+prerm "removal" 0 remove
+if grep -q 'routing-off' "$P/calls" && [ ! -e "$P/opt/etc/dnsmasq.d/wayhop-policy.conf" ] && [ ! -e "$P/opt/etc/dnsmasq.d/wayhop-panel.conf" ] && grep -q '^S56dnsmasq restart' "$P/calls"; then
+  ok "a removal switches the routing off and takes both dnsmasq files along"
+else bad "a removal switches the routing off and takes both dnsmasq files along" "$(cat "$P/calls"; ls "$P/opt/etc/dnsmasq.d")"; fi
 
 echo
 echo "keenetic uninstall: $PASS checks passed, $FAIL failed"

@@ -54,14 +54,13 @@ func TestSelfUpdate_PresentDigestVerifiesAndInstalls(t *testing.T) {
 	assetName := "wayhop-0.2.0-" + arch + ".tar.gz"
 	assetURL := "https://github.com/awadak3davra/wayhop/releases/download/" + tag + "/" + assetName
 	assetPathSuffix := "/" + assetName
-	rel := updaterinstall_releaseJSON(t, tag, []Asset{
-		{Name: assetName, URL: assetURL, Digest: updaterinstall_sha256(tgz), Size: int64(len(tgz))},
-	})
 	rt := &updaterinstall_rt{
 		relPathSuffix: "/releases/tags/" + tag,
-		relJSON:       rel,
 		assets:        map[string][]byte{assetPathSuffix: tgz},
 	}
+	rt.relJSON = updaterinstall_releaseJSON(t, tag, signRelease(t, rt, tag, []Asset{
+		{Name: assetName, URL: assetURL, Digest: updaterinstall_sha256(tgz), Size: int64(len(tgz))},
+	}))
 
 	dir := t.TempDir()
 	exePath := filepath.Join(dir, "wayhop")

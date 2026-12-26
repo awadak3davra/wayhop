@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -349,6 +350,20 @@ func throughputSourceID(raw string, n int) string {
 	return fmt.Sprintf("source-%d", n+1)
 }
 
+// hostsOnly is sources as a read-only token may see them: a file on a private store can carry its key in
+// the path or the query, and the page needs only the ids.
+func hostsOnly(sources []speedtest.DownloadSource) []speedtest.DownloadSource {
+	out := slices.Clone(sources)
+	for i := range out {
+		if u, err := url.Parse(out[i].URL); err == nil {
+			out[i].URL = u.Scheme + "://" + u.Host
+		} else {
+			out[i].URL = ""
+		}
+	}
+	return out
+}
+
 // throughputSources resolves configured sources on every run, so Settings changes need no restart.
 // Media lists try a real Telegram CDN object first; the channel page itself is never the payload.
 func throughputSources(t config.Throughput, media bool) []speedtest.DownloadSource {
@@ -547,6 +562,7 @@ func (s *Server) throughputLoop(ctx context.Context) {
 			s.runThroughputScope(ctx, req)
 		}
 		s.runScheduledThroughput(ctx)
+		s.dataCheckTick(ctx)
 		select {
 		case <-ctx.Done():
 			return
@@ -672,6 +688,10 @@ func (s *Server) runThroughputTunnel(ctx context.Context, e model.Endpoint, how 
 		s.finishThroughput(e.ID, speedtest.DownloadResult{}, errThroughputBudget, s.throughputNow())
 		return
 	}
+	if err := s.demoThroughputRefusal(e); err != nil {
+		s.finishThroughput(e.ID, speedtest.DownloadResult{}, err, s.throughputNow())
+		return
+	}
 	native, known := s.currentNativeInterfaceBindings()
 	link := tunnelLink(e, native, known)
 	run := s.throughputRunOf
@@ -734,6 +754,27 @@ func (s *Server) runThroughputTunnel(ctx context.Context, e model.Endpoint, how 
 	s.finishThroughput(e.ID, res, err, s.throughputNow())
 }
 
+// demoThroughputRefusal is the demo's answer for a tunnel it shows as not working. Its figure is
+// synthetic, so "Measure speed" on AmneziaWG NL, a tunnel the demo shows as not running on the router,
+// answered "↓ 66.2 Mbit/s" under "Not working". On a router neither kind would carry a byte: an
+// adopted tunnel that is not running has no interface to bind to, and a connection the core carries
+// has no core to go through. Said the way the router says it; nil outside the demo.
+func (s *Server) demoThroughputRefusal(e model.Endpoint) error {
+	if !s.config().Demo || s.monitor == nil {
+		return nil
+	}
+	for _, v := range s.monitor.Snapshot() {
+		if v.ID != e.ID || v.State != "down" {
+			continue
+		}
+		if e.Engine == model.EngineExternal {
+			return errThroughputNoInterface
+		}
+		return errThroughputCoreDown
+	}
+	return nil
+}
+
 // demoThroughputRun stands in for the download in demo mode: no network, a figure that depends only
 // on the tunnel's id, and one tunnel in four refused the way a shared VPN exit is.
 func demoThroughputRun(ctx context.Context, e model.Endpoint, _ string, opts speedtest.DownloadOptions) (speedtest.DownloadResult, error) {
@@ -768,18 +809,25 @@ func (s *Server) runBoundThroughput(ctx context.Context, _ model.Endpoint, link 
 	if link == "" {
 		return speedtest.DownloadResult{}, errThroughputNoInterface
 	}
-	dial := speedBindDial(link)
-	if dial == nil {
+	if opts.DialContext = boundSpeedDial(link); opts.DialContext == nil {
 		return speedtest.DownloadResult{}, errThroughputUnsupported
 	}
-	opts.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return speedtest.MeasureDownload(ctx, opts)
+}
+
+// boundSpeedDial connects a download to its source through link, nil where a socket cannot be bound.
+func boundSpeedDial(link string) func(context.Context, string, string) (net.Conn, error) {
+	dial := speedBindDial(link)
+	if dial == nil {
+		return nil
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		resolved, err := netdiag.ResolveProbeTarget(ctx, addr)
 		if err != nil {
 			return nil, fmt.Errorf("resolve public download source: %w", err)
 		}
 		return dial(ctx, network, resolved)
 	}
-	return speedtest.MeasureDownload(ctx, opts)
 }
 
 func (t *throughputState) markRunningLocked(id string, running bool) {
@@ -858,15 +906,13 @@ func (s *Server) tunnelAlive(id string) bool {
 	return false
 }
 
-// trimThroughputResult bounds what one result keeps in RAM and in the journal: a Telegram CDN URL is
-// several hundred bytes of signature nobody reads.
+// trimThroughputResult bounds what one result keeps in RAM and in the journal, and keeps the host alone of
+// every address: the operator's own file can be a signed link, a read-only API token reads the results, and
+// a failed request's error text repeats the whole address (Go's *url.Error).
 func trimThroughputResult(res speedtest.DownloadResult, keepAttempts bool) speedtest.DownloadResult {
 	const maxURL = 120
 	short := func(u string) string {
-		if i := strings.IndexByte(u, '?'); i >= 0 {
-			u = u[:i]
-		}
-		if len(u) > maxURL {
+		if u = redactSubscriptionSource(u); len(u) > maxURL {
 			u = u[:maxURL]
 		}
 		return u
@@ -881,7 +927,7 @@ func trimThroughputResult(res speedtest.DownloadResult, keepAttempts bool) speed
 	}
 	attempts := make([]speedtest.SourceAttempt, len(res.Attempts))
 	for i, a := range res.Attempts {
-		a.URL = short(a.URL)
+		a.URL, a.Error = short(a.URL), redactSubscriptionError(a.Error)
 		attempts[i] = a
 	}
 	res.Attempts = attempts
@@ -968,11 +1014,24 @@ func shortThroughputError(err error) string {
 	if err == nil {
 		return ""
 	}
-	msg := err.Error()
+	msg := redactSubscriptionError(err.Error())
 	if len(msg) > 200 {
 		msg = msg[:200]
 	}
 	return msg
+}
+
+// trimThroughputState is a tunnel's record from the journal, which an older version wrote with whole
+// addresses.
+func trimThroughputState(st throughputTunnelState) throughputTunnelState {
+	st.Latest = trimThroughputResult(st.Latest, true)
+	st.Success, st.Media = trimThroughputResult(st.Success, false), trimThroughputResult(st.Media, false)
+	st.Error = redactSubscriptionError(st.Error)
+	for id, cell := range st.Sources {
+		cell.Error = redactSubscriptionError(cell.Error)
+		st.Sources[id] = cell
+	}
+	return st
 }
 
 // pruneLocked bounds result RAM when old endpoints outlive profile edits. Caller holds mu.
@@ -1026,7 +1085,7 @@ func (s *Server) restoreThroughputJournal(in throughputJournalState) {
 		ids = ids[:throughputTunnelCap]
 	}
 	for _, id := range ids {
-		st := in.Tunnels[id]
+		st := trimThroughputState(in.Tunnels[id])
 		st.Running, st.Next, st.LiveMbps, st.LiveBytes = false, 0, 0, 0
 		s.throughput.tunnels[id] = st
 	}
@@ -1375,7 +1434,7 @@ func (s *Server) handleThroughput(w http.ResponseWriter, _ *http.Request) {
 		"max_bytes": cfg.MaxBytes, "plan": s.throughputPlanNow(cfg),
 		"usage":   map[string]any{"month": month, "used_bytes": used, "budget_bytes": throughputBudgetBytes(cfg), "remaining_bytes": remaining},
 		"wan":     map[string]any{"average_kbps": average, "known": known, "idle": idle, "threshold_kbps": cfg.WANIdleKbps},
-		"sources": throughputSources(cfg, false), "media_sources": throughputSources(cfg, true),
+		"sources": hostsOnly(throughputSources(cfg, false)), "media_sources": hostsOnly(throughputSources(cfg, true)),
 		"fresh_hours": int(throughputFreshWindow / time.Hour), "supported": conf.Demo || netdiag.CanBindToDevice(),
 	})
 }

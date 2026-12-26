@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -350,5 +351,46 @@ func TestSubrefresh_RefreshNowHandler(t *testing.T) {
 	}
 	if resp.Added != 2 {
 		t.Fatalf("added = %d, want 2", resp.Added)
+	}
+}
+
+// A hostile provider cannot fill the router's profile from a timer: an answer past the cap is refused
+// whole, and the profile stays as it was.
+func TestSubrefresh_RefusesAFloodOfServers(t *testing.T) {
+	links := make([]string, 0, subscriptionMaxServers+1)
+	for i := range subscriptionMaxServers + 1 {
+		links = append(links, fmt.Sprintf("trojan://p@h%d.example.net:443", i))
+	}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(subrefresh_sub(links...)))
+	}))
+	defer ts.Close()
+	s := subrefresh_server(t, ts.URL)
+	added, err := s.refreshSubscriptionOnce(context.Background())
+	if err == nil || added != 0 || !strings.Contains(err.Error(), "at most") {
+		t.Fatalf("added %d, %v", added, err)
+	}
+	if n := len(s.store.Profile().Endpoints); n != 0 {
+		t.Fatalf("%d servers were stored", n)
+	}
+}
+
+// Hysteria2 has two credentials. A provider that changed only the obfuscation password was read as
+// "unchanged", and the connection stayed dead with a refresh that reported success.
+func TestSubrefresh_TakesANewObfsPassword(t *testing.T) {
+	pass := "old"
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("hysteria2://p@example.com:443?sni=example.com&obfs=salamander&obfs-password=" + pass + "#n\n"))
+	}))
+	defer ts.Close()
+	s := subrefresh_server(t, ts.URL)
+	for _, pass = range []string{"old", "new", "new"} {
+		if _, err := s.refreshSubscriptionOnce(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		eps := s.store.Profile().Endpoints
+		if len(eps) != 1 || eps[0].Params["obfs_password"] != pass {
+			t.Fatalf("after the provider set %q: %+v", pass, eps)
+		}
 	}
 }

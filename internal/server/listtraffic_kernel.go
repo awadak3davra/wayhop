@@ -38,12 +38,13 @@ func (s *Server) kernelListCounters(ctx context.Context, listIDs []string) map[s
 	// set name → list id, built from the same helpers the renderer uses.
 	want := make(map[string]string, len(listIDs)*2)
 	for _, id := range listIDs {
-		zone := pbr.ListZoneName(id)
-		want[opts.ZoneSetName(zone, "4")] = id
-		want[opts.ZoneSetName(zone, "6")] = id
-		// Fast mode's resolver-fed sets (pbr DynamicDomainSets); absent sets simply match no line.
-		want[opts.DynamicSetName(zone, "4")] = id
-		want[opts.DynamicSetName(zone, "6")] = id
+		for _, zone := range pbr.ListZoneNames(id) {
+			for _, fam := range []string{"4", "6"} {
+				want[opts.ZoneSetName(zone, fam)] = id
+				// Fast mode's resolver-fed sets (pbr DynamicDomainSets); absent sets simply match no line.
+				want[opts.DynamicSetName(zone, fam)] = id
+			}
+		}
 	}
 	out := map[string]kernelListStats{}
 	for _, tool := range []string{executionToolIptables, executionToolIp6tables} {

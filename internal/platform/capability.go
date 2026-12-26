@@ -233,6 +233,9 @@ type RuntimeFacts struct {
 	// version. A binary merely present on PATH is not proof the configured core can run.
 	SingboxRunnable bool
 	SingboxVersion  string
+	// SingboxStartError is why the configured core does not start here, when that is certain (built for
+	// another processor or C library, stops at once). "" while it only has not answered yet.
+	SingboxStartError string
 	// NativeDNSRead / NativeDNSWrite are separate on purpose: discovery being implemented says
 	// nothing about write-back being safe, and conflating them would expose a control that edits
 	// the router's DNS with no rollback.
@@ -249,6 +252,10 @@ type RuntimeFacts struct {
 	ProbeError string
 	ProbedAt   time.Time
 }
+
+// CoreDoesNotStart begins every sentence about a sing-box that is installed and cannot run here; the
+// panel has it in the reader's language (page-errors.js).
+const CoreDoesNotStart = "sing-box is installed, but it does not start on this router"
 
 // Evaluate builds the capability set from the platform probe plus runtime facts. Pure.
 func Evaluate(caps Capabilities, rt RuntimeFacts) CapabilitySet {
@@ -310,6 +317,10 @@ func Evaluate(caps Capabilities, rt RuntimeFacts) CapabilitySet {
 	switch {
 	case rt.SingboxRunnable:
 		add(newCap(CapEngineSingbox, yes, yes, yes, ReasonNone, "", "sing-box "+rt.SingboxVersion, "", BlocksNothing))
+	case rt.SingboxStartError != "":
+		add(newCap(CapEngineSingbox, yes, yes, no, ReasonBinaryNotRunnable,
+			CoreDoesNotStart+": "+rt.SingboxStartError, "version invocation failed",
+			"Reinstall sing-box or install another version of it.", BlocksFeature))
 	case caps.SingboxPresent:
 		// Present but not provably runnable: found on PATH is not proof the CONFIGURED core runs.
 		add(newCap(CapEngineSingbox, yes, yes, VerdictUnknown, ReasonBinaryNotRunnable,
@@ -317,8 +328,8 @@ func Evaluate(caps Capabilities, rt RuntimeFacts) CapabilitySet {
 			"version invocation failed", "Check the configured sing-box path and permissions.", BlocksFeature))
 	default:
 		add(newCap(CapEngineSingbox, yes, yes, no, ReasonMissingBinary,
-			"the sing-box core is not installed", "no sing-box binary",
-			"Install sing-box to use proxy protocols.", BlocksFeature))
+			"sing-box is not installed", "no sing-box binary",
+			"Install sing-box on the Components page.", BlocksFeature))
 	}
 	core := items[CapEngineSingbox]
 
@@ -487,6 +498,13 @@ func Evaluate(caps Capabilities, rt RuntimeFacts) CapabilitySet {
 		add(newCap(id, yes, yes, core.RuntimeState, core.Reason,
 			proto+" has no kernel or firmware path and needs the sing-box core, which is not usable here",
 			core.Evidence, "Install sing-box, or use a natively supported protocol.", BlocksFeature))
+	}
+	// WireGuard needs no kernel module on OpenWrt while the core runs: the core carries it itself, and a
+	// connection falls back to it where the router's own interface cannot be made (nativeplan).
+	if openwrt && core.State.Usable() && !caps.Native["wireguard"] {
+		if tags := singboxBuildTags(rt.SingboxVersion); tags == nil || tags[singboxProtocolTag["wireguard"]] {
+			add(newCap(CapProtocolPrefix+"wireguard", yes, yes, yes, ReasonNone, "", "carried by the sing-box core", "", BlocksNothing))
+		}
 	}
 	// Natively carried protocols need no core.
 	for proto, ok := range caps.Native {

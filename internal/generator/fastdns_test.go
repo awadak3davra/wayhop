@@ -79,3 +79,55 @@ func TestFastDNSTun(t *testing.T) {
 		t.Error("TUN without a core-only list")
 	}
 }
+
+// A DNS rule of the user's on a list the kernel routes stays in the core with the list's names, and only for
+// the rule: nothing is routed by them. A rule that is off, or on a list of addresses, brings nothing.
+func TestFastDNSKeepsDNSRulesOnKernelLists(t *testing.T) {
+	p := fastDNSProfile()
+	p.RoutingLists = append(p.RoutingLists,
+		model.RoutingList{ID: "ips", Manual: []string{"198.51.100.0/24"}, Outbound: "k-ext", Enabled: true})
+	for i := range p.RoutingLists {
+		if p.RoutingLists[i].ID == "rl-srs-ext" {
+			p.RoutingLists[i].DownloadVia = "k-ext"
+		}
+	}
+	p.DNS = &model.DNSSettings{Enabled: true, ServeClients: true, Final: "doh", Servers: []model.DNSServer{
+		{Tag: "doh", Type: "https", Server: "192.0.2.53", Enabled: true},
+		{Tag: "office", Type: "udp", Server: "10.44.0.53", Detour: "k-ext", Enabled: true},
+	}, Rules: []model.DNSRule{
+		{ID: "a", RuleSets: []string{"rl-dom-ext"}, Server: "office"},
+		{ID: "b", RuleSets: []string{"rl-srs-ext"}, GeoSite: []string{"category-ads"}, Server: "reject"},
+		{ID: "c", RuleSets: []string{"ips"}, Server: "office"},
+	}}
+	opts := Options{MixedPort: 1080, DNSPort: 5354, Hybrid: true, FastDNS: true}
+	res, err := Generate(p, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	route := res.Config["route"].(map[string]any)
+	sets := byTag(route["rule_set"])
+	rules, _ := json.Marshal(res.Config["dns"].(map[string]any)["rules"])
+	for _, tag := range []string{"rsd-rl-dom-ext", "rs-rl-srs-ext"} {
+		if !strings.Contains(string(rules), tag) || sets[tag] == nil {
+			t.Errorf("%s: rules %s, set %v", tag, rules, sets[tag])
+		}
+	}
+	if strings.Contains(string(rules), "ips") || strings.Count(string(rules), "\"office\"") != 1 {
+		t.Errorf("a list of addresses alone made a DNS rule: %s", rules)
+	}
+	routing, _ := json.Marshal(route["rules"])
+	if strings.Contains(string(routing), "rl-dom-ext") || strings.Contains(string(routing), "rl-srs-ext") {
+		t.Errorf("the kernel's lists are routed by the core too: %s", routing)
+	}
+	singboxCheckDNS(t, res.Config)
+
+	for i := range p.DNS.Rules {
+		p.DNS.Rules[i].Disabled = true
+	}
+	if res, err = Generate(p, opts); err != nil {
+		t.Fatal(err)
+	}
+	if raw, _ := json.Marshal(res.Config); strings.Contains(string(raw), "rl-dom-ext") || strings.Contains(string(raw), "geo.srs") {
+		t.Error("a rule that is off brought its list into the core")
+	}
+}

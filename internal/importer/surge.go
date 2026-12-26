@@ -102,7 +102,8 @@ func surgeComment(line string) bool {
 func ParseSurge(text string) (eps []model.Endpoint, errs []string) {
 	text = strings.TrimPrefix(text, "\ufeff")
 	section := "proxy" // lines before any header are read as [Proxy] lines
-	seen := map[string]bool{}
+	seen := map[string]int{}
+	n := 0
 	for i, raw := range strings.Split(text, "\n") {
 		line := strings.TrimSpace(raw)
 		if surgeComment(line) {
@@ -118,6 +119,9 @@ func ParseSurge(text string) (eps []model.Endpoint, errs []string) {
 		name, typ, fields, ok := surgeDecl(line)
 		if !ok {
 			continue
+		}
+		if n++; n > maxEntries {
+			return nil, []string{errTooManyEntries.Error()}
 		}
 		e, err := surgeEndpoint(name, typ, fields)
 		if err == nil {
@@ -230,6 +234,9 @@ func surgeEndpoint(name, typ string, fields []string) (*model.Endpoint, error) {
 	case "tuic":
 		return nil, errors.New("TUIC v4 (token) is not supported; sing-box speaks TUIC v5")
 	default:
+		if typ == "masque" {
+			return nil, errMASQUE
+		}
 		return nil, fmt.Errorf("type %q is not imported from a Surge line", typ)
 	}
 	e, err := proxyToEndpoint(c)

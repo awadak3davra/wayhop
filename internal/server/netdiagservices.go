@@ -119,7 +119,7 @@ func (s *Server) groupLiveIface(ctx context.Context, tag string) string {
 		return ""
 	}
 	for _, e := range base.Materialization.Kernel.Plan.Egresses {
-		if e.Tag != tag || e.Kind != pbr.EgressInterface || e.Table == 0 {
+		if e.Tag != tag || e.Kind != pbr.EgressInterface || e.Table == 0 || e.Core { // the core is asked itself
 			continue
 		}
 		live, ok := s.liveTableDefaults(ctx, false)

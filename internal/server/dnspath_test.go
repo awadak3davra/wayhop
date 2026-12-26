@@ -33,3 +33,30 @@ func TestDNSServerPathProblem(t *testing.T) {
 		t.Error("a nil plane was refused")
 	}
 }
+
+// The tag "reject" means Block in the rules, so a new resolver cannot take it. One stored with it
+// before the reservation keeps saving, and the model does not fail every Apply over it.
+func TestDNSReservedTagProblem(t *testing.T) {
+	plane := func(tags ...string) *model.DNSSettings {
+		d := &model.DNSSettings{}
+		for _, tag := range tags {
+			d.Servers = append(d.Servers, model.DNSServer{Tag: tag, Type: "local"})
+		}
+		return d
+	}
+	if msg := dnsReservedTagProblem(plane("a"), plane("a", "reject")); !strings.Contains(msg, `"reject" is reserved`) {
+		t.Errorf("a new resolver tagged reject: got %q, want a refusal", msg)
+	}
+	if msg := dnsReservedTagProblem(nil, plane("reject")); msg == "" {
+		t.Error("a resolver tagged reject on a new plane was not refused")
+	}
+	if msg := dnsReservedTagProblem(plane("reject", "a"), plane("reject", "b")); msg != "" {
+		t.Errorf("a plane that already stores it was refused: %q", msg)
+	}
+	if msg := dnsReservedTagProblem(plane("reject"), plane("a")); msg != "" {
+		t.Errorf("removing it was refused: %q", msg)
+	}
+	if msg := dnsReservedTagProblem(plane("a"), nil); msg != "" {
+		t.Errorf("clearing the plane was refused: %q", msg)
+	}
+}

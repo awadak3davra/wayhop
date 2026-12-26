@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"os"
 	"os/exec"
 	"strings"
@@ -46,6 +47,8 @@ func TestOpenWrtWANNetns(t *testing.T) {
 	sh("ip", "-n", sv, "link", "set", "lo", "up")
 	sh("ip", "-n", sv, "addr", "add", "203.0.113.9/32", "dev", "lo")
 	sh("ip", "-n", r, "route", "add", "default", "via", "10.1.0.1", "dev", "wan1")
+	// netifd's own host route to the server of a tunnel it runs.
+	sh("ip", "-n", r, "route", "add", "203.0.113.9/32", "via", "10.1.0.1", "dev", "wan1", "proto", "static")
 
 	dump := `{"interface":[
 	 {"interface":"wan","up":true,"proto":"dhcp","l3_device":"wan1","route":[{"target":"0.0.0.0","mask":0,"nexthop":"10.1.0.1","metric":0}]},
@@ -57,9 +60,23 @@ func TestOpenWrtWANNetns(t *testing.T) {
 		out, err := exec.CommandContext(ctx, "ip", append([]string{"netns", "exec", r, name}, args...)...).CombinedOutput()
 		return string(out), err
 	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
 	o := wanTestServer(t, &fakeWANRouter{})
 	o.run = run
 	o.s.wanRun = run
+	o.s.wanFIB = func(a netip.Addr) (fibRoute, error) { // readFIBRoute from inside the namespace
+		var route fibRoute
+		out := sh("ip", "netns", "exec", r, "env", "WAYHOP_FIB_ADDR="+a.String(), exe,
+			"-test.run", "^TestReadFIBRouteAsksTheKernel$")
+		_, answer, _ := strings.Cut(out, "fib-answer ")
+		if _, err := fmt.Sscan(answer, &route.Proto, &route.Dev); err != nil {
+			t.Fatalf("the kernel's answer: %q", out)
+		}
+		return route, nil
+	}
 	ctx := context.Background()
 	via := func() string {
 		out := sh("ip", "-n", r, "route", "get", "203.0.113.9")
@@ -110,6 +127,9 @@ func TestOpenWrtWANNetns(t *testing.T) {
 	}
 	if cur, _ := o.Current(ctx); cur != underlay.Direct {
 		t.Fatalf("Current after Direct = %q", cur)
+	}
+	if out := sh("ip", "-n", r, "route", "show", "203.0.113.9"); !strings.Contains(out, "dev wan1") {
+		t.Fatalf("netifd's own route went with ours: %q", out)
 	}
 	// A channel whose link is gone: the route through it cannot be set, and the change is refused.
 	sh("ip", "-n", r, "link", "set", "wan2", "down")

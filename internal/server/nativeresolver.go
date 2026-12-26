@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"log"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"wayhop/internal/dnsfwd"
+	"wayhop/internal/generator"
 	"wayhop/internal/keenetic"
 	"wayhop/internal/model"
 	"wayhop/internal/netdiag"
@@ -119,6 +121,35 @@ func nativeResolverUpstreams(p *model.Profile, bindings map[string]string) (ups 
 	return ups, skipped
 }
 
+// ownNamesUpstream is an encrypted server of the plane asked without a tunnel, for the names of the
+// profile's own connections only; nil when none is needed or none can be asked so. dnsmasq passes every
+// question to this forwarder, the router's own included: with all of ups behind a tunnel, the tunnel's
+// server was looked up through the tunnel it is needed for, and after a restart the house had neither.
+// The core's DNS block has the same exception (generator's tunnelNamesResolver). ups stay behind it, for
+// a provider that refuses the direct connection while a tunnel is up.
+func ownNamesUpstream(p *model.Profile, ups []dnsfwd.Upstream) []dnsfwd.Upstream {
+	names := generator.TunnelNames(p)
+	if len(names) == 0 || slices.ContainsFunc(ups, func(u dnsfwd.Upstream) bool { return u.Iface == "" }) {
+		return nil
+	}
+	servers := p.DNS.Servers
+	if def := p.DNS.DefaultServer(false); def != nil {
+		servers = append([]model.DNSServer{*def}, servers...)
+	}
+	for _, sv := range servers {
+		if !sv.Enabled || !model.IsEncryptedDNSType(strings.ToLower(strings.TrimSpace(sv.Type))) {
+			continue
+		}
+		sv.Detour = ""
+		one := model.Profile{DNS: &model.DNSSettings{Enabled: true, Servers: []model.DNSServer{sv}}}
+		if direct, _ := nativeResolverUpstreams(&one, nil); len(direct) == 1 {
+			direct[0].Tag, direct[0].Names = "wayhop-direct", names
+			return direct
+		}
+	}
+	return nil
+}
+
 // nativeResolverIfaces is the device list a detour binds to: [""] for direct, the endpoint's device,
 // or each member's device for a group. ok is false when nothing in it has a device.
 func nativeResolverIfaces(p *model.Profile, detour string, bindings map[string]string) ([]string, bool) {
@@ -175,6 +206,9 @@ func (s *Server) nativeResolverWantedFor(rev *appliedRevision, evenOff bool) (cf
 	}
 	applied := base.Desired.Config
 	prof := base.Desired.Profile
+	if base.form != nil {
+		prof = *base.form // the core guard's form asks the resolver it kept, not the one that went with the core
+	}
 	var bindings map[string]string
 	switch plat {
 	case platform.Keenetic:
@@ -199,6 +233,7 @@ func (s *Server) nativeResolverWantedFor(rev *appliedRevision, evenOff bool) (cf
 	if len(ups) == 0 {
 		return dnsfwd.Config{}, "", skipped, false
 	}
+	ups = append(ownNamesUpstream(&prof, ups), ups...)
 	// The plane's address-family strategy is the forwarder's to apply (dnsfwd/strategy.go); a value it
 	// does not know is left to the core's validation, and a forwarder without it answers as before.
 	cfg = dnsfwd.Config{Listen: net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), Upstreams: ups,

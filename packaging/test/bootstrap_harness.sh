@@ -27,7 +27,8 @@ MOCKS="$WORK/bin"; mkdir -p "$MOCKS"
 SYSTEM_PATH="$PATH"
 # Build a deterministic command PATH that deliberately contains no host usign/signify. Wrappers use
 # the exact tools already selected on the host; only verifier discovery is isolated by omission.
-for cmd in sh awk cat chmod cp cut dd grep gzip head mkdir mktemp od rm sed sha256sum tar tr wc; do
+# No od either: OpenWrt's busybox has none.
+for cmd in sh awk cat chmod cp cut dd grep gzip head mkdir mktemp rm sed sha256sum tar tr wc; do
   real="$(PATH="$SYSTEM_PATH" command -v "$cmd" 2>/dev/null || true)"
   [ -n "$real" ] || { echo "required test command not found: $cmd" >&2; exit 2; }
   printf '#!/bin/sh\nexec "%s" "$@"\n' "$real" > "$MOCKS/$cmd"
@@ -120,6 +121,12 @@ case "$(args)" in *"--arch arm64"*) ok "arm64 detected" ;; *) bad "arm64 detecti
 # 3. mipsle default (mips little-endian via mocked uname; asset served accordingly)
 MOCK_UNAME_M=mips; mkrelease mipsle ""; rc="$(runb)"
 case "$(args)" in *"--arch mipsle"*) ok "mips -> mipsle (LE default)" ;; *) bad "mipsle detection" "rc=$rc" ;; esac
+printf '#!/bin/sh\n' > "$MOCKS/busybox"; chmod +x "$MOCKS/busybox"; printf '\177ELF\001\001' > "$MOCKS/busybox"
+rm -f "$WORK/install-args.txt"; rc="$(runb)"
+case "$(args)" in *"--arch mipsle"*) ok "mips with a little-endian busybox -> mipsle" ;; *) bad "little-endian mips" "rc=$rc" ;; esac
+printf '\177ELF\001\002' > "$MOCKS/busybox"; mkrelease mips ""; rm -f "$WORK/install-args.txt"; rc="$(runb)"
+case "$(args)" in *"--arch mips "*|*"--arch mips") ok "mips with a big-endian busybox -> mips" ;; *) bad "big-endian mips" "rc=$rc args=$(args)" ;; esac
+rm -f "$MOCKS/busybox"
 
 # 4. ARMv6 REJECTED before any download/handoff
 MOCK_UNAME_M=armv6l; mkrelease arm ""; rc="$(runb)"

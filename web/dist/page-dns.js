@@ -20,6 +20,7 @@ function dnsRuleRefusal(msg) {
   if (m) return ["qt", t("Query type {0} is not a DNS record type: use a name such as A, AAAA or HTTPS, or a number from 0 to 65535.", m[1])];
   m = /^Domain(?: suffix)? (".*?") is not a site name\./.exec(msg);
   if (m) return ["suf", t("Not a site name: {0}. Type it as example.com or .example.com, without spaces, * or other symbols.", m[1])];
+  if (/^This DNS rule would block every site/.test(msg)) return ["suf", t("This rule would block every site. Add a site or a list.")];
   return null;
 }
 
@@ -1088,7 +1089,8 @@ function dnsFastViaLabel(session) {
   const vias = dnsFastList(session.state && session.state.vias);
   const via = vias.find(item => item && item.id === session.via) || {};
   const reportPath = session.state && session.state.report && session.state.report.path;
-  return via.label || (reportPath && reportPath.label) || session.via || t("not reported");
+  const label = via.label || (reportPath && reportPath.label);
+  return label === "Provider" ? t(label) : label || session.via || t("not reported");
 }
 
 function dnsFastCard(view, nat) {
@@ -1357,7 +1359,7 @@ function dnsFastDraw(session) {
   if (report && report.certs_unreliable) {
     session.body.appendChild(el("div", { class: "dns-fast-clock", role: "alert" },
       el("div", { class: "dns-fast-group-title" }, t("Every certificate failed")),
-      el("div", { class: "hint" }, t("This points at this router's clock or missing CA certificates, not at the resolvers. Fix the time, then Measure again."))));
+      el("div", { class: "hint full" }, t("This points at this router's clock or missing CA certificates, not at the resolvers. Fix the time, then Measure again."))));
     return;
   }
   const rows = dnsFastRows(session);
@@ -1682,7 +1684,8 @@ function dnsFastUse(session, entry, result) {
   const error = el("div", { class: "hint qp-warn dns-fast-use-error", role: "alert" });
   const body = el("div", {},
     el("div", { class: "dns-fast-use-summary" }, entry.name || entry.id || "",
-      result.ms ? el("span", { class: "badge" }, t("{0} ms", result.ms)) : null),
+      // A unit, not a label: .badge capitalises, and the dialog read "59 МС" ("MS") beside "DoT · 59 мс".
+      result.ms ? el("span", { class: "badge", style: "text-transform:none" }, t("{0} ms", result.ms)) : null),
     el("div", { class: "field" }, el("label", { for: transport.id }, t("Transport")), transport),
     el("div", { class: "field" }, el("label", { for: detour.id }, t("Lookups leave through")), detour, directWarn),
     el("label", { class: "check", for: serve.id }, serve,
@@ -1702,7 +1705,7 @@ function dnsFastUse(session, entry, result) {
     save.disabled = true;
     error.textContent = "";
     // Wait for earlier edits before changing the shared plane; saveDNS remains the only writer below.
-    await dnsSaveChain;
+    await dnsSaveChain.catch(() => {});
     if (back.isConnected === false) return;
     const previous = dnsState;
     const next = Object.assign({}, dnsState, { servers: dnsFastList(dnsState && dnsState.servers).slice() });
@@ -1724,7 +1727,9 @@ function dnsFastUse(session, entry, result) {
     const oldToasts = typeof document !== "undefined" && typeof document.querySelectorAll === "function"
       ? new Set([...document.querySelectorAll("#toasts .toast.err")]) : new Set();
     back.classList.add("auth-gate");
-    const ok = await saveDNS(t("Resolver saved"), true);
+    // Named by the resolver: the notice adds "Saved. Takes effect after…" itself, and read
+    // "Resolver saved. Saved. Takes effect…".
+    const ok = await saveDNS(entry.name || tag, true);
     back.classList.remove("auth-gate");
     if (!ok) {
       if (dnsState === next) dnsState = previous;
@@ -1767,7 +1772,7 @@ function dnsFastUse(session, entry, result) {
 //
 // tun is GET /api/dns's reading of the core this plane is generated into: only with TUN does it keep
 // FakeIP servers.
-function dnsQueryPath(nat, tun) {
+function dnsQueryPath(nat, tun, lists) {
   dnsLastTun = !!tun;
   const eff = (nat && nat.effective) || null;
   const measured = !!(nat && nat.available && eff);
@@ -1916,13 +1921,12 @@ function dnsQueryPath(nat, tun) {
       // operates on the latest state, and adopting r.dns keeps this path identical to every
       // other DNS write.
       orderControls(i, rules.length, t("DNS rule {0}", match), (from, to) => {
-        dnsSaveChain = dnsSaveChain.then(async () => {
+        return dnsQueue(async () => {
           const prev = dnsState.rules.slice();
           dnsState.rules = moveInArray(dnsState.rules, from, to);
-          try { const r = await dnsPut(); if (r && r.dns) dnsState = r.dns; route(); }
+          try { const r = await dnsPut(); if (r && r.dns) dnsAdopt(r.dns); route(); }
           catch (e) { dnsState.rules = prev; dnsWriteFailed(e); }
         });
-        return dnsSaveChain;
       }),
       el("button", { class: "btn btn-sm", "aria-label": t("Edit DNS rule {0}", match), onclick: () => openDNSRule(i) }, t("Edit")),
       // Identity first, then by unique id — a non-rerendering saveDNS reassigns dnsState and
@@ -1935,12 +1939,23 @@ function dnsQueryPath(nat, tun) {
   // The fold sits between the last visible rule and the catch-all, so the catch-all stays where it
   // belongs: visually last, because it is what runs when nothing above matched.
   if (qpMore) branches.appendChild(qpMore);
+  // The lists that look their names up through their own exit: made by the daemon from the tick on the list,
+  // so there is nothing to edit here. They come after every rule above, in the order of the lists.
+  (lists || []).forEach((l, i) => {
+    byTag.set("list:" + l.id, l.server ? Object.assign({}, byTag.get(l.server), { detour: l.exit }) : null);
+    const row = l.problem ? el("div", {}, el("span", { class: "qp-br-n" }, "–"), el("span", { class: "qp-br-m" }, t("from list {0}", l.name), el("span", { class: "pill muted" }, t("off"))),
+      el("span", { class: "hint", style: "grid-column:3/-1" }, (errHuman(l.problem) || { text: l.problem }).text))
+      : branchRow(String(rules.length + i + 1), t("from list {0}", l.name), "list:" + l.id, false);
+    row.className = "qp-br" + (l.problem ? " off" : "");
+    if (!l.problem) row.appendChild(el("span", { class: "qp-br-a" }));
+    branches.appendChild(row);
+  });
   const finalRow = branchRow("★", t("everything else"), dnsAnswersAll(dnsState, tun), true);
   // The catch-all is not editable here: it is the "Default resolver" picker below, and giving it
   // move arrows would imply an order it does not have.
   finalRow.appendChild(el("span", { class: "qp-br-a" }));
   branches.appendChild(finalRow);
-  if (!rules.length) {
+  if (!rules.length && !(lists || []).length) {
     branches.appendChild(el("div", { class: "hint qp-norules" },
       t("No rules yet — every query takes the row above. Add one to send chosen names to a different resolver, or to block them at DNS level.")));
   }
@@ -2075,13 +2090,11 @@ function dnsBulkEnable(want) {
   });
 }
 
-async function dnsBulkDelete() {
+// Not asked about: nothing is applied yet, and the message offers Undo.
+function dnsBulkDelete() {
   const picked = dnsRulesByKeys(dnsSelected);
   if (!picked.length) return;
   const names = picked.map(dnsRuleMatch);
-  if (!await modalConfirm(t("Names they matched are then answered by the resolvers below them. You can undo this for a few seconds."),
-    { danger: true, title: tn("Delete {0} DNS rule?|Delete {0} DNS rules?", picked.length),
-      okLabel: tn("Delete {0} rule|Delete {0} rules", picked.length), dependents: names, dependentsTitle: t("Rules to delete:") })) return;
   dnsSelected.clear();
   dnsDeleteRules(picked, names);
 }
@@ -2105,7 +2118,7 @@ function dnsDeleteRules(rules, names) {
     if (!ok) return;
     const what = removed.length === 1 ? t("Deleted DNS rule «{0}»", names[0] || dnsRuleMatch(removed[0].rule)) : tn("{0} DNS rule deleted|{0} DNS rules deleted", removed.length);
     const back = removed.slice();
-    toast(what + ". " + t("Saved. Takes effect after «Review and apply»."), "ok", { label: t("Put back"), onclick: () => {
+    toast(what + ". " + t("Saved. Takes effect after «Review and apply»."), "ok", { label: t("Undo"), onclick: () => {
       saveDNSAfter(() => {
         // Ascending positions: each goes back where it stood, the earlier ones already in place.
         back.forEach(x => {
@@ -2369,7 +2382,8 @@ function dnsServerRow(s, i) {
   const net = DNS_NET_TYPES.includes(s.type);
   const enc = DNS_ENC_TYPES.includes(s.type);
   const vpn = !!DNS_VPN_TYPES[s.type];
-  const addr = net ? (s.server + (s.server_port ? ":" + s.server_port : "") + (s.path || "")) : vpn ? (nameOf(s.endpoint) || s.endpoint || "—") : (s.type === "fakeip" ? (s.inet4_range || "198.18.0.0/15") : t("device resolver"));
+  // An IPv6 server with a port in brackets: "2606:4700:4700::1111:8443" hid where the address ended.
+  const addr = net ? ((s.server_port ? hostPort(s.server, s.server_port) : s.server) + (s.path || "")) : vpn ? (nameOf(s.endpoint) || s.endpoint || "—") : (s.type === "fakeip" ? (s.inet4_range || "198.18.0.0/15") : t("device resolver"));
   const leakWarn = (net && !enc) ? el("span", { class: "pill err", title: t("plaintext DNS — the ISP can read your queries") }, t("⚠ plaintext")) : null;
   const via = net ? t("via {0}", nameOf(s.detour) || (s.detour ? s.detour : t("direct"))) : null;
   const path = net ? dnsPathNote(s.detour) : vpn ? dnsPathNote(s.endpoint) : null;
@@ -2674,7 +2688,7 @@ async function dnsChainReview(rows, chain) {
     (plan.moved || []).length ? el("pre", { class: "code", style: "max-height:18vh;overflow:auto;white-space:pre-wrap;margin:0" }, plan.moved.join("\n")) : null,
     plan.added_conf_dir ? el("div", { class: "hint", style: "margin-top:8px" }, t("The main config did not read the conf-dir, so that line is added too.")) : null,
     ...(res.warnings || []).map(w => el("div", { class: "hint qp-warn", style: "margin-top:8px" }, "⚠ " + w)),
-    el("div", { class: "hint", style: "margin-top:12px" }, t("Each tunnel row is tried first through a throwaway dnsmasq. If none answers, nothing changes. Then dnsmasq restarts, so lookups pause for a second or two, and if it stops answering the old files go back.")));
+    el("div", { class: "hint full", style: "margin-top:12px" }, t("Each tunnel row is tried first through a throwaway dnsmasq. If none answers, nothing changes. Then dnsmasq restarts, so lookups pause for a second or two, and if it stops answering the old files go back.")));
   const go = el("button", { class: "btn btn-primary" }, t("Apply this chain"));
   const back = modal({ title: t("Review the upstream chain"), body: content, footer: el("span", {},
     el("button", { class: "btn", onclick: () => back.close() }, t("Cancel")), " ", go) });
@@ -2828,7 +2842,10 @@ async function openDNSServer(idx) {
     footer: [el("button", { class: "btn", onclick: () => back.close() }, t("Cancel")), saveBtn],
   });
   sync();
+  const asked = o => JSON.stringify([o.type, o.server, o.server_port || 0, o.path || "", o.sni || "", o.detour || ""]);
+  let silent = editing ? asked(cur) : ""; // saved as it is without asking: unchanged, or "Save anyway"
   saveBtn.onclick = async () => {
+    if (saveBtn.disabled) return; // in-flight guard: one resolver per Add
     const ty = typeSel.value;
     const o = { tag: tagIn.value.trim(), type: ty, enabled: enChk.checked };
     const net = DNS_NET_TYPES.includes(ty), doh = ty === "https" || ty === "h3";
@@ -2840,7 +2857,17 @@ async function openDNSServer(idx) {
     const leaning = off ? dnsState.servers.filter(x => x !== cur && dnsBootable(x) && x.domain_resolver === cur.tag).map(x => x.tag) : [];
     const offErr = !off ? "" : dnsState.final === cur.tag ? t("It is the default resolver. Choose another default resolver first, or keep it on.")
       : leaning.length ? t("It is the bootstrap resolver of {0}. Give them another one first, or keep it on.", leaning.join(", ")) : "";
-    if (!checkFields([[tagIn, !o.tag ? t("Tag is required") : taken ? t("Another resolver already has the tag {0}.", o.tag) : ""],
+    // "reject" is what a rule's "Block (reject)" stores: a resolver tagged so sat in "Resolve through"
+    // twice, and a rule sent to it blocked instead.
+    // Plain UDP/TCP under leak protection, and an enabled VPN resolver with no connection to ask, were
+    // refused in the daemon's English (model.DNSSettings.Validate, validateVPNDNSServer).
+    const plainErr = (ty === "udp" || ty === "tcp") && dnsState.leak_proof
+      ? t("Leak protection allows only encrypted resolvers: choose DoH, DoT, DoQ or HTTP/3, or turn leak protection off first.") : "";
+    const vpnErr = DNS_VPN_TYPES[ty] && o.enabled && !(vpnSel.value || (ty === cur.type && cur.endpoint))
+      ? t("There is no connection of this kind to ask yet: add it on the Connections page first, or save this resolver switched off.") : "";
+    if (!checkFields([[typeSel, plainErr], [vpnSel, vpnErr],
+      [tagIn, !o.tag ? t("Tag is required") : taken ? t("Another resolver already has the tag {0}.", o.tag)
+      : o.tag === "reject" ? t("The tag \"reject\" means Block in the rules: choose another tag.") : ""],
       [serverIn, net && !serverIn.value.trim() ? t("Enter the resolver's IP address or host name.") : ""],
       [portIn, net && portIn.value.trim() && !(Number.isInteger(Number(portIn.value)) && +portIn.value >= 1 && +portIn.value <= 65535) ? t("Enter a port between 1 and 65535.") : ""], // U-D4
       [pathIn, doh && pathIn.value.trim() && !/^\/\S*$/.test(pathIn.value.trim()) ? t("The DoH path starts with / and has no spaces, for example /dns-query.") : ""],
@@ -2864,10 +2891,25 @@ async function openDNSServer(idx) {
       if (sdChk.checked) o.accept_search_domain = true;
     }
     saveBtn.disabled = true;
+    // One question to a new or changed server before it is saved: a wrong digit used to be found when
+    // the home had no names. A server the router cannot ask from here ("unknown") is saved as before.
+    if (net && o.enabled && asked(o) !== silent) {
+      const label = saveBtn.textContent;
+      saveBtn.textContent = t("Checking…");
+      let r = null;
+      try { r = await api.post("/api/dns/server/test", o); } catch (_) {}
+      saveBtn.textContent = label;
+      if (r && r.result === "silent") {
+        silent = asked(o);
+        saveBtn.disabled = false; saveBtn.textContent = t("Save anyway");
+        checkFields([[serverIn, t("This DNS server did not answer from the router. Check the address or pick a ready-made provider.")]]);
+        return;
+      }
+    }
     // Serialize through dnsSaveChain like saveDNS() — a direct PUT + dnsState reassignment here
     // can race a concurrent background saveDNS() (toggle/strategy/default) and clobber dnsState.
     // Mutating inside the chained step also means it operates on the latest dnsState, not a stale one.
-    dnsSaveChain = dnsSaveChain.then(async () => {
+    await dnsQueue(async () => {
       const prev = dnsState.servers.slice(), prevRules = dnsState.rules, prevFinal = dnsState.final;
       if (editing) dnsState.servers[idx] = o; else dnsState.servers.push(o);
       // A renamed resolver takes its references along (the default, rules, other resolvers' bootstrap):
@@ -2881,18 +2923,18 @@ async function openDNSServer(idx) {
       if (dnsState.fakeip && ty === "fakeip") dnsState.independent_cache = true;
       try {
         const r = await dnsPut();
-        if (r && r.dns) dnsState = r.dns;
+        if (r && r.dns) dnsAdopt(r.dns);
         state.profile.dns = dnsState; updateDirty();
         toast(editing ? t("Resolver updated") : t("Resolver added"), "ok");
         back.close(); route();
       } catch (e) {
         dnsState.servers = prev; dnsState.rules = prevRules; dnsState.final = prevFinal; saveBtn.disabled = false;
         if (fieldFromServer(e.message, [[/: server ".*" is not an IP address or a host name|: empty server address/, serverIn], [/: hostname .* needs a bootstrap/, bootSel],
-          [/: server_port /, portIn], [/: the DoH path /, pathIn]])) return;
+          [/: server_port /, portIn], [/: the DoH path /, pathIn], [/^dns server tag "reject" /, tagIn],
+          [/: plaintext \w+ is not allowed with leak protection/, typeSel], [/: choose the \w+ connection whose pushed resolvers it asks/, vpnSel]])) return;
         if (dnsWriteFailed(e)) back.close();
       }
     });
-    await dnsSaveChain;
   };
 }
 
@@ -2939,29 +2981,32 @@ function openDNSRule(idx) {
     footer: [el("button", { class: "btn", onclick: () => back.close() }, t("Cancel")), saveBtn],
   });
   saveBtn.onclick = async () => {
+    if (saveBtn.disabled) return; // in-flight guard, as the other editors have: one rule per Add
     // Spread `cur` first so fields this modal does NOT expose (geosite, domain, disabled — settable
     // via the API / an imported config and rendered in the rule row) are preserved on edit instead
     // of being silently dropped by a from-scratch rebuild; the edited fields below then override.
     const o = Object.assign({}, cur, {
       id: (editing && cur.id) ? cur.id : ("r" + Date.now().toString(36)),
       rule_sets: Object.keys(listChecks).filter(id => listChecks[id].checked),
-      domain_suffix: sufIn.value.split("\n").map(x => x.trim()).filter(Boolean),
-      query_type: qtIn.value.split(",").map(x => x.trim()).filter(Boolean),
+      // A line typed twice (any case) was stored twice and shown twice in the rule row.
+      domain_suffix: dnsUniq(sufIn.value.split("\n"), x => x.toLowerCase()),
+      query_type: dnsUniq(qtIn.value.split(","), x => x.toUpperCase()),
       server: srvSel.value,
     });
     // Every condition the daemon counts (model.dnsRuleHasNoMatcher), the ones this form does not show
     // included: a rule matching by domain or geosite was refused here and accepted there (QA-155).
     const matches = ["rule_sets", "domain_suffix", "domain", "geosite", "query_type"].some(k => asList(o[k]).some(v => String(v).trim()));
-    if (!matches) { toast(t("A rule needs at least one match condition"), "err"); return; }
+    // Said under the suffix field, the one most rules use (was a toast away from the form).
+    if (!checkFields([[sufIn, matches ? "" : t("A rule needs at least one match condition")]])) return;
     saveBtn.disabled = true;
     // Serialize through dnsSaveChain like saveDNS() so this PUT + dnsState reassignment can't race
     // a concurrent background saveDNS() and clobber dnsState (mutate inside → operates on latest state).
-    dnsSaveChain = dnsSaveChain.then(async () => {
+    await dnsQueue(async () => {
       const prev = dnsState.rules.slice();
       if (editing) dnsState.rules[idx] = o; else dnsState.rules.push(o);
       try {
         const r = await dnsPut();
-        if (r && r.dns) dnsState = r.dns;
+        if (r && r.dns) dnsAdopt(r.dns);
         state.profile.dns = dnsState; updateDirty();
         toast(t("Rule saved"), "ok"); back.close(); route();
       } catch (e) {
@@ -2972,8 +3017,13 @@ function openDNSRule(idx) {
         if (dnsWriteFailed(e)) back.close();
       }
     });
-    await dnsSaveChain;
   };
+}
+
+// dnsUniq trims the entries, drops the empty ones and keeps the first of those key() calls equal.
+function dnsUniq(xs, key) {
+  const seen = new Set();
+  return xs.map(x => x.trim()).filter(x => x && !seen.has(key(x)) && seen.add(key(x)));
 }
 
 async function previewDNS() {
@@ -2984,6 +3034,19 @@ async function previewDNS() {
       dns ? JSON.stringify(dns, null, 2) : t("No dns block — enable DNS management first."));
     const back = modal({ title: t("Generated dns block"), body: pre, footer: el("button", { class: "btn", onclick: () => back.close() }, t("Close")) });
   } catch (e) { toast(e.message, "err"); }
+}
+
+// dnsUntouched: nothing was ever set on this plane, so the template replaces nothing and there is
+// nothing to ask about. The dialog asked to "replace the DNS setup" of a page nobody had used.
+function dnsUntouched(cur) {
+  return Object.values(cur || {}).every(v => !v || (Array.isArray(v) && !v.length));
+}
+
+// dnsSettingWord is one side of a "Back to default" line, in the words the page itself uses for it.
+function dnsSettingWord(key, v) {
+  if (key === "strategy") return csWord(v || "default");
+  if (key === "final" || key === "client_subnet") return v ? String(v) : t("none");
+  return v ? t("on") : t("off");
 }
 
 // applyDNSSecureDefaults replaces the plane with the server's template. The confirm names ALL of what
@@ -3003,24 +3066,24 @@ async function applyDNSSecureDefaults() {
     intercept: t("Intercept clients' DNS"), intercept_reject_encrypted: t("Break hardcoded encrypted resolvers"),
     strategy: t("IP strategy"), final: t("Default resolver (unmatched queries)"), disable_cache: t("DNS cache off"),
     independent_cache: t("Separate DNS cache"), client_subnet: t("Client subnet (ECS)"), reverse_mapping: t("Reverse mapping") };
-  const shown = v => v === true ? t("on") : (v === false || v == null || v === "") ? t("off") : String(v);
   const switches = Object.keys(words).filter(k => JSON.stringify(cur[k] || false) !== JSON.stringify(tpl[k] || false))
-    .map(k => t("Back to default: {0} ({1} → {2})", words[k], shown(cur[k]), shown(tpl[k])));
+    .map(k => t("Back to default: {0} ({1} → {2})", words[k], dnsSettingWord(k, cur[k]), dnsSettingWord(k, tpl[k])));
   const lines = (cur.servers || []).map(x => tags.has(x.tag) ? t("Resolver replaced: {0}", x.tag) : t("Resolver removed: {0}", x.tag))
     .concat(dropped.map(r => t("DNS rule deleted: {0} → {1}", dnsRuleMatch(r), r.server)), switches);
   const msg = t("Replace the current DNS setup with the secure defaults (encrypted DoH via the tunnel + local, leak-proof)?") + " "
-    + tn("{0} DNS rule is deleted.|{0} DNS rules are deleted.", dropped.length) + " "
+    + (dropped.length ? tn("{0} DNS rule is deleted.|{0} DNS rules are deleted.", dropped.length) + " " : "")
     + (kept.length ? tn("{0} DNS rule that uses a resolver the defaults also have is kept.|{0} DNS rules that use a resolver the defaults also have are kept.", kept.length) + " " : "")
-    + t("Before the first Apply this cannot be undone.");
-  if (lines.length && !await modalConfirm(msg,
+    // Review puts back what the last Apply had, so before the first one there is nothing to put back.
+    + (state.applyState && state.applyState.applied_at ? t("Until you apply, each change can be undone in Review & Apply.")
+      : t("The current settings are not kept, so this cannot be undone."));
+  if (lines.length && !dnsUntouched(cur) && !await modalConfirm(msg,
     { danger: true, title: t("Replace the DNS setup?"), okLabel: t("Replace with secure defaults"),
       dependents: lines, dependentsTitle: t("What changes:") })) return;
   try {
     // Assign dnsState INSIDE the save chain (like openDNSServer/openDNSRule) so a background saveDNS()
     // still in flight can't clobber this template — nor this reassignment clobber that chained save.
     const next = Object.assign({}, tpl, kept.length ? { rules: kept.map(r => Object.assign({}, r)) } : {});
-    dnsSaveChain = dnsSaveChain.then(() => { dnsState = next; return saveDNSNow(t("Applied secure DNS defaults"), true); });
-    await dnsSaveChain;
+    await dnsQueue(() => { dnsAdopt(next); return saveDNSNow(t("Applied secure DNS defaults"), true); });
   } catch (e) { toast(e.message, "err"); }
 }
 

@@ -29,7 +29,7 @@ done
 # Seed a minimal config when absent (mirrors install.sh). The package never SHIPS /opt/etc/wayhop
 # (protection-by-omission: opkg only touches files it owns, so upgrades/removes can't clobber user
 # config) — seeding here keeps that invariant while making first boot work.
-if [ ! -f "$ETC/config.json" ]; then
+if [ ! -s "$ETC/config.json" ]; then
   mkdir -p "$ETC" "$VAR"
   _sb="$(command -v sing-box 2>/dev/null || echo /opt/sbin/sing-box)"
   cat > "$ETC/config.json" <<JSON
@@ -44,6 +44,7 @@ if [ ! -f "$ETC/config.json" ]; then
 }
 JSON
   chmod 0600 "$ETC/config.json" 2>/dev/null
+  sync   # a power cut soon after could keep the name and lose the text
 fi
 
 /opt/libexec/wayhop/harden-state.sh "$ETC" "$VAR" || exit 1

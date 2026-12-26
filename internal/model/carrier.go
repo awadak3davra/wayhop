@@ -206,21 +206,35 @@ func validateCarriers(p *Profile) error {
 		if wans > 0 && wans != len(c.Paths) {
 			return fmt.Errorf("endpoint %q: a carrier lists either other tunnels or provider channels, not both", e.ID)
 		}
-		if c.Probe != "" {
-			if _, err := netip.ParseAddr(c.Probe); err != nil {
-				return fmt.Errorf("endpoint %q: carrier probe %q is not an IP address", e.ID, c.Probe)
-			}
+		if err := CarrierSettingsProblem(*e); err != nil {
+			return err
 		}
-		if c.Retry != 0 && (c.Retry < carrierRetryMin || c.Retry > carrierTimerMax) {
-			return fmt.Errorf("endpoint %q: carrier retry %d out of range (%d-%d s, 0 = %d)", e.ID, c.Retry, carrierRetryMin, carrierTimerMax, CarrierRetryDefault)
+	}
+	return nil
+}
+
+// CarrierSettingsProblem checks the part of an endpoint's carrier that needs no other endpoint: the
+// probe address and the timers. The endpoint editor asks it when a carrier changes, so a value
+// validateCarriers would refuse at every Apply is refused at Save instead.
+func CarrierSettingsProblem(e Endpoint) error {
+	c := e.Carrier
+	if c == nil {
+		return nil
+	}
+	if c.Probe != "" {
+		if _, err := netip.ParseAddr(c.Probe); err != nil {
+			return fmt.Errorf("endpoint %q: carrier probe %q is not an IP address", e.ID, c.Probe)
 		}
-		if c.Quarantine != 0 && (c.Quarantine < carrierQuarantineMin || c.Quarantine > carrierTimerMax) {
-			return fmt.Errorf("endpoint %q: carrier quarantine %d out of range (%d-%d s, 0 = %d)", e.ID, c.Quarantine, carrierQuarantineMin, carrierTimerMax, CarrierQuarantineDefault)
-		}
-		// A retry before the quarantine ends would move the tunnel back onto a path just found broken.
-		if c.RetryS() < c.QuarantineS() {
-			return fmt.Errorf("endpoint %q: carrier retry (%d s) is shorter than the quarantine (%d s)", e.ID, c.RetryS(), c.QuarantineS())
-		}
+	}
+	if c.Retry != 0 && (c.Retry < carrierRetryMin || c.Retry > carrierTimerMax) {
+		return fmt.Errorf("endpoint %q: carrier retry %d out of range (%d-%d s, 0 = %d)", e.ID, c.Retry, carrierRetryMin, carrierTimerMax, CarrierRetryDefault)
+	}
+	if c.Quarantine != 0 && (c.Quarantine < carrierQuarantineMin || c.Quarantine > carrierTimerMax) {
+		return fmt.Errorf("endpoint %q: carrier quarantine %d out of range (%d-%d s, 0 = %d)", e.ID, c.Quarantine, carrierQuarantineMin, carrierTimerMax, CarrierQuarantineDefault)
+	}
+	// A retry before the quarantine ends would move the tunnel back onto a path just found broken.
+	if c.RetryS() < c.QuarantineS() {
+		return fmt.Errorf("endpoint %q: carrier retry (%d s) is shorter than the quarantine (%d s)", e.ID, c.RetryS(), c.QuarantineS())
 	}
 	return nil
 }

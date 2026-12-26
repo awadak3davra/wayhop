@@ -86,6 +86,16 @@ func TestValidateDNS_SecureFailoverAware(t *testing.T) {
 	}
 }
 
+// A resolver stored with the tag "reject" before that tag was reserved still validates: the
+// reservation is enforced where DNS settings are written, so it cannot fail every Apply of a
+// profile that already holds one.
+func TestValidateDNS_AStoredRejectTagStillValidates(t *testing.T) {
+	dns := &DNSSettings{Enabled: true, Servers: []DNSServer{{Tag: "reject", Type: "local"}}}
+	if err := dnsBase(dns).Validate(); err != nil {
+		t.Errorf("a stored resolver tagged reject fails validation, and with it every Apply: %v", err)
+	}
+}
+
 func TestValidateDNS_Errors(t *testing.T) {
 	srv := func(s ...DNSServer) *DNSSettings { return &DNSSettings{Enabled: true, Servers: s} }
 	cases := []struct {

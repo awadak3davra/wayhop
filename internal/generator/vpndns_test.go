@@ -146,10 +146,10 @@ func TestVPNDNSServerNeverTheFallbackDefault(t *testing.T) {
 	if block["final"] != "doh" || dnsDefaultResolverTag(block) != "doh" {
 		t.Errorf("[vpn, fake, doh] without TUN: final %v, default domain resolver %q", block["final"], dnsDefaultResolverTag(block))
 	}
-	// With TUN the FakeIP final stays, and nothing changes.
+	// With TUN FakeIP answers the addresses by the last rule; the core does not take it as the final.
 	block, _ = dnsFrom(plane(vpn, fake, doh), Options{CoreVersion: "1.14.4", TunEnabled: true}, map[string]bool{})
-	if block["final"] != "fake" {
-		t.Errorf("[vpn, fake, doh] with TUN: final %v", block["final"])
+	if r, _ := block["rules"].([]map[string]any); block["final"] != "doh" || len(r) != 1 || r[0]["server"] != "fake" {
+		t.Errorf("[vpn, fake, doh] with TUN: final %v, rules %v", block["final"], r)
 	}
 	// Nothing else to name: no final, and no default domain resolver rather than the VPN's.
 	block, _ = dnsFrom(plane(fake, vpn), Options{CoreVersion: "1.14.4"}, map[string]bool{})

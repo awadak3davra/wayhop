@@ -38,7 +38,9 @@ func (s *Server) ksBootStatus() ksBootState {
 	if hook == "" {
 		hook = keeneticPBRHookPath
 	}
-	st.OrphanHook = s.kernelBaseline() == nil && !s.config().Demo && exists(hook)
+	// With routing switched off the hook there is the hold's (routingoffhold.go), and the off state owns it.
+	off := s.routingOffRecord()
+	st.OrphanHook = s.kernelBaseline() == nil && !s.config().Demo && exists(hook) && !(off != nil && off.KillSwitchHeld && isOffHoldHook(hook))
 	return st
 }
 

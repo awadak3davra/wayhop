@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
-	"sort"
 	"strings"
 	"time"
 
@@ -24,13 +23,6 @@ type keeneticFastFacts struct {
 	lanIfaces []string
 	// profileNames says an enabled inline list or rule carries a domain name, whatever the plan kept.
 	profileNames bool
-}
-
-// isNDMPolicy reports an outbound that is a KeeneticOS access policy (kept by the plane, though Review
-// compiles without the policies an Apply captures).
-func isNDMPolicy(outbound string) bool {
-	_, ok := model.NDMPolicyName(outbound)
-	return ok
 }
 
 // profileHasDomainNames reports an enabled inline list or rule with a domain name (not an address).
@@ -185,48 +177,6 @@ func keeneticFastFindings(cfg config.Config, prof *model.Profile, plan *pbr.Plan
 			fmt.Sprintf("%d name(s) go through the router's dnsmasq into %d resolver-fed sets (wd_*), whose addresses live six hours "+
 				"and are kept alive by new connections to them. DNS enforcement is %s.", len(names), sets, on),
 			"Nothing to do.")
-	}
-	for _, r := range prof.Rules {
-		if !r.Disabled && !r.Default && len(r.GeoSite) == 0 && len(r.Domain) > 0 {
-			note("fast_path.domain_widened."+r.ID, r.ID,
-				fmt.Sprintf("The rule %q matches exact names (%s). dnsmasq matches a name and every name under it, so in fast mode "+
-					"the rule also takes their subdomains.", r.ID, strings.Join(r.Domain, ", ")),
-				"Nothing to do if the subdomains may go the same way; otherwise use hybrid mode for this rule.")
-		}
-	}
-	// Not carried by the Keenetic fast plane yet: remote lists and lists only the proxy core can send.
-	// They keep the compatibility routing they have today.
-	fromList := map[string]bool{}
-	for _, z := range plan.Zones {
-		if o, ok := plan.ZoneOrigin(z.Name); ok && o.Kind == pbr.ZoneFromList {
-			fromList[o.ID] = true
-		}
-	}
-	var remote, core []string
-	for i := range prof.RoutingLists {
-		rl := &prof.RoutingLists[i]
-		switch {
-		case !rl.Enabled:
-		case rl.Source != "":
-			remote = append(remote, listName(rl))
-		case !fromList[rl.ID] && rl.Outbound != model.OutboundDirect && rl.Outbound != model.OutboundBlock && !isNDMPolicy(rl.Outbound):
-			core = append(core, listName(rl))
-		}
-	}
-	sort.Strings(remote)
-	sort.Strings(core)
-	if len(remote)+len(core) > 0 {
-		var parts []string
-		if len(remote) > 0 {
-			parts = append(parts, "remote lists ("+strings.Join(shortList(remote, 5), ", ")+")")
-		}
-		if len(core) > 0 {
-			parts = append(parts, "lists sent to a proxy ("+strings.Join(shortList(core, 5), ", ")+")")
-		}
-		note("fast_path.keenetic_not_carried", "lists in fast mode",
-			"Fast mode on KeeneticOS does not carry "+strings.Join(parts, " or ")+" yet: they stay with the proxy core's "+
-				"compatibility routing, as before.",
-			"Nothing to do; to have them in the kernel plane, give their entries to an inline list sent to a WireGuard/AmneziaWG connection.")
 	}
 	return out
 }

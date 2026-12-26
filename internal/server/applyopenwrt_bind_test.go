@@ -36,6 +36,12 @@ func (f *firewallSim) apply(ops []string) map[int][]string {
 		switch {
 		case strings.HasPrefix(op, "uci add_list firewall.@zone["):
 			add, rest = true, strings.TrimPrefix(op, "uci add_list firewall.@zone[")
+		case strings.HasPrefix(op, "uci -q delete firewall.@zone["):
+			var zone int
+			if _, err := fmt.Sscanf(op, "uci -q delete firewall.@zone[%d].device", &zone); err == nil {
+				delete(out, zone)
+			}
+			continue
 		case strings.HasPrefix(op, "uci del_list firewall.@zone["):
 			rest = strings.TrimPrefix(op, "uci del_list firewall.@zone[")
 		default:
@@ -82,7 +88,8 @@ func (f *firewallSim) Run(_ context.Context, _ string, _ string, args ...string)
 		return strings.Join(f.staged, "\n"), nil
 	case cmd == "uci show firewall":
 		return f.show(), nil
-	case strings.HasPrefix(cmd, "uci add_list firewall."), strings.HasPrefix(cmd, "uci del_list firewall."):
+	case strings.HasPrefix(cmd, "uci add_list firewall."), strings.HasPrefix(cmd, "uci del_list firewall."),
+		strings.HasPrefix(cmd, "uci -q delete firewall."):
 		f.staged = append(f.staged, cmd)
 	case cmd == "uci commit firewall":
 		f.devices, f.staged = f.apply(f.staged), nil

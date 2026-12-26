@@ -264,7 +264,10 @@ func healthyKeeneticRouter(art *executionKernelIpsetArtifactV1) *keeneticFakeRou
 		r.mangle4 += "-A WR_PREROUTING -m set --match-set " + name + " dst -j MARK --set-xmark 0x20000/0xff0000\n"
 		r.mangle6 += "-A WR_PREROUTING -m set --match-set " + name + " dst -j MARK --set-xmark 0x20000/0xff0000\n"
 	}
-	r.natPrerouting = "-P PREROUTING ACCEPT\n-A PREROUTING -j _NDM_STATIC_DNAT\n" +
+	r.natPrerouting = "-P PREROUTING ACCEPT\n" +
+		"-A PREROUTING -i br0 -p tcp -m mark --mark 0xff0000/0xff0000 -m tcp --dport 53 -j REDIRECT --to-ports 53\n" +
+		"-A PREROUTING -i br0 -p udp -m mark --mark 0xff0000/0xff0000 -m udp --dport 53 -j REDIRECT --to-ports 53\n" +
+		"-A PREROUTING -j _NDM_STATIC_DNAT\n" +
 		"-A PREROUTING -i br0 -p udp -m udp --dport 53 -j REDIRECT --to-ports 53\n" +
 		"-A PREROUTING -i br0 -p tcp -m tcp --dport 53 -j REDIRECT --to-ports 53\n"
 	r.filterForward = filterForwardWithRefusals()
@@ -529,8 +532,8 @@ func TestKeeneticTeardown_DeletesEveryCopyOfTheDNSRules(t *testing.T) {
 	// A plane with both switches off still takes them out: the plane it replaces may have had them.
 	off := keeneticDNSArtifact(t, tools, false, false)
 	calls = runKeeneticTeardown(t, sh, dir, "off", keeneticTeardownProgram(*off))
-	if got := countCalls(calls, "-j REDIRECT --to-ports 53") + countCalls(calls, "-j REJECT"); got != 3*(2+refusals) {
-		t.Errorf("a plane with interception off deleted %d DNS rules, want %d: %q", got, 3*(2+refusals), calls)
+	if got := countCalls(calls, "-j REDIRECT --to-ports 53") + countCalls(calls, "-j REJECT"); got != 3*(4+refusals) {
+		t.Errorf("a plane with interception off deleted %d DNS rules, want %d: %q", got, 3*(4+refusals), calls)
 	}
 }
 
@@ -555,7 +558,7 @@ func TestKeeneticTeardownProgram_CoversAPlaneRecordedBeforeTheFix(t *testing.T) 
 	for _, tc := range []struct {
 		intercept, reject bool
 		deletes           int
-	}{{false, false, 0}, {false, true, 0}, {true, false, 2}, {true, true, 2 + refusals}} {
+	}{{false, false, 0}, {false, true, 0}, {true, false, 4}, {true, true, 4 + refusals}} {
 		art := keeneticDNSArtifact(t, keeneticPBRTestTools(), tc.intercept, tc.reject)
 		if got := keeneticTeardownProgram(*art); got != string(art.Teardown) {
 			t.Errorf("intercept=%v reject=%v: a current artifact's teardown was changed:\n%s", tc.intercept, tc.reject, got)
@@ -590,8 +593,8 @@ func TestKeeneticReplaceTeardownSparesTheRulesTheNewPlaneKeeps(t *testing.T) {
 	interceptOnly := keeneticDNSArtifact(t, tools, true, false)
 	full := keeneticTeardownProgram(*both)
 	rules := keeneticDNSRules(both.Script)
-	if len(rules) != 15 {
-		t.Fatalf("intercept+reject plane has %d DNS rules, want 15", len(rules))
+	if len(rules) != 17 {
+		t.Fatalf("intercept+reject plane has %d DNS rules, want 17", len(rules))
 	}
 	deletes := func(program string) (n int) {
 		for _, r := range rules {
@@ -601,13 +604,13 @@ func TestKeeneticReplaceTeardownSparesTheRulesTheNewPlaneKeeps(t *testing.T) {
 		}
 		return n
 	}
-	if got := deletes(full); got != 15 {
-		t.Fatalf("a plain teardown deletes %d of the 15 DNS rules", got)
+	if got := deletes(full); got != 17 {
+		t.Fatalf("a plain teardown deletes %d of the 17 DNS rules", got)
 	}
 	if got := deletes(keeneticTeardownProgramSparing(*both, both.Script)); got != 0 {
 		t.Errorf("replacing with the same DNS rules still deleted %d of them", got)
 	}
-	// Turning reject off: the 13 refusals go, the 2 redirects stay.
+	// Turning reject off: the 13 refusals go, the 4 redirects stay.
 	if got := deletes(keeneticTeardownProgramSparing(*both, interceptOnly.Script)); got != 13 {
 		t.Errorf("replacing with intercept only deleted %d DNS rules, want the 13 refusals", got)
 	}

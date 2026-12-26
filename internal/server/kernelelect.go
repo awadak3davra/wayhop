@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -41,7 +42,7 @@ const (
 
 // defaultUnitProbeURL is what a group without its own test URL is judged against: the same target the
 // health monitor and the generated sing-box urltest use.
-const defaultUnitProbeURL = "http://cp.cloudflare.com/generate_204"
+const defaultUnitProbeURL = model.DefaultHealthURL
 
 // kernelElectionPlatform reports whether the router holds a kernel plane whose tables the elector
 // owns: any applied plan, KeeneticOS's ipset plane or OpenWrt's nft one. Both route a group or a
@@ -108,6 +109,7 @@ func kernelUnitsFrom(plan *pbr.Plan, profile *model.Profile, ifaceOf map[string]
 			Iface:      iface,
 			Targets:    []string{groupProbeTarget(g)},
 		}
+		u.Backup = unitBackups(g)
 		if g.Type == model.GroupURLTest {
 			u.Policy = electionPolicy(g.Election())
 		}
@@ -143,6 +145,17 @@ func groupPolicy(t model.GroupType) failover.Policy {
 	return failover.PolicyOrdered
 }
 
+// unitBackups is the group's backup check addresses as probe targets, each once.
+func unitBackups(g model.Group) []string {
+	var out []string
+	for _, raw := range g.Test.BackupURLs() {
+		if t := probeTargetOf(raw); t != "" && t != groupProbeTarget(g) && !slices.Contains(out, t) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
 // groupProbeTarget is "host:port" for the group's test URL: the scheme's port unless one is given, 443
 // for a bare host or address.
 func groupProbeTarget(g model.Group) string {
@@ -150,15 +163,23 @@ func groupProbeTarget(g model.Group) string {
 	if g.Test != nil {
 		raw = strings.TrimSpace(g.Test.URL)
 	}
-	if raw == "" {
-		raw = defaultUnitProbeURL
+	if t := probeTargetOf(raw); t != "" {
+		return t
+	}
+	return probeTargetOf(defaultUnitProbeURL)
+}
+
+// probeTargetOf is groupProbeTarget for one address, "" for none or an unusable one.
+func probeTargetOf(raw string) string {
+	if raw = strings.TrimSpace(raw); raw == "" {
+		return ""
 	}
 	if !strings.Contains(raw, "://") {
 		raw = "https://" + raw
 	}
 	u, err := url.Parse(raw)
 	if err != nil || u.Hostname() == "" {
-		u, _ = url.Parse(defaultUnitProbeURL)
+		return ""
 	}
 	port := u.Port()
 	if port == "" {
@@ -196,6 +217,15 @@ func (s *Server) probeKernelUnits(ctx context.Context) (probes map[failover.Prob
 	if keys := failover.ProbeKeys(units); io.probe != nil && len(keys) > 0 {
 		pctx, cancel := context.WithTimeout(ctx, unitProbeCycle)
 		probes = io.probe(pctx, keys)
+		cancel()
+	}
+	// A member the check address did not answer through is asked the backup ones before it is called
+	// dead. A cycle that measured nothing at all (nil) is left to the monitor, as before.
+	if keys := failover.BackupKeys(units, probes); io.probe != nil && probes != nil && len(keys) > 0 {
+		bctx, cancel := context.WithTimeout(context.WithValue(ctx, backupRound{}, true), unitProbeCycle/2)
+		for k, v := range io.probe(bctx, keys) {
+			probes[k] = v
+		}
 		cancel()
 	}
 	// A list whose targets answered through none of its tunnels: ask the router's own path before
@@ -306,8 +336,11 @@ func probeKeysWith(ctx context.Context, keys []failover.ProbeKey, resolve func(c
 	// of an outage began at the first keys again and the ones the budget did not reach were never
 	// measured while it lasted.
 	rotation := &probeRotation
-	if referenceOnly(live) {
+	switch {
+	case referenceOnly(live):
 		rotation = &referenceRotation
+	case ctx.Value(backupRound{}) != nil:
+		rotation = &backupRotation
 	}
 	start := 0
 	if n > 0 {
@@ -368,8 +401,12 @@ func probeKeysWith(ctx context.Context, keys []failover.ProbeKey, resolve func(c
 }
 
 // probeRotation is the key the next cycle's first probe job goes to; referenceRotation is the same
-// for a measurement over the router's own path, which is a different, much shorter list of keys.
-var probeRotation, referenceRotation atomic.Uint32
+// for a measurement over the router's own path, and backupRotation for the backup addresses: each a
+// different, much shorter list of keys.
+var probeRotation, referenceRotation, backupRotation atomic.Uint32
+
+// backupRound marks the context of a cycle's second round (the backup addresses).
+type backupRound struct{}
 
 // referenceOnly reports a key list that asks only the router's own path.
 func referenceOnly(keys []failover.ProbeKey) bool {
@@ -479,11 +516,14 @@ func (r *kernelTableRoutes) syncV6(units []failover.TableUnit) {
 	}
 	for _, u := range units {
 		iface := r.live[false][u.Key.Table]
-		if !u.Accepts(iface) || tables6[u.Key.Table] == iface {
+		if !u.Accepts(iface) {
 			continue
 		}
-		if !r.io.carriesIPv6(iface) {
+		if !r.io.carriesIPv6(iface) { // asked first: an Apply points the table at the device whatever it carries
 			r.s.noteTableV6Refused(tableRestore{Table: u.Key.Table, Iface: iface}, r.io.refuseV6(r.ctx, u.Key.Table))
+			continue
+		}
+		if tables6[u.Key.Table] == iface {
 			continue
 		}
 		err := r.io.write(r.ctx, true, iface, u.Key.Table)

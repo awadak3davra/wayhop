@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"wayhop/internal/core"
 	"wayhop/internal/pbr"
 	"wayhop/internal/platform"
 )
@@ -474,7 +475,7 @@ func probeConfiguredCore(ctx context.Context, configured string) (CoreRunnableId
 		return id, nil
 	}
 
-	located := configured
+	located := core.Located(configured)
 	var err error
 	// LookPath intentionally rejects a non-executable file as if it were absent. For an explicit
 	// configured path, resolve and stat it ourselves so the UI can distinguish missing from present

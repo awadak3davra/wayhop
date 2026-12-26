@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -57,8 +58,33 @@ func New(bin, config string) *SingBox {
 	return &SingBox{bin: bin, config: config, log: newRingLog(500)}
 }
 
-// LogLines returns the captured sing-box output (oldest first).
-func (s *SingBox) LogLines() []string { return s.log.Lines() }
+// LogLines returns the captured sing-box output (oldest first), with every web address cut to its host.
+// The core names a list it could not download and a resolver that did not answer by the whole address,
+// which can carry a token or the account's profile, and these lines end in the panel's log, in a failed
+// Apply's message and in Telegram.
+func (s *SingBox) LogLines() []string {
+	lines := s.log.Lines() // a copy
+	for i, l := range lines {
+		lines[i] = maskLinks(l)
+	}
+	return lines
+}
+
+// An apostrophe is legal in an address, so it ends neither the sign-in nor the path.
+var reWebAddress = regexp.MustCompile(`(?i)\b(https?://)([^\s"<>/?#]*@)?([^\s"'<>/?#@]+)([/?#][^\s"<>]*)?`)
+
+func maskLinks(line string) string {
+	if !strings.Contains(line, "://") {
+		return line
+	}
+	return reWebAddress.ReplaceAllStringFunc(line, func(found string) string {
+		m := reWebAddress.FindStringSubmatch(found)
+		if m[2] == "" && len(m[4]) < 2 { // a bare origin has nothing to hide
+			return found
+		}
+		return m[1] + m[3] + "/…"
+	})
+}
 
 // isStraySingbox reports whether a /proc cmdline (NUL-separated argv) is a sing-box running
 // our config — the stray-reap match. Pure, so it is unit-tested without spawning processes.
@@ -111,8 +137,12 @@ type ringLog struct {
 	mu    sync.Mutex
 	lines []string
 	size  int
+	bytes int
 	buf   []byte
 }
+
+// ringLogMaxBytes bounds the lines together: a router with 256 MB keeps them in memory.
+const ringLogMaxBytes = 1 << 20
 
 func newRingLog(size int) *ringLog { return &ringLog{size: size} }
 
@@ -134,8 +164,23 @@ func (r *ringLog) Write(p []byte) (int, error) {
 		// to 2×size — amortized O(1) per line instead of shifting the whole slice
 		// on every line (matters on a chatty log + a slow router CPU).
 		r.lines = append(r.lines, line)
+		r.bytes += len(line)
+		drop := 0
 		if len(r.lines) > 2*r.size {
-			r.lines = append(r.lines[:0], r.lines[len(r.lines)-r.size:]...)
+			drop = len(r.lines) - r.size
+		}
+		left := r.bytes
+		for i, l := range r.lines {
+			if i >= drop && left <= ringLogMaxBytes {
+				break
+			}
+			left -= len(l)
+			drop = max(drop, i+1)
+		}
+		if drop > 0 {
+			kept := copy(r.lines, r.lines[drop:])
+			clear(r.lines[kept:])
+			r.lines, r.bytes = r.lines[:kept], left
 		}
 	}
 	return len(p), nil
@@ -168,8 +213,14 @@ type ansiStripWriter struct {
 	mu    sync.Mutex
 	w     io.Writer
 	state ansiState
+	col   int // how much of the current line went through
 	out   []byte
 }
+
+// coreLineMax is how much of one line of the core's goes on. A name a client sends is printed whole and
+// more than once: through the core's own proxy port one request of 3 MB made a line of 6 MB. Above it a
+// line keeps its start; a start failure over many lists is a few kilobytes.
+const coreLineMax = 16 << 10
 
 type ansiState uint8
 
@@ -194,10 +245,27 @@ const (
 // that on every start: the core down for good, restarted by the watchdog into the same death, and
 // nothing in the panel's log, which stood behind the failed writer. The copy on stdout is a
 // courtesy; the panel's log and the core's life do not depend on it.
-type courtesyWriter struct{ w io.Writer }
+//
+// That stdout is the router's system log, which people copy into a report like the panel's own, so the
+// links are cut there as LogLines cuts them. A link can be split between two writes: whole lines go on.
+type courtesyWriter struct {
+	w   io.Writer
+	buf []byte // an unfinished line
+}
 
-func (c courtesyWriter) Write(p []byte) (int, error) {
-	_, _ = c.w.Write(p)
+// courtesyLineMax is where a line that does not end is passed on as it is.
+const courtesyLineMax = 64 << 10
+
+func (c *courtesyWriter) Write(p []byte) (int, error) {
+	c.buf = append(c.buf, p...)
+	end := bytes.LastIndexByte(c.buf, '\n') + 1
+	if end == 0 && len(c.buf) >= courtesyLineMax {
+		end = len(c.buf)
+	}
+	if end > 0 {
+		_, _ = io.WriteString(c.w, maskLinks(string(c.buf[:end])))
+		c.buf = append(c.buf[:0], c.buf[end:]...)
+	}
 	return len(p), nil
 }
 
@@ -220,8 +288,21 @@ func (a *ansiStripWriter) Write(p []byte) (int, error) {
 func (a *ansiStripWriter) feed(b byte) {
 	switch a.state {
 	case ansiText:
-		if b == asciiESC {
+		switch {
+		case b == asciiESC:
 			a.state = ansiEsc
+			return
+		case b == '\n':
+			a.col = 0
+			a.out = append(a.out, b)
+			return
+		case b != '\t' && b < ' ' || b == 0x7f:
+			return // it would steer the terminal the log is read in
+		}
+		if a.col++; a.col > coreLineMax {
+			if a.col == coreLineMax+1 {
+				a.out = append(a.out, " …"...)
+			}
 			return
 		}
 		a.out = append(a.out, b)
@@ -296,10 +377,11 @@ func (s *SingBox) Available() bool {
 	if s.bin == "" {
 		return false
 	}
-	if _, err := exec.LookPath(s.bin); err == nil {
+	bin := Located(s.bin)
+	if _, err := exec.LookPath(bin); err == nil {
 		return true
 	}
-	info, err := os.Stat(s.bin)
+	info, err := os.Stat(bin)
 	return err == nil && !info.IsDir()
 }
 
@@ -314,7 +396,7 @@ func (s *SingBox) CheckConfig(ctx context.Context, path string) error {
 	if !s.Available() {
 		return fmt.Errorf("sing-box binary not found at %q", s.bin)
 	}
-	out, err := exec.CommandContext(ctx, s.bin, "check", "-c", path).CombinedOutput()
+	out, err := exec.CommandContext(ctx, Located(s.bin), "check", "-c", path).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("sing-box check failed: %v: %s", err, out)
 	}
@@ -328,7 +410,7 @@ func (s *SingBox) Version(ctx context.Context) (string, error) {
 	if !s.Available() {
 		return "", fmt.Errorf("sing-box binary not found at %q", s.bin)
 	}
-	out, err := exec.CommandContext(ctx, s.bin, "version").CombinedOutput()
+	out, err := exec.CommandContext(ctx, Located(s.bin), "version").CombinedOutput()
 	if err != nil {
 		return string(out), fmt.Errorf("sing-box version failed: %w", err)
 	}
@@ -398,11 +480,11 @@ func (s *SingBox) startLocked() error {
 	}
 	sweepLeakedLoopTables(filepath.Base(s.bin))
 	before := s.beginRecordLocked()
-	cmd := exec.Command(s.bin, "run", "-c", s.config)
+	cmd := exec.Command(Located(s.bin), "run", "-c", s.config)
 	dieWithDaemon(cmd) // Linux: the core does not outlive a daemon that dies uncleanly
 	// One writer value for both streams: os/exec then shares a single pipe and a
 	// single copier goroutine for stdout and stderr, so the strip state stays linear.
-	mw := &ansiStripWriter{w: io.MultiWriter(s.log, courtesyWriter{os.Stdout})}
+	mw := &ansiStripWriter{w: io.MultiWriter(s.log, &courtesyWriter{w: os.Stdout})}
 	cmd.Stdout = mw
 	cmd.Stderr = mw
 	if err := cmd.Start(); err != nil {

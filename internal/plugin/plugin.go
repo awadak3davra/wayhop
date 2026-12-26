@@ -152,14 +152,7 @@ func isIKey(key string) bool {
 // smuggling in attacker-controlled cryptokey-routing directives. Validation only checks the
 // key is non-empty, and a raw POST/hand-edited profile.json bypasses the importer, so this
 // is the render-time guard.
-func confLine(s string) string {
-	for i := 0; i < len(s); i++ {
-		if s[i] < 0x20 {
-			return s[:i]
-		}
-	}
-	return s
-}
+func confLine(s string) string { return util.ConfLine(s) }
 
 // normalizeWGKey re-encodes a WireGuard/AmneziaWG key (any base64 variant) as standard
 // base64 WITH padding — the only form `awg`/`wg` accept. amneziawg-tools' key_from_base64
@@ -182,7 +175,12 @@ func normalizeWGKey(s string) string {
 	return s
 }
 
+// awgConfig is e as its .conf states it, server names and all: Sync compares it to tell a changed connection.
 func awgConfig(e model.Endpoint) string {
+	return awgConfText(e, awgPeers(e), func(p awgPeer) string { return confLine(p.host) + ":" + strconv.Itoa(p.port) })
+}
+
+func awgConfText(e model.Endpoint, peers []awgPeer, endpoint func(awgPeer) string) string {
 	p := e.Params
 	var b strings.Builder
 	b.WriteString("[Interface]\n")
@@ -229,19 +227,9 @@ func awgConfig(e model.Endpoint) string {
 			b.WriteString(sw.name + " = on\n")
 		}
 	}
-	b.WriteString("\n[Peer]\n")
-	b.WriteString("PublicKey = " + confLine(normalizeWGKey(str(p, "peer_public_key"))) + "\n")
-	if psk := confLine(normalizeWGKey(str(p, "pre_shared_key"))); psk != "" {
-		b.WriteString("PresharedKey = " + psk + "\n")
+	for _, peer := range peers {
+		b.WriteString(awgPeerConf(peer, endpoint(peer)))
 	}
-	b.WriteString("Endpoint = " + confLine(e.Server) + ":" + strconv.Itoa(e.Port) + "\n")
-	b.WriteString("AllowedIPs = " + util.WGAllowedIPs(p) + "\n") // ::/0 too for a dual-stack/IPv6 endpoint, else the live tunnel doesn't route v6
-	// PersistentKeepalive survives awgStrip (it is a peer cryptokey-routing field `awg setconf`
-	// honors) and keeps an idle tunnel's NAT mapping from expiring. This .conf (fed to setconf) is
-	// keepalive's live consumer, so awgKeepalive applies a 20s default when the config omits one (L4)
-	// — without it an idle AmneziaWG tunnel silently drops behind NAT until new traffic forces a
-	// re-handshake. The importer/model stays faithful (unset); an explicit value still wins.
-	b.WriteString("PersistentKeepalive = " + awgKeepalive(e) + "\n")
 	return b.String()
 }
 
@@ -304,6 +292,16 @@ type proc struct {
 	// setup runs after every launch of a proc that needs configuring once it is up - userspace
 	// AmneziaWG, whose settings live in the process and die with it. nil for the others.
 	setup func(*proc) error
+	// An AmneziaWG tunnel: its connection, its servers with what their names were found to be, and when the
+	// names not found are asked for again (awgLookAgain).
+	endpoint model.Endpoint
+	peers    []awgPeer
+	mtu      string
+	looking  bool
+	looks    int
+	lookIn   int // Supervise ticks
+	follow   int // Supervise ticks since the last look for a server that moved (awgFollow)
+	lookedAt time.Time
 	// The service fields (service.go): what RunService was asked to run, where the process's output
 	// goes instead of the daemon's own log, and what its exits left behind for the API.
 	svc       *ServiceSpec
@@ -415,12 +413,52 @@ func (m *Manager) Sync(specs []Spec) {
 			continue
 		}
 		p.restarts, p.cooldown = 0, 0
+		// An Apply looks at once for a server name that was not found; one Apply syncs twice.
+		if hosts := awgUnfound(p.peers); len(hosts) != 0 && time.Since(p.lookedAt) > awgLookPause {
+			m.awgFound(p, m.awgAsk(hosts))
+			p.looks, p.lookIn, p.lookedAt = 0, 0, time.Now()
+		}
 	}
 	// start new/changed
 	for id, s := range desired {
 		if _, ok := m.procs[id]; !ok {
 			m.procs[id] = m.start(id, s)
 		}
+	}
+	m.sweepConfigs()
+}
+
+// sweepConfigs removes the rendered configs no running or wanted connection owns. stop removes one with
+// its connection, but a power cut or a kill skips stop, and when that connection is gone by the next
+// Sync nothing knew of the file any more: a deleted connection's private key stayed on the flash.
+// Caller holds m.mu.
+func (m *Manager) sweepConfigs() {
+	entries, err := os.ReadDir(m.dir)
+	if err != nil {
+		return
+	}
+	owned := map[string]bool{}
+	for _, p := range m.procs {
+		if p.cfgPath != "" {
+			owned[filepath.Base(p.cfgPath)] = true
+		}
+	}
+	// A config's write a crash cut off is the same key under a temporary name.
+	atomicfile.RemoveStaleMatching(m.dir, "*.[0-9]*.tmp")
+	for _, e := range entries {
+		switch filepath.Ext(e.Name()) {
+		case ".conf", ".setconf", ".nfqws", ".byedpi": // what start and awgUp write here
+		default:
+			continue
+		}
+		if owned[e.Name()] || !e.Type().IsRegular() {
+			continue
+		}
+		if err := os.Remove(filepath.Join(m.dir, e.Name())); err != nil {
+			log.Printf("wayhop: plugin cfg left behind: %v", err)
+			continue
+		}
+		log.Printf("wayhop: removed %s, the config of a connection that is gone", e.Name())
 	}
 }
 
@@ -476,15 +514,13 @@ func (m *Manager) start(id string, s Spec) *proc {
 		d := m.awgDecide(s.Endpoint)
 		switch d.Path {
 		case awg.PathKernel:
-			iface, err := m.awgUp(s.Endpoint, cfg)
-			if err != nil {
+			if err := m.awgUp(p, s.Endpoint); err != nil {
 				p.reason = "awg up: " + err.Error()
 				if errors.Is(err, errNoBinary) {
 					p.needsBin = true
 				}
 				return p
 			}
-			p.iface, p.running = iface, true
 		case awg.PathUserspace:
 			if err := m.awgUserspaceUp(p, s.Endpoint); err != nil {
 				p.reason = "amneziawg-go: " + err.Error()
@@ -508,39 +544,49 @@ var errNoBinary = errors.New("required binary not found")
 // + `awg setconf` + address + up — instead of `awg-quick`, which OpenWrt does not
 // ship (it manages AmneziaWG via ip/netifd). We deliberately do NOT install the
 // peer's AllowedIPs as routes: sing-box egresses through this interface via
-// bind_interface, so a default-route here would hijack the whole host. Returns the
-// created interface name for teardown.
-func (m *Manager) awgUp(e model.Endpoint, cfgText string) (string, error) {
+// bind_interface, so a default-route here would hijack the whole host. The server names
+// are looked up here rather than by the tools, which refuse the whole file over one that is
+// not found, after asking for it for over a minute.
+func (m *Manager) awgUp(p *proc, e model.Endpoint) error {
 	ipBin, ok := m.resolve("ip")
 	if !ok {
-		return "", fmt.Errorf("%w: ip", errNoBinary)
+		return fmt.Errorf("%w: ip", errNoBinary)
 	}
 	awgBin, ok := m.resolve("awg")
 	if !ok {
-		return "", fmt.Errorf("%w: awg", errNoBinary)
+		return fmt.Errorf("%w: awg", errNoBinary)
 	}
 	iface := util.AWGIface(e.ID)
+	peers := awgPeers(e)
+	awgSettle(peers, m.awgAsk(awgUnfound(peers)))
+	cfgText := awgConfText(e, peers, func(p awgPeer) string {
+		if !p.addr.IsValid() {
+			return ""
+		}
+		return p.addr.String()
+	})
 	// `awg setconf` only understands the WireGuard/AmneziaWG crypto + peer + junk
 	// fields — strip the ip-layer lines (Address/DNS/MTU) awg-quick would consume.
 	sf := filepath.Join(m.dir, iface+".setconf")
 	if err := os.WriteFile(sf, []byte(awgStrip(cfgText)), 0o600); err != nil {
-		return "", err
+		return err
 	}
 	defer os.Remove(sf)
 
 	_ = exec.Command(ipBin, "link", "del", iface).Run() // clear any stale interface
 	if out, err := exec.Command(ipBin, "link", "add", "dev", iface, "type", "amneziawg").CombinedOutput(); err != nil {
-		return "", fmt.Errorf("ip link add %s: %v: %s", iface, err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("ip link add %s: %v: %s", iface, err, strings.TrimSpace(string(out)))
 	}
 	if out, err := exec.Command(awgBin, "setconf", iface, sf).CombinedOutput(); err != nil {
 		_ = exec.Command(ipBin, "link", "del", iface).Run()
-		return "", fmt.Errorf("awg setconf: %v: %s", err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("awg setconf: %v: %s", err, strings.TrimSpace(string(out)))
 	}
 	if err := awgLinkUp(ipBin, iface, e, awgMTU(e)); err != nil {
 		_ = exec.Command(ipBin, "link", "del", iface).Run()
-		return "", err
+		return err
 	}
-	return iface, nil
+	p.iface, p.running, p.endpoint, p.peers, p.lookedAt = iface, true, e, peers, time.Now()
+	return nil
 }
 
 // awgLinkUp is the ip-layer half of an AmneziaWG bring-up, the same for the kernel module and for
@@ -550,7 +596,9 @@ func awgLinkUp(ipBin, iface string, e model.Endpoint, mtu string) error {
 	// Add each interface address with its own `ip addr add` — a single call rejects
 	// a comma-joined argument ("inet prefix is expected"), so a dual-stack config
 	// (10.x/32 + fd00::x/128) would otherwise come up with NO address (broken).
+	others := otherNets(iface)
 	for _, addr := range util.LocalAddrs(e.Params) {
+		addr = util.TunnelAddr(addr, others)
 		// The iface is brand new (re-created by the kernel path, or just made by a fresh
 		// amneziawg-go), so a failure here is real — a missing address means a dead tunnel. Log
 		// it instead of swallowing it silently;
@@ -569,7 +617,31 @@ func awgLinkUp(ipBin, iface string, e model.Endpoint, mtu string) error {
 	if out, err := exec.Command(ipBin, "link", "set", iface, "up").CombinedOutput(); err != nil {
 		return fmt.Errorf("ip link set up: %v: %s", err, strings.TrimSpace(string(out)))
 	}
+	// As wg-quick does: with rp_filter on, an answer from the tunnel is judged by the route its mark takes,
+	// not by the provider's, or it is dropped. Missing on a host without IPv4 settings to write.
+	_ = os.WriteFile("/proc/sys/net/ipv4/conf/"+iface+"/src_valid_mark", []byte("1"), 0o644)
 	return nil
+}
+
+// otherNets are the networks on the host's interfaces other than iface.
+func otherNets(iface string) []netip.Prefix {
+	ifs, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	var out []netip.Prefix
+	for _, i := range ifs {
+		if i.Name == iface {
+			continue
+		}
+		addrs, _ := i.Addrs()
+		for _, a := range addrs {
+			if p, err := netip.ParsePrefix(a.String()); err == nil && !p.IsSingleIP() {
+				out = append(out, p.Masked())
+			}
+		}
+	}
+	return out
 }
 
 // awgStrip removes the ip-layer lines (Address/DNS/MTU) from an awg-quick .conf so
@@ -677,8 +749,10 @@ func (m *Manager) Supervise() {
 		return
 	}
 	defer m.mu.Unlock()
-	for _, p := range m.procs {
+	for id, p := range m.procs {
 		m.superviseProc(p)
+		m.awgLookAgain(id, p)
+		m.awgFollow(id, p)
 	}
 	for _, p := range m.services {
 		m.superviseProc(p)
@@ -830,7 +904,8 @@ func (m *Manager) Status() []Status {
 	defer m.mu.Unlock()
 	out := make([]Status, 0, len(m.procs))
 	for id, p := range m.procs {
-		out = append(out, Status{ID: id, Engine: string(p.engine), Running: p.running, NeedsBinary: p.needsBin, SOCKSPort: p.socks, Reason: p.reason, Note: p.note})
+		running, reason, note := awgState(p)
+		out = append(out, Status{ID: id, Engine: string(p.engine), Running: running, NeedsBinary: p.needsBin, SOCKSPort: p.socks, Reason: reason, Note: note})
 	}
 	return out
 }

@@ -96,10 +96,13 @@ const singBoxInstallShell = sbDigestFromAPI + `wr_sb_install() {
   fi
   [ -n "$VER" ] || { log "failed to resolve sing-box version (GitHub API + mirror both failed)"; return 1; }
   [ ${#SUM} -eq 64 ] || { log "no sha256 for sing-box ${VER} (${SB}): neither the router nor api.github.com gave one, and a binary nobody can check is not installed"; return 1; }
-  wr_fetch "https://github.com/SagerNet/sing-box/releases/download/v${VER}/sing-box-${VER}-linux-${SB}.tar.gz" /tmp/sb.tgz || { log "failed to download sing-box ${VER}"; return 1; }
-  echo "${SUM}  /tmp/sb.tgz" | sha256sum -c - >/dev/null 2>&1 || { log "the sing-box ${VER} download does not match its sha256 - refusing it"; rm -f /tmp/sb.tgz; return 1; }
-  tar -xzf /tmp/sb.tgz -C /tmp || { log "failed to extract sing-box archive"; return 1; }
-  install -m755 "/tmp/sing-box-${VER}-linux-${SB}/sing-box" /usr/local/bin/sing-box
-  rm -rf /tmp/sb.tgz "/tmp/sing-box-${VER}-linux-${SB}" 2>/dev/null || true
+  # A directory of root's own: a name another account could make first stays that account's to change
+  # between the check and the install.
+  SBT=$(mktemp -d) || { log "could not create a temporary directory"; return 1; }
+  wr_fetch "https://github.com/SagerNet/sing-box/releases/download/v${VER}/sing-box-${VER}-linux-${SB}.tar.gz" "$SBT/sb.tgz" || { log "failed to download sing-box ${VER}"; rm -rf "$SBT"; return 1; }
+  echo "${SUM}  $SBT/sb.tgz" | sha256sum -c - >/dev/null 2>&1 || { log "the sing-box ${VER} download does not match its sha256 - refusing it"; rm -rf "$SBT"; return 1; }
+  tar -xzf "$SBT/sb.tgz" -C "$SBT" || { log "failed to extract sing-box archive"; rm -rf "$SBT"; return 1; }
+  install -m755 "$SBT/sing-box-${VER}-linux-${SB}/sing-box" /usr/local/bin/sing-box
+  rm -rf "$SBT" 2>/dev/null || true
 }
 `

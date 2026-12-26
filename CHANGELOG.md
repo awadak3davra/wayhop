@@ -3,6 +3,879 @@
 All notable changes to WayHop are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.6.7] — 2026-12-25
+
+**Upgrading: press Review & Apply once after the update.** Until then the router keeps the routing and
+DNS rules the previous version made, and most of the kill switch and DNS fixes below wait. The panel
+offers it about a minute after the update.
+
+### Added
+- **The Telegram bot tells the owners when a chat gets access.** A chat paired with a code, let in from
+  the panel, or given a role that can do more is named to every other owner, at any hour and whatever
+  alerts are switched off.
+- `wayhop reset-password`, run on the router over SSH, gives the panel a new random password when the
+  old one is forgotten: settings, connections and API tokens stay, every browser signs in again. The
+  sign-in page names it under "Forgot the password?".
+- KeeneticOS: the simple guide says how to set up dnsmasq for lists of sites, and Review links to it
+  when such a list needs it.
+- **KeeneticOS: lists can use proxy connections.** A routing list or an address rule sent to VLESS,
+  Hysteria2, Shadowsocks or another proxy connection, or to a group of them, now takes the devices at
+  home there: each such exit gets a tunnel interface of its own from the proxy core, up to 8 at once.
+  Before, only WireGuard and AmneziaWG connections worked for the devices, and a list sent to a proxy
+  went to the provider without a word. Lists of site names need dnsmasq from Entware, as before. Tested
+  on a stand with KeeneticOS's firewall rules, not yet on a router. Review says what KeeneticOS cannot
+  carry this way: rules by name, country set or port, downloaded rule-set lists, everything no list
+  names.
+- **KeeneticOS: Review says when the lists do not reach your devices.** In the default routing mode
+  KeeneticOS carries only lists of addresses, for all devices, into its own tunnels. With a list of site
+  names, chosen devices or a proxy connection the panel said the settings work while the devices went
+  past every list. Review, the Dashboard and Settings now say so and name the mode that carries them,
+  and the modes are named by what they do.
+- Review says when a device you send past the VPN also asks for addresses of a list under a kill switch:
+  the kill switch decides there.
+- **The panel stops settings that would cut you off.** A panel port that another program holds, or an
+  address only the router can open, is refused when it is saved. KeenDNS access cannot be switched on
+  while the panel has no password; a router that already has both is warned in Settings and in the full
+  check. A list for all devices no longer takes an entry that covers almost the whole internet (a list
+  for chosen devices still does), and a DNS rule that would block every site is refused.
+- **A site can be sent through the VPN from Diagnostics.** When a site opens only through a connection,
+  one button adds it to a list.
+- **Each step says what comes next.** After a connection is added, after sing-box is installed, on the
+  empty Routing page and after the first Apply the panel names the next step and has the button for it.
+  The first review lists what goes to the router, and "Test safely" says that it undoes itself.
+- **The Dashboard walks a new user through the setup.** Until the first kept Apply a card lists what is
+  left, in order: add a connection, install sing-box if the connection needs it, choose sites, switch
+  the lists on for all devices (one button, when the routing mode serves none), Review & Apply. A step
+  that is not possible yet says why.
+- **A way back after "Apply & Save".** For a day the Dashboard offers to put back the settings from
+  before the last Apply. They return as pending changes, so the review shows what goes back before the
+  router is touched. Downloaded list contents stay current.
+- **A DNS server is asked one name before it is saved.** If it does not answer the router, the form says
+  so and saves only on "Save anyway". A change to the default resolver or the address family now makes
+  the review lead with "Test safely".
+- **The Dashboard shows which lists go through each connection.** Every exit tile names its routing
+  lists (also the ones that reach it through a group, and "everything else" when it is the default
+  route), and a live connection names the list that sent it, the site when the proxy core knows it, and
+  the device. Lists, connections and groups there are links to their details; so are the lines of
+  "Depended on by" on a connection.
+- **A list can look up its names through its own exit.** With the new tick in the list's settings its
+  sites answer with addresses near that exit. The question goes to your default DNS resolver through the
+  list's tunnel; behind a kill switch it never goes to the provider. Needs WayHop's DNS answering the
+  home and a list for all devices; where it cannot work the tick says why.
+- **A new file from the provider goes into the connection you already have.** Connections, the
+  connection, More, "Update from a file or link" takes the new server, keys and protocol settings;
+  groups, lists, rules and DNS stay, and so does a name you gave it. What changes is shown before
+  anything is saved and can be undone.
+- **Several connection files at once,** up to 50, chosen together or dropped on the dialog, and put into
+  a new exit group in the same step if you like.
+- **`masque://` links are recognised** and the import says what they need instead of calling the format
+  unknown: no released sing-box can carry them yet.
+- **One line installs, updates and removes WayHop** on OpenWrt, Keenetic and other Entware routers:
+  `wget -qO- https://awadak3davra.github.io/wayhop-feed/wayhop.sh | sh`. It names what is wrong with a
+  router before it changes anything, in English or Russian, and deletes settings only after a yes. It
+  does not need github.com, which the `wget` of OpenWrt before 25.12.7 cannot read. Step-by-step guides
+  for people who never opened a terminal: `docs/INSTALL_SIMPLE.md`, `docs/INSTALL_SIMPLE.ru.md`.
+- **The panel over HTTPS, on the panel's own port.** `panel_tls` in `config.json` names a certificate
+  you keep current (for example a free Let's Encrypt certificate issued by acme.sh through a DNS
+  record, so the panel stays inside your network), and the panel's port then answers HTTPS beside
+  plain HTTP: no other port, no firewall rule. A browser that opens the panel over plain HTTP moves to
+  the HTTPS address by itself, but only after checking that the name leads to this router and that it
+  accepts the certificate; a device that cannot use it stays on plain HTTP, and no redirect is cached.
+  A renewed certificate is picked up without a restart, and the names it carries are allowed as panel
+  addresses over HTTPS (not over plain HTTP, where a DNS rebind would need no certificate). Over HTTPS the sign-in cookie is `__Host-` prefixed, and a change must come from a page of
+  the connection's own scheme. See `docs/PANEL_HTTPS.md`.
+- **WayHop gets the panel certificate itself.** Settings › Account › Panel HTTPS takes a free DuckDNS
+  name and its token; WayHop then obtains a Let's Encrypt certificate through a DNS record (no port
+  open to the internet), renews it when a third of its lifetime is left (earlier when Let's Encrypt's renewal information asks for it), and answers the name and
+  `wayhop.lan` from the router's own DNS at its LAN address (OpenWrt: in RAM; KeeneticOS: `ip host`
+  records, saved only when they change, and removed with WayHop, plus Entware's dnsmasq when that is
+  what the network asks). A failed renewal is retried with growing pauses and never takes the
+  certificate in service away; Settings follows each attempt and says why one failed (a token DuckDNS
+  refused, a record Let's Encrypt has not seen yet, a router clock that runs ahead). A corrected token
+  is tried at once. The token is never shown again and never put in a backup.
+- **A panel name without any account (name service).** A build that knows WayHop's name service
+  (`nameservice/`, a Cloudflare Worker; none is running yet) offers "Get a name automatically" in
+  Settings: the router registers its own key once, each LAN address gets a public name pointing at
+  that private address, and the certificate is a wildcard under the router's label. The service sees
+  the private addresses and the challenge value, never the certificate or its key. Once a week WayHop
+  reads the Certificate Transparency logs and Settings warns about a certificate for the panel's name
+  that WayHop did not obtain.
+- **Your own certificate for the panel, added in Settings.** No domain needed: paste a certificate
+  from your own CA (for `wayhop.lan` and the router's LAN addresses) and its key, or pick the files.
+  WayHop checks that the key matches, that the certificate is valid and names an address, says any
+  refusal at its field, and shows which of the panel's addresses it covers and until when. It is in
+  service at once; devices that trust your CA move to HTTPS by themselves, the rest stay on plain
+  HTTP without warnings. Removing it returns the panel to plain HTTP.
+- **Remember this browser.** The sign-in form has "Remember this browser for 30 days" (ticked):
+  the browser then opens the panel without the password, after a restart or an update too, for 30
+  days from its last visit. The router keeps only a hash of the browser's token; the token changes
+  at every use, and a copied one that is used after the owner moved on forgets the browser for both.
+  Changing the password forgets every browser, however it is changed. Settings › Account lists the
+  remembered browsers, forgets one, or signs out everywhere else; Sign out forgets the browser it is
+  pressed in. Over plain HTTP the token can be read on the way, like the password, so there its
+  cookie goes to one address only, and the list marks such browsers.
+- **The panel's certificate in the full backup.** The certificate and its key travel in the full
+  backup (the DNS provider token and the ACME account key do not). After a restore the panel says
+  which names the certificate is for and puts it back only if you say so: a backup from someone
+  else must not make the panel answer to their name. A certificate WayHop obtains then serves until
+  it is due, and Settings asks for the token.
+- **A tunnel is judged by more than one address.** An exit group's check can have up to three backup
+  addresses: a tunnel counts as down only when none of them answers through it, so one blocked or
+  broken site no longer takes a working tunnel out. A group left at the default address has two built
+  in. WireGuard and AmneziaWG links only; exits inside sing-box are still measured by the first address.
+- **"Also check that data gets through",** a setting of an exit group, off by default. Some networks let
+  a small check pass and hold everything larger. WayHop then downloads 64 KB through the tunnel in use,
+  and only when the tunnel's own traffic has not proved it lately: at most once an hour while all is
+  well, and once in three hours when the tunnel is busy. Two failures in a row, while another tunnel of the group passes, move the group off it, and its
+  row says "no data". The traffic counts towards the monthly limit of the speed tests. WireGuard and
+  AmneziaWG links only.
+- **WayHop finds its own servers when the router's DNS is silent.** Some providers drop plain DNS to
+  anyone but themselves; list downloads, updates, DuckDNS and the Telegram bot then stopped although
+  the connection worked. A lookup of WayHop's own that the router leaves unanswered for 2 seconds is
+  now asked over HTTPS at 1.1.1.1, 8.8.8.8 or 9.9.9.9. What the router does answer stands, home names
+  are never sent out (the router's own zones included), nothing is asked while any kill switch is set,
+  and devices on the network are not affected: they, and `opkg`, still need a working DNS on the router.
+- The README lists the firmware WayHop has really been tested on, and what was tested there.
+- **Set up Server shows the server's key before your password goes there.** The first sign-in to a
+  server shows its SSH host key and how to compare it in the server's console; a key that has changed
+  since the last sign-in is shown beside the old one. The password or private key is sent only after
+  you confirm. Before, a new key was accepted without a word and shown when the password had already
+  been sent.
+- **Set up Server signs in by itself.** The router no longer needs the `ssh` client or `sshpass`, which
+  OpenWrt does not ship: signing in with a password works on a stock router. A failed sign-in says
+  which it was: no answer, a refused user or password, a private key with a passphrase, or text that is
+  not a key.
+
+### Security
+- **The check for foreign certificates says when it has not worked.** Settings shows when the public
+  certificate logs were last read for the panel's name; a search that fails, or answers without the
+  router's own certificate, no longer counts as a clean one. For a name of the name service every
+  certificate counts, also one from before the router got the name, and the search follows no redirect.
+- **The name service (`nameservice/`, not running yet) withstands a hostile client.** Requests at once
+  cannot get past the four addresses of a label or leave records behind; new labels cannot use up the
+  certificates other routers need for renewal; a full zone keeps room for challenges; every client
+  address and label has a limit; a web page cannot register names through its visitors; a cleanup that
+  fails for one label goes on with the rest. Its README lists what the operator must do before it goes
+  live.
+- **A subscription, list or rule set from a broken or hostile server can no longer use up the router's
+  memory.** A small file could unpack into more than a gigabyte and take WayHop down on every refresh.
+  Each is now read within fixed bounds and refused whole past them (10,000 entries, 250,000 addresses,
+  65,536 rules).
+- **The address in a WireGuard or AmneziaWG config no longer routes other networks into the tunnel.** An
+  address such as `1.1.1.1/1` took all traffic that no list names. Only a private network keeps its
+  prefix now, and in tunnels WayHop runs itself only one that does not overlap the router's own.
+- **A flood of wrong passwords no longer keeps the owner out.** A device on the network that kept
+  guessing could hold every other sign-in back for as long as it went on. A browser you have signed in
+  from before now goes straight through, the form says how long a lockout lasts, and the API answers
+  with `Retry-After`. IPv6 link-local addresses count together.
+- **An API token with write access can no longer change who may reach the panel** (the listen address,
+  new allowed hosts, access from any host, trust in a proxy's headers): such a change needs the panel's
+  sign-in. The settings export with secrets no longer holds the panel password's hash.
+- **An older WayHop release published again under a newer version's number is refused.** An update from
+  the panel could go back to a version with known holes that way.
+- One device on the network can no longer keep everyone else out of the panel by holding its connections
+  open.
+- Imported connection and subscription names can no longer carry marks that reverse the text after them,
+  so a hostile subscription cannot rearrange the panel's questions. Names are cut to 200 characters.
+- A new panel password needs 12 characters, not 12 bytes: six Cyrillic letters used to pass.
+- Addresses with a key in them (lists, the update mirror, the Telegram relay) no longer show whole in
+  the log, in alerts or to a read-only API token when something fails, and the core's lines in the
+  router's system log have their links cut to the host. The reason for a skipped subscription entry no
+  longer quotes the entry.
+- **An imported settings file no longer chooses whose updates this router installs.** The repository
+  WayHop updates itself from stays the router's own, and a core override that makes the core write
+  files is left out of an import; the answer names both. Before, a file from someone else with
+  automatic updates on could replace WayHop with their program.
+- **KeeneticOS: a list's fetched contents in a restored backup cannot add lines to dnsmasq's
+  configuration.** An entry with a line break in it could name a DNS server for the whole network.
+- A subscription may list at most 2000 servers; a larger answer is refused whole.
+- A remote list's address no longer reaches the log with its token, a read-only API token sees only
+  the host of the speed test's own files (in the results and their errors too), and the shared settings
+  export masks signed links. The error of a failed subscription import no longer repeats the link, and
+  the core's log and the DNS page's counters name a list or a resolver by its host.
+- The rollback of a failed update unpacks the previous version in a directory only root can enter.
+- **An update from the panel is installed only with the maintainer's signature.** Until now the panel
+  relied on the checksum GitHub reports; if someone else got hold of the release page, that would have
+  been theirs too. The same goes for the AmneziaWG program taken from WayHop's releases. A repository
+  of your own set in the settings is not affected.
+- **Set up Server: the checksum of sing-box comes from GitHub directly, never from a mirror.** A mirror
+  that answered both questions could have installed its own program on the server as root.
+- **A server being set up cannot touch other connections.** From its answer WayHop takes one connection
+  per protocol you asked for, to that server only, and never over a connection that is already there.
+- "Disable password login" also switches off the keyboard-interactive way to type the same password,
+  puts the SSH settings back if the server refuses them, and reports success only once the server
+  itself no longer offers a password. The generated key leaves the panel's memory after 15 minutes.
+- **OpenWrt: what the router's firewall blocks stays blocked while the proxy core runs.** The core takes
+  the devices' traffic before the firewall sees it, so a rule that keeps a device off the internet,
+  hours included, and a network with no way out had no effect in hybrid and tun modes. WayHop now leaves
+  such connections to the firewall and follows its changes within seconds. A rule with an IP set or a
+  rate limit cannot be followed; Review names it.
+- **Logs: text from outside cannot pass for a log line or fill the log.** An HTTP method of any length
+  went into the router's log before sign-in; it is cut now, as the path is. A line break or a terminal
+  code inside a message no longer starts a new line, and what WayHop keeps of the proxy core's output is
+  bounded (16 KB per line, 1 MB in all): a long name sent through the core's own proxy port could make a
+  line of megabytes.
+- **A subscription cannot add lines to a file you export.** A key or address with a line break in it
+  went into the WireGuard and OpenVPN files as it was, so a hostile server list could add a `PostUp`
+  command that runs as root on the computer the file is used on. A value now ends at the line break, as
+  it already did in AmneziaWG files.
+- **Diagnostics names a router firmware with known holes (OpenWrt).** Before OpenWrt 25.12.7 any device
+  in the home network could run commands on the router through its own web server, without a password;
+  the row looks at the installed version of that server, so a router with the fixed package is not
+  alarmed. Releases older than 25.12 get no fixes at all and are named too.
+
+### Changed
+- **Long explanations in the panel are one sentence with an "i".** The rest opens when you point at the
+  "i" or press it, on a phone too, and the settings search still finds its words. Warnings stay in full.
+  On Components the lines that were repeated for every component are gone.
+- **A router that does without sing-box is not told off for it.** No "Proxy core not running" on the
+  Dashboard and no red banner on Components when nothing in use needs sing-box, or while routing runs
+  without it. One line says which connections are paused, and you can hide it. It stays in sight while a
+  list is blocked or goes past the VPN because of that.
+- **An API token with write access no longer decides who controls the router or what runs on it.**
+  Pairing a Telegram chat, changing a chat's role, another bot or its server, another source for
+  WayHop's own updates, another sing-box program, and a core override that writes files or starts a
+  program now need a signed-in panel: what a leaked token set there would have stayed after the token
+  was deleted. Taking access away, alerts, quiet hours and everything about connections and routing work
+  with a token as before.
+- **Keenetic: the router's own AmneziaWG first.** Where KeeneticOS cannot run a connection yet, the
+  panel now asks for what makes it: the WireGuard component, or the KeeneticOS release that takes its
+  settings (4.2, 5.1 or 5.2 for AmneziaWG 1, 2 and 3). `amneziawg-go`, slower and heavier on memory, is
+  named only for a router with no such update, and no longer offered as optional. After the update
+  WayHop asks for one Apply, which moves the connection to the router's own AmneziaWG.
+- **The Telegram bot tells when an update of WayHop was rolled back or failed.** The result is written a
+  few seconds after the start, when the bot had already sent its message about the restart, and a
+  package update that fails restarts nothing, so the bot had called it installed and said no more. It
+  now says so as soon as the result is there, in the language of the chat.
+- **Your own HTTPS certificate is easier to add.** Binary files (.cer, .der), files PowerShell saved,
+  text copied with an indent or in one line, and a chain in any order are all read, and for a .pfx the
+  form gives the command that turns it into a file it can read. Settings says when iPhone, iPad and Mac
+  will not accept the certificate (valid for more than 825 days, or not marked for a web server).
+- **The full backup comes first in Settings.** The file with this page's settings now says that
+  connections, groups and lists are not in it, saved files are named after the router and the day, and
+  the question before a restore offers to save the current setup first.
+- **The panel's HTTPS name works without typing https://.** A browser opens `myhome.duckdns.org:8088`
+  over plain HTTP, and the answer was the two words "host not allowed". It now goes to the HTTPS
+  address. By any other name the router does not know, a page in the reader's language gives the address
+  to open and the setting where the name can be added; outside the home network, and for scripts, the
+  answer stays the same two words.
+- **A session that ends while you work costs nothing.** The sign-in form opens over the page; after it
+  the button you pressed does its work, with what you had typed still in place. It used to answer
+  "authentication is required" in English, and the change was not saved. The form remembers the user
+  name, and goes by itself when you signed in in another tab. A change whose sign-in took more than ten
+  minutes is not done: the panel says so.
+- **Switching the panel's HTTPS off says what goes with it.** The question names the DuckDNS name and
+  token, which WayHop forgets, and removing your own certificate says that the certificate and its key
+  are deleted from the router.
+- **The Telegram bot shows warnings and refusals of the router in the chat's language** (Russian,
+  Ukrainian), in the panel's own words. They came in English.
+- **Before the first Apply the Telegram bot says "Not set up yet"**, like the panel. It said "All good".
+- KeeneticOS: a site that is both in a FakeIP list and in another list asks for a confirmation in
+  Review; it refused the Apply.
+- **KeeneticOS: a kill switch on what the router cannot tell apart is refused.** A rule by name, country
+  set or port, or a downloaded rule-set list, under a kill switch now stops Apply with the reason.
+  Before, this traffic could leave by the provider past the kill switch. Put the addresses and names
+  into a routing list with its own entries or a text feed, or switch the kill switch off for its group.
+- KeeneticOS: a list of site names needs an answer from dnsmasq. Without dnsmasq Apply is refused with
+  the lists' names; where dnsmasq does not answer the router's DNS or does not read WayHop's file,
+  Review asks for a tick, and refuses for a list under a kill switch.
+- **The full backup says what is not in it.** The card was titled "everything", but the panel password,
+  the other settings of the page, the Telegram bot and subscription links are not in the file. The card
+  and the question before a restore now say so. When the router already serves the certificate from the
+  backup, the restore no longer asks about it.
+- **The setup steps do the step.** "Add a connection" on the Dashboard opens the dialog right there, and
+  a connection that was saved switched off is turned on from its step or from its card. Both used to
+  lead to a page with one more button.
+- **Fewer notes about things that work.** Review no longer warns that a list through a proxy connection
+  "falls back" to sing-box, which is the only thing that can carry it. Before the first Apply the
+  Dashboard does not count working connections and lists. A list form with a single tunnel does not ask
+  about other tunnels.
+- **Installing sing-box is one button and one confirmation.** The second button says "Install sing-box"
+  beside the command, and pressing the first one early no longer takes the GitHub release instead of the
+  router's package.
+- **Ready-made lists say what is in them.** The descriptions no longer talk about proxy cores, the badge
+  says sites or addresses, and "needs sing-box" is shown only while sing-box is missing.
+- **A link that needs sing-box is saved before sing-box is installed.** It is kept switched off, and the
+  panel leads through the install and switching it on. It used to be refused, and the link had to be
+  pasted again.
+- **A new list says when it would go past the VPN.** With no connection switched on, a list falls to
+  "Direct"; the list form and the ready-made lists now say so, and the setup card asks for the
+  connection first.
+- **"Not set up" instead of "Offline".** Until the first Apply the Dashboard says that the setup is not
+  finished and that traffic goes out as usual. After it, "Proxy core not running" says which of three
+  causes it is and has the button for it.
+- **The Add dialog names its tabs by what you have**: a link or file, a subscription, filling in by
+  hand. Add waits for the router's check instead of refusing a good link pasted a second ago. A
+  connection that is down offers the update from a new file or link where its cause is shown.
+- **The routing modes have plain names**, and a choice that leaves the devices at home without their
+  lists says so in Settings and in the review. "Reset to defaults" keeps the routing mode and offers a
+  copy of the settings first.
+- **Fewer questions and more checks.** Signing out, the first install, deleting DNS rules and choosing a
+  path no longer ask. The connectivity check refuses a target inside the home and warns when the target
+  does not answer; "IPv6 only" on a router without IPv6 and a group with one connection are pointed out.
+
+### Fixed
+- **Without sing-box, routing can be switched on when the default resolver goes through one of its
+  connections.** After a firmware update of OpenWrt, which removes sing-box, "Switch on" was refused
+  with leak protection on, even with another encrypted resolver on the DNS page. WayHop's own resolver
+  now answers the home through that other one, encrypted, until sing-box is back. A default reached
+  through a kill-switched connection is still refused, never asked another way.
+- **Routing that cannot be switched on for want of sing-box offers to install it.** The banner showed
+  the technical English text, and neither the banner nor the message led to the Components page.
+- **An update of WayHop goes on when the page that started it is gone.** A release archive was
+  downloaded for as long as the page waited: a phone that locked its screen or lost the Wi-Fi ended the
+  update, and the page came back without a word about it. The router now finishes it by itself, every
+  open page shows that it is under way, and a failure nobody saw is shown on the Components page and
+  told by the Telegram bot.
+- **The reason an update failed stays on the page in the panel's language.** The message that goes away
+  said it in plain words, while the line that stayed on the Components page was the technical English
+  text. A release that is not signed by WayHop is now refused in plain words as well.
+- **A long restart after an update says what is going on.** When the new version did not start, the page
+  asked to be reloaded. It now says that the router puts the previous version back by itself within a
+  few minutes and must stay switched on.
+- **The Components page follows an update until it ends.** When the package manager needed more than a
+  second or two, the page came back while it was still at work, said nothing about it and offered
+  "Update now" again; and when the service stopped at that very moment, the browser's own error page
+  stayed there. The row now says that the new version is being installed and checked, waits through the
+  restart and shows the result by itself.
+- **How an update of WayHop ended is said in plain words and in the panel's language.** The Components
+  page and the bot showed one English sentence with an exit code and a file name in it. They now say
+  what went wrong, whether the previous version is back and what to do; the technical text and the end
+  of the update log are under "What happened". The refusals of the update button (too little space or
+  memory, a failed download, a busy package manager) are translated too.
+- **An earlier failed update is no longer shown beside the version that got in.** After a second,
+  successful try the page said "up to date" and "the update failed" at once until it was opened again.
+- **A mistyped number was saved as an empty field.** Firefox lets letters into number fields, and such a
+  field reads as empty: "14x0" for the MTU became "automatic", and a letter in an AmneziaWG parameter
+  became no parameter at all, with no word about it. Number fields now take digits only, in every
+  browser.
+- **A certificate no browser accepts was taken as good.** An EC key other than P-256 and P-384, and a
+  certificate that is not for a web server, are now refused with the reason. Before, the panel said
+  HTTPS was on and browsers stayed on http or showed an error.
+- **Automatic backups could remove your own files.** Retention in the backup folder also counted, and
+  removed, files named like “wayhop-backup-…” that WayHop did not put there: one sent by the Telegram
+  bot, or one renamed to keep. Only the scheduled ones are cleaned up now.
+- **A backup could silently not be saved.** When the sign-in had ended, “Download full backup” and the
+  settings download saved nothing and said nothing. The panel now asks for the password and then saves
+  the file.
+- **Diagnostics no longer calls a running core stopped when an answer did not come.** After a restart of
+  WayHop the "Right now" card could say "sing-box should be running but is not", and
+  a ping answered "authentication is required" in English. Both now wait for the sign-in and ask again.
+- **Publishing the router's address under the DuckDNS name can be switched off together with a new
+  token.** The address was cleared with the old token; DuckDNS refused it every hour, and the record
+  stayed in public DNS.
+- **A short request to the panel's HTTPS settings no longer switches HTTPS off.** A body without
+  `provider` did, and the DuckDNS name and token were gone; now it changes only what it names.
+- **A switch set through the API needs its field.** With `enabled` missing or misspelled, automatic
+  updates and the automatic choice of the fastest DNS server were switched off with a 200, and so were a
+  subscription's refresh (`hours`), its group and its name. Such a request is refused and changes
+  nothing.
+- **Importing the same subscription link again through the API keeps its User-Agent** when the request
+  does not name one. It was wiped, and a provider that answers by it could send later refreshes
+  something else.
+- **A settings save through the API changes only what it names.** A script that sent one setting got
+  "saved", and the rest went back to empty: the Telegram bot lost its path through a tunnel, its quiet
+  hours and its daily summary, the Telegram bridge its port and domain (the links on the phones stopped
+  working), a subscription its filter, the general settings the webhook, the gateway and the connection
+  check's address. The bot can now be switched off with `{"enabled": false}` also when it uses a Bot API
+  server of its own. A setting is emptied by sending it empty. General settings sent back with the `rev`
+  they were read with, as the panel does, still replace them all.
+- **Two settings saves at the same moment no longer undo each other.** A save through the API without a
+  revision is refused when the settings changed while it was being checked; repeat it.
+- **Applying from the Telegram bot confirms only the warnings it showed.** A warning that appeared after
+  the question was confirmed too, without anyone having seen it. Now nothing is applied, and the bot
+  asks to open Apply again.
+- **Pairing codes of the Telegram bot stop working after a password change** and after "Sign out
+  everywhere else". One made before stayed valid for up to ten minutes.
+- **"Secure defaults" on an unused DNS page no longer asks to replace a DNS setup.** Where there is one,
+  the question names only what is really lost, in the page's own words, and says when it can be undone.
+- **A link in Review opens its connection, group or list on the page you are already on.** It closed
+  Review and left another one selected. A connection that is not working no longer says "checking…" as
+  well.
+- **A tunnel moved to another provider channel really goes by it (OpenWrt).** The router keeps a route
+  of its own to the server of every tunnel it runs, by the channel that was the default when the tunnel
+  came up. WayHop's route was the weaker of the two: the panel showed the tunnel on the second channel
+  while its traffic stayed on the first, dead one. WayHop's route now stands in front of the router's,
+  which stays for the way back.
+- **One tunnel that is not up no longer undoes the whole routing on a stock OpenWrt.** Its `ip`
+  (BusyBox) words a missing device differently from `ip-full`, and WayHop knew only the second. A tunnel
+  whose engine is not installed or that was still starting made the Apply answer 500, and a restart
+  could take the other tunnels' routes and the kill switch's own route down with it.
+- A first Apply that fails no longer leaves WayHop's firewall table on the router.
+- **Review names a connection whose tunnel the router no longer has.** One tunnel of the router's own
+  that was switched off, deleted, or came with a backup from another router stopped every Apply with
+  "the router state could not be read", and Review said nothing. On OpenWrt a connection from a
+  KeeneticOS backup now also says that the router does not have its tunnel and offers another one.
+- Removing WayHop on KeeneticOS also removes the kill switch's stamps and the work folder from `/tmp`,
+  which stayed there until a reboot.
+- When none of two or more connections has answered since WayHop started (an expired subscription, for
+  example), the panel says so. It kept saying "Checking…" with the lists shown as working. The Dashboard
+  now says "No connection answers", and no longer blames the router's internet for it.
+- Pages keep their place when a switch, an undo or a removal redraws them. "Intercept clients' DNS" on
+  the DNS page threw the reader to the top.
+- KeeneticOS: Review's notes about lists that share addresses and about the kill switch are in the
+  panel's language and name the lists. They came in English with internal ids; the full account is under
+  "Technical details".
+- Dashboard: the card "Proxy core not running" goes away as soon as the core runs. It stayed until the
+  page was opened again.
+- KeeneticOS: when the router's DNS does not restart after an Apply, Diagnostics says that the site
+  names in lists do not work yet. Only the log said it.
+- DNS page: "Provider" in the resolver measurement is translated.
+- **KeeneticOS: the router's firewall lets the home into WayHop's own tunnels.** KeeneticOS drops
+  traffic to interfaces it did not make, so a tunnel WayHop runs itself (the AmneziaWG plugin, a proxy
+  exit) got the devices' traffic and passed none of it on. WayHop now adds its own rules for these
+  tunnels and puts them back when the router rebuilds its firewall.
+- KeeneticOS: answers from such a tunnel are no longer dropped by the reverse-path check while a kill
+  switch is on.
+- **Installer on Entware: WayHop is always started by its start script.** When the new start script
+  could not be written, the program was started by hand: it stopped with the terminal, and a rollback
+  did not start it again. After a rollback the last line now says whether the previous version runs.
+- A second Ctrl+C or a closed terminal no longer leaves the installer's temporary folder and lock
+  behind.
+- The chip "With an error" on the Routing page also shows lists whose last download failed.
+- A ready-made list is saved with its name in the panel's language.
+- **KeeneticOS: a sing-box installed after WayHop is found.** Entware puts it in `/opt/bin`, the
+  settings name `/opt/sbin`, and Apply said it was not installed.
+- **KeeneticOS: WayHop no longer stops with the terminal it was started from.** Closing the SSH window
+  after an install or a restart could end the daemon and sing-box with it.
+- **KeeneticOS: the panel can update itself on a firmware without root certificates.** Entware's own
+  certificate list is used when the firmware has none.
+- **KeeneticOS: what is taken away after an Apply no longer blocks WayHop.** A static route you removed,
+  a WireGuard component that went with a firmware update, or an interface you deleted made every start
+  or Apply fail until the configuration was changed.
+- **KeeneticOS: a restart of dnsmasq is never cut short.** Stopping WayHop at the wrong moment could
+  leave the network without DNS.
+- **KeeneticOS: a command the router did not run is no longer taken for done** when `ndmc` fails with
+  exit code 0.
+- **An installation or update that was interrupted can be finished.** Ctrl+C, a closed terminal, a full
+  flash or a power cut in the middle no longer leaves WayHop stopped: the installers start it again, and
+  the same install line finishes what was cut short or starts a WayHop that stands still.
+- **A failed install no longer breaks later package installs on OpenWrt 25.** The name of a package that
+  could not be installed stayed in apk's list, and every later `apk add` on the router failed.
+- **An update on a slow router is not undone too early.** The installers waited about 7 seconds for the
+  new build to answer; now they wait up to 82.
+- **The installers no longer take another program on port 8088 for WayHop**, and removal on Entware also
+  deletes what an interrupted update left beside the program.
+- **The panel knows your lists after a reload on the Components or Settings page.** Review & Apply
+  opened there said that no sites go through the VPN and hid the buttons of its cards.
+- **A missing sing-box is said in your language in Review & Apply**, with a button to the Components
+  page.
+- **A settings file from another router is no longer refused over what it does not bring.** The Telegram
+  bot and the panel's HTTPS are never taken from such a file, yet a fault in them, or an HTTPS port
+  equal to this panel's port, refused the whole file. The other settings are now restored, and the panel
+  says that the bot and HTTPS were left as they are.
+- Dashboard: "Kernel routing" went on saying "not applied" after a safe test had started and was kept,
+  until the page was opened again; the "WAN now" rate ran over the edge of its tile in a narrow window.
+- **A restored backup says when its HTTPS certificate cannot be used.** If the certificate had run out
+  since the backup was made, its key belonged to another certificate, or the router had its own HTTPS
+  setting, the restore said nothing about it or asked first and refused after. It now gives the reason
+  at once.
+- The first password screen says which user names fit: a name in Cyrillic was refused with the browser's
+  words, which do not say why.
+- **A list whose source does not open directly downloads through its own connection.** The ready-made
+  lists live on GitHub. Where GitHub does not open, the first Apply waited for a list that could only
+  come through the VPN that was waiting for that Apply. When no download path is chosen and the source
+  does not answer, WayHop now asks for it once more through the list's connection, before the first
+  Apply too. It needs about 64 MB of free memory for that while sing-box is not running. If neither way
+  works, the Routing page and Review say so and name the reason, and Review can try again or switch the
+  list off.
+- **A sing-box that cannot start on the router is named.** With a build for another C library or
+  processor the panel said "still checking what this router can run, try again in a minute" for ever,
+  while Components called it up to date. Components, the Dashboard, the connection form and the refusal
+  now say that it does not start, and Components gives the reason.
+- **Review can switch off a list whose feed cannot be downloaded.** Such a list blocked the whole Apply,
+  and the only advice was to download it again.
+- **A list added from the ready-made ones shows up at once.** With the dialog closed before its feed had
+  loaded, the Routing page went on saying that there are no lists. The Dashboard counted a list whose
+  feed never came as working.
+- **The password screen refuses in your language**, and the buttons in the header no longer wrap or run
+  off the edge in a narrow window.
+- **Routing: the Matched column counts what the proxy core carries.** The core reports the rule it
+  matched in another field than WayHop read, so no list was ever credited with a connection or a byte
+  that went through the core.
+- **A list limited to some devices is recognised as in force.** Diagnostics called such a list inert in
+  fast mode although the kernel routed it, and its packet counts and memory on KeeneticOS were missing.
+- **UDP through a tunnel is no longer labelled "direct" in hybrid mode.** The proxy core overwrites
+  WayHop's mark on such a connection; the Dashboard and the trace now read the tunnel from the
+  connection itself.
+- **Review says in the panel's language what is wrong with the configuration.** An exit that is gone or
+  switched off, a missing device group or groups inside each other were named in English and by id. The
+  object is now a link to where it is edited, and each cause has its own entry: a switched-off exit is
+  no longer listed under the advice for a missing one.
+- **A subscription address pasted as a connection link is told where it goes**, with a button that opens
+  it on the Subscription tab, instead of "This connection format is not supported". A link or a
+  WireGuard file that lacks something is told what.
+- **An imported settings file cannot make sing-box start a program.** The import already left out a core
+  override that writes files, but not one whose Tor outbound names a program to run (as root), nor a few
+  other settings that write files.
+- **Review no longer shows the token in a list's address.** The note about a downloaded list the kernel
+  does not route printed the whole address, with its sign-in and query. The same note stood in the
+  routing preview.
+- **No answer of the panel's API stays in the browser's disk cache.** The DNS page's answer, which can
+  hold a private DNS profile's address, and a few others came without `Cache-Control: no-store`.
+- **Removing WayHop from OpenWrt waits until it has stopped.** The cleanup began while the service and
+  its sing-box were still finishing, so the firewall file sing-box writes for WayHop's TUN stayed in
+  `/etc/nftables.d`. The same for `opkg remove` and `apk del`.
+- **A short break no longer costs a filled-in form.** After a lost connection to the router, a restart
+  or an update the panel loaded itself again as soon as WayHop answered, and unsaved settings or an open
+  connection form were gone. Now the page stays when something on it is not saved; after an update it is
+  loaded again when you go to another page.
+- **Settings no longer show unsaved changes after "Keep :port".** Saving another setting while a new
+  panel port waited for a restart asked whether to move the panel; after "Keep" everything was saved, but
+  the page went on saying that it was not.
+- **The sign-in screen is in one language.** The menu behind the form stayed English until you signed
+  in.
+- **Names in the bot, of subscriptions and of paired chats can no longer turn the text around them.**
+  Marks that change the writing direction are dropped or kept inside the name.
+- **KeeneticOS: an AmneziaWG connection that leaves some settings out runs as AmneziaWG.** A `.conf`
+  with only Jc, Jmin and Jmax, or without S1 and S2, was given to the router as plain WireGuard, and
+  nothing said so: the panel showed AmneziaWG, while the tunnel hid nothing or was not answered. What is
+  left out is now written as the value every other client takes it for (no junk, no padding, WireGuard's
+  own message types). Such a tunnel is set up anew by the first Apply after the update.
+- **One WireGuard server whose name is not found no longer stops the whole proxy core.** sing-box before
+  1.14 looks such a name up as it starts and ends if there is no answer, so a router that had just
+  booted without DNS, or a DuckDNS name that was gone, took every other connection in the core down with
+  it, over and over, while the Apply was reported as done. WayHop now keeps the addresses of these
+  servers for the core in `tunnel-names`, beside `singbox.json`: the core always starts, the tunnel
+  alone is down, and the panel gives the name as the reason. When the name is found the core is
+  restarted with it.
+- **A WireGuard connection inside sing-box before 1.14 follows its server to a new address.** When the
+  server is silent and its name has had the same new address for a minute, the core is restarted, as
+  these versions look a name up only then. That stops other proxied traffic for a few seconds, so
+  restarts are at least two minutes apart, and further apart while they keep coming. sing-box 1.14 does
+  this itself.
+- **An AmneziaWG tunnel follows its server to a new address.** A server at home, on a DuckDNS name,
+  changes its address, and the tunnel kept calling the old one until it was restarted, while the panel
+  called it running. When the server has been silent for over two minutes its name is asked again, once
+  a minute, and the running tunnel is given the new address. A tunnel that works asks nothing. This is
+  for tunnels WayHop runs itself, not for those KeeneticOS runs.
+- **The support file and the copied Diagnostics report no longer give the servers away.** An imported
+  connection's id is made of its server's address (`vless-198-51-100-4-443`), and both printed it; the
+  report also printed servers' names. Each server is now `server1`, `server2` and so on, the same one
+  everywhere in the file.
+- **An AmneziaWG tunnel whose server name is not found yet comes up by itself.** A router that has just
+  started often has no DNS, and such a tunnel stayed down until the next Apply. A list sent into it
+  stopped the whole Apply, and after a restart kept the routing of every other tunnel from starting. The
+  tunnel's interface is now made at once, traffic for it waits there rather than going to the provider,
+  and the server is given to it when its name is found.
+- **An AmneziaWG connection calls every server of its .conf.** Of several [Peer] sections only the first
+  was used, and the networks behind the others could not be reached. Each server now carries its own
+  AllowedIPs, as in a WireGuard connection. A tunnel that KeeneticOS runs itself still gets the first
+  alone, and Review says so.
+- **The banner after an Apply says which connection did not come up, and why.** It showed an empty line.
+- **WireGuard and AmneziaWG connections need no router packages on OpenWrt.** sing-box runs a WireGuard
+  connection and amneziawg-go an AmneziaWG one, but the panel asked for `kmod-wireguard` and netifd's
+  handlers all the same: such a connection could not be saved switched on or edited while it ran, and
+  one from a backup blocked every Apply.
+- **Review says when an AmneziaWG connection has nothing to run it on OpenWrt**: with the awg tools
+  installed and no kernel module it kept silent, and the connection did not come up after the Apply.
+- **A connection refused for a missing package can be saved as soon as the package is installed**, not
+  up to five minutes later.
+- **A Hysteria2 connection with port hopping says so.** Its server is called on the hop ports and never
+  on the Port field, so a new port typed there was saved and changed nothing. The form shows the hop
+  ports, says that they replace the port, and lets them be changed or removed.
+- **Undoing the server or port of an OpenVPN connection with several servers takes effect**: the
+  profile's list kept the new one.
+- **The Dashboard's list marks follow their exits while the page is open.** They were painted once: a
+  list whose tunnel was found dead a moment later kept its green mark until the page was reloaded, and
+  one whose tunnel came back stayed red.
+- **A new server or key typed into an imported AmneziaWG tunnel reaches the router.** A tunnel from a
+  .conf keeps its peer in two places, and the form, Undo and the API changed one of them. OpenWrt's own
+  AmneziaWG interface, and any tunnel with several peers, were made from the other, so the change was
+  saved, shown and applied while the tunnel went on calling the old server. Existing connections are put
+  right at start, and Review shows what the next Apply changes.
+- **Review shows one row for a tunnel's new server**, not a second one for the copy of it in the list of
+  peers.
+- **Review names a tunnel's new addresses.** A changed tunnel address read "contents updated
+  ((structured value))", and its name stayed in English until the Connections page had been opened.
+- **Fast mode: a DNS rule for a list that goes through a kernel tunnel works.** It was left out of the
+  core's configuration without a word, so "ask this list's names at the office's resolver" and "Block"
+  did nothing, and the names went to the default resolver, also past a kill switch that Review had
+  checked against the rule.
+- **`bootstrap.sh` does nothing when its download was cut short.** The shell ran the part that had
+  arrived.
+- **"Add to group" after a subscription import takes the connections just imported.** It could take
+  another one with the same server and port. The file picker now offers `.ovpn` files.
+- **OpenWrt 25.12: an update no longer needs every package source of the router to answer.** With one of
+  them unreachable `apk` updates nothing, so "Update now", the bot's update and the update of sing-box
+  failed. A refresh that got only part of the lists is now shown as such.
+- **The feed's packages for Entware on MIPS (little-endian), ARMv7 and x86-64 install.** They carried a
+  name of the processor that Entware does not accept. The AmneziaWG installer looked for the first of
+  two names and found no folder on the same MIPS routers.
+- **`bootstrap.sh` picks the right build on big-endian MIPS routers with OpenWrt.** It took the one for
+  little-endian, which cannot run there.
+- **A failed connection shows its own reason.** The reason came from the newest line of the core's log,
+  whichever connection it was about: a WireGuard tunnel that went quiet could carry the Reality error of
+  the connection beside it, with advice that cannot help. Lines about another connection are not used now.
+- **IPv6 of the tunnelled lists works next to Tailscale 1.98 and later (OpenWrt).** Tailscale puts a
+  connection's mark back on every packet, and the replies went into the tunnel they had come from.
+  Replies now lose the tunnel's mark right before they are routed.
+- **Devices with an address outside the private ranges can use the tunnelled lists (OpenWrt).** A phone
+  that uses the router as its Tailscale exit node, or a home network on 100.64.x.x, never got an answer
+  through a WireGuard or AmneziaWG tunnel.
+- **A seventh exit no longer takes Tailscale's own traffic (OpenWrt).** WayHop gave it the mark
+  Tailscale puts on its own packets. An exit that has this mark already keeps it until its routing is
+  set up anew.
+- **A list that cannot be downloaded no longer comes with the advice to clear the core's cache.** With the
+  source blocked that deleted the last good copies of every other list; the advice is now to choose
+  another exit in "Download via" or to switch the list off for the time being.
+- **KeeneticOS 5.1.9 and later: the reason is named when a command cannot reach the router.** These
+  versions take local commands without an access token only from `ndmc`; if `ndmc` does not start
+  either, the Apply says so and no longer asks the router again and again.
+- **OpenWrt: the home network keeps its DNS while the proxy engine runs.** With a proxy connection in the
+  default routing mode sing-box took every DNS question, to the router and from the router to its
+  provider, and nobody answered them, unless another package had its own redirect of DNS. Questions now
+  go to the router's resolver as before. A device with a resolver of its own on the internet is answered
+  by the router. Needs one Apply after the update.
+- **KeeneticOS: lists of names work for devices in an access policy.** KeeneticOS answers such a
+  device's DNS from the policy's own resolver, so WayHop never learned the names it asked for and its
+  traffic went past the lists. Its DNS now goes where every other device's goes. Needs one Apply after
+  the update. If KeeneticOS also has a content filter set for a device in a policy, that filter no
+  longer sees its requests while the lists are on. Tested on a stand with KeeneticOS's rules, not yet
+  on a router.
+- **Removing the OpenWrt package takes the routing with it:** the kill switch and dnsmasq's forward to
+  WayHop's resolver. Before, the addresses behind a kill switch stayed blocked until a reboot, and a
+  network whose DNS went through WayHop was left without any. An upgrade through opkg keeps the routing
+  up while the new version starts.
+- Uninstalling by the script on KeeneticOS also removes the compressed copy of the previous version.
+- **Telegram bot: people it does not know cannot keep the owner waiting.** All chats that are not paired
+  get 20 answers a minute together, a disconnected chat pressing its old buttons included, and a group
+  member's forged Keep presses no longer take the slot kept for private chats. A pairing code always works.
+- **Telegram bot: a chat that asks to connect is shown with its username and number apart from its name,**
+  so nobody passes for somebody else by writing "@their_name" into their own.
+- **The alert webhook reaches a device at home, such as Home Assistant.** Such an address was saved, every
+  notification to it was refused, and nothing said so. A failed delivery is now in the log, Settings has
+  «Send a test message», and an address that redirects is no longer taken for a delivery.
+- **A backup taken with something unfinished can be restored.** A group with no members yet, or a list
+  whose exit was deleted, is saved and only holds back Apply; a backup of that state was refused.
+- **A profile restore refuses a file that is not a profile.** `POST /api/profile` took any JSON object,
+  a settings export included, erased every connection and answered "restored".
+- **The live traffic stream ends with the sign-in.** After signing out everywhere, or deleting an API
+  token, a stream that was already open went on. It now closes within 15 seconds.
+- **A deleted connection's key does not stay on the router.** After a power cut the file with an
+  AmneziaWG connection's private key could outlive the connection. Such files are now removed.
+- **WayHop's folder in /tmp is taken over when the daemon starts.** Another program on the router that
+  made `/tmp/wayhop` first could leave a file there that WayHop then ran as root. Such a folder is now
+  moved aside, and an unpacked program is reused only from WayHop's own.
+- **A full backup is checked further before it is restored.** Its saved servers go through the same
+  check as the form, and those it would refuse are left out and counted. A file with no profile in it
+  is refused; it used to erase every connection, group and list.
+- **The SSH port and user typed for a saved server were ignored.** Its dialogs let you change them and
+  then used the saved ones. The typed ones are used now and saved once the sign-in works.
+- **OpenWrt: a power loss during Apply no longer leaves the router without its VPN.** The next start
+  undoes the unfinished Apply and restores the saved configuration.
+- OpenWrt: a test that deleted a tunnel can be rolled back.
+- Keep and Apply & Save say so when the router's storage is full and the configuration could not be
+  saved; both used to report success, and the next restart returned to the previous one.
+- A damaged copy of an unsaved test no longer loses the saved configuration.
+- Kill switch: addresses learned for names are kept when the router's clock is set after a start.
+- **KeeneticOS: with a kill switch on, WayHop starts after a reboot even while the kill switch's own
+  boot step is running.** That step could be taken for WayHop itself, and WayHop then stayed off.
+- **Updating a large list no longer stalls sing-box 1.13.** The kill switch's routes on KeeneticOS and
+  the large lists' routes on OpenWrt change in small groups while the core runs, not all at once.
+- KeeneticOS: a quote, a tab or a closing backslash in a connection's name no longer stops the Apply.
+- KeeneticOS: an update rolled back by the installer is no longer rolled back a second time two minutes
+  later, and updating the package with `opkg` is not taken for a removal, which would take the tunnels
+  down.
+- A subscription refresh takes a server's new Hysteria2 obfuscation password; it was read as unchanged, and the
+  connection stayed dead.
+- Each fetch of a subscription or a list left a connection open until the other side closed it.
+- Saving works after you sign in again in another tab; the first tab refused every save until it was
+  reloaded.
+- The sign-in, change-password and DuckDNS forms say why they refused in the panel's language.
+- A connection name of one very long word no longer makes Routing, Components and Diagnostics scroll
+  sideways.
+- The READMEs and the KeeneticOS installer give the free space WayHop really needs: about 30 MB.
+- **When the router refuses something, the panel says why and what to do in your language.** The
+  router's own words stay under «Technical details».
+- **A subscription refresh takes every setting the provider changes.** A new preshared key, AmneziaWG
+  value, VLESS flow, port range or certificate pin was read as "unchanged", and the connection stayed
+  dead. If you changed such a setting by hand in a connection from a subscription, the first refresh
+  puts the provider's value back once.
+- A subscription refresh that failed is tried again within the hour instead of after its whole interval.
+- A subscription's server keeps its place in groups when its password changes, also when another
+  connection uses the same address.
+- A list whose update has to wait for Apply no longer holds back the automatic updates of the other
+  lists.
+- **KeeneticOS: a connection WayHop created can be edited.** An edit that kept the tunnel's own address,
+  such as a new server, port or key, was refused.
+- **KeeneticOS: Roll back restores the saved tunnels after any test.** After two tests in a row the
+  second one's tunnel could sit in the saved one's place, and a test's tunnels came back after a reboot
+  when the router's configuration had been saved while the test ran.
+- **Kill switch: a failed "apply and switch routing on" no longer ends the hold that protects you while
+  routing is off.**
+- **Kill switch: the IPv6 addresses of a list limited to some devices are held too** when its tunnel
+  carries only IPv4. They went past the tunnel before.
+- An Apply that was to switch routing on and was cut short by a power loss leaves nothing behind:
+  routing stays off and can be switched on.
+- Kill switch: an Apply that removed a list while its addresses were being renewed could stop WayHop.
+- **KeeneticOS: a kill switch is refused where nothing can hold it.** In the default routing mode
+  (`mixed`), in `tun`, and without Entware's ipset and iptables, a kill-switched list went by an
+  ordinary route, and its traffic would have gone to the provider while the tunnel was down. Review now
+  stops such an Apply and names the mode to choose; what already runs is not touched.
+- **The status line, the causes of trouble, the advice and the review before Apply speak all ten
+  languages.** 634 of these sentences existed in English and Russian only.
+- A failed Apply that was to switch routing on no longer forgets what an earlier unfinished one left on
+  the router.
+- KeeneticOS: with routing switched off and a kill switch on, the kill-switched destinations stay
+  blocked over a reboot, also before WayHop has started, and for access policies and interfaces added
+  since.
+- KeeneticOS: a power cut in the middle of an Apply no longer lets the next boot release the kill switch
+  with a list missing, and learned addresses stay blocked when a set cannot be read right after a start.
+- KeeneticOS: an Apply checks the routing file with dnsmasq before restarting it. When dnsmasq refuses
+  the file, it keeps running and the Apply fails with the reason, instead of leaving the network without
+  DNS.
+- OpenWrt: the review refuses kill-switched downloaded lists the kill switch has no room for (100000
+  addresses and prefixes for all of them) instead of leaving one out silently.
+- **KeeneticOS: with a kill switch on, ordinary traffic comes back after a reboot.** While the router
+  boots, everything from the home network is held until the kill-switched addresses are blocked one by
+  one. WayHop then reported the general hold as removed, but it stayed, and devices had no internet
+  outside the lists.
+- KeeneticOS: a rebuild of the router's firewall no longer rewrites the kill switch's rules each time.
+  On routers with a newer kernel every second rebuild also lost one of them.
+- **With routing off, undoing a Test that had no kill switch no longer lets the kill-switched lists out
+  to the provider.** The saved configuration's kill switch holds again as soon as routing is off.
+- KeeneticOS fast mode: when dnsmasq stalls after an Apply and the previous names file comes back, names
+  put under a kill switch by that Apply still go by their tunnel or not at all.
+- KeeneticOS: a kill-switched name answered with very many addresses can no longer fill the list's
+  address set. Names resolved after that left by the provider.
+- KeeneticOS: a kill-switched name answered with an address of your own network no longer cuts that
+  device off from the other segments.
+- Switching routing off twice no longer says that nothing is held while the kill-switched lists are
+  still blocked, and a hold that failed at a restart no longer keeps its addresses blocked after the
+  lists are gone.
+- OpenWrt fast mode: a dnsmasq that stays silent after a refused Apply is restarted until it answers.
+- A power cut while a failed update is being undone is finished at the next boot. This covers updates
+  made from this version on.
+- **IPv6 through a tunnel works for devices with a public IPv6 address.** The answers to them went back
+  into the tunnel, so addresses of your lists did not open over IPv6 on a network whose provider gives
+  IPv6. On KeeneticOS it needs a router whose kernel can translate IPv6 addresses.
+- **A list set to "Block" when all its tunnels are down blocks with one tunnel left too.** Once its
+  other tunnel was deleted or switched off, the list went to the provider while the last tunnel was
+  down. Apply once.
+- **Kill switch, KeeneticOS: the IPv6 addresses of a "fastest" list are held when its first tunnel
+  carries only IPv4.** They went to the provider. Apply once.
+- **Kill switch, OpenWrt: a device left out of an "everything" list keeps its IPv6.** The answers to its
+  public IPv6 address were dropped.
+- OpenWrt: a tunnel that is down, or has IPv6 switched off, no longer makes the whole routing setup roll
+  back. Only its own route waits.
+- With tens of thousands of kill-switched or routed addresses, WayHop again moves lists off a dead
+  tunnel and puts lost routes back.
+- A group's tunnel without an IPv6 address refuses IPv6 at once, so devices use IPv4 instead of waiting.
+- OpenWrt: with a list that covers all of IPv6, connections from outside to a home server and between
+  home segments no longer go into the tunnel.
+- **OpenWrt: adding a tunnel no longer cuts the internet off when the WAN zone is written in the older
+  one-line form.** The firewall zone lost its other networks, the WAN among them. Removing a tunnel from
+  such a zone works too.
+- **Kill switch: a list or rule keeps its block when the kill switch is on a group inside its group,
+  when only one of its tunnels can carry it, or with more than 32 "fastest" lists.** Its traffic went to
+  the provider while the tunnel was down. Apply once.
+- **Kill switch, OpenWrt: addresses of lists that go through proxies stay blocked while the proxy core
+  is not running.** Apply once.
+- **Kill switch: a group never uses the provider's connection, even when "direct" is one of its
+  members.** The proxy core could pick it as the fastest. Apply once.
+- "Block when every tunnel is down" also holds while WayHop runs without the proxy core.
+- The review names what a kill switch cannot hold: the default route, some routing modes, proxy-only
+  lists on KeeneticOS, IPv6 of a device known by its IPv4 address alone, a device known by its MAC
+  address alone in a proxy list.
+- KeeneticOS: on routers with many interfaces or WireGuard peers WayHop no longer loses sight of the
+  protocols the router supports itself.
+- KeeneticOS: an empty answer from the router no longer marks tunnels taken over from its settings as
+  deleted, and a configuration save the router refused is reported as refused.
+- OpenWrt with apk: one unreachable package source no longer blocks installs and updates from the
+  others, nor switches off the free-space check.
+- **Kill switch, OpenWrt hybrid mode: a device known by its MAC address alone, or whose IP address has
+  changed since, no longer goes out through the provider.** Its TCP did for lists at WireGuard and
+  AmneziaWG connections, and everything it sent did for lists and rules that go through proxies. The
+  first now takes the tunnel. The second is blocked: the proxy core cannot tell a device by its MAC
+  address, so give the device a fixed IP address and add it too. Apply once.
+- OpenWrt hybrid mode: "block" and "direct" lists for a device known by its MAC address alone work for
+  TCP too.
+- **Kill switch, OpenWrt: addresses of a list that goes through proxies no longer leave by the provider
+  when a wider "direct" list below it covers them.** Apply once.
+- **Kill switch: a list set to block when every tunnel is down keeps its block when its group starts
+  with a proxy and also has a WireGuard tunnel.** Apply once.
+- DNS: a server reached through a kill-switched group that has "direct" among its members no longer goes
+  out through the provider.
+- **OpenWrt: a kill-switched proxy list no longer lets UDP out by the provider when an app uses one
+  socket for several addresses.** The core keeps one exit per client address and port, chosen by the
+  first packet. An app that asked an ordinary address first (calls, games and torrents do) then had its
+  packets to a kill-switched list sent by the provider too. That traffic now has a port of its own on
+  the way into the core.
+- **OpenWrt: at boot, TCP of a device known by its MAC address no longer leaves by the provider** in the
+  seconds between the core's start and WayHop's own rules, when its list goes through a kill-switched
+  tunnel. The rules loaded before the firewall now keep it out of the core.
+- **A tunnel that went down and came back is used again even while its check address is silent.** The
+  list's or group's routes were gone with the device, and nothing put them back until the next Apply:
+  the list stayed blocked under a kill switch, and went by the provider without one.
+- **OpenWrt: stopping or removing WayHop no longer can cut off all TCP of the home network.** A core that
+  did not finish in 3 seconds was killed and left its redirect to a port nobody listened on: until the
+  next start, or after an uninstall until a reboot. The service now removes it when it stops, and so
+  do the uninstaller and the package's removal.
+- An upgrade no longer warns that WayHop's own ports are in use.
+- Diagnostics on OpenWrt say when the router's DNS goes to WayHop's resolver and that resolver is not
+  running, and what to do. A firmware upgrade causes it: it keeps the DNS settings and drops the
+  sing-box package, so no site opens by name and Components cannot download the core back.
+- `uninstall.sh --purge` on OpenWrt also removes WayHop's line from the list of files a firmware upgrade
+  keeps.
+- **DNS: a rule that blocks a list, or sends it to a resolver, no longer takes every name when the list
+  also holds addresses.** With "Block" no site at home opened by name. With a resolver, that resolver
+  was shown every name asked, those of kill-switched lists too. Apply once.
+- **OpenWrt with sing-box 1.14: UDP of lists that go through WireGuard or AmneziaWG keeps its tunnel
+  after an Apply.** It could be blocked under a kill switch, and go out through the provider without
+  one.
+- **OpenWrt: after a restart the home gets its DNS back when WayHop answers it through a tunnel whose
+  server is given by name.** The tunnel waited for DNS, and DNS for the tunnel. Apply once.
+- FakeIP can be the default resolver: the core refused to start with it.
+- One device at home that keeps guessing the password no longer locks the panel for another device that
+  has already signed in over IPv6, and cannot take all IPv6 connections to the panel.
+- KeeneticOS: the keys of a tunnel are handed to the router over its local interface and no longer show
+  in the list of running programs.
+- Keys and passwords that a power cut left in temporary files are removed at the next start.
+- The settings file saved without secrets also hides the path of the Telegram relay's address: it can
+  hold a password.
+- **OpenWrt and KeeneticOS without sing-box: after a restart the home gets its DNS back when the DNS
+  server is reached through a tunnel whose server is given by name.**
+- Review names DNS settings that apply cleanly and leave names unanswered: a DNS rule on a list with
+  bare IP addresses, names sent back to the router's resolver that asks WayHop, a DNS server behind the
+  tunnel it has to look up, office names that the router's rebind protection drops, and a router
+  resolver whose address is in a kill-switched list.
+- **OpenWrt: Review says when the router's dnsmasq asks other DNS servers next to WayHop.** With "Ignore
+  resolv file" left off every name, those under a kill switch included, was also sent to the provider's
+  DNS in plain text, and the panel said nothing.
+- **OpenWrt, fast mode: lists keep their tunnels when the router restarts after an update.** The rules
+  made by the previous version were not loaded again, so until the next Apply the lists at a WireGuard
+  or AmneziaWG tunnel went by the provider.
+- **KeeneticOS: after an update the panel offers the Apply that puts the new routing rules in service.**
+  The router went on with the old ones, and with nothing pending there was no Apply to press.
+- **A proxy list above a wider direct list keeps its addresses.** They went by the provider, because the
+  direct list's whole range left the router before the proxy engine could see it.
+- **OpenWrt: UDP comes back after the router's network service is restarted.** `/etc/init.d/network
+  restart` removes sing-box's routing rules, and calls, games and QUIC of the whole network then stayed
+  dead until sing-box was restarted by hand. WayHop now notices within a minute and restarts it.
+- **An Apply refused because the router's storage is full says so.** It used to say that sing-box
+  rejected the configuration and to look for a broken connection or rule.
+- **A failed Apply and a failed routing switch are explained in the panel's language.** The card that
+  stays on the page used to keep the daemon's English text.
+- **A device that got a new address is named.** A list for one device stops finding it in the proxy core
+  once the device's address changes. The Routing page and Review now say which device it is, with both
+  addresses.
+- **The panel's name never leads to the proxy core's own address.** Where the home network is no bridge,
+  or had no address for a moment, the name could answer with the core's or the provider's side of the
+  router.
+- **A panel left open over an update loads itself again.** A second tab or a phone used to mix the old
+  page with the new one and stop at an error until it was reloaded by hand.
+- **OpenWrt: a guest network has TCP again while the proxy core runs.** With a zone that may use the
+  internet but not the router (`input REJECT`), only UDP worked.
+- **Panel: names from a subscription are shown as they are.** A server named "constructor" showed a
+  piece of JavaScript in the import list, a name equal to a word of the panel was translated there, and
+  "{1}" inside a name was replaced in messages.
+- **Reality: the hint for "reality verification failed" names the new cause.** Servers with Xray 26.9.8
+  or newer refuse sing-box before 1.14.5 and most uTLS fingerprints, with the right keys. The hint spoke
+  of keys and the clock only.
+- **Import: a keepalive range is read.** `PersistentKeepalive = 15-25`, as AmneziaWG 3.1 servers write
+  it, was dropped, and an idle tunnel behind NAT stopped answering. The shorter interval is used.
+
 ## [0.6.6] — 2026-12-16
 
 Several subscriptions, a traffic history for each connection, Cloudflare WARP, provider channels,

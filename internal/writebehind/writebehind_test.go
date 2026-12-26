@@ -131,3 +131,16 @@ func TestWriter_SetRespectsBudget(t *testing.T) {
 		t.Fatalf("budget not released: %d", used)
 	}
 }
+
+// A router without a battery clock boots in 1970, and the file it seeds from is dated by the last run:
+// the next write was scheduled that many years ahead.
+func TestWriter_SeedNewerThanTheClock(t *testing.T) {
+	now := time.Date(1970, 1, 1, 0, 1, 0, 0, time.UTC)
+	w := New(filepath.Join(t.TempDir(), "f"), 0o600, Options{Debounce: 2 * time.Second, MinInterval: time.Hour, Now: func() time.Time { return now }})
+	w.Seed([]byte("old"), time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if wait := w.dueLocked().Sub(now); wait != time.Hour {
+		t.Fatalf("the next write waits %v, want one interval", wait)
+	}
+}

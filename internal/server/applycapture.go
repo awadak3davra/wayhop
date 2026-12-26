@@ -33,7 +33,7 @@ type executionInterfaceProbe func(context.Context, string) (executionInterfaceOb
 type keeneticConfigReadFunc func(context.Context) (string, error)
 
 func readKeeneticRunningConfig(ctx context.Context) (string, error) {
-	return readKeeneticRunningConfigWith(ctx, runHostCommandBounded)
+	return readKeeneticRunningConfigWith(ctx, runNDMCRead)
 }
 
 func readKeeneticRunningConfigWith(
@@ -45,7 +45,7 @@ func readKeeneticRunningConfigWith(
 	}
 	output, err := run(ctx, keeneticRunningConfigTimeout, keeneticRunningConfigLimit,
 		applyHostCommandWaitDelay, exactKeeneticNDMCPath, "-c", "show running-config")
-	if err != nil || strings.TrimSpace(output) == "" {
+	if err != nil || ndmcAnsweredNothing(output) {
 		return "", errExecutionCaptureUnavailable
 	}
 	return output, nil
@@ -63,7 +63,7 @@ const (
 // NDM routes each by. It is read at every Apply that routes a list into one, never stored as truth:
 // NDM numbers the policies itself and may renumber them when one is added or removed.
 func readKeeneticPolicies(ctx context.Context) (string, error) {
-	return readKeeneticPoliciesWith(ctx, runHostCommandBounded)
+	return readKeeneticPoliciesWith(ctx, runNDMCRead)
 }
 
 func readKeeneticPoliciesWith(
@@ -126,6 +126,22 @@ func probeExecutionInterface(_ context.Context, name string) (executionInterface
 	}, nil
 }
 
+// probeInterface asks the router for one of its own interfaces.
+func (s *Server) probeInterface(ctx context.Context, name string) (executionInterfaceObservationV1, error) {
+	if s != nil && s.interfaceProbe != nil {
+		return s.interfaceProbe(ctx, name)
+	}
+	return probeExecutionInterface(ctx, name)
+}
+
+// errExternalNotUp says which connection an Apply stopped at. Review says it first
+// (endpoint.external.missing); this is for a tunnel that went between the two.
+func errExternalNotUp(endpoint, iface string) error {
+	return fmt.Errorf("%w: connection %q is on interface %s, which is not up on the router; "+
+		"turn that tunnel on in the router's settings, or switch the connection off on the Connections page, then retry",
+		errExecutionCaptureUnavailable, endpoint, iface)
+}
+
 func (s *Server) captureExecutionHostFacts(
 	ctx context.Context,
 	desired DesiredSnapshot,
@@ -134,9 +150,9 @@ func (s *Server) captureExecutionHostFacts(
 	if err != nil {
 		return ExecutionHostFactsV1{}, fmt.Errorf("%w: host snapshot", errExecutionCaptureUnavailable)
 	}
-	facts, err := captureExecutionHostFactsFrom(ctx, desired, host, probeExecutionInterface)
+	facts, err := captureExecutionHostFactsFrom(ctx, desired, host, s.probeInterface)
 	if err != nil {
-		return ExecutionHostFactsV1{}, fmt.Errorf("%w: external interface evidence", errExecutionCaptureUnavailable)
+		return ExecutionHostFactsV1{}, fmt.Errorf("external interface evidence: %w", err)
 	}
 	mode := desiredRoutingMode(desired.Config)
 	kernelMode := mode == "hybrid" || mode == "fast"
@@ -231,7 +247,7 @@ func captureExecutionHostFactsFrom(
 		}
 		observation, err := probe(ctx, iface)
 		if err != nil || observation.Index <= 0 {
-			return ExecutionHostFactsV1{}, errExecutionCaptureUnavailable
+			return ExecutionHostFactsV1{}, errExternalNotUp(endpoint.ID, iface)
 		}
 		facts.ExternalBindings = append(facts.ExternalBindings, ExecutionExternalBindingV1{
 			EndpointID: endpoint.ID, Interface: iface, IfIndex: observation.Index,
@@ -315,9 +331,7 @@ func captureExecutionNativeFrom(
 		// Said with the connection and the way out: the vague answer left the operator to guess which of
 		// their tunnels was at fault.
 		if binding.EndpointID != "" && binding.Interface != "" && !binding.Ready {
-			return executionNativeCaptureV1{}, fmt.Errorf("%w: connection %q is on interface %s, which is switched off on the router; "+
-				"turn that interface on in KeeneticOS, or switch the connection off on the Connections page, then retry",
-				errExecutionCaptureUnavailable, binding.EndpointID, binding.Interface)
+			return executionNativeCaptureV1{}, errExternalNotUp(binding.EndpointID, binding.Interface)
 		}
 		if binding.EndpointID == "" || binding.Interface == "" || !binding.Ready ||
 			adopt[binding.EndpointID] != "" {

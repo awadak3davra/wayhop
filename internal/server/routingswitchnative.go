@@ -91,6 +91,7 @@ func (adapter *exactKeeneticNativeAdapter) routingOff(ctx context.Context, targe
 	if err != nil {
 		return changed, fmt.Errorf("%w: %v", errExactKeeneticPlan, err)
 	}
+	plan = reclaimKeeneticRoutes(plan, running, nil)
 	lines := normalizedNDMConfigLines(running)
 	var removals []string
 	for _, command := range keenetic.RouteTeardownCommands(plan) {

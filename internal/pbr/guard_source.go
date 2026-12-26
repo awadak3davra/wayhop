@@ -156,21 +156,26 @@ type GuardedList struct {
 	SrcNegate bool
 }
 
-// GuardedLists is the kill-switched zones the guard holds to their tunnels (block lists are not
-// among them).
+// GuardedLists is the kill-switched zones the guard holds to their tunnels, or to the proxy core
+// (block lists are not among them).
 func (pl *Plan) GuardedLists() []GuardedList {
 	var out []GuardedList
-	for _, g := range pl.guardedZones() {
-		if len(g.allow) == 0 {
-			continue
-		}
-		l := GuardedList{Zone: g.zone.Name, Origin: g.zone.origin, Devices: append([]string(nil), g.allow...), SrcNegate: g.zone.SrcNegate}
-		for _, c := range append(append([]string(nil), g.zone.SrcV4...), g.zone.SrcV6...) {
+	add := func(z Zone, devices []string) {
+		l := GuardedList{Zone: z.Name, Origin: z.origin, Devices: append([]string(nil), devices...), SrcNegate: z.SrcNegate}
+		for _, c := range append(append([]string(nil), z.SrcV4...), z.SrcV6...) {
 			if p, err := parseRulePrefix(c); err == nil {
 				l.Src = append(l.Src, p)
 			}
 		}
 		out = append(out, l)
+	}
+	for _, g := range pl.guardedZones() {
+		if len(g.allow) > 0 {
+			add(g.zone, g.allow)
+		}
+	}
+	for _, z := range pl.GuardCore {
+		add(z, []string{"the proxy core"})
 	}
 	return out
 }

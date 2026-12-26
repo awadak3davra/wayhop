@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"time"
 
+	"wayhop/internal/health"
 	"wayhop/internal/model"
 )
 
@@ -17,7 +18,21 @@ func (s *Server) handleHealthEndpoints(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.firstTunnelTruth(r.Context())
-	writeJSON(w, http.StatusOK, s.monitor.Snapshot())
+	views := s.monitor.Snapshot()
+	for i := range views {
+		sayUnanswered(&views[i])
+	}
+	writeJSON(w, http.StatusOK, views)
+}
+
+// sayUnanswered words a connection that has not answered once since WayHop started and is not answering
+// now: down. When none of two or more answers, the monitor holds every verdict, since that is how a lost
+// uplink looks and a verdict would move traffic; with nothing to hold, the state stayed "unknown", and
+// the panel of a router whose subscription had run out said "Checking…" for good, with its lists green.
+func sayUnanswered(v *health.View) {
+	if v.NoAnswer && v.State == string(health.Unknown) {
+		v.State, v.Handshake = string(health.Down), "failed"
+	}
 }
 
 // firstTunnelTruth asks the router once per run which adopted tunnels exist, before the first health
@@ -92,6 +107,8 @@ func (s *Server) handleFailoverState(w http.ResponseWriter, r *http.Request) {
 		// tunnel with an engine-carried one has fewer exits than it has members, and only the daemon
 		// knows which: see kernelElectableMembers.
 		"kernel_members": s.kernelElectableMembers(),
+		// Which connections answer the checks and carry no data (datacheck.go).
+		"no_data": s.noDataMembers(),
 	})
 }
 

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -352,3 +353,45 @@ func TestWrittenInterfaceIsTheOneTheRoutingPlaneUses(t *testing.T) {
 // The name the writer will use for the fixture endpoint, derived rather than spelled out, so these
 // tests cannot drift from the identity function the way the writer once did.
 func derivedTestIface() string { return defaultIfaceName(importedAWG()) }
+
+// The form sends a tunnel's new server beside the list of peers it was imported with. The interface OpenWrt
+// gets is made from that list, so it kept calling the old server; a profile an older version left that way is
+// put right when it is opened.
+func TestAWGInterface_FollowsAnEditedServer(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "profile.json")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := func(st *store.Store) string {
+		t.Helper()
+		p := st.Profile()
+		iface, err := awgInterfaceFromEndpoint(*p.EndpointByID("ep-awg-1"), derivedTestIface())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return iface.Peers[0].EndpointHost
+	}
+	edited := throughStore(t, importedAWG())
+	edited.Server = "198.51.100.9"
+	if err := st.UpsertEndpoint(edited); err != nil {
+		t.Fatal(err)
+	}
+	if got := calls(st); got != "198.51.100.9" {
+		t.Errorf("the edited tunnel calls %s", got)
+	}
+
+	raw, err := json.Marshal(model.Profile{Endpoints: []model.Endpoint{edited}})
+	if err != nil || !strings.Contains(string(raw), "203.0.113.7") {
+		t.Fatalf("the old file must hold the old server: %v %s", err, raw)
+	}
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if st, err = store.Open(path); err != nil {
+		t.Fatal(err)
+	}
+	if got := calls(st); got != "198.51.100.9" {
+		t.Errorf("after a start on the old file the tunnel calls %s", got)
+	}
+}

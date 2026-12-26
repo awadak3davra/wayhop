@@ -10,6 +10,13 @@ const publicRoutes = new Set([
   'GET /api/auth/status',
   'POST /api/auth/setup',
   'POST /api/auth/login',
+  // A remembered browser asks for its session before anyone has signed in (authremember.go).
+  'POST /api/auth/resume',
+  // Signing out forgets the remembered sign-in even when the session has run out (authremember.go).
+  'DELETE /api/auth/resume',
+  // The page asks where its HTTPS address is, and checks it, before the sign-in form (panelupgrade.go).
+  'GET /api/panel/https',
+  'GET /api/panel/probe',
   'GET /api/health',
   '/api/',
   '/',

@@ -37,7 +37,7 @@ var catalog = []Option{
 	{
 		ID:      ProtoAmneziaWG,
 		Name:    "AmneziaWG",
-		Summary: "Censorship-resistant WireGuard with a junk-padded handshake.",
+		Summary: "WireGuard with a junk-padded handshake that DPI does not recognise.",
 		Details: []string{
 			"WireGuard fork that pads/obfuscates the handshake (Jc/Jmin/Jmax/S1/S2/H1-H4) to defeat DPI and TSPU.",
 			"Best choice where plain WireGuard is throttled or whitelisted (e.g. RU).",

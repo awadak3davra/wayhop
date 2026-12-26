@@ -60,8 +60,16 @@ type Limits struct {
 	MaxNameBytes int64
 	// MaxPrefixes bounds the prefixes produced from IP sets and prefix lists (default 4 Mi).
 	MaxPrefixes int
+	// MaxNames bounds the number of those names (default 4 Mi): three bytes of a name cost some 60.
+	MaxNames int
+	// MaxRules bounds the rules, those inside logical ones included (default 64 Ki). An empty rule is
+	// three bytes that compress to nothing: a 9 KB file held three million, 1.3 GB of heap.
+	MaxRules int
 	// MaxString bounds one string item (default 1 MiB).
 	MaxString int
+	// Shape reads which matchers each rule has, not what they hold: Domain and IPCIDR then have one
+	// placeholder entry at most, and a set of any size takes no memory.
+	Shape bool
 }
 
 func (l Limits) withDefaults() Limits {
@@ -73,6 +81,12 @@ func (l Limits) withDefaults() Limits {
 	}
 	if l.MaxPrefixes <= 0 {
 		l.MaxPrefixes = 4 << 20
+	}
+	if l.MaxNames <= 0 {
+		l.MaxNames = 4 << 20
+	}
+	if l.MaxRules <= 0 {
+		l.MaxRules = 64 << 10
 	}
 	if l.MaxString <= 0 {
 		l.MaxString = 1 << 20
@@ -181,7 +195,9 @@ type decoder struct {
 	r         *bufio.Reader
 	lim       Limits
 	nameBytes int64
+	names     int
 	prefixes  int
+	rules     int
 }
 
 // maxLogicalDepth is sing-box 1.14's maxLogicalRuleDepth.
@@ -245,6 +261,9 @@ var itemNames = map[uint8]string{
 func (d *decoder) rule(depth int) (Rule, error) {
 	if depth > maxLogicalDepth {
 		return Rule{}, malformed("logical rule nested too deep")
+	}
+	if d.rules++; d.rules > d.lim.MaxRules {
+		return Rule{}, ErrTooLarge
 	}
 	t, err := d.byte()
 	if err != nil {
@@ -314,6 +333,13 @@ func (d *decoder) defaultRule() (Rule, error) {
 			sort.Strings(rule.Others)
 			return rule, nil
 		case itemDomain:
+			if d.lim.Shape {
+				if err := d.skipKeys(); err != nil {
+					return rule, fmt.Errorf("domain: %w", err)
+				}
+				rule.Domain = []string{"*"}
+				continue
+			}
 			keys, err := d.succinctKeys()
 			if err != nil {
 				return rule, fmt.Errorf("domain: %w", err)
@@ -326,6 +352,16 @@ func (d *decoder) defaultRule() (Rule, error) {
 			rule.DomainSuffix = append(rule.DomainSuffix, suf...)
 			continue
 		case itemIPCIDR:
+			if d.lim.Shape {
+				n, err := d.skipRanges()
+				if err != nil {
+					return rule, fmt.Errorf("ip_cidr: %w", err)
+				}
+				if n > 0 {
+					rule.IPCIDR = []string{"*"}
+				}
+				continue
+			}
 			p, err := d.ipSet()
 			if err != nil {
 				return rule, fmt.Errorf("ip_cidr: %w", err)
@@ -333,11 +369,19 @@ func (d *decoder) defaultRule() (Rule, error) {
 			rule.IPCIDR = append(rule.IPCIDR, p...)
 			continue
 		case itemAdGuardDomain:
-			if _, err := d.succinctKeys(); err != nil {
+			read := func() error { _, err := d.succinctKeys(); return err }
+			if d.lim.Shape {
+				read = d.skipKeys
+			}
+			if err := read(); err != nil {
 				return rule, fmt.Errorf("adguard_domain: %w", err)
 			}
 		case itemSourceIPCIDR:
-			if _, err := d.ipSet(); err != nil {
+			read := func() error { _, err := d.ipSet(); return err }
+			if d.lim.Shape {
+				read = func() error { _, err := d.skipRanges(); return err }
+			}
+			if err := read(); err != nil {
 				return rule, fmt.Errorf("source_ip_cidr: %w", err)
 			}
 		case itemQueryType, itemSourcePort, itemPort:
@@ -459,13 +503,50 @@ func (d *decoder) skipPrefixes() error {
 	return nil
 }
 
-// u64s reads a uvarint-counted slice of big-endian uint64, grown only as the data arrives.
+// skipKeys passes over what succinctKeys reads.
+func (d *decoder) skipKeys() error {
+	if _, err := d.byte(); err != nil {
+		return err
+	}
+	for _, size := range []uint64{8, 8, 1} {
+		if err := d.skipFixed(size); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// skipRanges passes over what ipSet reads and returns how many ranges there were.
+func (d *decoder) skipRanges() (uint64, error) {
+	if v, err := d.byte(); err != nil || v != 1 {
+		if err == nil {
+			err = malformed("ip set version %d", v)
+		}
+		return 0, err
+	}
+	var nb [8]byte
+	if _, err := io.ReadFull(d.r, nb[:]); err != nil {
+		return 0, eof(err)
+	}
+	n := binary.BigEndian.Uint64(nb[:])
+	for i := uint64(0); i < n; i++ {
+		for range 2 {
+			if _, err := d.addr(); err != nil {
+				return 0, err
+			}
+		}
+	}
+	return n, nil
+}
+
+// u64s reads a uvarint-counted slice of big-endian uint64, grown only as the data arrives: the bit
+// maps of a name trie, a few bits for each of its nodes (see bytesN).
 func (d *decoder) u64s() ([]uint64, error) {
 	n, err := d.uvarint()
 	if err != nil {
 		return nil, err
 	}
-	if n > uint64(d.lim.MaxDecompressed)/8 {
+	if n > uint64(d.lim.MaxNameBytes)/8 {
 		return nil, ErrTooLarge
 	}
 	var out []uint64
@@ -479,13 +560,15 @@ func (d *decoder) u64s() ([]uint64, error) {
 	return out, nil
 }
 
-// bytesN reads a uvarint-counted byte slice, grown only as the data arrives.
+// bytesN reads a uvarint-counted byte slice, grown only as the data arrives: the labels of a name
+// trie, one for each node. Every node is a byte of some name, so more of them than MaxNameBytes is
+// too large before any name is built (reading them costs nine bytes each).
 func (d *decoder) bytesN() ([]byte, error) {
 	n, err := d.uvarint()
 	if err != nil {
 		return nil, err
 	}
-	if n > uint64(d.lim.MaxDecompressed) {
+	if n > uint64(d.lim.MaxNameBytes) {
 		return nil, ErrTooLarge
 	}
 	var buf bytes.Buffer
@@ -733,7 +816,8 @@ func (d *decoder) succinctKeys() ([]string, error) {
 		key = append(key, labels[child-1])
 		if leaf(child) {
 			d.nameBytes += int64(len(key))
-			if d.nameBytes > d.lim.MaxNameBytes {
+			d.names++
+			if d.nameBytes > d.lim.MaxNameBytes || d.names > d.lim.MaxNames {
 				return nil, ErrTooLarge
 			}
 			keys = append(keys, string(key))

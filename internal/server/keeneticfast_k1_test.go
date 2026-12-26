@@ -100,7 +100,7 @@ func TestKeeneticSuspendableRules(t *testing.T) {
 		}
 		n++
 	}
-	if n != 6 { // 2 redirects, 1 DoT, 3 IPv6 refusals for br0
+	if n != 8 { // 4 redirects (2 for access policies), 1 DoT, 3 IPv6 refusals for br0
 		t.Fatalf("suspendable rules = %d", n)
 	}
 }

@@ -106,6 +106,7 @@ func TestKeeneticRoutingOffKeepsTheBackstop(t *testing.T) {
 	learned := netip.MustParsePrefix("198.51.100.1/32")
 	table := &fakeRouteTable{routes: map[netip.Prefix]bool{learned: true}}
 	s.ksb.open = func(int) (rtblackhole.Table, error) { return table, nil }
+	s.ksb.probeIfaces = func() []string { return []string{"br0"} }
 	var rules []string
 	s.ksb.runRules = func(_ context.Context, _ executionKernelIpsetArtifactV1, program string) error {
 		rules = append(rules, program)

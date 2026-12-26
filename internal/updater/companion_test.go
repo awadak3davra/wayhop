@@ -129,6 +129,7 @@ func TestCompanionInstallEndToEnd(t *testing.T) {
 		relJSON:       listing,
 		assets:        map[string][]byte{"/" + name: gz.Bytes()},
 	}
+	signListing(t, rt)
 	binDir := t.TempDir()
 	u := New(binDir, "arm64", nil)
 	u.hc = &http.Client{Transport: rt}
@@ -251,9 +252,9 @@ func companionRig(t *testing.T, payload []byte) (*Updater, Engine, []byte) {
 	}}}})
 	u := New(t.TempDir(), "arm64", nil)
 	u.RunDir = t.TempDir()
-	u.hc = &http.Client{Transport: &updaterinstall_rt{
+	u.hc = &http.Client{Transport: signListing(t, &updaterinstall_rt{
 		relPathSuffix: "/releases?per_page=15", relJSON: listing, assets: map[string][]byte{"/" + name: b.Bytes()},
-	}}
+	})}
 	return u, e, b.Bytes()
 }
 

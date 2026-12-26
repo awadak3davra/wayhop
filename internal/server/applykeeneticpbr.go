@@ -211,14 +211,14 @@ func keeneticPBROptions(wanIface string) pbr.IpsetOptions {
 }
 
 // keeneticLANIfaces is the interfaces traffic can be forwarded from, without the WAN uplink and the
-// hand-off TUN, valid interface names only, sorted: the bridges of every segment (Home, Guest, ...)
+// TUNs the core opens for the plane, valid interface names only, sorted: the bridges of every segment (Home, Guest, ...)
 // and also the router's VPN servers and tunnels whose traffic is routed on (a kill switch backstop
 // matching the bridges only would not hold a VPN server's clients and a site-to-site tunnel's
 // traffic in NDM's rebuild window).
 func keeneticLANIfaces(ifaces []string, wan string) []string {
 	var out []string
 	for _, b := range ifaces {
-		if b != wan && b != pbr.HandoffIfaceDefault && validWANInterfaceName(b) && !slices.Contains(out, b) {
+		if b != wan && b != pbr.HandoffIfaceDefault && !pbr.IsCoreTunIface(b) && validWANInterfaceName(b) && !slices.Contains(out, b) {
 			out = append(out, b)
 		}
 	}
@@ -312,6 +312,12 @@ func validExactKernelPresentIpsetArtifact(artifact executionKernelArtifactV1) bo
 	if !validExecutionKernelIpsetArtifact(stored) {
 		return false
 	}
+	rendered, err := buildKeeneticKernelIpsetArtifact(artifact.Plan, exactKernelOptions(), keeneticStoredPBROptions(stored), stored)
+	return err == nil && sameKeeneticProgram(&stored, rendered)
+}
+
+// keeneticStoredPBROptions is the rendering options a stored artifact keeps.
+func keeneticStoredPBROptions(stored executionKernelIpsetArtifactV1) pbr.IpsetOptions {
 	io := keeneticPBROptions(stored.WANIface)
 	io.DynamicDomainSets = stored.DynamicDomainSets
 	io.FastDNSEnforce = stored.FastDNSEnforce
@@ -319,15 +325,16 @@ func validExactKernelPresentIpsetArtifact(artifact executionKernelArtifactV1) bo
 	io.FakeIPDNS, io.FakeIPState = stored.FakeIPDNS, stored.FakeIPState
 	io.BackstopPref = stored.BackstopPref
 	io.FillTool, io.BootHoldLift = stored.FillTool, stored.BootHoldLift
-	rendered, err := buildKeeneticKernelIpsetArtifact(artifact.Plan, exactKernelOptions(), io, stored)
-	if err != nil {
-		return false
-	}
-	return bytes.Equal(stored.Restore, rendered.Restore) &&
-		bytes.Equal(stored.Script, rendered.Script) &&
-		bytes.Equal(stored.Teardown, rendered.Teardown) &&
-		bytes.Equal(stored.DnsmasqConf, rendered.DnsmasqConf) &&
-		slices.Equal(stored.SetNames, rendered.SetNames)
+	return io
+}
+
+// sameKeeneticProgram reports that a and b install the same plane.
+func sameKeeneticProgram(a, b *executionKernelIpsetArtifactV1) bool {
+	return bytes.Equal(a.Restore, b.Restore) &&
+		bytes.Equal(a.Script, b.Script) &&
+		bytes.Equal(a.Teardown, b.Teardown) &&
+		bytes.Equal(a.DnsmasqConf, b.DnsmasqConf) &&
+		slices.Equal(a.SetNames, b.SetNames)
 }
 
 func validExecutionKernelIpsetArtifact(artifact executionKernelIpsetArtifactV1) bool {

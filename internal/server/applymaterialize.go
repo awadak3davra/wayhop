@@ -109,6 +109,10 @@ func materialize(in materializeInput) (executionMaterializationV1, []string, err
 	var previousNative *nativeplan.Plan
 	if in.previous.known() {
 		previousNative = nativeBaselineFromMaterialization(in.previous)
+		if previousNative != nil && previousNative.Keenetic != nil && in.native != nil && in.native.ndmPresent != nil {
+			previousNative.Keenetic = keenetic.ReclaimRoutes(previousNative.Keenetic,
+				func(what string) bool { return in.native.ndmPresent[what] })
+		}
 	}
 	if in.native != nil && !desired.Config.Demo && (gotPlatform == platform.OpenWrt || gotPlatform == platform.Keenetic) {
 		artifact, nativeErr := buildExecutionNativeArtifactV1(desired, host.Host, *in.native, previousNative)
@@ -293,6 +297,7 @@ func materialize(in materializeInput) (executionMaterializationV1, []string, err
 			genProfile := profile
 			if mode == "hybrid" || mode == "fast" {
 				genProfile.RoutingLists = withoutKernelCarriedFeeds(profile.RoutingLists, kernelPlan)
+				compat.KernelLists = kernelLists(&desired.Profile, kernelPlan)
 			}
 			result, generateErr := in.generate(&genProfile, compat)
 			if generateErr != nil {
@@ -349,9 +354,13 @@ func materialize(in materializeInput) (executionMaterializationV1, []string, err
 		opts.RuleSetDir = in.ruleSetDir
 		if gotPlatform == platform.OpenWrt && (mode == "hybrid" || mode == "fast") && opts.TunEnabled {
 			// The kill-switch guard passes traffic by the TUN's device name, so the name is stated;
-			// and a kill switch over names has the core carry IPv6 too.
+			// and a kill switch over names, or over IPv6 addresses only the core carries, has the core carry
+			// IPv6 too. In fast mode the plane itself refuses those addresses' IPv6 (wr_corepin).
 			opts.TunName = generator.CoreTunName
-			opts.TunV6 = kernelPlan != nil && kernelPlan.GuardNames
+			opts.TunV6 = kernelPlan != nil && (kernelPlan.GuardNames || mode == "hybrid" && kernelPlan.GuardCoreV6())
+		}
+		if opts.RouterDNS = gotPlatform == platform.OpenWrt && opts.TunEnabled; opts.RouterDNS {
+			opts.RouterAddrs = routerResolverAddrs(systemPanelIfaces())
 		}
 		result, generateErr := in.generate(&profile, opts)
 		if generateErr != nil {
@@ -375,6 +384,15 @@ func materialize(in materializeInput) (executionMaterializationV1, []string, err
 			return executionMaterializationV1{}, nil, newMaterializeError("plugins",
 				"the engine plugins for this configuration could not be prepared (an interface name collides or an endpoint is not WayHop-owned)",
 				"Check the AmneziaWG connections' names and ownership.")
+		}
+	}
+
+	// The TUNs the kernel plan routes the proxies' lists into (KeeneticOS), after the operator's override:
+	// what the plane marks must meet them whatever the override says.
+	if kernelPlan != nil && len(kernelPlan.CoreTuns) != 0 {
+		coreConfig, err = injectCoreTuns(coreConfig, kernelPlan.CoreTuns, desired.Config.BlockQUIC, executionCoreVersion(host.Host))
+		if err != nil {
+			return executionMaterializationV1{}, nil, newMaterializeError("core", "the lists sent to a proxy could not be tied to the proxy core: "+err.Error(), "")
 		}
 	}
 

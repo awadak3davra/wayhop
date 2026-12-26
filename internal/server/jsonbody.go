@@ -6,6 +6,14 @@ import (
 	"io"
 )
 
+// enabledBody is the body of a switch. The field has to be there: a body that misspelled it read as
+// "off", so a script switched the automatic updates off and was told 200.
+type enabledBody struct {
+	Enabled *bool `json:"enabled"`
+}
+
+const enabledBodyWanted = `the body must be {"enabled": true} or {"enabled": false}`
+
 // errTrailingJSON is a body that holds more than one JSON value.
 var errTrailingJSON = errors.New("unexpected data after the JSON value")
 

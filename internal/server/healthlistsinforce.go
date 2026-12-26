@@ -7,6 +7,7 @@ import (
 
 	"wayhop/internal/model"
 	"wayhop/internal/pbr"
+	"wayhop/internal/platform"
 )
 
 // healthlistsinforce.go answers the question the battery never asked: are the routing lists this
@@ -101,8 +102,8 @@ func (s *Server) listsInForceCheck(ctx context.Context) healthRow {
 	corePin := false
 	if base := s.appliedBaseline(); base != nil {
 		if plan := base.Materialization.kernelPlan(); plan != nil {
-			for _, z := range plan.Zones {
-				zones[z.Name] = true
+			for _, id := range zoneLists(plan, profile.RoutingLists) {
+				zones[pbr.ListZoneName(id)] = true // a list limited to devices has zones by other names
 			}
 			corePin = plan.CorePin
 		}
@@ -124,9 +125,18 @@ func (s *Server) listsInForceCheck(ctx context.Context) healthRow {
 	// The fast DNS plane keeps the TUN for the lists only the core carries, and wr_corepin lets their
 	// destinations through to it.
 	coreSeesLAN := mode == "tun" || mode == "hybrid" || mode == "fast" && corePin
+	keenetic := s.detectedPlatform() == platform.Keenetic && !cfg.Demo
+	if keenetic {
+		coreSeesLAN = false // its TUN takes no traffic by itself there: a list is carried by its zone or not at all
+	}
 
 	in, out, unknown := listsInForce(profile.RoutingLists, zones, coreVisible, coreConfigKnown, coreSeesLAN)
 	switch {
+	case keenetic && s.keeneticNamesUnread.Load():
+		row.Status = "warn"
+		row.Summary = "the router's DNS did not restart, so the site names in your lists do not work yet"
+		row.Fix = "Restart the router, or run /opt/etc/init.d/S56dnsmasq restart in Entware and apply again."
+		return row
 	case len(out) == 0 && len(unknown) == 0:
 		row.Status = "pass"
 		row.Summary = fmt.Sprintf("%s in force", countWordLists(len(in)))
@@ -142,7 +152,9 @@ func (s *Server) listsInForceCheck(ctx context.Context) healthRow {
 	row.Detail = strings.Join(listCarrierNames(out, 6), ", ") + " — " + out[0].Reason
 	// The remedy depends on WHY, and there is only one why worth a sentence: the core holds the list
 	// but nothing feeds it. Naming the two modes that do is more use than "check your configuration".
-	if strings.Contains(out[0].Reason, "no LAN traffic reaches the core") {
+	if keenetic {
+		row.Fix = "Apply the configuration so the kernel plane picks these lists up. A remote rule-set list has no place in it: give the list its own entries or a text feed."
+	} else if strings.Contains(out[0].Reason, "no LAN traffic reaches the core") {
 		row.Fix = "Switch routing mode to hybrid or tun so the core sees LAN traffic, or express these lists as IP/CIDR so the kernel can carry them in " + mode + " mode."
 	} else {
 		row.Fix = "Apply the configuration so the kernel plane picks these lists up, or check that their outbound still exists."

@@ -394,10 +394,10 @@ func (b *Bot) deliver(ctx context.Context, q *queued) error {
 	var held error
 	for _, rec := range t.Chats {
 		a := q.a
-		if q.done[rec.ID] || !wants(t, rec, a.Kind) || (a.Owners && rec.Role != roleOwner) {
+		if q.done[rec.ID] || !a.goesTo(t, rec) {
 			continue
 		}
-		merged := end != nil && !end.done[rec.ID] && wants(t, rec, end.a.Kind) && (!end.a.Owners || rec.Role == roleOwner)
+		merged := end != nil && !end.done[rec.ID] && end.a.goesTo(t, rec)
 		if merged {
 			a = b.outage(q.a, end.a)
 		}

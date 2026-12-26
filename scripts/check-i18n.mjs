@@ -223,7 +223,9 @@ function loadSource() {
   const chunkNames = [...harvested.chunks.keys()];
   if (pages) {
     for (const p of pages) {
-      if (!chunkNames.includes(p)) problems.push(`WR_I18N_PAGES lists ${p}, but web/dist/${p}.js does not exist`);
+      // review has no chunk: app.js loads it when Review & Apply opens (splitPlan).
+      if (p === "review") { if (!/loadPageDict\("review"\)/.test(fs.readFileSync('web/dist/app.js', 'utf8'))) problems.push("app.js no longer loads the review dictionary"); }
+      else if (!chunkNames.includes(p)) problems.push(`WR_I18N_PAGES lists ${p}, but web/dist/${p}.js does not exist`);
     }
   }
   const plan = pages ? splitPlan(new Set(Object.values(D).flatMap((d) => Object.keys(d)))) : null;

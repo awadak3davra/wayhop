@@ -653,47 +653,47 @@ func TestCompile_HostnameServerWarnsMissingBypass(t *testing.T) {
 	}
 }
 
-// An AmneziaWG endpoint whose obfuscation set is incomplete renders WITHOUT the `wireguard asc`
-// line, so the router runs it as plain WireGuard. That is the correct rendering - the line cannot be
-// half-written - but it used to happen in silence, and the panel went on showing AmneziaWG. Against
-// an AWG peer the tunnel never answers; against a plain-WG peer it works and the operator believes
-// they have obfuscation they do not have. A complete set, and a genuine WireGuard endpoint, stay
-// quiet.
-func TestCompile_PartialAWGObfuscationWarns(t *testing.T) {
+// An AmneziaWG connection that leaves out some of the nine values `wireguard asc` takes is written with
+// what unset means to every other client, not left without the line, which is plain WireGuard under an
+// AmneziaWG name. A WireGuard connection and an AmneziaWG one with no settings at all have no line.
+func TestCompile_PartialAWGSetIsFilledIn(t *testing.T) {
 	const k = "aGVsbG8td29ybGQtaGVsbG8td29ybGQtaGVsbG8tMTI="
-	wgParams := func(extra map[string]any) map[string]any {
-		p := map[string]any{"private_key": k, "peer_public_key": k, "address": "10.99.0.2/32"}
-		for kk, vv := range extra {
-			p[kk] = vv
+	for _, c := range []struct {
+		name string
+		set  map[string]any
+		want string
+	}{
+		{"junk alone, for a plain WireGuard server", map[string]any{"jc": 4, "jmin": 40, "jmax": 70}, "4 40 70 0 0 1 2 3 4"},
+		{"no S1 and S2", map[string]any{"jc": 3, "jmin": 40, "jmax": 70, "h1": "11", "h2": "12", "h3": "13", "h4": "14"}, "3 40 70 0 0 11 12 13 14"},
+		{"no junk", map[string]any{"s1": 30, "s2": 40, "h1": "11", "h2": "12", "h3": "13", "h4": "14"}, "0 0 0 30 40 11 12 13 14"},
+		{"Jmin without Jmax", map[string]any{"jc": 4, "jmin": 40}, "4 40 40 0 0 1 2 3 4"},
+		{"a signature packet and junk", map[string]any{"jc": 4, "jmin": 40, "jmax": 70, "i1": "<b 0x01>"}, `4 40 70 0 0 1 2 3 4 0 0 "<b 0x01>" "" "" "" ""`},
+		{"complete", map[string]any{"jc": 4, "jmin": 40, "jmax": 70, "s1": 30, "s2": 40, "h1": "11", "h2": "12", "h3": "13", "h4": "14"}, "4 40 70 30 40 11 12 13 14"},
+		{"nothing set", nil, ""},
+	} {
+		params := map[string]any{"private_key": k, "peer_public_key": k, "address": "10.99.0.2/32"}
+		for key, v := range c.set {
+			params[key] = v
 		}
-		return p
-	}
-	full := map[string]any{"jc": 4, "jmin": 40, "jmax": 70, "s1": 30, "s2": 40,
-		"h1": "1148853832", "h2": "1148853833", "h3": "1148853834", "h4": "1148853835"}
-	partial := map[string]any{"jc": 4, "jmin": 40, "jmax": 70} // s1/s2/h1-h4 missing
-
-	profile := &model.Profile{Endpoints: []model.Endpoint{
-		{ID: "awg-partial", Engine: model.EngineAmneziaWG, Server: "198.51.100.21", Port: 51820, Enabled: true, Params: wgParams(partial)},
-		{ID: "awg-full", Engine: model.EngineAmneziaWG, Server: "198.51.100.22", Port: 51820, Enabled: true, Params: wgParams(full)},
-		{ID: "plain-wg", Engine: model.EngineSingBox, Protocol: model.ProtoWireGuard, Server: "198.51.100.23", Port: 51820, Enabled: true, Params: wgParams(nil)},
-	}}
-	plan, err := Compile(profile, CompileOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	warned := map[string]bool{}
-	for _, w := range plan.Warnings {
-		for _, id := range []string{"awg-partial", "awg-full", "plain-wg"} {
-			if strings.Contains(w, id) && strings.Contains(w, "PLAIN WireGuard") {
-				warned[id] = true
+		plan, err := Compile(&model.Profile{Endpoints: []model.Endpoint{
+			{ID: "awg", Protocol: model.ProtoAmneziaWG, Engine: model.EngineAmneziaWG, Server: "198.51.100.21", Port: 51820, Enabled: true, Params: params},
+			{ID: "wg", Protocol: model.ProtoWireGuard, Engine: model.EngineSingBox, Server: "198.51.100.23", Port: 51820, Enabled: true,
+				Params: map[string]any{"private_key": k, "peer_public_key": k, "address": "10.98.0.2/32", "i1": "<b 0x01>"}},
+		}}, CompileOptions{})
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		got := []string{}
+		for _, block := range plan.Interfaces {
+			for _, line := range block {
+				if rest, ok := strings.CutPrefix(line, "wireguard asc "); ok {
+					got = append(got, rest)
+				}
 			}
 		}
-	}
-	if !warned["awg-partial"] {
-		t.Fatalf("a half-filled AmneziaWG set downgraded to plain WireGuard in silence; warnings = %q", plan.Warnings)
-	}
-	if warned["awg-full"] || warned["plain-wg"] {
-		t.Fatalf("a complete AWG set or a genuine WireGuard endpoint must not warn; warnings = %q", plan.Warnings)
+		if strings.Join(got, "|") != c.want {
+			t.Errorf("%s: asc %q, want %q", c.name, got, c.want)
+		}
 	}
 }
 

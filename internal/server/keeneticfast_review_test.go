@@ -31,12 +31,9 @@ func TestKeeneticFastFindings(t *testing.T) {
 		!strings.Contains(names.Detail, "wd_") {
 		t.Errorf("names finding: %+v", names)
 	}
-	if f, ok := got["fast_path.domain_widened.exact"]; !ok || f.Blocks != platform.BlocksNothing {
-		t.Errorf("exact-name note: %+v", f)
-	}
-	nc := got["fast_path.keenetic_not_carried"]
-	if !strings.Contains(nc.Detail, "remote lists (SRS)") || !strings.Contains(nc.Detail, "sent to a proxy (Proxy)") || strings.Contains(nc.Detail, "AI") {
-		t.Errorf("not-carried note: %+v", nc)
+	// The plane carries no rule that matches names (kernelPlaneFindings says so), so none is widened.
+	if f, ok := got["fast_path.domain_widened.exact"]; ok {
+		t.Errorf("a rule the plane leaves out was called widened: %+v", f)
 	}
 	if _, ok := got["fast_path.keenetic_resolver"]; ok {
 		t.Error("a usable resolver was reported")
@@ -60,7 +57,7 @@ func TestKeeneticFastFindings(t *testing.T) {
 }
 
 // HUNT-K #3: a list sent to an access policy is not in Review's plan (it compiles without the captured
-// policies), but its names still need the resolver: the gate applies, and it is not called a proxy list.
+// policies), but its names still need the resolver: the gate applies.
 func TestKeeneticFastFindingsNDMPolicyNames(t *testing.T) {
 	prof := &model.Profile{RoutingLists: []model.RoutingList{
 		{ID: "pol", Name: "Policy", Manual: []string{"policy.example", "192.0.2.0/24"}, Outbound: model.NDMPolicyPrefix + "Policy0", Enabled: true},
@@ -77,9 +74,6 @@ func TestKeeneticFastFindingsNDMPolicyNames(t *testing.T) {
 	got := findingIDs(keeneticFastFindings(config.Config{RoutingMode: "fast"}, prof, plan, facts))
 	if f := got["fast_path.keenetic_resolver"]; f.Blocks != platform.BlocksApply {
 		t.Errorf("resolver gate skipped for policy names: %+v", got)
-	}
-	if _, ok := got["fast_path.keenetic_not_carried"]; ok {
-		t.Errorf("an access-policy list was called not carried: %+v", got["fast_path.keenetic_not_carried"])
 	}
 }
 

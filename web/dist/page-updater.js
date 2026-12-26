@@ -69,6 +69,16 @@ function downloadPathRow(storage) {
     sel.value = storage.download_via;
   }
   const note = el("span", { class: "hint" });
+  // What carries the download: the connection's name, which the operator knows, and the link the
+  // daemon binds to ("nwg3"), the one thing they can check on the router. A group says which member
+  // carries it now.
+  const carrier = () => {
+    const paths = storage.download_paths || [], iface = storage.download_iface;
+    const own = paths.find(p => !p.group && p.iface === iface);
+    const picked = paths.find(p => p.id === sel.value);
+    const name = own && own.name !== iface ? own.name + " (" + iface + ")" : iface;
+    return picked && picked.group ? t("{0}, now {1}", picked.name, name) : name;
+  };
   const say = () => {
     // With nothing to offer, say WHY rather than leaving a control that appears to do nothing. On a
     // router whose exits are all carried by an engine there is no link to bind a download to, and the
@@ -78,7 +88,7 @@ function downloadPathRow(storage) {
       return;
     }
     note.textContent = storage.download_iface
-      ? t("in force: through {0}", storage.download_iface)
+      ? t("in force: through {0}", carrier())
       : (sel.value ? t("not in force — that connection cannot carry it, downloads take the ordinary path")
         : t("downloads go out the way the router routes everything else"));
   };
@@ -107,7 +117,7 @@ function downloadPathRow(storage) {
         // and a toast drift apart in the first place.
         toast(t("not in force — that connection cannot carry it, downloads take the ordinary path"), "err");
       } else {
-        toast(t("Downloads now go through {0}", storage.download_iface || t("the router's ordinary path")), "ok");
+        toast(t("Downloads now go through {0}", storage.download_iface ? carrier() : t("the router's ordinary path")), "ok");
       }
     } catch (e) {
       toast(t("Could not save the download path: {0}", (e && e.message) || ""), "err");
@@ -275,6 +285,8 @@ function updVerdict() {
   // A missing core that the profile needs outranks everything below: the review found "sing-box
   // required for Hysteria2, Reality, DNS" as grey text under an orange banner about a failed update
   // check. The check failure is still said, in the sub-line, as the secondary fact it is.
+  const broken = rows.find(r => r.broken);
+  if (broken) return { level: "err", word: t("{0} is installed, but it does not start on this router.", broken.id), sub: t("Reason: {0}.", broken.broken) };
   const missing = rows.find(r => r.neededBy);
   if (missing) {
     return { level: "err", word: t("{0} is not installed", missing.name),
@@ -353,7 +365,7 @@ function paintUpdVerdict() {
   box.innerHTML = "";
   box.className = "upd-verdict " + v.level;
   box.appendChild(el("div", { class: "upd-verdict-w" }, v.word));
-  box.appendChild(el("div", { class: "upd-verdict-s" }, v.sub));
+  box.appendChild(el("div", { class: "upd-verdict-s", style: "overflow-wrap:anywhere" }, v.sub));
   if (v.action) {
     box.appendChild(el("button", { class: "btn btn-sm btn-primary upd-verdict-act",
       onclick: ev => v.action.run(ev.currentTarget) }, v.action.label));
@@ -452,6 +464,17 @@ function updSelfErrorDetails(s) {
   return det;
 }
 
+// updLastUpdate says how the last update of WayHop ended while that is news, a rollback or a failure:
+// the daemon's sentences (UPDATER_RESULT_TEXTS) in the reader's language, and under them what the update
+// supervisor and the package manager wrote.
+function updLastUpdate(s) {
+  const raw = [(s.last_update || {}).reason, ...(s.last_update_log || [])].filter(Boolean);
+  return el("div", { class: "upd-target-warn" },
+    el("span", {}, (s.last_update_words || []).map(w => t(w.tpl, ...(w.args || []))).join(" ") || s.last_update_note),
+    raw.length ? el("details", { class: "upd-err-det" }, el("summary", {}, t("What happened")),
+      el("div", { class: "upd-err-body" }, ...raw.map(line => el("div", { class: "upd-err-why" }, line)))) : null);
+}
+
 // updSelfErrorReport is the plain-text form an operator can paste somewhere. It is built from the
 // same redacted fields the panel shows, so copying cannot widen what was disclosed.
 function updSelfErrorReport(s) {
@@ -529,7 +552,7 @@ function updRowErr(vbox, text) {
     node = el("div", { class: "hint upd-err upd-lasterr" });
     vbox.appendChild(node);
   }
-  node.textContent = text;
+  node.replaceChildren(errNode(text)); // the toast says it in the reader's words and goes; this line stays
   return node;
 }
 
@@ -565,14 +588,32 @@ function engineStateFrom(v) {
 // operator's feet and a stale one would be a lie. "Check updates" always asks again.
 let updSelfNoChannel = null;
 
+// updSelfUnderWay is the row while an update of WayHop is installed or judged. A package manager can take
+// minutes with the daemon still answering: the page came back at once, said nothing and offered the update
+// again. The row asks until the result is there; the restart in between brings a fresh page.
+const UPD_UNDER_WAY = L("The new version is being installed and checked. Leave the router switched on: the result appears here.");
+function updSelfUnderWay(p, rec, s) {
+  rec.state = "unchecked"; rec.underWay = s.current;
+  for (const box of [p.state, p.acts, p.vbox]) box.innerHTML = "";
+  p.state.appendChild(statusPill("info", t("Updating…")));
+  p.vbox.appendChild(el("div", { class: "hint" }, t(UPD_UNDER_WAY)));
+  clearTimeout(rec.timer);
+  rec.timer = setTimeout(() => { if (p.item.isConnected) rec.check().then(paintUpdVerdict); }, 3000);
+}
+
 function selfUpdateRow() {
   const p = updItem("wayhop");
   p.name.appendChild(el("span", { class: "upd-n" }, "WayHop"));
   p.name.appendChild(el("span", { class: "upd-r" }, t("the panel itself")));
+  // Known before any check, and still true when the check fails.
+  if ((state.health || {}).version) p.inst.textContent = "v" + state.health.version;
   const rec = { id: "wayhop", state: "unchecked", managed: false };
   rec.check = async (force) => {
     try {
       const s = (!force && updSelfNoChannel) ? updSelfNoChannel : await api.get("/api/updater/self");
+      if (rec.underWay && s.current !== rec.underWay && !openEdits()) { location.reload(); return; }
+      if (s.update_pending) { updSelfUnderWay(p, rec, s); return; }
+      rec.underWay = "";
       if (s.no_channel) updSelfNoChannel = s; else updSelfNoChannel = null;
       const managed = !!s.native_managed;
       // Same fail-closed rule as the engine rows: SelfUpdate refuses when it cannot verify whether the
@@ -616,7 +657,7 @@ function selfUpdateRow() {
             el("span", {}, t("{1} runs {0} outside the service and puts the previous build back if the new one does not answer.",
               (s.package_manager === "apk" ? "apk" : "opkg") + " upgrade wayhop", t("Update now")))));
         }
-        if (s.last_update_note) p.vbox.appendChild(el("div", { class: "upd-target-warn" }, s.last_update_note));
+        if (s.last_update_note) p.vbox.appendChild(updLastUpdate(s));
         p.vbox.appendChild(el("div", { class: "hint upd-auto-note" },
           t("Automatic WayHop updates are controlled by the package manager for this installation.")));
         return;
@@ -677,8 +718,7 @@ function selfUpdateRow() {
       // Why a check was refused at once, in the daemon's words (internal/server/updater.go refusedHint):
       // the sentence that turns "cannot connect" into "sing-box is gone and still carries your lists".
       if (s.error_hint) p.vbox.appendChild(el("div", { class: "upd-target-warn" }, s.error_hint));
-      // A rollback or a failed update, as the update supervisor recorded it (the daemon's sentence).
-      if (s.last_update_note) p.vbox.appendChild(el("div", { class: "upd-target-warn" }, s.last_update_note));
+      if (s.last_update_note) p.vbox.appendChild(updLastUpdate(s));
       if (undecidable) {
         p.vbox.appendChild(el("div", { class: "hint" },
           t("The newest release is tagged “{0}”, which carries no version number to compare with.", s.latest || "?")));
@@ -697,6 +737,7 @@ function selfUpdateRow() {
       // "Checked …: up to date." under it said two opposite things about the same release.
       p.vbox.appendChild(compAutoBlock("self", null, { liveError: !!s.error || undecidable }));
     } catch (e) {
+      if (rec.underWay && isNetworkError(e)) { updReconnect(); return; }
       rec.state = "error";
       p.state.innerHTML = "";
       p.vbox.innerHTML = "";
@@ -798,7 +839,7 @@ function pmDelegation(e, pmKind, mode) {
       p = await api.get(url("plan") + "?action=" + encodeURIComponent(action) +
         (version ? "&version=" + encodeURIComponent(version) : ""));
     } catch (err) {
-      status.textContent = err.message;
+      status.replaceChildren(errNode(err.message));
       return null;
     }
     showChecks(p.checks);
@@ -829,7 +870,7 @@ function pmDelegation(e, pmKind, mode) {
         el("summary", { class: "hint" }, t("What it would do")),
         el("pre", { class: "pm-argv pm-effect" }, p.effect)));
     }
-    const go = el("button", { class: "btn btn-sm btn-primary" }, t("Run it"));
+    const go = el("button", { class: "btn btn-sm btn-primary" }, action === "install" ? t("Install {0}", e.name) : t("Run it"));
     go.addEventListener("click", async () => {
       go.setAttribute("disabled", "true");
       status.textContent = t("Running…");
@@ -846,7 +887,8 @@ function pmDelegation(e, pmKind, mode) {
           r = await run(false);
         } catch (err) {
           if (!(err.data && err.data.needs_stop)) throw err;
-          if (!await modalConfirm(err.message, { title: t("Stop it to continue?"), okLabel: t("Stop it and continue") })) {
+          // QA-258: stopping it cuts what runs through it; Enter on the unread question must not.
+          if (!await modalConfirm(err.message, { title: t("Stop it to continue?"), okLabel: t("Stop it and continue"), focusCancel: true })) {
             status.textContent = "";
             go.removeAttribute("disabled");
             return;
@@ -894,11 +936,12 @@ function pmDelegation(e, pmKind, mode) {
         if (mode === "install") { updJustInstalled = e.id; updJustConverged = !!r.converged; updJustDemo = !!r.demo; }
         route();
       } catch (err) {
-        status.textContent = err.message;
+        status.replaceChildren(errNode(err.message));
         go.removeAttribute("disabled");
       }
     });
     preview.appendChild(go);
+    if (action === "install") go.focus(); // the one step left after "Install"
     return p;
   };
 
@@ -925,7 +968,7 @@ function pmDelegation(e, pmKind, mode) {
     // control appearing and vanishing under the cursor is its own defect.
     const pending = el("span", { class: "hint" }, t("checking the feed…"));
     acts.appendChild(pending);
-    api.get(url("plan") + "?action=install").then(p => {
+    box.ready = api.get(url("plan") + "?action=install").then(p => {
       pending.remove();
       if (p && p.blocked) {
         // The reason, in place of the control — with the same evidence the click used to reveal.
@@ -1048,13 +1091,29 @@ function installedNextStep(usedBy, converged, demo) {
   // profile nor config, so nothing was pending, no Apply control existed, and the sentence pointed at
   // something that was not there. Only a daemon restart fixed it.
   if (converged) {
-    return el("div", { class: "upd-remedy" },
+    return el("div", { class: "upd-remedy upd-done" },
       el("strong", {}, t("Installed and running.")),
       el("span", {}, usedBy.length
         ? t("The router was brought back in line with its applied configuration, so {0} are carried again.", usedBy.join(", "))
         : t("The router was brought back in line with its applied configuration.")));
   }
-  return el("div", { class: "upd-remedy" },
+  // What was saved switched off for want of this engine is turned on next: nothing runs until then.
+  const eps = (state.profile || {}).endpoints || [], off = eps.find(x => !x.enabled && usedBy.includes(usedByText((x.name || x.id) + " (off)")));
+  if (off && !eps.some(x => x.enabled)) {
+    return el("div", { class: "upd-remedy upd-done" }, el("strong", {}, t("Installed.")), el("span", {}, t("Next: turn your connection on.")), " ",
+      el("a", { class: "btn btn-sm btn-primary", href: "#connections", onclick: () => { selectedExitId = off.id; } }, t("Open Connections")));
+  }
+  // The way on, as the state has it: the person came here from Connections and was left on a page of
+  // engines. Review & Apply is offered only while something waits for it (it was a dead end).
+  if (usedBy.length && (noSitesChosen() || profileDirty)) {
+    const sites = noSitesChosen();
+    return el("div", { class: "upd-remedy upd-done" },
+      el("strong", {}, t("Installed.")),
+      el("span", {}, sites ? t("Next: choose which sites go through the VPN.") : t("Press «Review & Apply» to start {0}.", usedBy.join(", "))), " ",
+      sites ? el("a", { class: "btn btn-sm btn-primary", href: "#routing" }, t("Choose sites"))
+        : el("button", { class: "btn btn-sm btn-primary", type: "button", onclick: () => openReviewChanges() }, t("Review & Apply")));
+  }
+  return el("div", { class: "upd-remedy upd-done" },
     el("strong", {}, t("Installed.")),
     el("span", {}, usedBy.length
       ? t("{0} will use it the next time the configuration is applied — the router's current plan was built while this was missing.", usedBy.join(", "))
@@ -1166,12 +1225,12 @@ const PROTO_LABEL = {
 // routers nobody could find space on.
 function usageNote(usedBy, installed) {
   if (usedBy.length) {
-    return el("div", { class: "hint upd-usage" },
+    return el("div", { class: "hint upd-usage", style: "overflow-wrap:anywhere" },
       installed
         ? t("In use by: {0}.", usedBy.join(", "))
         : t("Needed by: {0} — those will not work until it is installed.", usedBy.join(", ")));
   }
-  return el("div", { class: "hint upd-usage" }, installed
+  return el("div", { class: "hint upd-usage", style: "overflow-wrap:anywhere" }, installed
     ? t("Nothing in this profile uses it. Removing it frees the space and changes no routing.")
     : t("Nothing in this profile needs it — this router routes natively, so not installed is the normal state here."));
 }
@@ -1306,6 +1365,9 @@ function installCostNote(e, version) {
 // the daemon - and, once installed, what the component costs on flash and in RAM.
 function awgStatusBlock(a) {
   const box = el("div", { class: "upd-awg" }, el("div", { class: "hint" }, awgKernelLine(a)), awgBuiltinLine(a));
+  if (a.release) {
+    box.appendChild(el("div", { class: "field-warn" }, t("First look for a KeeneticOS update: from {0} on the router runs these connections itself, faster. amneziawg-go is for a router that has no such update.", a.release)));
+  }
   const conns = a.connections || [];
   if (!conns.length) {
     // The list holds only the connections WayHop runs itself: the router's own AmneziaWG tunnels are not
@@ -1334,7 +1396,7 @@ function awgStatusBlock(a) {
 function awgPendingBlock(a) {
   if (!a || (!a.switching && !a.netifd_restart)) return null;
   const box = el("div", { class: "pm-deleg" });
-  if (a.switching) box.appendChild(el("div", { class: "hint" }, a.switching));
+  if (a.switching) box.appendChild(el("div", { class: "hint" }, hcText(a.switching)));
   if (a.netifd_restart) {
     const why = t("AmneziaWG 3.x settings reach netifd's new handler only after the network service restarts: now (every link drops for a few seconds) or at the next reboot.");
     box.appendChild(el("div", { class: "hint upd-usage" }, why));
@@ -1646,20 +1708,35 @@ function engineRow(e, pmKind, advanced) {
   // is normal here, and whether removing it would break something. The daemon answers from the saved
   // profile (see coreDependents), so it names the operator's OWN connections rather than a category.
   const usedBy = e.used_by || [];
-  if (e.role === "core") p.vbox.appendChild(usageNote(usedBy, installed.present));
+  // Who needs it stands under its name; a second line only where the banner does not say it is missing.
+  // An absent one is news only where routing is on and something in use waits for it (coreMissed).
+  const wanted = usedBy.length > 0 && !installed.present && (e.id !== "sing-box" || coreMissed());
+  if (e.role === "core" && (wanted || !usedBy.length)) p.vbox.appendChild(usageNote(usedBy, installed.present));
   // A core that is absent while the profile needs it is the page's first warning (updVerdict): it
   // is why connections and encrypted DNS do not work, which outranks any version check.
-  if (e.role === "core" && !installed.present && usedBy.length && !byKernel) {
+  if (e.role === "core" && wanted && !byKernel) {
     rec.neededBy = usedBy;
     rec.name = e.name;
-    rec.install = (btn) => {
+    rec.install = async (btn) => {
       if (rec.revealInstall) rec.revealInstall();
       p.item.scrollIntoView({ block: "center" });
+      // Pressed while the feed was still being asked, it went to GitHub past the package manager.
+      btn.disabled = true;
+      await (p.item.querySelector(".pm-deleg") || {}).ready;
+      btn.disabled = false;
       // The row's own install control (the package manager's box, or a release install) does the
       // install with its own confirm; with neither, the newest release is installed from here.
       const own = p.item.querySelector(".pm-deleg .acts button:not([disabled]), .upd-row .acts button.btn-primary:not([disabled])");
       if (own) { own.focus(); own.click(); } else installLatest(e, btn);
     };
+  }
+  // Installed and unable to start: "up to date" was all the row said.
+  if (e.start_error) {
+    rec.broken = t(e.start_error);
+    p.state.replaceChildren(statusPill("err", t("does not start")));
+    p.vbox.appendChild(el("div", { class: "upd-target-warn", role: "alert" }, el("strong", {}, t("{0} is installed, but it does not start on this router.", e.name)),
+      el("span", {}, t("Reason: {0}.", rec.broken) + " " + t("Reinstall it or install another version."))));
+    if (updJustInstalled === e.id) updJustInstalled = null;
   }
   // Shown once, on the row whose install just succeeded — see updJustInstalled.
   if (updJustInstalled === e.id) {
@@ -1675,7 +1752,7 @@ function engineRow(e, pmKind, advanced) {
     // The offer is only worth making when something would use it. A router that needs nothing gets
     // the "what it would unlock" list on demand instead of as a standing suggestion — the section is
     // not supposed to talk a working router into installing a core it has no use for.
-    if (usedBy.length) {
+    if (wanted) {
       p.vbox.appendChild(unlockNote());
       p.vbox.appendChild(installCostNote(e));
     } else {
@@ -1701,14 +1778,6 @@ function engineRow(e, pmKind, advanced) {
     } else if (pkg.state === "ahead") {
       p.vbox.appendChild(el("div", { class: "hint" },
         t("The installed package is newer than anything the catalog offers, so there is nothing to update to.")));
-    } else if (pkg.state === "current") {
-      // The last state that said nothing. On a live test router the row read "1.12.17 / 1.12.17-r1
-      // / current / managed by apk / Installed as apk package sing-box · 1.12.17-r1." and stopped —
-      // no Update (there is nothing to update to, which is right), but also no Remove, no Roll back
-      // and no word about why. The policy is deliberate: the panel does not operate over a package
-      // manager that owns the binary. Saying so is what was missing.
-      p.vbox.appendChild(el("div", { class: "hint" },
-        t("It matches the package catalog, so there is nothing to update. Removing it or going back to an older build runs through {0} below.", pmKind || "the package manager")));
     } else if (pkg.error) {
       // Every other state above explains itself; "unknown" fell through to silence. The row then read
       // "Installed as apk package sing-box." with no Update, no Remove, no Roll back and no reason —
@@ -1913,27 +1982,47 @@ function engineRow(e, pmKind, advanced) {
 // The engines with update settings; WayHop's own row adds its block itself.
 const UPD_AUTO_IDS = ["sing-box", "amneziawg-go", "tg-ws-proxy"];
 
+// updFollowSelf follows the update just started. showReconnect reloads the page at the first answer, and
+// while a package manager is at work that answer is the old daemon's: the page came back just as that
+// daemon stopped, and the browser's own error page stayed in its place. So the row asks for the result,
+// and showReconnect is for a daemon that is gone, or for a router without the update supervisor.
+async function updFollowSelf() {
+  const rec = updRows.get("wayhop");
+  if (rec) await rec.check();
+  if (!rec || !rec.underWay) updReconnect();
+}
+
+// updReconnect: a build that does not start is judged for two minutes before the previous one is back, and
+// a router switched off in between is what turns that into trouble.
+function updReconnect() {
+  showReconnect(t("The new version may not have started. The router then puts the previous one back by itself within a few minutes: leave it switched on."));
+}
+
 async function selfUpdate(btn) {
   if (!await modalConfirm(t("Download the latest WayHop release, replace the running binary, and restart the service? The panel will briefly drop, then return."),
     { danger: true, title: t("Update and restart WayHop?"), okLabel: t("Update and restart WayHop") })) return;
   btn.setAttribute("disabled", "true"); btn.textContent = t("Updating…");
+  const row = btn.closest(".upd-item"), note = el("div", { class: "hint" }, t(UPD_UNDER_WAY)), at = row && row.querySelector(".upd-detail");
+  updRowErr(at, "");
+  if (at) at.querySelectorAll(".upd-target-warn").forEach(n => n.remove()); // how the last one ended
+  if (at) at.appendChild(note); // a release archive is downloaded before the answer comes, minutes on a slow line
   try {
     const r = await api.post("/api/updater/self/install", {});
     toast(t("WayHop → {0}", r.installed) + (r.restarting ? " · " + t("restarting…") : (r.note ? " · " + r.note : "")), "ok");
-    // The daemon swaps its binary and restarts ~1s after responding, so the panel is about to
-    // drop. Poll /api/health and reload when it returns (same recovery restartService uses) —
-    // otherwise the user is stranded on a frozen Updater page with a disabled button.
-    if (r.restarting) showReconnect();
+    // The daemon goes away in a second, or a package manager works on for minutes before it does. The
+    // row follows either (updSelfUnderWay).
+    if (r.restarting) await updFollowSelf();
     // No restart (demo mode, or the daemon's restart command failed to start): the panel is NOT
     // about to drop, so re-enable the button instead of leaving it stuck on "Updating…" forever.
-    else { btn.removeAttribute("disabled"); btn.textContent = t("Update now"); }
+    else { note.remove(); btn.removeAttribute("disabled"); btn.textContent = t("Update now"); }
   } catch (e) {
     // A DROPPED CONNECTION here is EXPECTED, not a failure: the daemon can swap its binary and
     // restart before the HTTP response finishes, so the POST rejects with a network error. Treat
     // that as "restarting" and raise the auto-reconnect+reload overlay (which polls /api/health and
     // reloads when the new binary is up) — this is the blank-page-until-manual-refresh fix. Only a
     // real (application) error is an actual update failure.
-    if (isNetworkError(e)) { showReconnect(); return; }
+    if (isNetworkError(e)) { updReconnect(); return; }
+    note.remove();
     // The refusal has to survive being read. On a small-flash router this is the ROUTINE outcome,
     // not the edge case, and the daemon's answer is a paragraph the operator acts on: measured on
     // a live test router, WayHop's own row would answer "not enough free space to self-update
@@ -1946,8 +2035,7 @@ async function selfUpdate(btn) {
     // carry, so the row does not introduce an untranslated string of its own.
     const failed = t("Update failed: {0}", e.message);
     toast(failed, "err");
-    const selfRow = btn.closest(".upd-item");
-    updRowErr(selfRow && selfRow.querySelector(".upd-detail"), failed);
+    updRowErr(at, failed);
     btn.removeAttribute("disabled"); btn.textContent = t("Update now");
   }
 }
@@ -2048,10 +2136,11 @@ function paintCompAuto(box, c, d, onReview, opts) {
     } catch (e) { toast(e.message, "err"); }
   };
   const line = (label, hint, on, key) => el("div", { class: "row-between upd-auto" },
-    el("div", {}, el("div", {}, label), el("div", { class: "hint" }, hint)),
+    el("div", {}, el("div", {}, label), hint ? el("div", { class: "hint" }, hint) : null),
     switchEl(on, sw => put(sw, key), label + ": " + c.name));
   box.appendChild(line(t("Check daily and tell me"),
-    t("Shows “update available” on this row and in the Telegram bot's daily summary."), !!c.check, "check"));
+    // Said once a page, on WayHop's own row.
+    c.id === "self" ? t("Shows “update available” on this row and in the Telegram bot's daily summary.") : null, !!c.check, "check"));
   if (c.auto_allowed) {
     box.appendChild(line(t("Install by itself"),
       t("Between {0} router time ({1}), never during a Safe Test or an Apply. Checked afterwards; the previous build is put back if the check fails.", d.window, d.zone),
@@ -2063,8 +2152,9 @@ function paintCompAuto(box, c, d, onReview, opts) {
 // caller that held the button (installLatest) gives it back.
 async function installVersion(e, version, btn) {
   if (!version) return false;
-  // Titled, and the button names the outcome (C3B-C2, RULES F5/R4), not "OK".
-  if (!await modalConfirm(t("Download and install {0} {1} for this router?", e.name, version),
+  // Titled, and the button names the outcome (C3B-C2, RULES F5/R4), not "OK". Asked only when it replaces
+  // an installed build: a first install was just asked for, and the daemon refuses one that does not fit.
+  if ((e.installed || {}).present && !await modalConfirm(t("Download and install {0} {1} for this router?", e.name, version),
     { title: t("Install {0}?", e.name), okLabel: t("Install {0} {1}", e.name, version) })) return false;
   // The picker's "Install selected" and the one-click Install of a row (installLatest) both land here,
   // and a failure gives the button back with its own label, not always the picker's.
@@ -2079,7 +2169,7 @@ async function installVersion(e, version, btn) {
       // Replacing one sing-box line with the other (upstream over the sing-box-extended fork, or back)
       // is a question the daemon asks before downloading anything; a yes resends the same request.
       if (!(err.data && err.data.variant_switch)) throw err;
-      if (!await modalConfirm(err.message, { title: t("Replace the installed build?"), okLabel: t("Install {0} {1}", e.name, version) })) {
+      if (!await modalConfirm(err.message, { title: t("Replace the installed build?"), okLabel: t("Install {0} {1}", e.name, version), focusCancel: true })) {
         btn.removeAttribute("disabled"); btn.textContent = label;
         return true;
       }
@@ -2142,7 +2232,7 @@ async function removeEngine(e, btn) {
       r = await run(false);
     } catch (err) {
       if (!(err.data && err.data.needs_stop)) throw err;
-      if (!await modalConfirm(err.message, { title: t("Stop it to continue?"), okLabel: t("Stop it and continue") })) {
+      if (!await modalConfirm(err.message, { title: t("Stop it to continue?"), okLabel: t("Stop it and continue"), focusCancel: true })) {
         btn.removeAttribute("disabled"); btn.textContent = t("Remove");
         return;
       }
@@ -2163,6 +2253,34 @@ const UPDATER_SERVER_TEXTS = [
   L("the router's own AmneziaWG runs it"),
   L("the router could not confirm its own AmneziaWG, so Apply refuses this connection until it can"),
 ];
+// The netifd note the daemon appends to an AmneziaWG plan or run (internal/server/awgnetifd.go
+// netifdNote): "What the install adds" read "…; it adds or changes netifd's AmneziaWG handler…" in
+// English under a translated sentence. Templates, so the sentence before the ";" is translated too.
+/* i18n:page-only */
+const UPDATER_NETIFD_TEXTS = [
+  L("{0}; it adds or changes netifd's AmneziaWG handler, which netifd reads only when the network service restarts"),
+  L("{0}; the network service was restarted, so netifd now uses the new AmneziaWG handler"),
+  L("{0}; the network service must restart before AmneziaWG 3.x settings reach netifd's new handler: restart it now from this row (every link on the router drops for a few seconds), or it happens at the next reboot"),
+];
+// How an update of WayHop ended (internal/updatetx/words.go). The bot reads them here too.
+const UPDATER_RESULT_TEXTS = [
+  L("The update to {0} was rolled back at {1}."),
+  L("The update to {0} failed at {1}."),
+  L("The new version does not start on this router."),
+  L("The new version started, but its panel did not answer."),
+  L("Another program answers at the panel's address."),
+  L("The router restarted twice before the new version had answered."),
+  L("The previous version was put back."),
+  L("The previous version was not put back: if WayHop misbehaves, run its installer again."),
+  L("The package manager could not download or install the new version. Check the router's internet connection and free space, then try again."),
+  L("The package lists could not be refreshed, so nothing new was installed. Check the router's internet connection, then try again."),
+  L("The package manager keeps the installed version: it is pinned or held there."),
+  L("Over SSH, “{0}” allows updates again."),
+  L("The new version could not be put in place."),
+  L("The new version could not be downloaded, and nothing was changed. Check the router's internet connection, then try again."),
+  L("The downloaded release could not be confirmed as WayHop's own, so it was not installed and nothing was changed. Try again later; if this repeats, tell the WayHop project."),
+];
+/* /i18n:page-only */
 
 // updSelfErrorText localizes the self-update check's one fixed-shape error
 // (internal/updater/updater.go: no asset for this architecture in the recent releases); any other

@@ -103,6 +103,29 @@ type traceLabels struct {
 	// mask and coreMark tell a flow the core's TUN carries: its connmark outside the plan's mask is
 	// the auto_redirect input mark (UDP and ICMP, whose reply still comes from the far side).
 	mask, coreMark uint32
+	// ifaceMarks is the marks of the exits that leave by a device (tunnelOf), lists whose addresses they are.
+	ifaceMarks map[string][]uint32
+	lists      *flowLists
+}
+
+// tunnelOf is the mark of the exit a flow took when its connmark does not say. In hybrid mode the core's
+// own rules write their mark over the connmark of the UDP they let past, and such a flow through a tunnel
+// read as "direct". The address the masquerade gave it is the tunnel's.
+func (l *traceLabels) tunnelOf(c *Conn) uint32 {
+	if c.Mark&l.mask != 0 || c.replyDst == "" || c.replyDst == c.Src || l.localIface == nil {
+		return 0
+	}
+	iface, _ := l.localIface(c.replyDst)
+	marks := l.ifaceMarks[iface]
+	for _, m := range marks {
+		if l.lists.holds(m, c) {
+			return m
+		}
+	}
+	if len(marks) == 0 {
+		return 0
+	}
+	return marks[0]
 }
 
 // exitOf is the exit a conntrack row took.
@@ -118,7 +141,7 @@ func (l *traceLabels) exitOf(c *Conn) string {
 				if l.coreRoute == nil && l.coreFetch != nil {
 					l.coreRoute, l.coreFetch = l.coreFetch(), nil
 				}
-				if route := l.coreRoute[flowKey(c.Src, strconv.Itoa(c.Sport))]; route != "" {
+				if route := l.coreRoute[c.coreClient()]; route != "" {
 					return route
 				}
 				return traceExitCore
@@ -136,13 +159,17 @@ func (l *traceLabels) exitOf(c *Conn) string {
 		if l.coreRoute == nil && l.coreFetch != nil {
 			l.coreRoute, l.coreFetch = l.coreFetch(), nil
 		}
-		if route := l.coreRoute[flowKey(c.Src, strconv.Itoa(c.Sport))]; route != "" {
+		if route := l.coreRoute[c.coreClient()]; route != "" {
 			return route
 		}
 		return traceExitCore
 	}
 	if tag := l.routed.lookup(c.Dst, c.Mark); tag != "" {
 		return tag
+	}
+	if m := l.tunnelOf(c); m != 0 {
+		c.tunnelMark = m
+		return l.markExit(m)
 	}
 	return l.markExit(c.Mark)
 }
@@ -158,6 +185,15 @@ func (s *Server) connLabels(coreFetch func() map[string]string) traceLabels {
 		coreMark: generator.AutoRedirectInputMark}
 	if plan != nil {
 		labels.mask = plan.Mask
+		labels.lists = newFlowLists(plan, s.store.Profile().RoutingLists)
+		labels.ifaceMarks = map[string][]uint32{}
+		for i := range plan.Egresses {
+			if e := &plan.Egresses[i]; e.Kind == pbr.EgressInterface {
+				for _, d := range e.Devices() {
+					labels.ifaceMarks[d] = append(labels.ifaceMarks[d], e.Mark)
+				}
+			}
+		}
 	}
 	return labels
 }
@@ -464,7 +500,7 @@ func (s *Server) traceDomain(parent context.Context, domain string) traceResult 
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 	res := traceResult{Domain: domain, Exits: map[string]int{}}
-	ips, err := traceLookupHost(ctx, domain)
+	ips, err := traceLookupHost(context.WithValue(ctx, routerOnlyLookup{}, true), domain)
 	switch {
 	case err != nil:
 		res.ResolveError = err.Error()

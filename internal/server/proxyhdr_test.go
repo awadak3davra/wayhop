@@ -190,16 +190,21 @@ func TestRouterProxyCannotSwitchItselfOff(t *testing.T) {
 	s.cfg = old
 	next := *old
 	next.TrustProxyHeaders = false
-	body, err := json.Marshal(next)
+	whole, err := json.Marshal(next) // the field is left out when false: whole settings without it
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := httptest.NewRequest(http.MethodPut, "/api/config", strings.NewReader(string(body)))
-	r.RemoteAddr = "127.0.0.1:4242"
-	r.Header.Set("X-Forwarded-For", "198.51.100.4")
-	w := httptest.NewRecorder()
-	s.handlePutConfig(w, r)
-	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "local network") {
-		t.Fatalf("switch-off through the proxy = %d %s", w.Code, w.Body.String())
+	for _, c := range []struct{ body, rev string }{{string(whole), configRev(old)}, {`{"trust_proxy_headers":false}`, ""}} {
+		r := httptest.NewRequest(http.MethodPut, "/api/config", strings.NewReader(c.body))
+		r.RemoteAddr = "127.0.0.1:4242"
+		r.Header.Set("X-Forwarded-For", "198.51.100.4")
+		if c.rev != "" {
+			r.Header.Set("If-Match", c.rev)
+		}
+		w := httptest.NewRecorder()
+		s.handlePutConfig(w, r)
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "local network") {
+			t.Fatalf("switch-off through the proxy (revision %q) = %d %s", c.rev, w.Code, w.Body.String())
+		}
 	}
 }

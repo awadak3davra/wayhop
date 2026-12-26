@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -511,6 +512,127 @@ type Throughput struct {
 	TelegramChannel string   `json:"telegram_channel,omitempty"`  // public /s/ page for media lists
 }
 
+// PanelTLS is the panel's HTTPS: the certificate it serves and, optionally, a port of its own. Either
+// the operator keeps the certificate current (Cert and Key: files a renewal writes over, picked up
+// without a restart) or WayHop obtains and renews it itself (ACME).
+type PanelTLS struct {
+	// Listen adds an HTTPS-only port, e.g. ":8443". Empty: the panel's own port answers TLS beside
+	// plain HTTP, and no other port is opened.
+	Listen string `json:"listen,omitempty"`
+	Cert   string `json:"cert,omitempty"` // absolute path of the certificate chain (fullchain.pem)
+	Key    string `json:"key,omitempty"`  // absolute path of its private key
+	// ACME has WayHop obtain and renew a Let's Encrypt certificate itself, through a DNS record
+	// (DNS-01), so the router needs no port open to the internet. Cert and Key stay empty then: the
+	// files are WayHop's own.
+	ACME *PanelACME `json:"acme,omitempty"`
+}
+
+// PanelACME is where the certificate's name lives and how WayHop may change its DNS records.
+type PanelACME struct {
+	Provider string `json:"provider"` // PanelACMEDuckDNS or PanelACMEService
+	// Domain is the panel's public name, e.g. myhome.duckdns.org; for the name service the router's
+	// "<label>.<zone>", whose certificate is the wildcard under it.
+	Domain string `json:"domain"`
+	// Token is the provider's API token; for the name service the router's Ed25519 key (a base64url
+	// seed). RedactedMark in exports.
+	Token string `json:"token"`
+	// Service is the name service's address (https://host, no path), for PanelACMEService only.
+	Service string `json:"service,omitempty"`
+	// PublishLAN also points the public name at the router's LAN address, for devices that do not ask
+	// the router's DNS (Android's Private DNS, a browser's own DNS over HTTPS). Off: only the router's
+	// own DNS answers the name, and the LAN address is not published.
+	PublishLAN bool `json:"publish_lan,omitempty"`
+}
+
+// PanelACMEDuckDNS is the DuckDNS provider: a free name under duckdns.org whose TXT record its API sets.
+const PanelACMEDuckDNS = "duckdns"
+
+// PanelACMEService is the project's name service (nameservice/): a label issued to the router's key,
+// names for its LAN addresses under it, and a wildcard certificate.
+const PanelACMEService = "service"
+
+var (
+	duckDNSDomainRe = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+duckdns\.org$`)
+	duckDNSTokenRe  = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	// A label the service issued, under a zone of at least two labels.
+	serviceDomainRe = regexp.MustCompile(`^[a-z2-7]{12}(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?){2,}$`)
+	serviceSeedRe   = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
+	serviceURLRe    = regexp.MustCompile(`^https://[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?(:[0-9]{1,5})?/?$`)
+)
+
+// Validate checks the provider, the name and the token's shape; the token itself is never echoed.
+func (a *PanelACME) Validate() error {
+	switch a.Provider {
+	case PanelACMEDuckDNS:
+	case PanelACMEService:
+		if len(a.Domain) > 200 || !serviceDomainRe.MatchString(a.Domain) {
+			return fmt.Errorf("panel_tls.acme.domain %q is not a name the name service issued", a.Domain)
+		}
+		if a.Token != RedactedMark && !serviceSeedRe.MatchString(a.Token) {
+			return errors.New("panel_tls.acme.token is not a name service key (43 base64url characters)")
+		}
+		if !serviceURLRe.MatchString(a.Service) {
+			return fmt.Errorf("panel_tls.acme.service %q must be an https address with no path", a.Service)
+		}
+		return nil
+	default:
+		return fmt.Errorf("panel_tls.acme.provider %q is not supported (%q or %q)", a.Provider, PanelACMEDuckDNS, PanelACMEService)
+	}
+	if a.Service != "" {
+		return errors.New("panel_tls.acme.service is for the name service only")
+	}
+	if len(a.Domain) > 253 || !duckDNSDomainRe.MatchString(a.Domain) {
+		return fmt.Errorf("panel_tls.acme.domain %q must be a name under duckdns.org, such as myhome.duckdns.org", a.Domain)
+	}
+	if a.Token != RedactedMark && !duckDNSTokenRe.MatchString(a.Token) {
+		return errors.New("panel_tls.acme.token is not a DuckDNS token (36 characters, as shown on duckdns.org)")
+	}
+	return nil
+}
+
+// Validate checks the shape: the files themselves are read at start, where a missing or bad one
+// leaves the panel on plain HTTP with a log line rather than refusing every Settings save.
+func (t *PanelTLS) Validate(c *Config) error {
+	if err := t.validateListen(c); err != nil {
+		return err
+	}
+	if t.ACME != nil {
+		if t.Cert != "" || t.Key != "" {
+			return errors.New("panel_tls: cert and key are WayHop's own with acme: leave them empty")
+		}
+		return t.ACME.Validate()
+	}
+	for _, f := range []struct{ name, path string }{{"cert", t.Cert}, {"key", t.Key}} {
+		if !strings.HasPrefix(f.path, "/") || strings.ContainsAny(f.path, "\n\r\x00") {
+			return fmt.Errorf("panel_tls.%s %q must be an absolute path", f.name, f.path)
+		}
+	}
+	return nil
+}
+
+func (t *PanelTLS) validateListen(c *Config) error {
+	if t.Listen == "" {
+		return nil
+	}
+	if !validHostPort(t.Listen) {
+		return fmt.Errorf("panel_tls.listen %q must be host:port (e.g. \":8443\")", t.Listen)
+	}
+	_, port, _ := net.SplitHostPort(t.Listen)
+	p, err := strconv.Atoi(port)
+	if err != nil || p < 1 || p > 65535 {
+		return fmt.Errorf("panel_tls.listen %q needs a port 1-65535", t.Listen)
+	}
+	if p == c.Ports.UI {
+		return fmt.Errorf("panel_tls.listen port %d is the panel's own port, which answers HTTPS already: leave listen empty", p)
+	}
+	if c.Clash.Controller != "" {
+		if _, cp, err := net.SplitHostPort(c.Clash.Controller); err == nil && cp == port {
+			return fmt.Errorf("panel_tls.listen port %d is used by the clash controller (%s)", p, c.Clash.Controller)
+		}
+	}
+	return nil
+}
+
 // Config is the full daemon configuration, persisted as JSON.
 type Config struct {
 	Listen      string `json:"listen"`                    // UI bind address, e.g. :8088
@@ -625,6 +747,14 @@ type Config struct {
 	Backup            Backup         `json:"backup,omitempty"`
 	// Flash is the flash-wear protection tuning (read at start; a change takes a restart).
 	Flash Flash `json:"flash,omitempty"`
+	// PanelTLS serves the panel over HTTPS too, on a port of its own, from a certificate the operator
+	// keeps current (acme.sh, certbot; docs/PANEL_HTTPS.md). The plain listener stays: the update
+	// verifier, the installers and the init scripts reach the daemon on it. Hand-edited in
+	// config.json and read at start, like Flash: the Settings page never sends it. nil = off.
+	PanelTLS *PanelTLS `json:"panel_tls,omitempty"`
+	// PanelTLSKept says a build that knows panel_tls wrote this file with one in it, and so has its copy
+	// (paneltlskeep.go). Written by Save; not a setting.
+	PanelTLSKept bool `json:"panel_tls_kept,omitempty"`
 	// Telegram is the built-in bot. HOT and written only by /api/telegram/* and by pairing, so —
 	// like Subscription — it is NOT copied by applyConfigFields.
 	Telegram Telegram `json:"telegram,omitempty"`
@@ -735,6 +865,7 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
 	c.path = path
+	c.takeBackPanelTLS()
 	// Warn (don't fail) on a config that looks unstartable: a tolerated-but-odd
 	// file must never brick boot, but surfacing the problem in the log lets the
 	// operator fix it in Settings instead of debugging a silent failure later.
@@ -812,12 +943,20 @@ func (c *Config) Save() error {
 	if c.flags.demo {
 		defer func() { c.Demo = true }()
 	}
+	c.PanelTLSKept = c.PanelTLS != nil
 	data, err := json.MarshalIndent(c.onDisk(), "", "  ")
 	if err != nil {
 		return err
 	}
-	return atomicfile.Write(c.path, data, 0o600)
+	if err := atomicfile.Write(c.path, data, 0o600); err != nil {
+		return err
+	}
+	c.keepPanelTLS()
+	return nil
 }
+
+// RoutingModeKnown reports a routing_mode Validate accepts.
+func (c *Config) RoutingModeKnown() bool { return validRoutingModes[c.RoutingMode] }
 
 // validRoutingModes / validOffloads are the accepted enum values (see the
 // RoutingMode / Offload field docs). Empty means "unset/default" and is allowed.
@@ -860,13 +999,18 @@ func (c *Config) Validate() error {
 			}
 		}
 	}
+	if c.PanelTLS != nil {
+		if err := c.PanelTLS.Validate(c); err != nil {
+			return err
+		}
+	}
 	if _, _, _, err := ParseCoreRestart(c.CoreRestart); err != nil {
 		return err
 	}
 	if _, err := generator.ParseCoreOverride(c.CoreOverride); err != nil {
 		return err
 	}
-	if !validRoutingModes[c.RoutingMode] {
+	if !c.RoutingModeKnown() {
 		return fmt.Errorf("routing_mode %q must be one of tun, hybrid, fast, mixed (or empty for auto)", c.RoutingMode)
 	}
 	if !validOffloads[c.Offload] {
@@ -1007,6 +1151,17 @@ func (c Config) Redacted() Config {
 	if c.Watchdog.NotifyURL != "" {
 		c.Watchdog.NotifyURL = RedactedMark
 	}
+	// The speed test's own files: a private link carries its key in the query or in the path, and which
+	// part of a path is one cannot be told, so only an address without a path stays (as for mirrors).
+	if u := c.Throughput.CustomURL; u != "" && !publicMirrorOrigin(u) {
+		c.Throughput.CustomURL = RedactedMark
+	}
+	c.Throughput.Sources = slices.Clone(c.Throughput.Sources)
+	for i, u := range c.Throughput.Sources {
+		if u != "" && !publicMirrorOrigin(u) {
+			c.Throughput.Sources[i] = RedactedMark
+		}
+	}
 	c.Updater.Mirrors = redactMirrors(c.Updater.Mirrors)
 	if c.Auth.PasswordHash != "" {
 		c.Auth.PasswordHash = RedactedMark
@@ -1031,6 +1186,14 @@ func (c Config) Redacted() Config {
 	}
 	c.Telegram = c.Telegram.Redacted()
 	c.TelegramBridge = c.TelegramBridge.Redacted()
+	if c.PanelTLS != nil && c.PanelTLS.ACME != nil {
+		t, a := *c.PanelTLS, *c.PanelTLS.ACME
+		if a.Token != "" {
+			a.Token = RedactedMark
+		}
+		t.ACME = &a
+		c.PanelTLS = &t
+	}
 	return c
 }
 
@@ -1090,7 +1253,31 @@ func (t Telegram) Redacted() Telegram {
 	if t.Token != "" {
 		t.Token = RedactedMark
 	}
+	// A relay's sign-in in the Bot API server's address is a credential too, and so is a path only its
+	// users know: a no-secrets backup carried "https://user:password@relay.example/secret" while it
+	// masked the token beside it. The host stays, so the file still says which relay; an import never
+	// applies the Telegram block.
+	if t.APIBase != "" && !publicMirrorOrigin(t.APIBase) {
+		t.APIBase = redactRelay(t.APIBase)
+	}
 	return t
+}
+
+// redactRelay keeps an address's scheme and host and marks the sign-in and the path it had.
+func redactRelay(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return RedactedMark
+	}
+	out := u.Scheme + "://"
+	if u.User != nil {
+		out += RedactedMark + "@"
+	}
+	out += u.Host
+	if strings.Trim(u.Path, "/") != "" || u.RawQuery != "" || u.Fragment != "" {
+		out += "/" + RedactedMark
+	}
+	return out
 }
 
 // Clone returns a copy that shares no slice with t, down to each chat's own alert switches: a

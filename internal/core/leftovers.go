@@ -384,10 +384,25 @@ func (s *SingBox) CleanupLeftovers(ctx context.Context, protected map[int]bool) 
 			victims = append(victims, r)
 		}
 	}
+	// others is how many rules of a priority are not the core's.
+	others := make(map[string]int, len(current))
+	for _, r := range current {
+		others[r.Family+" "+strconv.Itoa(r.Pref)]++
+	}
+	for _, r := range victims {
+		others[r.Family+" "+strconv.Itoa(r.Pref)]--
+	}
 	flush := make(map[string]kernelRule)
 	for _, r := range victims {
 		args := append([]string{r.Family, "rule", "del", "priority", strconv.Itoa(r.Pref)}, strings.Fields(r.Spec)...)
-		if _, err := leftoverRun(ctx, "ip", args...); err != nil {
+		_, err := leftoverRun(ctx, "ip", args...)
+		if err != nil && others[r.Family+" "+strconv.Itoa(r.Pref)] == 0 {
+			// BusyBox's ip takes no table number above 1023 (the core's is 2022). The priority names the
+			// rule as well while every rule there is the core's: each of its starts that ended in a kill
+			// leaves one at priority 1, with a table number of its own.
+			_, err = leftoverRun(ctx, "ip", args[:5]...)
+		}
+		if err != nil {
 			errs = append(errs, fmt.Errorf("delete %s: %w", r, err))
 			remaining = append(remaining, r)
 			continue

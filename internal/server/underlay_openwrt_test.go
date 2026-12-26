@@ -3,6 +3,8 @@ package server
 import (
 	"context"
 	"errors"
+	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 
@@ -33,11 +35,61 @@ func TestParseWANUplinks(t *testing.T) {
 	}
 }
 
-// fakeWANRouter is the router's route table for one host route, as `ip` would keep it.
+// fakeWANRouter is the kernel's list of host routes to one server, the one in use first, and an `ip` in
+// front of it. busybox: `ip route show` ignores `proto` and prints none.
 type fakeWANRouter struct {
-	cmds  []string
-	route string // "dev X" of our host route, "" none
-	fail  bool
+	cmds    []string
+	routes  []fakeWANRoute
+	fail    bool
+	busybox bool
+}
+
+type fakeWANRoute struct{ via, dev, proto, metric string }
+
+// netifdRoute is the host route netifd keeps to the server of a tunnel it runs.
+var netifdRoute = fakeWANRoute{via: "192.0.2.254", dev: "wan", proto: "static"}
+
+// ours is the device of the first of our routes, "" without one.
+func (f *fakeWANRouter) ours() string {
+	for _, r := range f.routes {
+		if r.proto == wanRouteProto {
+			return r.dev
+		}
+	}
+	return ""
+}
+
+func (f *fakeWANRouter) fib(netip.Addr) (fibRoute, error) {
+	if len(f.routes) == 0 {
+		return fibRoute{Proto: 3, Dev: "wan"}, nil // the default route
+	}
+	if f.routes[0].proto == wanRouteProto {
+		return fibRoute{Proto: wanRouteProtoNr, Dev: f.routes[0].dev}, nil
+	}
+	return fibRoute{Proto: 4, Dev: f.routes[0].dev}, nil
+}
+
+func (f *fakeWANRouter) change(args []string) (string, error) {
+	at := map[string]string{}
+	for i := 3; i+1 < len(args); i += 2 {
+		at[args[i]] = args[i+1]
+	}
+	r := fakeWANRoute{via: at["via"], dev: at["dev"], proto: at["proto"], metric: at["metric"]}
+	if args[1] == "prepend" {
+		if slices.Contains(f.routes, r) {
+			return "RTNETLINK answers: File exists", errors.New("exit 2")
+		}
+		f.routes = append([]fakeWANRoute{r}, f.routes...)
+		return "", nil
+	}
+	for i, h := range f.routes {
+		if (r.via == "" || r.via == h.via) && (r.dev == "" || r.dev == h.dev) &&
+			(r.metric == "" || r.metric == h.metric) && r.proto == h.proto {
+			f.routes = slices.Delete(f.routes, i, i+1)
+			return "", nil
+		}
+	}
+	return "RTNETLINK answers: No such process", errors.New("exit 2")
 }
 
 func (f *fakeWANRouter) run(_ context.Context, name string, args ...string) (string, error) {
@@ -48,22 +100,21 @@ func (f *fakeWANRouter) run(_ context.Context, name string, args ...string) (str
 		return "RTNETLINK answers: Operation not permitted", errors.New("exit 2")
 	case name == "ubus":
 		return wanDumpFixture, nil
-	case strings.HasPrefix(line, "ip route replace"):
-		for i, a := range args {
-			if a == "dev" {
-				f.route = args[i+1]
-			}
-		}
-	case strings.HasPrefix(line, "ip route del"):
-		if f.route == "" {
-			return "RTNETLINK answers: No such process", errors.New("exit 2")
-		}
-		f.route = ""
+	case strings.HasPrefix(line, "ip route prepend"), strings.HasPrefix(line, "ip route del"):
+		return f.change(args)
 	case strings.HasPrefix(line, "ip -4 route show"):
-		if f.route != "" {
-			return "203.0.113.9 via 192.0.2.254 dev " + f.route + " proto 77 metric 1\n", nil
+		var b strings.Builder
+		for _, r := range f.routes {
+			if !f.busybox && r.proto != wanRouteProto {
+				continue
+			}
+			b.WriteString("203.0.113.9 via " + r.via + " dev " + r.dev)
+			if r.metric != "" {
+				b.WriteString(" metric " + r.metric)
+			}
+			b.WriteString(" \n")
 		}
-		return "", nil
+		return b.String(), nil
 	case name == "ping":
 		return "2 packets received", nil
 	}
@@ -79,7 +130,7 @@ func wanTestServer(t *testing.T, f *fakeWANRouter) *openwrtWAN {
 		Carrier: &model.Carrier{Paths: []string{"wan:wan", "wan:wwan"}}}); err != nil {
 		t.Fatal(err)
 	}
-	s.wanRun = f.run
+	s.wanRun, s.wanFIB = f.run, f.fib
 	return &openwrtWAN{s: s, tunnel: "t1", run: f.run, ups: s.wanUplinks}
 }
 
@@ -93,7 +144,7 @@ func TestOpenWrtWANCarryDirectCurrent(t *testing.T) {
 	if err := o.Carry(ctx, "wan:wan"); err != nil {
 		t.Fatal(err)
 	}
-	want := "ip route replace 203.0.113.9/32 via 192.0.2.254 dev wan proto 77 metric 1"
+	want := "ip route prepend 203.0.113.9/32 via 192.0.2.254 dev wan proto 77"
 	if !containsLine(f.cmds, want) {
 		t.Fatalf("commands = %q", f.cmds)
 	}
@@ -128,6 +179,58 @@ func TestOpenWrtWANCarryDirectCurrent(t *testing.T) {
 	f.fail = true
 	if err := o.Carry(ctx, "wan:wan"); err == nil {
 		t.Fatal("a refused route change reported success")
+	}
+}
+
+// A tunnel netifd runs has a host route of netifd's to its server, metric 0, by the channel that was the
+// default when it came up. Ours had metric 1 and never carried anything: the tunnel stayed on the dead
+// channel while the panel showed the other one.
+func TestWANMovesATunnelNetifdRuns(t *testing.T) {
+	for _, busybox := range []bool{false, true} {
+		f := &fakeWANRouter{routes: []fakeWANRoute{netifdRoute, {via: "192.0.2.254", dev: "wan", proto: "77", metric: "1"}}, busybox: busybox}
+		o := wanTestServer(t, f)
+		ctx := context.Background()
+		if cur, ok := o.Current(ctx); !ok || cur != underlay.Direct {
+			t.Errorf("busybox %v: by netifd's own route the tunnel is on %q, want %q", busybox, cur, underlay.Direct)
+		}
+		for _, step := range []struct{ id, via string }{{"wan:wwan", "wwan0"}, {"wan:wan", "wan"}, {"wan:wan", "wan"}, {"wan:wwan", "wwan0"}} {
+			if err := o.Carry(ctx, step.id); err != nil {
+				t.Fatal(err)
+			}
+			if r, _ := f.fib(netip.Addr{}); r.Dev != step.via || r.Proto != wanRouteProtoNr {
+				t.Errorf("busybox %v: after the move to %s the server is reached by %+v", busybox, step.id, r)
+			}
+			if cur, ok := o.Current(ctx); !ok || cur != step.id {
+				t.Errorf("busybox %v: current = %q %v, want %s", busybox, cur, ok, step.id)
+			}
+			if len(f.routes) != 2 || !slices.Contains(f.routes, netifdRoute) {
+				t.Errorf("busybox %v: routes = %+v, want ours to %s and netifd's", busybox, f.routes, step.id)
+			}
+		}
+		// Ours to the channel asked for stands behind another of ours: it comes first again.
+		f.routes = []fakeWANRoute{{via: "192.0.2.254", dev: "wan", proto: "77"}, {via: "10.64.0.1", dev: "wwan0", proto: "77"}, netifdRoute}
+		if err := o.Carry(ctx, "wan:wwan"); err != nil {
+			t.Fatal(err)
+		}
+		if f.ours() != "wwan0" || len(f.routes) != 2 {
+			t.Errorf("busybox %v: routes = %+v", busybox, f.routes)
+		}
+		// The sweep and the way back take ours and leave netifd's, which a full tunnel cannot do without.
+		o.s.sweepWANRoutes(ctx, nil)
+		if !slices.Equal(f.routes, []fakeWANRoute{netifdRoute}) {
+			t.Errorf("busybox %v: after the sweep: %+v", busybox, f.routes)
+		}
+		f.cmds = nil
+		o.s.sweepWANRoutes(ctx, nil)
+		if slices.ContainsFunc(f.cmds, func(c string) bool { return strings.Contains(c, " del ") }) {
+			t.Errorf("busybox %v: every pass tries to delete netifd's route: %q", busybox, f.cmds)
+		}
+		if err := o.Carry(ctx, "wan:wwan"); err != nil {
+			t.Fatal(err)
+		}
+		if err := o.Direct(ctx); err != nil || !slices.Equal(f.routes, []fakeWANRoute{netifdRoute}) {
+			t.Errorf("busybox %v: after Direct: %v %+v", busybox, err, f.routes)
+		}
 	}
 }
 

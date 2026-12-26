@@ -30,7 +30,13 @@ import (
 func urlParseReason(err error) string {
 	var ue *url.Error
 	if errors.As(err, &ue) && ue.Err != nil {
-		return ue.Err.Error()
+		reason := ue.Err.Error()
+		// url.Parse quotes what stands after the last colon, and in "hysteria2://user:pa/ss@host" that is
+		// the password.
+		if strings.HasPrefix(reason, "invalid port ") {
+			return "invalid port after the host (a password holding / ? or # must be percent-encoded)"
+		}
+		return reason
 	}
 	return "not a valid URL"
 }
@@ -108,6 +114,13 @@ func Parse(raw string) (*model.Endpoint, error) {
 		return tagged(linkFormat("vmess"))(finalize(parseVMess(raw)))
 	case "ss":
 		return tagged(linkFormat("ss"))(finalize(parseShadowsocks(raw)))
+	case "masque":
+		// v2rayNG's form, which 3x-ui hands out since 3.13.0: a login travels in headers=, and the part
+		// before "@" is only ever a WARP private key.
+		if authority, _, _ := strings.Cut(raw, "?"); strings.Contains(authority, "@") {
+			return nil, errMASQUEWARP
+		}
+		return nil, errMASQUE
 	}
 
 	// wireguard:// private keys are base64 and routinely carry a raw '/' (which url.Parse would
@@ -207,6 +220,11 @@ func finalize(e *model.Endpoint, err error) (*model.Endpoint, error) {
 	if e.ID == "" {
 		e.ID = genID(e)
 	}
+	// The name is the link's #fragment, which url.Parse does not check for control characters: a
+	// link pasted with a second line ("…#Home\ngarbage") imported as one connection whose name held
+	// the newline, and "%0A"/"%09" in a provider's fragment decode to the same. Such a name broke the
+	// lines it is written into (the log, a Telegram message).
+	e.Name = cleanName(e.Name)
 	if e.Name == "" {
 		e.Name = strings.ToUpper(string(e.Protocol)) + " " + e.Server
 	}
@@ -842,7 +860,7 @@ func parseWireGuardURL(u *url.URL) (*model.Endpoint, error) {
 	}
 	// Carry PersistentKeepalive (spelled keepalive / persistentkeepalive in the
 	// wild) so an idle tunnel behind NAT keeps its UDP mapping alive.
-	if ka := atoiDefault(firstOf(q, "keepalive", "persistentkeepalive"), 0); ka > 0 {
+	if ka := keepaliveSeconds(firstOf(q, "keepalive", "persistentkeepalive")); ka > 0 {
 		e.Params["persistent_keepalive"] = ka
 	}
 	if addr := firstOf(q, "address", "localaddress", "ip"); addr != "" {
@@ -1091,6 +1109,20 @@ func atoiDefault(s string, def int) int {
 	return def
 }
 
+// keepaliveSeconds reads PersistentKeepalive. AmneziaWG 3.1 configurations may give a range, "15-25": the
+// shorter interval holds what the range was written for, the mapping of an idle tunnel in the NAT.
+func keepaliveSeconds(s string) int {
+	low, high, _ := strings.Cut(strings.TrimSpace(s), "-")
+	n := atoiDefault(strings.TrimSpace(low), 0)
+	if m := atoiDefault(strings.TrimSpace(high), 0); m > 0 && (n <= 0 || m < n) {
+		n = m
+	}
+	if n < 0 || n > 65535 {
+		return 0
+	}
+	return n
+}
+
 func splitColon(s string) (a, b string) {
 	if i := strings.IndexByte(s, ':'); i >= 0 {
 		return s[:i], s[i+1:]
@@ -1308,6 +1340,13 @@ func linkLines(s string) int {
 	}
 	return n
 }
+
+// The answers to a MASQUE connection, in any format. sing-box speaks it from 1.15 on (masque-client), and
+// the generator has no such outbound. The panel translates both sentences (page-connections.js).
+var (
+	errMASQUE     = errors.New("WayHop cannot use MASQUE connections yet: they need sing-box 1.15 or newer. Ask the provider for another kind, for example VLESS or Hysteria2")
+	errMASQUEWARP = errors.New("this is a Cloudflare WARP key for MASQUE, which WayHop cannot use yet: make the connection on the Cloudflare WARP tab")
+)
 
 // errBareIPv6 is the answer to a link whose host is an IPv6 address without brackets.
 var errBareIPv6 = errors.New("wrap an IPv6 address in brackets, e.g. [2001:db8::1]:443")

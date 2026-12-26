@@ -60,6 +60,16 @@ type httpsExchanger struct {
 	transport *http.Transport
 }
 
+// httpsDialTimeout bounds each half of opening a connection to an HTTPS upstream: TCP, then TLS.
+const httpsDialTimeout = 5 * time.Second
+
+// CloseIdleConnections drops the connections kept open for the next question.
+func (e *httpsExchanger) CloseIdleConnections() { e.transport.CloseIdleConnections() }
+
+// NewExchanger returns the exchanger for one upstream, unbound to any interface, for a caller that asks
+// single questions without a Server. A "https" upstream needs its Path set.
+func NewExchanger(up Upstream) (Exchanger, error) { return newExchanger(up, nil) }
+
 func newExchanger(up Upstream, control func(string) func(string, string, syscall.RawConn) error) (Exchanger, error) {
 	var bind socketControl
 	if up.Iface != "" && control != nil {
@@ -82,10 +92,15 @@ func newExchanger(up Upstream, control func(string) func(string, string, syscall
 		}
 		return e, nil
 	case "https":
-		dialer := &net.Dialer{}
+		// net/http finishes a dial after the request that asked for it has gone, so a dial has to end by
+		// itself: with the provider down, each lookup would otherwise leave sockets behind for minutes.
+		// The pings find a connection that died with the link.
+		dialer := &net.Dialer{Timeout: httpsDialTimeout}
 		dialer.Control = bind
 		transport := &http.Transport{
 			DialContext:         dialer.DialContext,
+			TLSHandshakeTimeout: httpsDialTimeout,
+			HTTP2:               &http.HTTP2Config{SendPingTimeout: 15 * time.Second, PingTimeout: 5 * time.Second},
 			ForceAttemptHTTP2:   true,
 			MaxIdleConns:        4,
 			MaxIdleConnsPerHost: 4,
@@ -290,6 +305,12 @@ func (e *httpsExchanger) Exchange(ctx context.Context, query []byte) ([]byte, er
 	req.Header.Set("Content-Type", "application/dns-message")
 	resp, err := e.client.Do(req)
 	if err != nil {
+		// *url.Error repeats the address, and a resolver's path can be the account's profile. The text
+		// ends in the DNS page's counters, whose own list of resolvers has the path masked.
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			err = ue.Err
+		}
 		return nil, err
 	}
 	defer resp.Body.Close()

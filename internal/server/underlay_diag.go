@@ -231,7 +231,7 @@ func (s *Server) cascadeRow(ctx context.Context, id, name string) healthRow {
 	case underlay.VerdictDown:
 		row.Status = "fail"
 		row.Summary = fmt.Sprintf("carried by %s, but %s does not answer through the tunnel", carrier, o.Probe)
-		row.Fix = "Check the carrier tunnel, or pick another one in the Failover page's Cascades."
+		row.Fix = "Check the carrier tunnel, or pick another one with Set up path on the Connections page."
 	case underlay.VerdictMTU:
 		row.Status, row.Summary = "warn", fmt.Sprintf("carried by %s; large packets are lost (MTU)", carrier)
 		row.Fix = fmt.Sprintf("Lower the tunnel MTU to about %d.", d.MaxOKSize+28)

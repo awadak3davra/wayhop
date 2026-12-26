@@ -62,6 +62,29 @@ func leftoverTestServer(t *testing.T) (*Server, chan string) {
 	return s, got
 }
 
+// A daemon that stops removes what a killed core left, protecting WayHop's own tables, and alerts no one.
+// The demo touches nothing.
+func TestStoppingRemovesWhatAKilledCoreLeft(t *testing.T) {
+	s, alerts := leftoverTestServer(t)
+	fake := &fakeLeftoverCleanup{report: core.LeftoverReport{NFTTables: []string{"inet sing-box"}}}
+	fake.install(t)
+	s.CleanupCoreAtExit()
+	if fake.calls != 1 || !fake.protected[151] {
+		t.Fatalf("%d calls, protected %v", fake.calls, fake.protected)
+	}
+	select {
+	case a := <-alerts:
+		t.Errorf("alert on exit: %q", a)
+	case <-time.After(100 * time.Millisecond):
+	}
+	s.cfgMu.Lock()
+	s.cfg.Demo = true
+	s.cfgMu.Unlock()
+	if s.CleanupCoreAtExit(); fake.calls != 1 {
+		t.Error("the demo reached for the kernel")
+	}
+}
+
 // The core adapter's ensure_absent removes what a dead core left in the kernel, protects WayHop's own
 // routing tables, and says what it removed in one alert.
 func TestCoreStepAbsent_CleansLeftoversAndAlerts(t *testing.T) {

@@ -237,6 +237,7 @@ func ECHLookupFor(p *model.Profile, e *model.Endpoint, coreVersion string) *ECHL
 	if q := strings.TrimSpace(e.TLS.ECH.QueryServerName); q != "" && coreMinor(coreVersion) >= echQueryNameMinMinor {
 		l.Name = q
 	}
+	p = p.WithListDNS()
 	d := p.DNS
 	if d == nil || !d.Enabled {
 		l.Clear = true
@@ -295,14 +296,19 @@ func ECHLookupFor(p *model.Profile, e *model.Endpoint, coreVersion string) *ECHL
 // dnsRuleTakesHTTPS reports whether the DNS rule dnsFrom renders for r takes an HTTPS query for name,
 // as far as it can be read (ECHLookupFor).
 func dnsRuleTakesHTTPS(p *model.Profile, r *model.DNSRule, name string) bool {
+	return dnsRuleTakes(p, r, name, "HTTPS", "65")
+}
+
+// dnsRuleTakes is the same for a query type, given by its name and its number.
+func dnsRuleTakes(p *model.Profile, r *model.DNSRule, name, qtype, number string) bool {
 	if len(r.QueryType) > 0 {
-		https := false
+		asked := false
 		for _, q := range r.QueryType {
-			if q = strings.ToUpper(strings.TrimSpace(q)); q == "HTTPS" || q == "65" {
-				https = true
+			if q = strings.ToUpper(strings.TrimSpace(q)); q == qtype || q == number {
+				asked = true
 			}
 		}
-		if !https {
+		if !asked {
 			return false
 		}
 	}
@@ -339,7 +345,7 @@ func dnsRuleTakesHTTPS(p *model.Profile, r *model.DNSRule, name string) bool {
 		}
 		named = true
 		for _, tag := range tags {
-			if tag != "rsm-"+id && tag != ruleSetFileTag(id) {
+			if tag == "rs-"+id {
 				continue // fetched from a URL: not read here
 			}
 			for i := range p.RoutingLists {

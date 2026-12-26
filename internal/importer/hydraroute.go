@@ -46,6 +46,9 @@ const (
 	// one, or after the blank line that ends a block. HydraRoute routes it nowhere, so it is not
 	// carried, but it is no "invalid" line (U-F4): the fix is a "/target" line above it.
 	HydraSkipNoBlock = "no_block"
+	// HydraSkipNoTarget is a domain.conf line of names with no "/Target" after them ("youtube.com").
+	// QA-248: it was "invalid", read as "not a valid name" for names that are valid; the fix is a target.
+	HydraSkipNoTarget = "no_target"
 )
 
 // HydraSkip is one entry that was not carried.
@@ -159,6 +162,21 @@ func hydraDescription(t string) (string, bool) {
 
 // parseDomainConf reads `dom1,dom2,geosite:tag/Target` rules. The "##" lines directly above a rule
 // are its description; a blank line or any other line in between detaches them.
+// hydraAllNames says whether every comma-separated entry of s is a domain name a rule can carry.
+func hydraAllNames(s string) bool {
+	n := 0
+	for _, e := range strings.Split(s, ",") {
+		if e = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(e), ".")); e == "" {
+			continue
+		}
+		if !cidrfeed.ValidDomain(e) {
+			return false
+		}
+		n++
+	}
+	return n > 0
+}
+
 func (b *hydraBuilder) parseDomainConf(lines []string) {
 	var desc []string
 	for n, raw := range lines {
@@ -183,6 +201,10 @@ func (b *hydraBuilder) parseDomainConf(lines []string) {
 		names, target := t, ""
 		if ok {
 			names, target = t[:cut], strings.TrimSpace(t[cut+1:])
+		}
+		if !ok && hydraAllNames(t) {
+			b.skip(-1, line, t, HydraSkipNoTarget)
+			continue
 		}
 		// A bare prefix ("192.0.2.0/24") would otherwise read as names "192.0.2.0" for a target "24".
 		if _, isCIDR := cidrfeed.NormalizeCIDR(t); isCIDR || !ok || target == "" || strings.ContainsAny(target, " \t#") ||

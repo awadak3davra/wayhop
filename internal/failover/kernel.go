@@ -2,6 +2,7 @@ package failover
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 )
@@ -40,12 +41,19 @@ type TableUnit struct {
 	// group's test URL today, a list's own destinations later. A candidate that reaches its own
 	// health target but none of these is not a working exit for this table.
 	Targets []string
-	Pick    string // selector only: the operator's pick (see DecideInput.Pick)
-	Cfg     Config
+	// Backup are asked through a candidate only when none of Targets answered through it (BackupKeys),
+	// and it is alive when one of them does: a check address that is down, or that one exit cannot
+	// reach, is not a dead tunnel.
+	Backup []string
+	Pick   string // selector only: the operator's pick (see DecideInput.Pick)
+	Cfg    Config
 	// LinkDown names the candidates whose kernel link is known to be down (missing or not UP). Such an
 	// incumbent is dead at once; any other incumbent gets the fall hysteresis (Cfg.FailCycles). nil = no
 	// link state known.
 	LinkDown map[string]bool
+	// NoData names the candidates that answer a handshake and carry no data (the caller downloaded
+	// through them). Each is dead at once, as with LinkDown, while another candidate works.
+	NoData map[string]bool
 	// List makes this a routing list's own unit ("fastest" mode): pin, exclusions, what to do when
 	// every candidate is down, and decisions only on the list's own measurement cycle. nil = a
 	// group's unit, decided every tick exactly as before.
@@ -115,6 +123,32 @@ func ProbeKeys(units []TableUnit) []ProbeKey {
 	return out
 }
 
+// BackupKeys lists the measurements of the units' backup targets that probes leaves open: one per
+// candidate link none of the unit's own targets answered through, each once, in a stable order.
+func BackupKeys(units []TableUnit, probes map[ProbeKey]ProbeResult) []ProbeKey {
+	var open []TableUnit
+	for _, u := range units {
+		if len(u.Backup) == 0 {
+			continue
+		}
+		silent := TableUnit{Targets: u.Backup, Iface: map[string]string{}}
+		for _, c := range u.Candidates {
+			if m, ok := foldTargets(u.Targets, u.Iface[c], probes, 0); !ok || !m.Alive {
+				silent.Candidates = append(silent.Candidates, c)
+				silent.Iface[c] = u.Iface[c]
+			}
+		}
+		open = append(open, silent)
+	}
+	var out []ProbeKey
+	for _, k := range ProbeKeys(open) {
+		if _, done := probes[k]; !done {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
 // Measurement is a candidate's standing in one unit after a cycle.
 type Measurement struct {
 	Alive          bool   `json:"alive"`
@@ -128,6 +162,10 @@ type Measurement struct {
 	// Grace is set on the incumbent's dead measurement while the fall hysteresis still keeps it
 	// elected (one cycle without a success is not a death yet).
 	Grace bool `json:"grace,omitempty"`
+	// Backup: none of the unit's own targets answered through this candidate, a backup one did.
+	Backup bool `json:"backup,omitempty"`
+	// NoData: it answered, and the unit says it carries no data (TableUnit.NoData).
+	NoData bool `json:"no_data,omitempty"`
 }
 
 // lossPenaltyMs is what one percent of lost attempts adds to a candidate's score.
@@ -140,9 +178,23 @@ func measure(u TableUnit, cand string, probes map[ProbeKey]ProbeResult, now int6
 	if iface == "" {
 		return Measurement{Source: "none", At: now}, true
 	}
+	m, ok := foldTargets(u.Targets, iface, probes, now)
+	if ok && m.Alive {
+		return m, true
+	}
+	// Judged by the backup alone, without a penalty for the silent target: the exit carries traffic.
+	if b, bok := foldTargets(u.Backup, iface, probes, now); bok && b.Alive {
+		b.Backup = true
+		return b, true
+	}
+	return m, ok
+}
+
+// foldTargets is measure over one set of targets. ok is false when nothing was measured.
+func foldTargets(targets []string, iface string, probes map[ProbeKey]ProbeResult, now int64) (Measurement, bool) {
 	attempts, successes := 0, 0
 	var medians []int
-	for _, t := range u.Targets {
+	for _, t := range targets {
 		r, ok := probes[ProbeKey{Iface: iface, Target: t}]
 		if !ok || !r.Ran {
 			continue
@@ -427,7 +479,7 @@ func (e *TableElector) graceLocked(u TableUnit, incumbent string, health []Membe
 	switch {
 	case health[i].Alive:
 		s.n, s.score, s.scored = 0, health[i].LatencyMs, true
-	case m.Source != "probe" || u.LinkDown[incumbent] || u.Iface[incumbent] == "":
+	case m.Source != "probe" || m.NoData || u.LinkDown[incumbent] || u.Iface[incumbent] == "":
 		s.n = u.Cfg.failCycles()
 	case m.At == now:
 		s.n++ // a fresh cycle without a success
@@ -537,6 +589,7 @@ func HealthFor(u TableUnit, probes map[ProbeKey]ProbeResult, fallback HealthSour
 			}
 		}
 	}
+	applyNoData(u, out, ms)
 	// Throughput is independent of this cycle's latency measurement: its own timestamp controls
 	// freshness. Attach it without changing Alive, the latency score, or the monitor fallback above.
 	for i := range out {
@@ -547,6 +600,25 @@ func HealthFor(u TableUnit, probes map[ProbeKey]ProbeResult, fallback HealthSour
 		ms[out[i].ID] = m
 	}
 	return out, ms
+}
+
+// applyNoData makes the unit's NoData candidates dead, unless nothing else works: a tunnel in doubt is
+// better than none, and the doubt may be the download address's.
+func applyNoData(u TableUnit, health []MemberHealth, ms map[string]Measurement) {
+	other := false
+	for _, h := range health {
+		other = other || h.Alive && !u.NoData[h.ID]
+	}
+	if !other {
+		return
+	}
+	for i := range health {
+		if id := health[i].ID; health[i].Alive && u.NoData[id] {
+			m := ms[id]
+			m.Alive, m.NoData = false, true
+			ms[id], health[i].Alive = m, false
+		}
+	}
 }
 
 // carryUnmeasured keeps dead a candidate this pass did not measure, while it measured others, when
@@ -570,7 +642,7 @@ func carryUnmeasured(health []MemberHealth, ms, prev map[string]Measurement) {
 		// Only a dead verdict is carried. A member last measured alive keeps the monitor's word and
 		// the unmeasured score: carried as alive it would hide a death the monitor has seen since,
 		// and its old score would let a latency group prefer a member nothing measured this pass.
-		if cur.Source != "monitor" || !ok || p.Source != "probe" || p.Alive {
+		if cur.Source != "monitor" || !ok || p.Source != "probe" || p.Alive || p.NoData {
 			continue
 		}
 		p.ThroughputKbps, p.ThroughputAt = cur.ThroughputKbps, cur.ThroughputAt
@@ -689,6 +761,72 @@ func (e *TableElector) Tick(units []TableUnit, probes map[ProbeKey]ProbeResult, 
 	// renumbered or a tick briefly lost, which must find it again.
 	e.flushMemoryLocked()
 	return out
+}
+
+// Reseed puts a member back into a unit's table that holds none, and returns the units it wrote. Run after
+// Tick, over the same units and routes.
+//
+// The kernel drops a table's route with its device (a tunnel restarted, an interface bounced), and Tick
+// writes only a member that answered its check address. While the check addresses are silent (a tunnel
+// into a private network, a router without DNS) nothing put the route back: the table stayed empty until
+// the next Apply, so the unit's traffic was blocked under a kill switch and left by the provider without
+// one. A list decides on its own cycle only, minutes apart, with the same gap even while its tunnels work.
+// An Apply seeds the table without asking anyone; this is that seed.
+//
+// The member that held the table comes first, then the operator's choice, then the order; one that worked
+// at its last measurement goes before one that did not. Only a member whose link is up is written. A list
+// that emptied its table because every tunnel is dead (on_all_down wan/block) keeps it empty.
+func (e *TableElector) Reseed(units []TableUnit, routes TableRoutes, up func(iface string) bool) []TableUnit {
+	if e == nil || routes == nil || up == nil {
+		return nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var out []TableUnit
+	for _, u := range units {
+		st := e.state[u.Key]
+		if st == nil {
+			continue // Tick has not seen it
+		}
+		if u.List != nil && st.List != nil && st.List.AllDown && u.List.OnAllDown != "keep" {
+			continue
+		}
+		if current, known := routes.Current(u.Key.Table); !known || current != "" {
+			continue
+		}
+		c := e.reseedChoiceLocked(u, st, up)
+		if c == "" || routes.Replace(u.Key.Table, u.Iface[c]) != nil {
+			continue
+		}
+		st.Current, st.CurrentIface = c, u.Iface[c]
+		out = append(out, u)
+	}
+	if len(out) > 0 {
+		e.publishLocked()
+	}
+	return out
+}
+
+func (e *TableElector) reseedChoiceLocked(u TableUnit, st *UnitState, up func(iface string) bool) string {
+	order := []string{e.committed[u.Key], e.memory[u.Key.Owner], u.Pick}
+	if u.List != nil {
+		order = []string{u.List.Pinned, e.committed[u.Key]}
+	}
+	order = append(order, u.Candidates...)
+	second := ""
+	for _, c := range order {
+		iface := u.Iface[c]
+		if iface == "" || !slices.Contains(u.Candidates, c) || u.List != nil && slices.Contains(u.List.Excluded, c) || !up(iface) {
+			continue
+		}
+		if st.Measurements[c].Alive {
+			return c
+		}
+		if second == "" {
+			second = c
+		}
+	}
+	return second
 }
 
 // renumberedLocked moves a list unit's state to its new table when an Apply renumbered it (review

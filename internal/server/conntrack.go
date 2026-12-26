@@ -32,6 +32,10 @@ type Conn struct {
 	// CoreID is the core's id for a flow it terminates (its Clash connection), so the panel can
 	// close it; "" for a flow the kernel carries alone, which nothing here can close.
 	CoreID string `json:"core_id,omitempty"`
+	// Lists is the routing list that sent the flow to its exit; several when the plan cannot tell which
+	// of them it was (flowLists). Host is the name asked for, known for a flow the core carries.
+	Lists []string `json:"lists,omitempty"`
+	Host  string   `json:"host,omitempty"`
 	// Offloaded: the flow runs on a flowtable fast path ([OFFLOAD] or [HW_OFFLOAD]). Its byte counts
 	// keep moving only when the flowtable counts, which WayHop's own does not.
 	Offloaded bool `json:"-"`
@@ -41,6 +45,21 @@ type Conn struct {
 	// ReplySport is the reply tuple's source port: the original destination port unless a NAT moved
 	// it (the core's redirect does; a redirect to the router's own DNS on :53 does not).
 	ReplySport int `json:"-"`
+	// replyDst and replyDport are where the reply goes: the client's own unless a NAT changed them.
+	replyDst   string
+	replyDport int
+	// tunnelMark is the mark of the exit exitOf found by the tunnel's address (traceLabels.tunnelOf).
+	tunnelMark uint32
+}
+
+// coreClient is the client's "ip:port" as the core knows the flow. The kill switch guard gives some UDP a
+// port of its own on the way into the core's TUN (pbr: chain ks_ports); the reply tuple tells it.
+func (c *Conn) coreClient() string {
+	port := c.Sport
+	if c.replyDport != 0 && c.replyDst == c.Src {
+		port = c.replyDport
+	}
+	return flowKey(c.Src, strconv.Itoa(port))
 }
 
 var tcpStates = map[string]bool{
@@ -84,10 +103,14 @@ func parseConntrackInto(s string, yield func(Conn)) {
 			case "dst":
 				if c.Dst == "" {
 					c.Dst = v
+				} else if c.replyDst == "" {
+					c.replyDst = v
 				}
 			case "dport":
 				if c.Dport == 0 {
 					c.Dport, _ = strconv.Atoi(v)
+				} else if c.replyDport == 0 {
+					c.replyDport, _ = strconv.Atoi(v)
 				}
 			case "sport":
 				if c.Sport == 0 {
@@ -158,6 +181,13 @@ type clientAgg struct {
 // bytes, per-exit totals (WAN vs each tunnel, via the connmark→pbr-egress map), and
 // per-client aggregates (joined to DHCP-lease hostnames). Degrades to empty off-Linux.
 func (s *Server) handleConntrack(w http.ResponseWriter, r *http.Request) {
+	lists := s.store.Profile().RoutingLists
+	if s.config().Demo {
+		conns, clients, exits := demoFlows(lists)
+		writeJSON(w, http.StatusOK, map[string]any{"available": true, "total": len(conns), "max": 16384,
+			"conns": conns, "exits": exits, "clients": clients})
+		return
+	}
 	data, err := os.ReadFile("/proc/net/nf_conntrack")
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"available": false})
@@ -165,7 +195,7 @@ func (s *Server) handleConntrack(w http.ResponseWriter, r *http.Request) {
 	}
 	// A flow the core terminates carries no mark that says where it went: the core's own route, as
 	// the trace reads it (connLabels), asked only when such a flow is in the table.
-	var coreIDs map[string]string // client "ip:port" -> the core's connection id, once fetched
+	var core map[string]coreFlow // what the core says of its flows, once fetched
 	labels := s.connLabels(func() map[string]string {
 		if s.clash == nil {
 			return map[string]string{}
@@ -176,15 +206,11 @@ func (s *Server) handleConntrack(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return map[string]string{}
 		}
-		coreIDs = coreConnIDs(cs.Connections)
+		core = coreFlows(cs.Connections)
 		return coreRoutes(cs.Connections)
 	})
 	conns, total, exits, cl := conntrackSummary(string(data), labels, readLeases(), 80)
-	for i := range conns {
-		if conns[i].Sport > 0 {
-			conns[i].CoreID = coreIDs[flowKey(conns[i].Src, strconv.Itoa(conns[i].Sport))]
-		}
-	}
+	nameFlows(conns, core, labels.lists)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"available": true,
 		"total":     total, // pre-cap connection count

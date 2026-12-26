@@ -403,6 +403,22 @@ func diffDeviceGroups(base, desired []model.DeviceGroup) []Change {
 	return out
 }
 
+// defaultResolver is the resolver d asks by default, and the one that looks up its host name.
+func defaultResolver(d *model.DNSSettings) (out [2]model.DNSServer) {
+	for _, s := range d.Servers {
+		if s.Tag != d.Final {
+			continue
+		}
+		out[0] = s
+		for _, b := range d.Servers {
+			if b.Tag == s.DomainResolver {
+				out[1] = b
+			}
+		}
+	}
+	return out
+}
+
 // diffDNSPlane covers Profile.DNS. Resolver ADDRESSES can embed account tokens (personal DoH URLs), so
 // this deliberately reports only structural facts — never a resolver's address.
 func diffDNSPlane(base, desired *model.DNSSettings) []Change {
@@ -440,6 +456,14 @@ func diffDNSPlane(base, desired *model.DNSSettings) []Change {
 			RequiresApply: true, RequiresServiceRestart: true, MayInterrupt: true, Rollbackable: true,
 		}}
 	}
+	// Another resolver behind every ordinary name, or another address family in its answers, can leave the
+	// home without names: the review leads with the Test, which goes back by itself.
+	answers := desired.Enabled && (base.Strategy != desired.Strategy || base.Final != desired.Final ||
+		!sameJSON(defaultResolver(base), defaultResolver(desired)))
+	risky := func(c Change) Change {
+		c.MayInterrupt = answers
+		return c
+	}
 	var out []Change
 	if base.Enabled != desired.Enabled {
 		c := mk("DNS management", boolWord(base.Enabled), boolWord(desired.Enabled))
@@ -456,22 +480,22 @@ func diffDNSPlane(base, desired *model.DNSSettings) []Change {
 		out = append(out, mk("FakeIP", boolWord(base.FakeIP), boolWord(desired.FakeIP)))
 	}
 	if base.Strategy != desired.Strategy {
-		out = append(out, mk("Strategy", nameOr(base.Strategy, "default"), nameOr(desired.Strategy, "default")))
+		out = append(out, risky(mk("Strategy", nameOr(base.Strategy, "default"), nameOr(desired.Strategy, "default"))))
 	}
 	if len(base.Servers) != len(desired.Servers) {
-		out = append(out, mk("Resolvers", countWord(len(base.Servers), "resolver", "resolvers"), countWord(len(desired.Servers), "resolver", "resolvers")))
+		out = append(out, risky(mk("Resolvers", countWord(len(base.Servers), "resolver", "resolvers"), countWord(len(desired.Servers), "resolver", "resolvers"))))
 	} else if !sameJSON(base.Servers, desired.Servers) {
 		// Same count but different content: name the resolvers and the settings that changed, never
 		// their values (addresses and paths can carry tokens). "Set -> Changed" named nothing, so the
 		// operator could not tell which undo row was which edit (U-F6).
 		before, after := resolverEdits(base.Servers, desired.Servers)
-		out = append(out, mk("Resolvers", before, after))
+		out = append(out, risky(mk("Resolvers", before, after)))
 	}
 	if (len(base.Rules) > 0 || len(desired.Rules) > 0) && (len(base.Rules) != len(desired.Rules) || !sameJSON(base.Rules, desired.Rules)) {
 		out = append(out, mk("DNS rules", countWord(len(base.Rules), "rule", "rules"), countWord(len(desired.Rules), "rule", "rules")))
 	}
 	if base.Final != desired.Final {
-		out = append(out, mk("Default resolver", nameOr(base.Final, "none"), nameOr(desired.Final, "none")))
+		out = append(out, risky(mk("Default resolver", nameOr(base.Final, "none"), nameOr(desired.Final, "none"))))
 	}
 	if base.Intercept != desired.Intercept {
 		c := mk("Intercept DNS", boolWord(base.Intercept), boolWord(desired.Intercept))
@@ -856,6 +880,13 @@ func diffEndpointFields(b, d model.Endpoint) []Change {
 			out = append(out, mk(fieldLabel(k), before, after, false))
 			continue
 		}
+		if k == "local_address" {
+			out = append(out, mk(fieldLabel(k), addressesWord(bv), addressesWord(dv), false))
+			continue
+		}
+		if sameJSON(model.PeersBeside(b, k), model.PeersBeside(d, k)) {
+			continue // only the copies of the server and keys, which have rows of their own
+		}
 		out = append(out, mk(fieldLabel(k), valueWord(bv), valueWord(dv), false))
 	}
 	return out
@@ -1056,6 +1087,11 @@ func diffRoutingLists(base, desired []model.RoutingList) []Change {
 			c.Impact = "changes how this list's direct TLS connections start"
 			out = append(out, c)
 		}
+		if b.OwnDNS != d.OwnDNS {
+			c := mk("Look up names through the list's exit", boolWord(b.OwnDNS), boolWord(d.OwnDNS))
+			c.Impact = "changes where the list's names are looked up"
+			out = append(out, c)
+		}
 		if b.FakeIP != d.FakeIP {
 			c := mk("FakeIP", boolWord(b.FakeIP), boolWord(d.FakeIP))
 			c.Impact = "the list's names get addresses of their own; open connections to them keep their old route"
@@ -1168,7 +1204,7 @@ var settingSpecs = []settingSpec{
 	{label: "Offload devices", sub: SubOffload, impact: "changes which network interfaces flow offload attaches to", restart: true,
 		value: func(c config.Config) string { return strings.Join(c.OffloadDevices, ", ") }, word: orWord("automatic"),
 		revert: func(o *config.Config, b config.Config) { o.OffloadDevices = append([]string(nil), b.OffloadDevices...) }},
-	{label: "Rule-set download route", sub: SubRouting, impact: "changes which path routing-list downloads use (direct downloads fail on a censored network)", restart: true,
+	{label: "Rule-set download route", sub: SubRouting, impact: "changes which path routing-list downloads use (direct downloads fail where the provider blocks the sources)", restart: true,
 		value: func(c config.Config) string { return c.RuleSetDetour }, word: orWord("direct"),
 		revert: func(o *config.Config, b config.Config) { o.RuleSetDetour = b.RuleSetDetour }},
 	{label: "Block QUIC through tunnels", sub: SubRouting, impact: "changes whether QUIC (UDP 443) sent through a tunnel is rejected so apps fall back to TCP", restart: true,
@@ -1555,6 +1591,31 @@ func valueWord(v any) string {
 	s := fmt.Sprint(v)
 	if s == "<nil>" {
 		return ""
+	}
+	return s
+}
+
+// addressesWord is the one list of a tunnel's settings shown as it is: its own addresses, which tell two
+// files of a provider apart. Anything but a short list of texts stays a structuredValue.
+func addressesWord(v any) string {
+	var parts []string
+	switch l := v.(type) {
+	case []string:
+		parts = l
+	case []any:
+		for _, e := range l {
+			s, ok := e.(string)
+			if !ok {
+				return structuredValue
+			}
+			parts = append(parts, s)
+		}
+	default:
+		return valueWord(v)
+	}
+	s := strings.Join(parts, ", ")
+	if len(s) > 200 {
+		return structuredValue
 	}
 	return s
 }

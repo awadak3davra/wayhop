@@ -1,8 +1,11 @@
 package tgbot
 
 import (
+	"strconv"
 	"strings"
 	"time"
+
+	"wayhop/internal/config"
 )
 
 // Alert kinds: the switches in Settings → Telegram, stored in config.Telegram.AlertsOff.
@@ -69,6 +72,8 @@ type Alert struct {
 	Scheduled bool
 	// Owners limits the alert to owner chats.
 	Owners bool
+	// Except is a chat the alert does not go to: the one it is about.
+	Except int64
 	// Render is the full message for one chat's language and role.
 	Render func(lang, role string) (string, *Keyboard)
 	// Line is the same news in one line, for the summary after quiet hours or a mute.
@@ -83,6 +88,11 @@ type Alert struct {
 	prompt bool
 	// timed: the text already says when it happened, so a late delivery adds no time of its own.
 	timed bool
+}
+
+// goesTo reports whether the alert is for the chat rec.
+func (a Alert) goesTo(t config.Telegram, rec config.TelegramChat) bool {
+	return wants(t, rec, a.Kind) && (!a.Owners || rec.Role == roleOwner) && (a.Except == 0 || rec.ID != a.Except)
 }
 
 // Callback data for alert buttons.
@@ -143,6 +153,25 @@ func simpleAlert(kind string, sev Severity, at time.Time, text func(lang string)
 		Render: func(lang, _ string) (string, *Keyboard) { return text(lang), alertKeyboard(lang, sev) },
 		Line:   func(lang string) string { return firstLine(text(lang)) },
 	}
+}
+
+// accessAlert tells the owners that a chat was let in, or given a role with more in it. Only the
+// daemon's log said so: whoever had the panel for a minute could make themselves an owner of the bot,
+// who can apply and download every key, and keep that after the panel's password was changed.
+func accessAlert(rec config.TelegramChat, now time.Time) Alert {
+	name := rec.Name
+	if name == "" {
+		name = strconv.FormatInt(rec.ID, 10)
+	}
+	sev := SevWarning
+	if rec.Role == roleOwner {
+		sev = SevCritical
+	}
+	a := simpleAlert(KindBot, sev, now, func(lang string) string {
+		return T(lang, "al.access", esc(name), T(lang, "role."+rec.Role))
+	})
+	a.Owners, a.Except = true, rec.ID
+	return a
 }
 
 // incidents is every incident the alert opens, continues or resolves.

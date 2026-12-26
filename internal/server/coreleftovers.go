@@ -84,19 +84,32 @@ func (s *Server) wayhopRouteTables() map[int]bool {
 // while any sing-box process is alive. What was removed is logged and alerted once; a failure is
 // logged and never fails the caller, whose own job (stopping the core) is done.
 func (s *Server) cleanupCoreLeftovers(ctx context.Context, why string) {
-	if s.singbox == nil || s.config().Demo {
-		return
+	if rep := s.removeCoreLeftovers(ctx, why, 20*time.Second); !rep.Empty() {
+		s.alert("WayHop: sing-box did not shut down cleanly and left routing state in the kernel (" + why +
+			"). Removed: " + rep.String())
 	}
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+}
+
+// CleanupCoreAtExit is the same for a daemon that stops, called once its core is down: a core that did not
+// finish within the stop's grace period is killed, and its redirect then sent every TCP connection of the
+// home network to a dead port until the next start, or until a reboot after an uninstall. The kill
+// switch's own table stays. No alert: the daemon is leaving, and procd waits for it.
+func (s *Server) CleanupCoreAtExit() {
+	s.removeCoreLeftovers(context.Background(), "the service stopped", 4*time.Second)
+}
+
+func (s *Server) removeCoreLeftovers(ctx context.Context, why string, limit time.Duration) core.LeftoverReport {
+	if s.singbox == nil || s.config().Demo {
+		return core.LeftoverReport{}
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	rep, err := coreLeftoverCleanup(ctx, s.singbox, s.wayhopRouteTables())
 	if err != nil {
 		log.Printf("core: removing what a dead sing-box left in the kernel (%s) failed in part: %v", why, err)
 	}
-	if rep.Empty() {
-		return
+	if !rep.Empty() {
+		log.Printf("core: sing-box left kernel state behind (%s); removed: %s", why, rep)
 	}
-	log.Printf("core: sing-box left kernel state behind (%s); removed: %s", why, rep)
-	s.alert("WayHop: sing-box did not shut down cleanly and left routing state in the kernel (" + why +
-		"). Removed: " + rep.String())
+	return rep
 }

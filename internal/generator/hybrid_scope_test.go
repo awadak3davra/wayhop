@@ -78,9 +78,10 @@ func TestHybridScopedKernelListStays(t *testing.T) {
 	}
 	gen_assertNoDangling(t, res)
 
-	// DNS rules referencing the lists name exactly the sets routingFrom emitted.
-	if got := dnsListTags(p, "work-only", true); !gen_sliceHas(got, "rsm-work-only") {
-		t.Errorf("dnsListTags(work-only) = %v, want rsm-work-only", got)
+	// DNS rules referencing the lists name exactly the sets routingFrom emitted, and a list of prefixes has
+	// no name for one to match.
+	if got := dnsListTags(p, "work-only", true); len(got) != 0 {
+		t.Errorf("dnsListTags(work-only) = %v, want none (only prefixes)", got)
 	}
 	if got := dnsListTags(p, "rl-ip-awg", true); len(got) != 0 {
 		t.Errorf("dnsListTags(rl-ip-awg) = %v, want none (pbr-only list)", got)

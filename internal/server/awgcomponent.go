@@ -48,9 +48,13 @@ type awgComponentStatus struct {
 	Builtin string `json:"builtin"`
 	// Newest is the generation amneziawg-go runs, which a connection set to use it gets.
 	Newest string `json:"newest"`
+	// Release is the KeeneticOS that would run the connections in need of amneziawg-go itself: updating to
+	// it comes first, and amneziawg-go is for a router with no such update.
+	Release string `json:"release,omitempty"`
 	// Optional: no connection needs amneziawg-go, and yet it would add something here - the router's
 	// own AmneziaWG is older than Newest and /dev/net/tun is present. The row offers it and says why,
-	// without presenting it as a gap: nothing is broken while every connection runs natively.
+	// without presenting it as a gap: nothing is broken while every connection runs natively. Never on
+	// KeeneticOS, whose own AmneziaWG comes first.
 	Optional  bool          `json:"optional,omitempty"`
 	Footprint *awgFootprint `json:"footprint,omitempty"`
 	// FeedModes are the paths WayHop's own installer may take on this router (awgcomponent_install.go):
@@ -127,7 +131,8 @@ func (s *Server) awgComponent(ctx context.Context, prof model.Profile) awgCompon
 		// KeeneticOS's own AmneziaWG is what its firmware release takes, as the planner asks it.
 		builtinGeneration = nativeplan.KeeneticAWGGeneration(capset)
 	}
-	out.Builtin = awgBuiltin(probe, firmwareOwned, nativePlan && nativeplan.NativeAWGAvailable(capset), builtinGeneration)
+	native := nativePlan && s.routerMakesTunnels()
+	out.Builtin = awgBuiltin(probe, firmwareOwned, native && nativeplan.NativeAWGAvailable(capset), builtinGeneration)
 	for _, e := range prof.Endpoints {
 		if !e.Enabled || e.Engine != model.EngineAmneziaWG || !e.OwnsResource() {
 			continue
@@ -138,11 +143,13 @@ func (s *Server) awgComponent(ctx context.Context, prof model.Profile) awgCompon
 		}
 		u, inLane := lane[e.ID]
 		switch {
-		case nativePlan && !inLane && nativeAWGCreatable(e, capset):
+		case native && !inLane && nativeAWGCreatable(e, capset):
 			run.Path, run.Reason = "native", "the router's own AmneziaWG runs it"
-			if running[e.ID] && moves[e.ID] != "" {
+			if running[e.ID] && (moves[e.ID] != "" || firmwareOwned) {
 				run.Switch = "native"
 			}
+		case inLane && u.Component && !s.awgUserspaceInstalled():
+			run.Path, run.Reason = "unavailable", "the WireGuard component of KeeneticOS is not installed"
 		case p == platform.Keenetic && nativePlan && !inLane:
 			// Neither NDM nor the engine takes it: the planner refuses such an endpoint until the
 			// capability probe answers (nativeplan.KeeneticUserspace ignores a failed probe on purpose).
@@ -152,6 +159,7 @@ func (s *Server) awgComponent(ctx context.Context, prof model.Profile) awgCompon
 			run.Path, run.Reason = d.Path.String(), d.Reason
 			if inLane {
 				run.Reason = u.Reason + "; " + d.Reason
+				out.Release = max(out.Release, u.Release)
 			}
 			if awgSwitchesToKernel(probe, d, running[e.ID]) {
 				run.Switch = "kernel"
@@ -161,9 +169,9 @@ func (s *Server) awgComponent(ctx context.Context, prof model.Profile) awgCompon
 		out.Connections = append(out.Connections, run)
 	}
 	out.Footprint = s.awgFootprint()
-	out.Optional = !out.Needed && probe.TUN && out.Builtin != "unknown" && out.Builtin != out.Newest
+	out.Optional = !out.Needed && !firmwareOwned && probe.TUN && out.Builtin != "unknown" && out.Builtin != out.Newest
 	out.FeedModes = s.awgFeedModes()
-	out.Switching = awgSwitchingNote(out.Connections)
+	out.Switching = awgSwitchingNote(out.Connections, firmwareOwned)
 	out.NetifdRestart = s.awgNetifdRestartPending()
 	if s.updater != nil && !demo {
 		out.Packages = s.updater.AWGPackages(ctx)
@@ -196,7 +204,7 @@ func awgSwitchesToKernel(probe awg.Probe, next awg.Decision, runningOnUserspace 
 }
 
 // awgSwitchingNote is awgComponentStatus.Switching for conns.
-func awgSwitchingNote(conns []awgConnectionRun) string {
+func awgSwitchingNote(conns []awgConnectionRun, keenetic bool) string {
 	var kernel, native []string
 	for _, c := range conns {
 		switch c.Switch {
@@ -205,6 +213,12 @@ func awgSwitchingNote(conns []awgConnectionRun) string {
 		case "native":
 			native = append(native, c.Name)
 		}
+	}
+	if keenetic {
+		if len(native) == 0 {
+			return ""
+		}
+		return fmt.Sprintf(keeneticAWGMovedNote, strings.Join(native, ", "))
 	}
 	var parts []string
 	if n := len(kernel); n == 1 {

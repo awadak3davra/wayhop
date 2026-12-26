@@ -217,7 +217,7 @@ func (m Manager) Owner(ctx context.Context, path string) (pkg string, owned bool
 // where the panel's Update button ran `apk add sing-box` at 22:02:52 and apk answered
 // "OK: 76.6 MiB in 189 packages" with sing-box still at 1.12.17-r1 while the feed offered
 // 1.13.21-r1. The daemon logged an upgrade, the panel toasted a success, and nothing had changed.
-// apk's own verb for this is `apk upgrade <pkg>`.
+// apk's own verb for this is `apk upgrade <pkg>`, with apkMissingOK.
 //
 // opkg keeps `opkg install`, which does replace an installed package with a newer feed build — the
 // one manager where the two verbs really are the same command.
@@ -237,6 +237,11 @@ func (m Manager) InstallArgv(pkg string) []string {
 	return nil
 }
 
+// apkMissingOK lets `apk upgrade` go on when a repository did not answer. Without it apk refuses to touch
+// any package while a single one of them is unreachable, WayHop's own being fine ("Not continuing due to
+// stale/unavailable repositories", OpenWrt 25.12.2); `apk add` never asks for it.
+const apkMissingOK = "--force-missing-repositories"
+
 // UpgradeArgv moves an INSTALLED package to the build the feed offers.
 func (m Manager) UpgradeArgv(pkg string) []string {
 	if !ValidPkgName(pkg) {
@@ -246,7 +251,7 @@ func (m Manager) UpgradeArgv(pkg string) []string {
 	case Opkg:
 		return []string{"opkg", "install", pkg}
 	case Apk:
-		return []string{"apk", "upgrade", pkg}
+		return []string{"apk", "upgrade", apkMissingOK, pkg}
 	}
 	return nil
 }
@@ -302,7 +307,13 @@ func (m Manager) RunPlanned(ctx context.Context, argv []string) (string, error) 
 	if !m.Available() {
 		return "", fmt.Errorf("pm: no package manager detected")
 	}
-	if len(argv) != 3 {
+	pkgArg := ""
+	switch {
+	case len(argv) == 3:
+		pkgArg = argv[2]
+	case len(argv) == 4 && m.Kind == Apk && argv[1] == "upgrade" && argv[2] == apkMissingOK:
+		pkgArg = argv[3]
+	default:
 		return "", fmt.Errorf("pm: %q is not a package command this planner builds", strings.Join(argv, " "))
 	}
 	if argv[0] != string(m.Kind) {
@@ -315,9 +326,9 @@ func (m Manager) RunPlanned(ctx context.Context, argv []string) (string, error) 
 	}
 	// `apk add <pkg>=<version>` is the one argument that is not a bare name, and both halves are
 	// validated here rather than trusted because they arrived inside a slice.
-	name, version, pinned := strings.Cut(argv[2], "=")
+	name, version, pinned := strings.Cut(pkgArg, "=")
 	if !ValidPkgName(name) || (pinned && !ValidVersion(version)) {
-		return "", fmt.Errorf("pm: refusing unsafe package argument %q", argv[2])
+		return "", fmt.Errorf("pm: refusing unsafe package argument %q", pkgArg)
 	}
 	return m.run(ctx, argv[0], argv[1:]...)
 }

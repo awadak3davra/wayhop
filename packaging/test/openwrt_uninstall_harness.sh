@@ -105,7 +105,10 @@ chmod +x "$STUBS/ip" "$STUBS/nft" "$STUBS/uci"
 mkroot() {
   ROOT="$WORK/$1"
   mkdir -p "$ROOT/tmp/dnsmasq.d" "$ROOT/tmp/dnsmasq.guest.d" "$ROOT/etc/dnsmasq.d" "$ROOT/var/run/dnsmasq" \
-    "$ROOT/var/etc" "$ROOT/etc/init.d" "$ROOT/etc/wayhop" "$ROOT/srv/cd"
+    "$ROOT/var/etc" "$ROOT/etc/init.d" "$ROOT/etc/wayhop" "$ROOT/srv/cd" "$ROOT/lib/upgrade/keep.d" "$ROOT/etc/nftables.d"
+  printf 'iifname "%s" counter accept\n' "${TUN:-whtun0}" > "$ROOT/etc/nftables.d/0-sing-box-auto-redirect.nft"
+  printf '/etc/wayhop/\n' > "$ROOT/lib/upgrade/keep.d/wayhop"
+  printf '/etc/other/\n' > "$ROOT/lib/upgrade/keep.d/other"
   printf '# WayHop\n' > "$ROOT/tmp/dnsmasq.d/wayhop-fastpath.conf"
   printf '# WayHop\n' > "$ROOT/tmp/dnsmasq.guest.d/wayhop-fastpath.conf"
   printf 'conf-dir=/var/run/dnsmasq,*.wayhop-fastpath\n' > "$ROOT/etc/dnsmasq.d/wayhop-fastpath.conf"
@@ -117,7 +120,7 @@ mkroot() {
   printf '#!/bin/sh\necho "dnsmasq $*" >> "$STUB_LOG"\n' > "$ROOT/etc/init.d/dnsmasq"
   chmod +x "$ROOT/etc/init.d/dnsmasq"
   printf '{\n  "ports": {\n    "ui": 8088,\n    "dns": 5354\n  }\n}\n' > "$ROOT/etc/wayhop/config.json"
-  for t in wayhop_pbr wayhop_dns wayhop_ks fw4; do : > "$IP_STATE/nft-$t"; done
+  for t in wayhop_pbr wayhop_dns wayhop_ks wayhop_fw sing-box fw4; do : > "$IP_STATE/nft-$t"; done
   rm -f "$IP_STATE/uci.server" "$IP_STATE/uci.noresolv"
 }
 
@@ -152,7 +155,7 @@ seed() {
 }
 
 run_uninstall() { # runs the script against $ROOT with the stubs first on PATH
-  WAYHOP_TEST_ROOT="$ROOT" PATH="$STUBS:$PATH" "$TEST_SH" "$UNINST" > "$WORK/out" 2>&1
+  WAYHOP_TEST_ROOT="$ROOT" PATH="$STUBS:$PATH" "$TEST_SH" "$UNINST" "$@" > "$WORK/out" 2>&1
 }
 
 echo "== ip rules =="
@@ -191,10 +194,11 @@ seed; mkroot root2
 printf '%s\n' '127.0.0.1#5354' '/lan.example/192.168.50.1' '127.0.0.2#5354' > "$IP_STATE/uci.server"
 echo 1 > "$IP_STATE/uci.noresolv"
 run_uninstall || bad "uninstall exits 0" "$(cat "$WORK/out")"
-for t in wayhop_pbr wayhop_dns wayhop_ks; do
+for t in wayhop_pbr wayhop_dns wayhop_ks wayhop_fw sing-box; do
   if [ -f "$IP_STATE/nft-$t" ]; then bad "nft table $t removed"; else ok "nft table $t removed"; fi
 done
 if [ -f "$IP_STATE/nft-fw4" ]; then ok "foreign nft table fw4 kept"; else bad "foreign nft table fw4 kept"; fi
+if [ -e "$ROOT/etc/nftables.d/0-sing-box-auto-redirect.nft" ]; then bad "sing-box's firewall file for WayHop's TUN removed"; else ok "sing-box's firewall file for WayHop's TUN removed"; fi
 left=""
 for f in tmp/dnsmasq.d/wayhop-fastpath.conf tmp/dnsmasq.guest.d/wayhop-fastpath.conf \
          etc/dnsmasq.d/wayhop-fastpath.conf var/run/dnsmasq/nftset.wayhop-fastpath srv/cd/wayhop-fastpath.conf; do
@@ -209,13 +213,41 @@ if [ "$(cat "$IP_STATE/uci.noresolv")" = 0 ]; then ok "noresolv off: no other up
 if grep -q '^uci commit dhcp' "$STUB_LOG"; then ok "dhcp committed"; else bad "dhcp committed"; fi
 if [ "$(grep -c '^dnsmasq restart' "$STUB_LOG")" = 1 ]; then ok "dnsmasq restarted once"; else bad "dnsmasq restarted once" "$(cat "$STUB_LOG")"; fi
 
-echo "== DNS: another upstream remains =="
+echo "== DNS: another upstream remains, and a sing-box of the operator's own runs =="
 seed; mkroot root3
+mkdir -p "$ROOT/proc/77"; echo sing-box > "$ROOT/proc/77/comm"
 printf '%s\n' '1.1.1.1' '::1#5354' '127.0.0.1#53' > "$IP_STATE/uci.server"
 echo 1 > "$IP_STATE/uci.noresolv"
 run_uninstall || bad "uninstall exits 0" "$(cat "$WORK/out")"
 if [ "$(cat "$IP_STATE/uci.server")" = "$(printf '1.1.1.1\n127.0.0.1#53')" ]; then ok "the ::1 forward removed, 1.1.1.1 and 127.0.0.1#53 kept"; else bad "server list" "$(cat "$IP_STATE/uci.server")"; fi
+if [ -f "$IP_STATE/nft-sing-box" ]; then ok "a running sing-box keeps its table"; else bad "a running sing-box keeps its table"; fi
+if [ -f "$ROOT/etc/nftables.d/0-sing-box-auto-redirect.nft" ]; then ok "a running sing-box keeps its firewall file"; else bad "a running sing-box keeps its firewall file"; fi
 if [ "$(cat "$IP_STATE/uci.noresolv")" = 1 ]; then ok "noresolv kept: another upstream"; else bad "noresolv kept"; fi
+seed; TUN=tun7; mkroot root3b; TUN=
+run_uninstall || bad "uninstall exits 0" "$(cat "$WORK/out")"
+if [ -f "$ROOT/etc/nftables.d/0-sing-box-auto-redirect.nft" ]; then ok "another program's sing-box firewall file kept"; else bad "another program's sing-box firewall file kept"; fi
+
+echo "== the service takes a while to stop, and its core with it =="
+cat > "$STUBS/sleep" <<'EOS'
+#!/bin/sh
+printf 'sleep %s\n' "$*" >> "$STUB_LOG"
+[ -n "${STOPS:-}" ] && [ "$(grep -c '^sleep' "$STUB_LOG")" -ge 2 ] && rm -rf "$STOPS"/proc/[0-9]*
+exit 0
+EOS
+chmod +x "$STUBS/sleep"
+seed; mkroot root3c
+printf '#!/bin/sh\necho "wayhop $*" >> "$STUB_LOG"\n' > "$ROOT/etc/init.d/wayhop"; chmod +x "$ROOT/etc/init.d/wayhop"
+mkdir -p "$ROOT/proc/77" "$ROOT/proc/78"; echo sing-box > "$ROOT/proc/77/comm"; echo wayhop > "$ROOT/proc/78/comm"
+export STOPS="$ROOT"
+run_uninstall || bad "uninstall exits 0" "$(cat "$WORK/out")"
+if [ -f "$IP_STATE/nft-sing-box" ] || [ -f "$ROOT/etc/nftables.d/0-sing-box-auto-redirect.nft" ]; then
+  bad "the core that was going with the service was taken for another's" "$(cat "$WORK/out")"; else ok "WayHop's own core is waited for, and its table and firewall file go"; fi
+seed; mkroot root3d
+printf '#!/bin/sh\necho "wayhop $*" >> "$STUB_LOG"\n' > "$ROOT/etc/init.d/wayhop"; chmod +x "$ROOT/etc/init.d/wayhop"
+mkdir -p "$ROOT/proc/78"; echo wayhop > "$ROOT/proc/78/comm"
+export STOPS=
+run_uninstall || bad "uninstall exits 0" "$(cat "$WORK/out")"
+if grep -q 'still running after 25s' "$WORK/out"; then ok "a service that does not stop is said, and the rest goes on"; else bad "a service that does not stop" "$(cat "$WORK/out")"; fi
 
 echo "== DNS: nothing of WayHop's =="
 seed; mkroot root4
@@ -227,6 +259,15 @@ echo 1 > "$IP_STATE/uci.noresolv"
 run_uninstall || bad "uninstall exits 0" "$(cat "$WORK/out")"
 if [ "$(cat "$IP_STATE/uci.server")" = '127.0.0.1#5354' ]; then ok "a forward to another port kept"; else bad "forward kept"; fi
 if grep -q '^dnsmasq restart' "$STUB_LOG"; then bad "dnsmasq not restarted"; else ok "dnsmasq not restarted"; fi
+
+if [ -f "$ROOT/lib/upgrade/keep.d/wayhop" ]; then ok "the config is kept, so its sysupgrade entry is too"; else bad "the kept config lost its sysupgrade entry"; fi
+
+echo "== --purge leaves nothing of WayHop's =="
+seed; mkroot root5
+run_uninstall --purge --yes || bad "uninstall --purge exits 0" "$(cat "$WORK/out")"
+left="$(find "$ROOT" -name '*wayhop*')"
+if [ -z "$left" ]; then ok "no file of WayHop's left"; else bad "files left" "$left"; fi
+if [ -f "$ROOT/lib/upgrade/keep.d/other" ]; then ok "another package's sysupgrade entry kept"; else bad "another package's sysupgrade entry removed"; fi
 
 echo
 echo "openwrt uninstall: $PASS checks passed, $FAIL failed"

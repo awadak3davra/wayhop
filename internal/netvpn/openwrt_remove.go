@@ -154,7 +154,15 @@ func (p RemovalPlan) Apply(r Runner) (ApplyResult, error) {
 			p.Iface, len(diffs))
 	}
 
-	for _, c := range p.Commands {
+	commands := p.Commands
+	if len(p.Zones) > 0 {
+		fw, err := sh("uci show firewall")
+		if err != nil {
+			return res, fmt.Errorf("remove %s: reading firewall config: %w", p.Iface, err)
+		}
+		commands = asListEdits(fw, commands)
+	}
+	for _, c := range commands {
 		if out, err := sh(c); err != nil {
 			rb := p.revert(sh, &res)
 			return res, errors.Join(fmt.Errorf("remove %s: %q failed%s: %w: %s",

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"time"
 
 	"wayhop/internal/config"
 	"wayhop/internal/model"
@@ -44,6 +45,9 @@ type backupBundle struct {
 	// travel (by design, like the first's): a restore that finds no subscription with the ID makes a
 	// placeholder with the name and the HWID, which the import dialog offers as the target of a link.
 	MoreSubscriptionHWIDs []backupSubHWID `json:"more_subscription_hwids,omitempty"`
+	// PanelTLS is the panel's HTTPS: the setting and the certificate with its private key, not the DNS
+	// token (panelbackup.go). A restore offers it; the operator decides.
+	PanelTLS *backupPanelTLS `json:"panel_tls,omitempty"`
 }
 
 // backupSubHWID is one subscription's HWID in a backup.
@@ -134,6 +138,7 @@ func (s *Server) buildBackupBundle() backupBundle {
 		SubscriptionHWID:          cfg.Subscription.HWID,
 		SubscriptionGeneratedHWID: cfg.Subscription.GeneratedHWID,
 		MoreSubscriptionHWIDs:     moreSubHWIDs(cfg),
+		PanelTLS:                  s.backupPanel(cfg),
 	}
 }
 
@@ -159,24 +164,39 @@ func (s *Server) handleBackupExport(w http.ResponseWriter, r *http.Request) {
 // restore cannot change the panel's bind/port/allow-list and
 // lock the operator out (mirrors the handleConfigReset carve-out).
 func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
-	var bundle backupBundle
-	if err := decodeJSONBody(r.Body, &bundle); err != nil {
+	var body struct {
+		backupBundle
+		Profile restoredProfile `json:"profile"` // over the bundle's own: it says whether the file has one
+	}
+	if err := decodeJSONBody(r.Body, &body); err != nil {
 		if writeBodyTooLarge(w, err, "the backup") {
 			return
 		}
 		writeErr(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	if bundle.Schema != backupSchemaVersion {
-		writeErr(w, http.StatusBadRequest,
-			fmt.Sprintf("not a WayHop backup (wayhop_backup=%d, want %d)", bundle.Schema, backupSchemaVersion))
+	bundle := body.backupBundle
+	if bundle.Schema == 0 { // some other JSON file
+		writeErr(w, http.StatusBadRequest, "this is not a WayHop backup: nothing was changed")
 		return
 	}
+	if bundle.Schema != backupSchemaVersion {
+		writeErr(w, http.StatusBadRequest,
+			fmt.Sprintf("this backup is of another version (wayhop_backup=%d, want %d)", bundle.Schema, backupSchemaVersion))
+		return
+	}
+	if !body.Profile.found {
+		// An empty profile is a valid one, so a file cut short or edited by hand erased every
+		// connection, group and list, and the answer was "restored".
+		writeErr(w, http.StatusBadRequest, "there is no profile in this backup: nothing was changed")
+		return
+	}
+	bundle.Profile = body.Profile.Profile
 	// Validate the profile BEFORE mutating any state so a bad bundle changes
 	// NOTHING. store.Replace validates again (defense in depth), but validating
 	// here lets us fail closed with a clear 400 before we touch the server store
 	// or the config.
-	if err := bundle.Profile.Validate(); err != nil {
+	if err := bundle.Profile.ValidateStored(); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid profile in backup: "+err.Error())
 		return
 	}
@@ -211,7 +231,7 @@ func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, step+" failed: "+err.Error()+"; "+note)
 	}
 	// Replace the whole profile (validates + persists atomically).
-	if err := s.store.Replace(bundle.Profile); err != nil {
+	if err := s.store.Restore(bundle.Profile); err != nil {
 		writeErr(w, http.StatusInternalServerError, "restore profile failed: "+err.Error())
 		return
 	}
@@ -219,21 +239,25 @@ func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 	// into the restored one. Taken away at once, so no Undo lands between the steps below, and
 	// handed back if a later step fails and the old profile returns.
 	keptUndo = s.routingUndo.stash()
-	// Restore the saved-server registry best-effort. serverstore has no
-	// replace-all API (only List/Upsert), so we Upsert each record from the
-	// bundle by ID — additive: existing servers not in the bundle are left
-	// untouched, and same-ID records are overwritten. A single bad record is
-	// reported but does not undo the profile restore.
-	servers := 0
+	// Restore the saved-server registry, additively: existing servers not in the bundle are left
+	// untouched, and same-ID records are overwritten. A record the form would refuse is left out and
+	// counted in the answer: the connections matter more than one address in a convenience list.
+	servers, skipped := make([]serverstore.Server, 0, len(bundle.Servers)), 0
 	for _, sv := range bundle.Servers {
-		if sv.ID == "" {
-			continue // serverstore.Upsert would reject it; skip rather than fail the whole restore
+		why := "it has no id"
+		if sv.ID != "" {
+			why = savedServerProblem(&sv)
 		}
-		if err := s.servers.Upsert(sv); err != nil {
-			undo("restore server "+sv.ID, err)
-			return
+		if why != "" {
+			skipped++
+			log.Printf("backup restore: saved server %.60q left out: %s", sv.Name, why)
+			continue
 		}
-		servers++
+		servers = append(servers, sv)
+	}
+	if err := s.servers.UpsertAll(servers); err != nil {
+		undo("restore the saved servers", err)
+		return
 	}
 	// Config: restore ONLY the two routing-shaping knobs, under cfgMu like every
 	// other config writer. The access-critical fields (Listen / Ports.UI /
@@ -279,16 +303,28 @@ func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 		"restored":     true,
 		"endpoints":    len(bundle.Profile.Endpoints),
 		"groups":       len(bundle.Profile.Groups),
-		"servers":      servers,
+		"servers":      len(servers),
 		"routing_mode": s.routingMode(s.config()),
 		"note":         "review and Apply to activate",
 	}
 	if bad := unmatchableEntries(bundle.Profile); len(bad) > 0 {
 		out["unmatchable_entries"] = bad
 	}
+	if skipped > 0 {
+		out["servers_skipped"] = skipped
+	}
 	if modeNote != "" {
 		out["routing_mode_declined"] = declined
 		out["routing_mode_note"] = modeNote
+	}
+	// The panel's HTTPS is offered, not restored: the page asks the operator (panelbackup.go).
+	offer, leftOut := s.offerPanelTLS(bundle.PanelTLS, time.Now())
+	if offer != nil {
+		out["panel_tls_available"] = offer
+	}
+	if leftOut != nil {
+		// Said, not silent: a certificate that ran out since the backup was made looked restored.
+		out["panel_tls_left_out"] = leftOut
 	}
 	writeJSON(w, http.StatusOK, out)
 }

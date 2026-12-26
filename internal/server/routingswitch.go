@@ -93,6 +93,9 @@ type routingOffRecord struct {
 	// removed with the rest and its window closed; switching on reconciles it away (as a rollback
 	// would) so the tunnels only it created do not outlive it.
 	Leftover *appliedRevision `json:"leftover,omitempty"`
+	// LeftoverUndone: Leftover is a Test that switched routing on from the off state and was undone. The
+	// kill switch's hold is the saved configuration's again, as before that Test (runRevs).
+	LeftoverUndone bool `json:"leftover_undone,omitempty"`
 	// DNSChain is the DNS page's dnsmasq upstream chain (KeeneticOS) that was in force when routing
 	// was switched off; the router's own upstreams replace it while off and switching on writes it
 	// again. Empty: there was none.
@@ -106,6 +109,15 @@ type routingOffRecord struct {
 	// routing is off (routingoffhold.go): their traffic is never sent to the provider. Absent in a
 	// record written by an earlier build, which kept nothing.
 	KillSwitchHeld bool `json:"kill_switch_held,omitempty"`
+}
+
+// runRevs are the revisions the router may carry while off, the one the kill switch's hold is taken from
+// first: the Test that ran when routing went off, or the saved ones where that Test was undone.
+func (off *routingOffRecord) runRevs(saved ...*appliedRevision) []*appliedRevision {
+	if off.LeftoverUndone {
+		return append(append([]*appliedRevision{}, saved...), off.Leftover)
+	}
+	return append([]*appliedRevision{off.Leftover}, saved...)
 }
 
 // routingSwitchView is the switch as the panel and the bot see it.
@@ -124,8 +136,17 @@ type routingSwitchView struct {
 	Restorable bool `json:"restorable"`
 	// ProxyOnly: on this router the routing mode only offers a proxy, so a device that is not set to use
 	// it goes straight out, whatever the default rule says. On OpenWrt that is mixed, which "auto" picks
-	// when the gateway setting is off; on KeeneticOS mixed leaves the routing to the router's own policies.
+	// when the gateway setting is off; on KeeneticOS mixed and tun, with a list the router's own routes
+	// cannot express (keeneticListsMiss).
 	ProxyOnly bool `json:"proxy_only,omitempty"`
+	// SuggestMode goes with ProxyOnly: the routing mode this router can take to send every device's lists
+	// through their tunnels. fast where the router's dnsmasq can fill the kernel's sets, else hybrid.
+	SuggestMode string `json:"suggest_mode,omitempty"`
+	// SuggestCore says SuggestMode sends all traffic through the proxy core, so it needs sing-box whatever
+	// the connections are. KeeneticOS's hybrid does not.
+	SuggestCore bool `json:"suggest_core,omitempty"`
+	// MixedMisses says on KeeneticOS, in any mode: these lists would reach no device in mixed (or tun).
+	MixedMisses bool `json:"mixed_misses,omitempty"`
 }
 
 func (s *Server) routingOffRecord() *routingOffRecord {
@@ -147,12 +168,27 @@ func (s *Server) routingSwitchView() routingSwitchView {
 
 func (s *Server) routingSwitchViewLocked() routingSwitchView {
 	cfg := s.config()
-	proxyOnly := !cfg.Demo && desiredRoutingMode(cfg) == "mixed" && s.detectedPlatform() == platform.OpenWrt
+	var v routingSwitchView
+	switch mode, plat := desiredRoutingMode(cfg), s.detectedPlatform(); {
+	case cfg.Demo:
+	case plat == platform.OpenWrt && mode == "mixed":
+		v.ProxyOnly, v.SuggestMode, v.SuggestCore = true, "hybrid", true
+		if s.dnsmasqNftset(context.Background()) > 0 {
+			v.SuggestMode, v.SuggestCore = "fast", false
+		}
+	case plat == platform.Keenetic:
+		prof, routes := s.store.Profile(), mode == "mixed" || mode == "tun"
+		if !routes {
+			mode = "mixed"
+		}
+		if v.MixedMisses = s.keeneticListsMiss(cfg, &prof, mode); v.MixedMisses && routes {
+			v.ProxyOnly, v.SuggestMode = true, "hybrid"
+		}
+	}
 	s.applyState.mu.Lock()
 	defer s.applyState.mu.Unlock()
 	rec := s.stateLocked()
-	v := routingSwitchView{Enabled: rec.RoutingOff == nil,
-		Restorable: rec.Committed != nil && rec.Committed.Materialization.known(), ProxyOnly: proxyOnly}
+	v.Enabled, v.Restorable = rec.RoutingOff == nil, rec.Committed != nil && rec.Committed.Materialization.known()
 	if off := rec.RoutingOff; off != nil {
 		v.Since, v.By, v.Error = off.At, off.By, off.Error
 		if off.KillSwitchHeld {
@@ -174,7 +210,9 @@ func (s *Server) publishRoutingOff(off *routingOffRecord, dropLive bool) string 
 		rec.Live = nil
 		rec.RollbackOutstanding = nil
 		rec.LiveFromOff = nil
-		rec.InFlight = nil
+		if rec.InFlight != nil && rec.InFlight.Target == nil {
+			rec.InFlight = nil // one that says what to undo stays until removeForOffLocked has undone it
+		}
 	}
 	s.persistLocked()
 	return s.applyState.saveErr
@@ -236,9 +274,11 @@ func (s *Server) routingOffLocked(ctx context.Context, by string) *applyError {
 	var keptForward *nativedns.OpenWrtForward
 	if prev != nil {
 		off.At, off.By, off.Leftover, keptChain, keptForward = prev.At, prev.By, prev.Leftover, prev.DNSChain, prev.DNSForward
+		off.LeftoverUndone = prev.LeftoverUndone
+		off.KillSwitchHeld = prev.KillSwitchHeld // it stands until the removal below says otherwise
 	}
 	if live != nil {
-		off.Leftover = live
+		off.Leftover, off.LeftoverUndone = live, false
 	}
 	if committed != nil {
 		off.Rev = committed.Rev
@@ -263,7 +303,7 @@ func (s *Server) routingOffLocked(ctx context.Context, by string) *applyError {
 		if g := s.coreGuardRecordNow(); g != nil {
 			form = g.Form
 		}
-		held, rmErr := s.removeRoutingAndDNS(ctx, s.productionExecOps(), off.Leftover, form, committed)
+		held, rmErr := s.removeForOffLocked(ctx, s.productionExecOps(), off, off.runRevs(form, committed)...)
 		err := errors.Join(rmErr, keepErr)
 		off = withKillSwitchHeld(off, held)
 		if err == nil {
@@ -334,9 +374,20 @@ func (s *Server) routingOnLocked(ctx context.Context, by string) *applyError {
 	chain := len(off.DNSChain) > 0
 	forward := off.DNSForward != nil
 	var leftoverErr error
-	if !s.config().Demo && (committedRuns || leftover || chain || forward) {
+	var stays *appliedRevision // whose tunnels leftoverErr says are still there
+	unfinished := s.unfinishedApply()
+	if !s.config().Demo && (committedRuns || leftover || chain || forward || unfinished != nil) {
 		var err error
-		if leftover {
+		if unfinished != nil {
+			// What an earlier attempt to switch on left goes first: over it the committed configuration
+			// may not go in at all (on OpenWrt its plan refuses the values that attempt wrote).
+			if _, err = s.removeForOffLocked(ctx, ops, off, off.runRevs(committed)...); err != nil && onlyNativeLeftover(err) {
+				leftoverErr, stays, err = err, unfinished, nil // as the leftover Test's below
+			}
+		}
+		if err != nil {
+			// reported below; routing stays off
+		} else if leftover {
 			// A Test state was running when routing went off: the committed configuration goes back
 			// over it the way a rollback does, so the tunnels only the tested one created are retired
 			// (with no committed configuration at all, that is all of them).
@@ -345,7 +396,7 @@ func (s *Server) routingOnLocked(ctx context.Context, by string) *applyError {
 				// be removed. Keeping routing off for that left no way out: an Apply is refused while
 				// it is off, and every switch-on retried the same removal. Routing goes on and the
 				// leftover stays on record as an outstanding rollback, which Roll back retries.
-				leftoverErr, err = err, nil
+				leftoverErr, stays, err = err, off.Leftover, nil
 			}
 		} else if committedRuns && s.coreGuardWantedLocked(committed) &&
 			s.engageCoreGuardQuietLocked(ctx, committed, coreGuardAbsent) == nil {
@@ -374,7 +425,7 @@ func (s *Server) routingOnLocked(ctx context.Context, by string) *applyError {
 			if g := s.coreGuardRecordNow(); g != nil {
 				form = g.Form // switching on ran the core guard's form: it goes again too
 			}
-			held, rmErr := s.removeRoutingAndDNS(ctx, ops, off.Leftover, form, committed)
+			held, rmErr := s.removeRoutingAndDNS(ctx, ops, off.runRevs(form, committed)...)
 			off = withKillSwitchHeld(off, held)
 			if rmErr == nil {
 				s.publishCoreGuard(nil)
@@ -412,7 +463,10 @@ func (s *Server) routingOnLocked(ctx context.Context, by string) *applyError {
 	note := ""
 	if leftoverErr != nil {
 		// Status and the bot show the mark, and Keep is refused, as after any rollback that failed part way.
-		s.noteLiveRollbackOutstanding(off.Leftover, rollbackPlaneCommitted, leftoverErr)
+		if stays == unfinished {
+			s.clearInFlight() // it becomes the live state instead
+		}
+		s.noteLiveRollbackOutstanding(stays, rollbackPlaneCommitted, leftoverErr)
 		note = " Part of the test configuration left from before could not be removed (" +
 			outputTail(leftoverErr.Error(), 300) + "); Roll back retries it."
 	}
@@ -558,7 +612,7 @@ func (s *Server) reassertRoutingOff(ctx context.Context) error {
 		off = withDNSForward(withDNSChain(off, chain), forward)
 		s.publishRoutingOff(off, false)
 	}
-	held, rmErr := s.removeRoutingAndDNS(tctx, s.productionExecOps(), off.Leftover, s.committedRevision())
+	held, rmErr := s.removeForOffLocked(tctx, s.productionExecOps(), off, off.runRevs(s.committedRevision())...)
 	err := errors.Join(rmErr, keepErr)
 	s.markKernelPlane(kernelPlaneUnknown)
 	changed := held != off.KillSwitchHeld
@@ -580,12 +634,10 @@ func (s *Server) handleRoutingSwitchGet(w http.ResponseWriter, _ *http.Request) 
 // handleRoutingSwitchSet is POST /api/routing/switch with {"enabled": true|false}. Session and CSRF
 // are enforced by the route table and the middleware like every other mutation.
 func (s *Server) handleRoutingSwitchSet(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Enabled *bool `json:"enabled"`
-	}
+	var body enabledBody
 	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil || body.Enabled == nil {
 		writeJSONNoStore(w, http.StatusBadRequest, map[string]any{"code": applyCodeInvalidRequest,
-			"error": `the body must be {"enabled": true} or {"enabled": false}`})
+			"error": enabledBodyWanted})
 		return
 	}
 	view, err := s.setRouting(r.Context(), *body.Enabled, routingByPanel)

@@ -59,4 +59,39 @@ func TestDNSPlaneFindingsNameWhatTheRouterDoesNotCarry(t *testing.T) {
 	if got := strings.Join(dnsPlaneIDs(t, platform.OpenWrt, "fast", forwarded), " "); got != "dns.intercept.not_installed" {
 		t.Fatalf("OpenWrt forwarding to WayHop: %q", got)
 	}
+
+	// It forwards to another server as well: part of the names, kill-switched ones included, passes WayHop by.
+	for _, more := range []string{"'9.9.9.9'", "'127.0.0.1#5053'"} {
+		both := strings.TrimSuffix(forwarded, "\n") + " " + more + "\n"
+		if got := strings.Join(dnsPlaneIDs(t, platform.OpenWrt, "fast", both), " "); got !=
+			"dns.intercept.not_installed dns.serve_clients.other_upstreams" {
+			t.Fatalf("OpenWrt forwarding to WayHop and %s: %q", more, got)
+		}
+	}
+	// A server for one domain only is the operator's split DNS.
+	split := strings.TrimSuffix(forwarded, "\n") + " '/corp.example/192.0.2.53'\n"
+	if got := strings.Join(dnsPlaneIDs(t, platform.OpenWrt, "fast", split), " "); got != "dns.intercept.not_installed" {
+		t.Fatalf("OpenWrt with split DNS: %q", got)
+	}
+}
+
+// "Ignore resolv file" left off: dnsmasq asks the WAN's servers next to WayHop.
+func TestDnsmasqAlsoAsksTheWANsServers(t *testing.T) {
+	ask := func(noresolv string) []string {
+		return dnsmasqAlsoAsks(func(name string, args ...string) (string, error) {
+			if strings.Contains(strings.Join(args, " "), "show dhcp") {
+				return "dhcp.@dnsmasq[0]=dnsmasq\ndhcp.@dnsmasq[0].server='127.0.0.1#5353'\n" + noresolv, nil
+			}
+			if strings.Contains(strings.Join(args, " "), "resolv.conf") {
+				return "# Interface wan\nnameserver 192.0.2.1\nnameserver 192.0.2.2\n", nil
+			}
+			return "", nil
+		}, 5353)
+	}
+	if got := strings.Join(ask(""), " "); got != "192.0.2.1 192.0.2.2" {
+		t.Fatalf("the WAN's servers: %q", got)
+	}
+	if got := ask("dhcp.@dnsmasq[0].noresolv='1'\n"); len(got) != 0 {
+		t.Fatalf("with the resolv file ignored: %q", got)
+	}
 }

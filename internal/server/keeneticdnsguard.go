@@ -1,9 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"strings"
 	"time"
@@ -32,7 +34,8 @@ func reloadKeeneticDnsmasqWith(ctx context.Context, run keeneticToolRun) error {
 	if !keeneticDnsmasqServicePresent() {
 		return fmt.Errorf("%w: dnsmasq service script is absent", errExactProductionKernelApply)
 	}
-	if _, err := run(ctx, "", executionToolShell, keeneticDnsmasqInitScript, "restart"); err != nil {
+	// To its end, as restartKeeneticService: the runner has its own limit.
+	if _, err := run(context.WithoutCancel(ctx), "", executionToolShell, keeneticDnsmasqInitScript, "restart"); err != nil {
 		return fmt.Errorf("%w: dnsmasq restart: %v", errExactProductionKernelApply, err)
 	}
 	return nil
@@ -119,31 +122,98 @@ var writeKeeneticPolicy = func(p keeneticPolicyFile) error {
 // file's name mappings with the INSTALLED plan's fail-closed server= pins (HUNT-K #4: the kernel plane
 // stays the new one, so a newly kill-switched name must not resolve by an ordinary upstream; a pin
 // only the previous plan had is dropped with it). With no previous file, the installed file without
-// its ipset= lines. Never no file: removing it would drop every pin.
+// its other names' ipset= lines. Never no file: removing it would drop every pin.
+//
+// A pinned name keeps the INSTALLED plan's ipset= line, whatever the previous file said of it or of a
+// name under it: the pin alone still answers the name, and an address that enters no kill-switched set
+// is marked by nothing and leaves by the provider, after the last back-out until the next Apply.
 func keeneticBackoutPolicy(previous keeneticPolicyFile, installed []byte) []byte {
 	var b strings.Builder
+	lines := strings.SplitAfter(string(installed), "\n")
+	pinned := keeneticPinnedNames(lines)
 	if previous.existed {
 		for _, line := range strings.SplitAfter(string(previous.content), "\n") {
 			if !keeneticPinLine(line) {
-				b.WriteString(line)
+				b.WriteString(keeneticIpsetLine(line, func(name string) bool { return !underName(name, pinned) }))
 			}
 		}
 		if s := b.String(); s != "" && !strings.HasSuffix(s, "\n") {
 			b.WriteString("\n")
 		}
-		for _, line := range strings.SplitAfter(string(installed), "\n") {
-			if keeneticPinLine(line) {
-				b.WriteString(line)
-			}
-		}
-		return []byte(b.String())
 	}
-	for _, line := range strings.SplitAfter(string(installed), "\n") {
-		if !strings.HasPrefix(line, "ipset=") {
-			b.WriteString(line)
+	for _, line := range lines {
+		if strings.HasPrefix(line, "ipset=") {
+			line = keeneticIpsetLine(line, func(name string) bool { return pinned[name] })
+		} else if previous.existed && !keeneticPinLine(line) {
+			continue
 		}
+		b.WriteString(line)
 	}
 	return []byte(b.String())
+}
+
+// keeneticPinnedNames is the names of the policy file's kill-switch pins. The file's other server=
+// lines (FakeIP's, and the usual servers for names under them) come under headers of their own.
+func keeneticPinnedNames(lines []string) map[string]bool {
+	pinned := map[string]bool{}
+	section := false
+	for _, line := range lines {
+		if strings.HasPrefix(line, "#") {
+			section = strings.HasPrefix(line, "# Kill switch:")
+			continue
+		}
+		names, _, ok := keeneticNamesLine(line, "server=/")
+		if !section || !ok {
+			continue
+		}
+		for _, name := range names {
+			pinned[name] = true
+		}
+	}
+	return pinned
+}
+
+// keeneticNamesLine splits a "<head>a/b/<rest>" line into its names and "/<rest>".
+func keeneticNamesLine(line, head string) (names []string, rest string, ok bool) {
+	body, ok := strings.CutPrefix(line, head)
+	i := strings.LastIndexByte(body, '/')
+	if !ok || i < 0 {
+		return nil, "", false
+	}
+	return strings.Split(body[:i], "/"), body[i:], true
+}
+
+// keeneticIpsetLine is an ipset= line with only the names keep takes, "" when none is left. Any other
+// line is returned as it is.
+func keeneticIpsetLine(line string, keep func(string) bool) string {
+	names, rest, ok := keeneticNamesLine(line, "ipset=/")
+	if !ok {
+		return line
+	}
+	var kept []string
+	for _, name := range names {
+		if keep(name) {
+			kept = append(kept, name)
+		}
+	}
+	if len(kept) == 0 {
+		return ""
+	}
+	return "ipset=/" + strings.Join(kept, "/") + rest
+}
+
+// underName reports a name that is one of names or a name under one, as dnsmasq matches them.
+func underName(name string, names map[string]bool) bool {
+	for {
+		if names[name] {
+			return true
+		}
+		_, parent, ok := strings.Cut(name, ".")
+		if !ok {
+			return false
+		}
+		name = parent
+	}
 }
 
 // keeneticPinLine is a line of the policy file's kill-switch sections (pbr DnsmasqIpsetConfig): a
@@ -152,6 +222,30 @@ func keeneticBackoutPolicy(previous keeneticPolicyFile, installed []byte) []byte
 // lines, and its only other address= line is the canary, which carries an address.
 func keeneticPinLine(line string) bool {
 	return strings.HasPrefix(line, "server=") || strings.HasPrefix(line, "# Kill switch:") || pbr.IsRefusalLine(line)
+}
+
+// keeneticPolicyReload restarts dnsmasq for the policy file an Apply outside fast mode has just written,
+// after dnsmasq has checked it. A dnsmasq built without ipset, or one that refuses a line, does not start
+// again, and the LAN is left without DNS: then the file it replaced (before) goes back, the running
+// dnsmasq is not touched and the step fails, so the Apply rolls back. A refused file that was there
+// already is not this Apply's doing: dnsmasq keeps running with what it has read. Without the service
+// script nothing is restarted, so there is nothing to check.
+func (s *Server) keeneticPolicyReload(ctx context.Context, run keeneticToolRun, before keeneticPolicyFile, conf []byte) error {
+	if !s.config().Demo && keeneticDnsmasqServicePresent() {
+		if _, err := run(ctx, "", executionToolDnsmasq, "--test", "-C", keeneticMainConf); err != nil {
+			if before.existed && bytes.Equal(before.content, conf) {
+				log.Printf("apply: dnsmasq refuses its configuration, so it was not restarted: %v", err)
+				return nil
+			}
+			return errors.Join(fmt.Errorf("dnsmasq rejected the new policy and was not restarted (a dnsmasq without ipset support refuses it: install dnsmasq-full): %v", err),
+				writeKeeneticPolicy(before))
+		}
+	}
+	if err := reloadKeeneticDnsmasqWith(ctx, run); err != nil {
+		s.keeneticNamesUnread.Store(true)
+		log.Printf("apply: domain sets will fill only after the resolver restarts: %v", err)
+	}
+	return nil
 }
 
 // reloadKeeneticDnsmasqGuarded checks the real Entware configuration with the new policy file, restarts

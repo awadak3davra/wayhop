@@ -22,6 +22,14 @@ func TestGroupFailCycles(t *testing.T) {
 			t.Errorf("fail_cycles %d: %v", n, err)
 		}
 	}
+	// QA-260: the tolerance fits sing-box's uint16.
+	for tol, ok := range map[int]bool{0: true, 50: true, MaxTolerance: true, -1: false, MaxTolerance + 1: false, 100000: false} {
+		p := prof(1)
+		p.Groups[0].Test.Tolerance = tol
+		if err := p.Validate(); (err == nil) != ok {
+			t.Errorf("tolerance %d: %v", tol, err)
+		}
+	}
 	b, _ := json.Marshal(Health{URL: "http://x/", Tolerance: 50})
 	if strings.Contains(string(b), "fail_cycles") {
 		t.Fatalf("unset fail_cycles serialised: %s", b)

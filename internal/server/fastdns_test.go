@@ -1084,3 +1084,35 @@ func TestFastRemoteRefusedListKeepsOutUnrefusableRefresh(t *testing.T) {
 		t.Fatalf("a refusable refresh: %+v rejected %q", sets["a"], s.fastDNS.rejected["a"])
 	}
 }
+
+// dnsmasq that stays silent after the refused snippet was taken out again: the Apply's rollback finds
+// the file gone and restarts nothing, so the loop owes the restart; or the LAN has no DNS at all.
+func TestSyncFastDNSOwesTheRestartOfASilentDnsmasq(t *testing.T) {
+	s, confDir, restarts := fastSyncServer(t)
+	plan, _, _ := pbr.Compile(fastReviewProfile(), pbr.Options{FastDNS: true})
+	silent := true
+	fastDNSAlive = func(context.Context, bool) error {
+		if silent {
+			return errors.New("dnsmasq is not running")
+		}
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := s.syncFastDNS(ctx, plan); err == nil {
+		t.Fatal("a silent dnsmasq passed")
+	}
+	if _, err := os.Stat(filepath.Join(confDir, fastDNSSnippetName)); !os.IsNotExist(err) {
+		t.Fatalf("the snippet stayed: %v", err)
+	}
+	n := *restarts
+	_ = s.syncFastDNS(context.Background(), nil) // the rollback to a baseline without names
+	if *restarts != n {
+		t.Fatal("the test needs a rollback that has nothing to restart")
+	}
+	fastDNSRestart = func(context.Context) error { *restarts++; silent = false; return nil }
+	s.fastDNSLoopTick(context.Background(), &fastDNSLoopState{})
+	if silent || *restarts != n+1 {
+		t.Fatalf("the LAN has no DNS: %d further restarts", *restarts-n)
+	}
+}

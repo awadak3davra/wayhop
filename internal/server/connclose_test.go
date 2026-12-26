@@ -8,16 +8,16 @@ import (
 	"wayhop/internal/clash"
 )
 
-func TestCoreConnIDsAndValidation(t *testing.T) {
+func TestCoreFlowsAndIDValidation(t *testing.T) {
 	conns := []clash.Conn{
 		{ID: "a1", Metadata: clash.ConnMeta{SourceIP: "192.168.1.20", SourcePort: "50123"}},
-		{ID: "b2", Metadata: clash.ConnMeta{SourceIP: "fd00:0:0:0:0:0:0:5", SourcePort: "40000"}},
-		{ID: "", Metadata: clash.ConnMeta{SourceIP: "192.168.1.21", SourcePort: "1"}},
+		{ID: "b2", Rule: "rule_set=[rs-video rsm-video] => route(nl)", Metadata: clash.ConnMeta{SourceIP: "fd00:0:0:0:0:0:0:5", SourcePort: "40000", Host: "site.example"}},
 		{ID: "c3"},
 	}
-	ids := coreConnIDs(conns)
-	if ids[flowKey("192.168.1.20", "50123")] != "a1" || ids[flowKey("fd00::5", "40000")] != "b2" || len(ids) != 2 {
-		t.Fatalf("ids = %v", ids)
+	flows := coreFlows(conns)
+	if flows[flowKey("192.168.1.20", "50123")] != (coreFlow{id: "a1"}) || len(flows) != 2 ||
+		flows[flowKey("fd00::5", "40000")] != (coreFlow{id: "b2", list: "video", host: "site.example"}) {
+		t.Fatalf("flows = %v", flows)
 	}
 	for id, want := range map[string]bool{
 		"7a3c9f2e-0b1d-4c5e-9f00-112233445566": true, "ABCDEF": true,

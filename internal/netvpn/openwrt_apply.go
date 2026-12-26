@@ -98,8 +98,10 @@ func (p Plan) Apply(r Runner) (ApplyResult, error) {
 	// the tunnel was attached to whichever zone stood there now, lan included, and committed.
 	attached := false
 	gone := map[string]bool{} // zone refs that no longer list the interface
+	zonesNow := ""
 	if p.StagesFirewall() {
 		fw, err := sh("uci show firewall")
+		zonesNow = fw
 		if err != nil {
 			return res, fmt.Errorf("apply %s: reading firewall config: %w", p.Iface, err)
 		}
@@ -123,6 +125,7 @@ func (p Plan) Apply(r Runner) (ApplyResult, error) {
 	}
 
 	// 3. Write into the staging buffer. Nothing is on disk yet.
+	var commands []string
 	for _, c := range p.Commands {
 		if attached && strings.HasPrefix(c, "uci add_list firewall.") {
 			continue
@@ -130,6 +133,9 @@ func (p Plan) Apply(r Runner) (ApplyResult, error) {
 		if p.skipsDetach(c, gone) {
 			continue
 		}
+		commands = append(commands, c)
+	}
+	for _, c := range asListEdits(zonesNow, commands) {
 		if _, err := sh(c); err != nil {
 			rb := p.revert(sh, &res)
 			return res, errors.Join(fmt.Errorf("apply %s: %q failed%s: %w",

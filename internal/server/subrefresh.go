@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -47,13 +48,36 @@ type subRefreshStatus struct {
 	// takes part once it has refreshed.
 	present map[string]bool
 	origin  string
+	// digests is what each of those entries said (importer.EntryDigest, by ContentKey; 0 when the
+	// answer listed the server twice, differently): the next refresh tells by it that the provider
+	// changed a setting the key leaves out, and not that the operator did.
+	digests map[string]uint64
 }
 
+// subscriptionMaxServers bounds what one answer may add: 8 MiB of short links are tens of thousands of
+// servers, all saved to flash and compiled on every Apply, by a timer with nobody watching. Real
+// subscriptions have tens, the large ones a few hundred.
+const subscriptionMaxServers = 2000
+
+// subscriptionMaxStored bounds what those servers take in profile.json, at some 700 bytes each: the
+// count alone lets each be tens of kilobytes, all of it written to flash.
+const subscriptionMaxStored = 4 << 20
+
 // notePresent stores what a successful refresh listed.
-func (st *subRefreshStatus) notePresent(origin string, present map[string]bool) {
+func (st *subRefreshStatus) notePresent(origin string, present map[string]bool, digests map[string]uint64) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	st.origin, st.present = origin, present
+	st.origin, st.present, st.digests = origin, present, digests
+}
+
+// digestOf is the EntryDigest the last successful refresh of origin listed ck with, 0 when unknown.
+func (st *subRefreshStatus) digestOf(origin, ck string) uint64 {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if origin == "" || st.origin != origin {
+		return 0
+	}
+	return st.digests[ck]
 }
 
 // forget clears what the last attempt reported. A subscription given another link has not been
@@ -64,7 +88,7 @@ func (st *subRefreshStatus) forget() {
 	defer st.mu.Unlock()
 	st.last, st.added, st.err = time.Time{}, 0, ""
 	st.skipped, st.skippedWhy, st.res = 0, "", subRefreshResult{}
-	st.present, st.origin = nil, ""
+	st.present, st.origin, st.digests = nil, "", nil
 }
 
 // listedBy returns the origin of the last successful refresh and whether it listed ck.
@@ -140,6 +164,7 @@ type subRefreshResult struct {
 	GroupSkipped string `json:"group_skipped,omitempty"`
 	groupID      string
 	added        int // endpoints stored as new
+	restated     int // of Updated, those counted in Unchanged already (subMergeExtra.restated)
 	// updatedOff names the endpoints updated in place that stay switched off although this router can
 	// carry the new entry: whether the operator or an earlier refresh switched one off is not recorded,
 	// so the switch is left alone and the refresh says so.
@@ -309,6 +334,9 @@ func (s *Server) refreshSub(ctx context.Context, id string) (added int, err erro
 		return 0, fmt.Errorf("read subscription body: %w", rerr)
 	}
 	parsed, perrs := importer.ParseSubscription(string(b))
+	if len(parsed) > subscriptionMaxServers {
+		return 0, fmt.Errorf("the subscription lists %d servers; WayHop takes at most %d, so none was added", len(parsed), subscriptionMaxServers)
+	}
 	// Per-line parse errors are non-fatal when SOMETHING parsed — a provider mixing in a protocol
 	// this build cannot read should not fail the whole refresh. But a body that yielded NOTHING is
 	// a different outcome entirely, and it used to return (0, nil): the panel then rendered
@@ -347,12 +375,25 @@ func (s *Server) refreshSub(ctx context.Context, id string) (added int, err erro
 		seen[importer.ContentKey(existing[i])] = true
 	}
 	var toAdd []model.Endpoint
+	entries := make(map[string]model.Endpoint, len(split.keep)) // by ContentKey, those stored already
+	digests := make(map[string]uint64, len(split.keep))
+	stored := 0
 	for _, e := range split.keep {
 		if e.ID == "" {
 			continue
 		}
 		ck := importer.ContentKey(e)
 		present[ck] = true
+		d := importer.EntryDigest(e)
+		if first, twice := digests[ck]; !twice {
+			digests[ck] = d
+			if seen[ck] {
+				entries[ck] = e
+			}
+		} else if first != d {
+			digests[ck] = 0 // two entries for one server: neither is a change of the other
+			delete(entries, ck)
+		}
 		if seen[ck] {
 			res.Unchanged++
 			continue // already present by content — additive, never duplicate or overwrite
@@ -360,6 +401,12 @@ func (s *Server) refreshSub(ctx context.Context, id string) (added int, err erro
 		seen[ck] = true // also dedupe within this batch
 		e.Origin = origin
 		toAdd = append(toAdd, e)
+		if b, merr := json.Marshal(e); merr == nil {
+			stored += len(b)
+		}
+		if stored > subscriptionMaxStored {
+			return 0, fmt.Errorf("the subscription's servers take more than %d MiB to store, so none was added", subscriptionMaxStored>>20)
+		}
 	}
 	// A stored endpoint the answer lists is this subscription's from here on, whoever stored it: one
 	// from before origins existed, or from this subscription under an earlier URL (a reset token).
@@ -448,9 +495,43 @@ func (s *Server) refreshSub(ctx context.Context, id string) (added int, err erro
 			toAdd[i].Enabled = false
 			skip(toAdd[i].Name + ": stored disabled: " + p)
 		}
+		// Reality with no usable key would run as plain TLS against a Reality server: never working.
+		if p := model.RealityKeyProblem(&toAdd[i]); toAdd[i].Enabled && p != "" {
+			toAdd[i].Enabled = false
+			skip(toAdd[i].Name + ": stored disabled: " + p)
+		}
 		if toAdd[i].XHTTPHeld {
 			res.XHTTPHeld++
 			res.XHTTPHeldWhy = generator.XHTTPNeedsExtendedReason(coreVer)
+		}
+	}
+	// Entries stored already whose other settings the provider changed: one that both ends must have
+	// alike differs from the stored one, or the entry says something else than at the last refresh.
+	restated, ownInsecure := map[string]model.Endpoint{}, map[string]bool{}
+	for i := range existing {
+		ck := importer.ContentKey(existing[i])
+		e, ok := entries[ck]
+		if !ok || operatorsOwn(existing[i], e) {
+			continue
+		}
+		if was := st.digestOf(origin, ck); importer.AgreedKey(existing[i]) != importer.AgreedKey(e) || (was != 0 && was != digests[ck]) {
+			restated[ck], ownInsecure[ck] = e, !importer.InsecureRestated(was, digests[ck])
+		}
+	}
+	for ck, e := range restated {
+		code, msg := s.gateEndpoint(ctx, e)
+		if code == http.StatusServiceUnavailable {
+			return 0, fmt.Errorf("capabilities are still unknown, so this refresh would be a guess")
+		}
+		if code == 0 {
+			if msg = model.EndpointParamProblem(&e); msg == "" {
+				msg = model.RealityKeyProblem(&e)
+			}
+		}
+		if msg != "" { // the stored one may be in use, and switching it off would fail every Apply
+			delete(restated, ck)
+			digests[ck] = st.digestOf(origin, ck) // still to be taken, and said again
+			skip(e.Name + ": the provider changed its settings, which were not taken: " + msg)
 		}
 	}
 	// Persist everything in ONE write, not one-per-endpoint: a per-endpoint UpsertEndpoint loop
@@ -459,16 +540,16 @@ func (s *Server) refreshSub(ctx context.Context, id string) (added int, err erro
 	// writes nothing (store.Reconcile).
 	if uerr := s.store.Reconcile(func(p *model.Profile) bool {
 		return s.mergeSubscriptionWith(p, c, toAdd, origin, present, filter.keep, prune, &res,
-			subMergeExtra{rejected: split.rejected, infoKeys: split.infoKeys, release: release, namesAreServers: split.namesAreServers,
+			subMergeExtra{rejected: split.rejected, infoKeys: split.infoKeys, release: release, entries: entries, restated: restated, ownInsecure: ownInsecure, namesAreServers: split.namesAreServers,
 				sub: &sub, others: others, handOff: handOff})
 	}); uerr != nil {
 		res.Removed, res.KeptInUse, res.KeptNames, res.Pruned = 0, 0, nil, false
-		res.Updated, res.HeldBack, res.added, res.updatedOff = 0, 0, 0, nil
+		res.Updated, res.HeldBack, res.added, res.updatedOff, res.restated = 0, 0, 0, nil, 0
 		res.Ungrouped, res.FilteredStored, res.XHTTPReleased = 0, 0, 0
 		return 0, fmt.Errorf("persist subscription endpoints: %w", uerr)
 	}
-	res.Unchanged += res.Updated
-	st.notePresent(origin, present)
+	res.Unchanged += res.Updated - res.restated
+	st.notePresent(origin, present, digests)
 	if res.HeldBack > 0 {
 		skip(fmt.Sprintf("%d server(s) the subscription no longer lists were kept: it lists %d now and holds %d from before, "+
 			"which looks like a partial answer. If the provider really dropped them, delete them in Connections",
@@ -521,8 +602,8 @@ func subCollapse(listed, owned int) bool {
 // against p itself, so an edit or another import made in between is neither lost nor doubled.
 //
 //   - A stored endpoint the answer lists takes this origin (see adopt in refreshSubscriptionOnce).
-//   - An entry of toAdd whose id is a stored endpoint of this origin that the answer no longer lists
-//     is the provider changing that entry: a rotated password, another SNI. It is taken into the
+//   - An entry of toAdd whose id, or else address, is a stored endpoint's of this origin that the
+//     answer no longer lists is the provider changing that entry: a rotated password, another SNI. It is taken into the
 //     stored endpoint (importer.Reimport), which keeps its id, name and switch, so the group or rule
 //     that names it follows the new settings instead of staying on a copy that can no longer log in.
 //     This cannot overwrite an operator's edit: saving one that changes what an endpoint dials drops
@@ -541,6 +622,13 @@ func (s *Server) mergeSubscription(p *model.Profile, c config.Config, toAdd []mo
 	return s.mergeSubscriptionWith(p, c, toAdd, origin, present, wanted, prune, res, subMergeExtra{})
 }
 
+// operatorsOwn reports a stored connection that is the same server as a subscription's entry with a
+// setting both ends must have alike changed by the operator: the edit took its origin (saveEndpoint),
+// and a refresh neither adopts it nor puts the provider's value back.
+func operatorsOwn(have, entry model.Endpoint) bool {
+	return have.Origin == "" && importer.AgreedKey(have) != importer.AgreedKey(entry)
+}
+
 // subMergeExtra is what mergeSubscriptionWith takes beyond mergeSubscription.
 type subMergeExtra struct {
 	// rejected are the ContentKeys of the answer's entries left out as info entries or by the filter
@@ -552,6 +640,12 @@ type subMergeExtra struct {
 	// release maps the id of a held XHTTP endpoint the core can now carry to the ContentKey it was
 	// checked with; it is switched on only while it is still that, and still held.
 	release map[string]string
+	// entries are the answer's entries, by ContentKey, that were stored already; restated those of them
+	// whose provider changed a setting the key leaves out.
+	entries, restated map[string]model.Endpoint
+	// ownInsecure are the restated entries whose certificate-check switch the provider did not touch:
+	// the stored one stays, so a new fingerprint does not turn off checks the operator turned on.
+	ownInsecure map[string]bool
 	// namesAreServers is subSplit.namesAreServers: a stored endpoint's name then decides nothing.
 	namesAreServers bool
 	// sub is the subscription refreshed; nil is c.Subscription.
@@ -578,7 +672,9 @@ func (x subMergeExtra) targetGroup(c config.Config) string {
 //   - the endpoints subStoredReject names are taken out of the fastest and in-order groups, unless a
 //     group would be left empty, and with removal on they are removed like dropped ones (unless
 //     anything else uses them); with removal off they are counted;
-//   - the held XHTTP endpoints of x.release are switched on and join the target group.
+//   - the held XHTTP endpoints of x.release are switched on and join the target group;
+//   - the entries of x.restated are taken into this subscription's stored endpoints of the same
+//     content, as a changed password is.
 func (s *Server) mergeSubscriptionWith(p *model.Profile, c config.Config, toAdd []model.Endpoint, origin string,
 	present map[string]bool, wanted func(model.Endpoint) bool, prune bool, res *subRefreshResult, x subMergeExtra) bool {
 	changed := false
@@ -588,6 +684,9 @@ func (s *Server) mergeSubscriptionWith(p *model.Profile, c config.Config, toAdd 
 		ck := importer.ContentKey(p.Endpoints[i])
 		live[ck] = true
 		byID[p.Endpoints[i].ID] = i
+		if e, ok := x.entries[ck]; ok && operatorsOwn(p.Endpoints[i], e) {
+			continue
+		}
 		if origin != "" && (present[ck] || x.infoKeys[ck]) && p.Endpoints[i].Origin != origin && !x.others[p.Endpoints[i].Origin] {
 			p.Endpoints[i].Origin = origin
 			changed = true
@@ -606,36 +705,91 @@ func (s *Server) mergeSubscriptionWith(p *model.Profile, c config.Config, toAdd 
 	if len(released) > 0 {
 		addToTargetGroup(p, x.targetGroup(c), released, res)
 	}
+	for i := range p.Endpoints {
+		old := p.Endpoints[i]
+		ck := importer.ContentKey(old)
+		e, ok := x.restated[ck]
+		if !ok || origin == "" || old.Origin != origin {
+			continue
+		}
+		upd := importer.Reimport(old, e)
+		upd.Origin = origin
+		if x.ownInsecure[ck] && upd.TLS != nil && old.TLS != nil && upd.TLS.Insecure != old.TLS.Insecure {
+			tls := *upd.TLS
+			tls.Insecure, upd.TLS = old.TLS.Insecure, &tls
+		}
+		if importer.ContentKey(upd) != ck || importer.SameEndpoint(upd, old) {
+			continue
+		}
+		p.Endpoints[i] = upd
+		res.Updated++
+		res.restated++
+		changed = true
+	}
 	if ungroupRejected(p, origin, x.rejected, present, !x.namesAreServers, res) {
 		changed = true
 	}
+	// take puts entry e, which the answer lists for the first time, into this subscription's stored
+	// endpoint i, which it no longer lists.
+	take := func(i int, e model.Endpoint) bool {
+		old, ck := p.Endpoints[i], importer.ContentKey(e)
+		// Switched on only as the stored one is: one this router cannot carry (e.Enabled false)
+		// must not switch off an endpoint a group or a rule may name, which no Apply would pass.
+		if origin == "" || old.Origin != origin || present[importer.ContentKey(old)] || (old.Enabled && !e.Enabled) {
+			return false
+		}
+		upd := importer.Reimport(old, e)
+		upd.Origin = origin
+		if importer.ContentKey(upd) != ck { // the next refresh would not know it again
+			return false
+		}
+		if !old.Enabled && e.Enabled {
+			res.updatedOff = append(res.updatedOff, upd.Name)
+		}
+		p.Endpoints[i] = upd
+		live[ck] = true
+		res.Updated++
+		changed = true
+		return true
+	}
 	var fresh []model.Endpoint
 	for _, e := range toAdd {
-		ck := importer.ContentKey(e)
-		if live[ck] {
+		if live[importer.ContentKey(e)] {
 			continue // stored by another way since this refresh read the profile
 		}
-		if i, ok := byID[e.ID]; ok && origin != "" {
-			old := p.Endpoints[i]
-			// Switched on only as the stored one is: one this router cannot carry (e.Enabled false)
-			// must not switch off an endpoint a group or a rule may name, which no Apply would pass.
-			if old.Origin == origin && !present[importer.ContentKey(old)] && (e.Enabled || !old.Enabled) {
-				upd := importer.Reimport(old, e)
-				upd.Origin = origin
-				if importer.ContentKey(upd) == ck { // else the next refresh would not know it again
-					if !old.Enabled && e.Enabled {
-						res.updatedOff = append(res.updatedOff, upd.Name)
-					}
-					p.Endpoints[i] = upd
-					live[ck] = true
-					res.Updated++
-					changed = true
-					continue
-				}
-			}
+		if i, ok := byID[e.ID]; ok && take(i, e) {
+			continue
 		}
 		fresh = append(fresh, e)
 	}
+	// An endpoint whose own id another connection holds is stored under a number ("-2"), so the entry's
+	// id finds that other one. It is then this subscription's endpoint at the same address that the
+	// answer no longer lists, where there is exactly one, and one entry for it.
+	address := func(e model.Endpoint) string {
+		if e.Server == "" {
+			return "" // a realm connection
+		}
+		return strings.ToLower(fmt.Sprintf("%s|%s|%d", e.Protocol, e.Server, e.Port))
+	}
+	lost, news := map[string][]int{}, map[string]int{}
+	if len(fresh) > 0 && origin != "" {
+		for i, e := range p.Endpoints {
+			if e.Origin == origin && !present[importer.ContentKey(e)] {
+				lost[address(e)] = append(lost[address(e)], i)
+			}
+		}
+	}
+	for _, e := range fresh {
+		news[address(e)]++
+	}
+	left := fresh[:0]
+	for _, e := range fresh {
+		if at := address(e); at != "" && news[at] == 1 && len(lost[at]) == 1 && take(lost[at][0], e) {
+			continue
+		}
+		left = append(left, e)
+	}
+	fresh = left
 	// What the removal guard compares (subCollapse): the servers the answer lists, and the stored
 	// ones of this subscription the filter still asks for. One the answer lists is asked for whatever
 	// its stored name says: the operator may have renamed it out of the filter's reach.
@@ -849,38 +1003,76 @@ func addToTargetGroup(p *model.Profile, target string, toAdd []model.Endpoint, r
 // adds newly-rotated endpoints, when the user has opted in (Subscription.RefreshHours
 // > 0 and a URL is set). It ticks hourly and re-reads config each tick so a Settings
 // change takes effect without a restart; an actual refresh runs only once the configured
-// interval has elapsed (and once promptly on the first eligible tick). No-op in demo mode.
+// interval has elapsed (and once promptly on the first eligible tick), or sooner after one
+// that failed (subAttempt.due). No-op in demo mode.
 func (s *Server) SubscriptionRefreshLoop(ctx context.Context) {
 	t := time.NewTicker(1 * time.Hour)
 	defer t.Stop()
-	lastRefresh := map[string]time.Time{} // per subscription ID; absent until its first refresh runs
+	tried := map[string]subAttempt{} // per subscription ID; absent until its first refresh runs
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
 		}
-		c := s.config()
-		if c.Demo { // must not touch host state / make network calls in demo mode
+		s.subRefreshTick(ctx, tried, time.Now())
+	}
+}
+
+// subAttempt is the loop's last refresh of one subscription.
+type subAttempt struct {
+	at    time.Time
+	fails int // how many in a row failed, this one included
+}
+
+// subTickSlack lets a tick that comes a moment early count as the full interval: waiting for the next
+// one adds an hour, which doubles an hourly refresh.
+const subTickSlack = 5 * time.Minute
+
+// due reports whether a subscription refreshed every interval is to be asked at now. One that failed is
+// asked again after an hour, then two, four and so on up to its interval: a provider that was down, or
+// a router that was offline, for a minute otherwise kept a rotated password out for a day, or a week.
+func (a subAttempt) due(now time.Time, every time.Duration) bool {
+	if a.at.IsZero() {
+		return true
+	}
+	if a.fails > 0 && a.fails < 9 { // 1 h << 7 is under the longest interval, a week
+		if soon := time.Hour << (a.fails - 1); soon < every {
+			every = soon
+		}
+	}
+	return now.Sub(a.at) >= every-subTickSlack
+}
+
+// subRefreshTick is one tick of SubscriptionRefreshLoop.
+func (s *Server) subRefreshTick(ctx context.Context, tried map[string]subAttempt, now time.Time) {
+	c := s.config()
+	if c.Demo { // must not touch host state / make network calls in demo mode
+		return
+	}
+	on := map[string]bool{}
+	for _, sub := range c.SubList() {
+		if sub.RefreshHours <= 0 || sub.URL == "" {
+			continue // refresh disabled or nothing to refresh
+		}
+		id := config.SubIDOf(sub)
+		on[id] = true
+		last := tried[id]
+		if !last.due(now, time.Duration(sub.RefreshHours)*time.Hour) {
 			continue
 		}
-		for _, sub := range c.SubList() {
-			if sub.RefreshHours <= 0 || sub.URL == "" {
-				continue // refresh disabled or nothing to refresh
-			}
-			id := config.SubIDOf(sub)
-			now := time.Now()
-			interval := time.Duration(sub.RefreshHours) * time.Hour
-			if last, ok := lastRefresh[id]; ok && now.Sub(last) < interval {
-				continue // not due yet
-			}
-			n, err := s.refreshSub(ctx, id)
-			lastRefresh[id] = now
-			if err != nil {
-				log.Printf("subscription refresh (%s): %s", subLogName(sub), redactSubscriptionError(err.Error()))
-				continue
-			}
-			log.Printf("subscription refresh (%s): +%d endpoints", subLogName(sub), n)
+		n, err := s.refreshSub(ctx, id)
+		if err != nil {
+			tried[id] = subAttempt{at: now, fails: last.fails + 1}
+			log.Printf("subscription refresh (%s): %s", subLogName(sub), redactSubscriptionError(err.Error()))
+			continue
+		}
+		tried[id] = subAttempt{at: now}
+		log.Printf("subscription refresh (%s): +%d endpoints", subLogName(sub), n)
+	}
+	for id := range tried {
+		if !on[id] {
+			delete(tried, id)
 		}
 	}
 }
@@ -899,26 +1091,26 @@ func subLogName(sub config.Subscription) string {
 func (s *Server) handleSubAutoRefresh(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Sub   string `json:"sub"` // "" = the first
-		Hours int    `json:"hours"`
+		Hours *int   `json:"hours"`
 	}
 	if err := decodeJSONBody(r.Body, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	if body.Hours < 0 || body.Hours > 168 {
+	if body.Hours == nil || *body.Hours < 0 || *body.Hours > 168 {
 		writeErr(w, http.StatusBadRequest, "hours must be between 0 (off) and 168 (one week)")
 		return
 	}
 	url := ""
 	if err := s.editSub(body.Sub, func(sub *config.Subscription) {
-		sub.RefreshHours = body.Hours
+		sub.RefreshHours = *body.Hours
 		url = sub.URL
 	}); err != nil {
 		writeSubEditErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"refresh_hours": body.Hours,
+		"refresh_hours": *body.Hours,
 		"configured":    url != "",
 		"source":        redactSubscriptionSource(url),
 	})
@@ -965,25 +1157,33 @@ func (s *Server) handleSubRefreshNow(w http.ResponseWriter, r *http.Request) {
 // on (config.Subscription.Prune).
 func (s *Server) handleSubOptions(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Sub         string `json:"sub"` // "" = the first
-		Include     string `json:"include"`
-		Exclude     string `json:"exclude"`
-		MatchServer bool   `json:"match_server"`
-		Prune       *bool  `json:"prune"`
+		Sub         string  `json:"sub"` // "" = the first
+		Include     *string `json:"include"`
+		Exclude     *string `json:"exclude"`
+		MatchServer *bool   `json:"match_server"`
+		Prune       *bool   `json:"prune"`
 	}
 	if err := decodeJSONBody(r.Body, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	next := config.Subscription{Include: strings.TrimSpace(body.Include), Exclude: strings.TrimSpace(body.Exclude),
-		MatchServer: body.MatchServer}
+	// What is left out stays as saved: {"prune":true} alone dropped the filter, and the next refresh
+	// brought in every server it had kept out.
+	next := config.Subscription{Include: strings.TrimSpace(sentOr(body.Include, "")), Exclude: strings.TrimSpace(sentOr(body.Exclude, ""))}
 	if _, err := compileSubFilter(next); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	prune := false
 	if err := s.editSub(body.Sub, func(sub *config.Subscription) {
-		sub.Include, sub.Exclude, sub.MatchServer = next.Include, next.Exclude, next.MatchServer
+		if body.Include != nil {
+			sub.Include = next.Include
+		}
+		if body.Exclude != nil {
+			sub.Exclude = next.Exclude
+		}
+		sub.MatchServer = sentOr(body.MatchServer, sub.MatchServer)
+		next = *sub
 		if body.Prune != nil {
 			v := *body.Prune
 			sub.Prune = &v
@@ -1002,14 +1202,18 @@ func (s *Server) handleSubOptions(w http.ResponseWriter, r *http.Request) {
 // and Settings > Automation switches it off. A manual group is refused: it never takes servers by itself.
 func (s *Server) handleSubTarget(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Sub   string `json:"sub"` // "" = the first
-		Group string `json:"group"`
+		Sub   string  `json:"sub"`   // "" = the first
+		Group *string `json:"group"` // "" = no group
 	}
 	if err := decodeJSONBody(r.Body, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	id := strings.TrimSpace(body.Group)
+	if body.Group == nil {
+		writeErr(w, http.StatusBadRequest, `"group" must name a group, or be "" for none`)
+		return
+	}
+	id := strings.TrimSpace(*body.Group)
 	if id != "" {
 		p := s.store.Profile()
 		g := p.GroupByID(id)

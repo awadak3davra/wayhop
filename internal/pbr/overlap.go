@@ -85,3 +85,42 @@ func (pl *Plan) Overlaps() []Overlap {
 	}
 	return out
 }
+
+// HeldExemptions names the zones that send chosen devices to the provider while a kill-switched zone holds
+// some of the same addresses: that zone is emitted later, so those devices follow it there.
+func (pl *Plan) HeldExemptions() []string {
+	wan, held := map[string]bool{}, map[string]bool{}
+	for _, e := range pl.Egresses {
+		wan[e.Tag] = e.Kind == EgressWAN
+		held[e.Tag] = e.Kind == EgressInterface && e.FailClosed
+	}
+	var out []string
+	for i, z := range pl.Zones {
+		if !z.SrcScoped || !wan[z.EgressTag] || len(z.V4)+len(z.V6) == 0 {
+			continue
+		}
+		own := newPrefixSet(z.V4, z.V6)
+		for _, w := range pl.Zones[i+1:] {
+			if held[w.EgressTag] && !w.SrcScoped && own.meets(newPrefixSet(w.V4, w.V6)) {
+				out = append(out, z.Name)
+				break
+			}
+		}
+	}
+	return out
+}
+
+// meets reports whether some prefix of one set lies inside a prefix of the other.
+func (s prefixSet) meets(o prefixSet) bool {
+	for p := range s {
+		if o.covers(p) {
+			return true
+		}
+	}
+	for p := range o {
+		if s.covers(p) {
+			return true
+		}
+	}
+	return false
+}

@@ -64,6 +64,7 @@ type watcher struct {
 	memAlerted  bool
 	diskLow     int
 	diskAlerted bool
+	updateTold  int64 // the update result told last
 	countdownAt time.Time
 	// window is the test Apply the open apply message is about (its Keep / Roll back name it), "" when
 	// none is open or its name is not known yet. A second Test inside a running window supersedes it
@@ -121,7 +122,7 @@ func (w *watcher) step(now time.Time, p Pulse, log EventLog, status func() Statu
 		// daemon retries boot's rollback as it starts, so its failure can land before the bot's first
 		// look and would never be told; and a restart lost any memory of having told an older one.
 		w.prev.FailSafe.RollbackOutstanding = false
-		return nil
+		return w.update(now, p)
 	}
 	snap := &lazyStatus{get: status}
 	var out []Alert
@@ -218,8 +219,20 @@ func (w *watcher) step(now time.Time, p Pulse, log EventLog, status func() Statu
 	out = append(out, w.apply(now, p)...)
 	out = append(out, w.memory(now, p)...)
 	out = append(out, w.disk(now, p)...)
+	out = append(out, w.update(now, p)...)
 	w.prev = p
 	return out
+}
+
+// update tells an update that was rolled back or failed. The result lands seconds after a start, often
+// before the bot's first look, so that look tells it too.
+func (w *watcher) update(now time.Time, p Pulse) []Alert {
+	if p.Update.Say == nil || p.Update.At == w.updateTold {
+		return nil
+	}
+	w.updateTold = p.Update.At
+	say := p.Update.Say
+	return []Alert{simpleAlert(KindUpdates, SevWarning, now, func(lang string) string { return "⚠️ " + esc(say(lang)) })}
 }
 
 // markEvents records evs, the whole log as read this step, as handled. Keys of events that have
@@ -1022,11 +1035,11 @@ func bootAlert(b BootInfo, now time.Time) Alert {
 	default:
 		text = func(lang string) string { return T(lang, "al.boot.restart", esc(b.Version)) }
 	}
-	if b.UpdateNote != "" {
+	if b.UpdateNote != nil {
 		// The restart was the update supervisor putting the previous build back: say so with it.
 		sev = SevWarning
 		inner := text
-		text = func(lang string) string { return inner(lang) + "\n" + T(lang, "up.lastnote", esc(b.UpdateNote)) }
+		text = func(lang string) string { return inner(lang) + "\n" + "⚠️ " + esc(b.UpdateNote(lang)) }
 	}
 	return simpleAlert(KindBoot, sev, now, text)
 }

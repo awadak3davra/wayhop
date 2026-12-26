@@ -402,6 +402,9 @@ type routeHintBody struct {
 	Key  string `json:"key"`
 	List string `json:"list"`
 	Off  *bool  `json:"off"`
+	// Restore takes Key off the set-aside list again: the Undo of "Set aside" (QA-247), which had no
+	// way back short of editing config.json.
+	Restore bool `json:"restore"`
 }
 
 func readRouteHintBody(w http.ResponseWriter, r *http.Request) (routeHintBody, bool) {
@@ -506,8 +509,8 @@ func (s *Server) handleRouteHintAdd(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"added": added, "note": "review and Apply to activate"})
 }
 
-// handleRouteHintIgnore (POST /api/routehints/ignore) sets a hint aside for good, or with off set,
-// switches the hints off or on.
+// handleRouteHintIgnore (POST /api/routehints/ignore) sets a hint aside for good, with restore set
+// takes it back, or with off set, switches the hints off or on.
 func (s *Server) handleRouteHintIgnore(w http.ResponseWriter, r *http.Request) {
 	b, ok := readRouteHintBody(w, r)
 	if !ok {
@@ -529,7 +532,9 @@ func (s *Server) handleRouteHintIgnore(w http.ResponseWriter, r *http.Request) {
 	if b.Off != nil {
 		next.Off = *b.Off
 	}
-	if b.Key != "" && !slices.Contains(next.Ignore, b.Key) {
+	if b.Key != "" && b.Restore {
+		next.Ignore = slices.DeleteFunc(next.Ignore, func(k string) bool { return k == b.Key })
+	} else if b.Key != "" && !slices.Contains(next.Ignore, b.Key) {
 		if len(next.Ignore) >= config.MaxRouteHintIgnore {
 			writeErr(w, http.StatusBadRequest, "the set-aside list is full")
 			return

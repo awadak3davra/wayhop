@@ -110,11 +110,11 @@ func TestKeeneticOverlapPreflight(t *testing.T) {
 		}
 		return nil
 	}
-	if keeneticOverlapPreflight(prof, false, live) != nil {
+	if keeneticOverlapPreflight(prof, false, live, nil) != nil {
 		t.Fatal("findings off the kernel plane")
 	}
 	got := map[string]platform.Unsupported{}
-	for _, u := range keeneticOverlapPreflight(prof, true, live) {
+	for _, u := range keeneticOverlapPreflight(prof, true, live, nil) {
 		got[u.Setting] = u
 	}
 	for _, want := range []string{
@@ -131,9 +131,20 @@ func TestKeeneticOverlapPreflight(t *testing.T) {
 	if u := got[findingOverlap+":cidr-refilter:rl-cascade"]; !strings.Contains(u.Reason, `"rl-cascade" wins`) {
 		t.Errorf("winner not named: %s", u.Reason)
 	}
-	for _, f := range evaluatePlanFindings(platform.CapabilitySet{}, keeneticOverlapPreflight(prof, true, live)) {
+	findings := evaluatePlanFindings(platform.CapabilitySet{}, keeneticOverlapPreflight(prof, true, live, nil))
+	for _, f := range findings {
 		if f.Blocks != platform.BlocksNothing {
 			t.Errorf("%s blocks", f.Setting)
+		}
+	}
+	// The panel gets sentences it can translate, with the lists' names; the composed account is the
+	// technical detail. It got the English one, with ids and "Requested: 1; effective: degraded".
+	for _, f := range foldFindings(findings, nil) {
+		if f.Tech == "" || strings.Contains(f.Detail, "Requested:") || strings.Contains(f.Detail, "address ranges of") || strings.Contains(strings.Join(f.Items, " "), "routing_list.") {
+			t.Errorf("what the panel shows for %s: %+v", f.ID, f)
+		}
+		if f.Code == "LIST_OVERLAP" && (len(f.Args) != 3 || !strings.Contains(f.DetailTpl, "{1}") || strings.Contains(f.Detail, "{")) {
+			t.Errorf("the overlap's values: %+v", f)
 		}
 	}
 }
@@ -201,6 +212,7 @@ func TestKeeneticPostcheck_HandoffOutputSide(t *testing.T) {
 	healthy := func() *handoffRouter {
 		r := &handoffRouter{keeneticFakeRouter: healthyKeeneticRouter(art),
 			route409: "default dev lo scope link \n"}
+		r.filterForward += "-A FORWARD -i br+ -o " + pbr.HandoffIfaceDefault + " -j ACCEPT\n"
 		r.mangle4 += "-A OUTPUT -m mark --mark 0x10000000/0x10000000 -j " + ch + "\n" +
 			"-A " + ch + " -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000\n"
 		return r

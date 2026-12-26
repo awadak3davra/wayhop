@@ -2,11 +2,16 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -45,31 +50,9 @@ func (s *Server) handleServers(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid server JSON")
 		return
 	}
-	if !netdiag.ValidTarget(sv.Host) {
-		writeErr(w, http.StatusBadRequest, "enter a valid host or IP")
+	if why := savedServerProblem(&sv); why != "" {
+		writeErr(w, http.StatusBadRequest, why)
 		return
-	}
-	if sv.User != "" && !netdiag.ValidTarget(sv.User) {
-		writeErr(w, http.StatusBadRequest, "enter a valid SSH user")
-		return
-	}
-	if sv.Port == 0 {
-		// 0 means "not supplied": the panel sends `parseInt(field) || 22`, and an imported
-		// config may omit the field entirely. Default it before the range check below, so
-		// an absent port stays a convenience rather than becoming a validation error.
-		sv.Port = 22
-	}
-	if sv.Port < 1 || sv.Port > 65535 {
-		// Host and user are validated above; the port was not, so anything an int could hold
-		// was stored verbatim — -1, 65536 and 4294967296 all came back 200 "Server saved".
-		// Nothing downstream re-checks it either, so the first sign of trouble was a dial
-		// failing much later, during provisioning, with an error that named neither the field
-		// nor the value. Reject it where the user can still see which field is wrong.
-		writeErr(w, http.StatusBadRequest, "enter an SSH port between 1 and 65535")
-		return
-	}
-	if sv.User == "" {
-		sv.User = "root"
 	}
 	if sv.ID == "" {
 		// An add (no id). One for a host:port already saved used to overwrite that record's name and
@@ -118,9 +101,6 @@ func (s *Server) handleServers(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if sv.Name == "" {
-		sv.Name = sv.Host
-	}
 	if sv.Installed == nil {
 		sv.Installed = []string{}
 	}
@@ -129,6 +109,46 @@ func (s *Server) handleServers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, sv)
+}
+
+// validServerID is the ids WayHop makes ("srv-" and the host): one is a segment of the address that
+// deletes the server, so a "/", a space or a lone dot would make a record nothing can remove.
+var validServerID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,299}$`)
+
+// savedServerProblem fills in what a saved server may leave out (port 22, root, the host as its name)
+// and says what is wrong with the rest, "" when nothing is. The form and a backup go through it alike: a
+// backup's servers used to be stored as they came.
+func savedServerProblem(sv *serverstore.Server) string {
+	if !netdiag.ValidTarget(sv.Host) {
+		return "enter a valid host or IP"
+	}
+	if sv.User != "" && !netdiag.ValidTarget(sv.User) {
+		return "enter a valid SSH user"
+	}
+	if sv.Port == 0 {
+		// 0 means "not supplied": the panel sends `parseInt(field) || 22`, and an imported
+		// config may omit the field entirely. Default it before the range check below, so
+		// an absent port stays a convenience rather than becoming a validation error.
+		sv.Port = 22
+	}
+	if sv.Port < 1 || sv.Port > 65535 {
+		// Host and user are validated above; the port was not, so anything an int could hold
+		// was stored verbatim — -1, 65536 and 4294967296 all came back 200 "Server saved".
+		// Nothing downstream re-checks it either, so the first sign of trouble was a dial
+		// failing much later, during provisioning, with an error that named neither the field
+		// nor the value. Reject it where the user can still see which field is wrong.
+		return "enter an SSH port between 1 and 65535"
+	}
+	if sv.ID != "" && !validServerID.MatchString(sv.ID) {
+		return "the server's id may hold letters, digits, dots, dashes and underscores only"
+	}
+	if sv.User == "" {
+		sv.User = "root"
+	}
+	if sv.Name == "" {
+		sv.Name = sv.Host
+	}
+	return ""
 }
 
 func (s *Server) handleDeleteServer(w http.ResponseWriter, r *http.Request) {
@@ -230,6 +250,7 @@ type provisionReq struct {
 	User      string   `json:"user"`
 	Password  string   `json:"password"`
 	Key       string   `json:"key"`
+	HostKey   string   `json:"host_key"` // the fingerprint confirmed in the panel (handleServerHostKey)
 	Protocols []string `json:"protocols"`
 }
 
@@ -242,10 +263,9 @@ func (s *Server) handleServerProvision(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	// A saved server supplies host/user; the request still carries the creds.
 	if b.ServerID != "" {
 		if sv, ok := s.servers.Get(b.ServerID); ok {
-			b.Host, b.Port, b.User = sv.Host, sv.Port, sv.User
+			b.Host, b.Port, b.User = savedAddress(sv, b.Port, b.User)
 			if b.Name == "" {
 				b.Name = sv.Name
 			}
@@ -320,6 +340,10 @@ func (s *Server) runProvision(job *initserver.Job, b provisionReq) {
 		return
 	}
 
+	// What comes back is the server's word, and a server can be someone else's by now: one connection or
+	// link for each protocol asked for, to this very host, and never over a connection to another one.
+	configs, links = s.askedOnly(job, b, configs, links)
+
 	added := []string{}       // endpoint ids created (for the job result + count)
 	addedProtos := []string{} // protocol ids that ACTUALLY provisioned (config parsed + imported)
 	for _, tc := range configs {
@@ -336,6 +360,11 @@ func (s *Server) runProvision(job *initserver.Job, b provisionReq) {
 			job.Fail("could not parse the "+label+" client config", sanitizeLinkErr(tc.Config))
 			continue
 		}
+		if !sameHost(ep.Server, b.Host) {
+			job.Fail("the "+label+" client config names another server", "The server answered with a connection to "+strconv.Quote(ep.Server)+" instead of itself. It was not added; check that server.")
+			continue
+		}
+		ep.ID = s.freeEndpointID(*ep)
 		ep.Name = name + " · " + label
 		// The installer's self-signed certificate is checked by the pins it printed beside the link,
 		// not accepted unchecked; a pin that is not a SHA-256 hash was left out, and is said so.
@@ -428,12 +457,14 @@ func (s *Server) provisionReal(ctx context.Context, job *initserver.Job, b provi
 
 	job.Start("Install " + strings.Join(protoNames(b.Protocols), " + "))
 	script := initserver.BuildScriptPinned(b.Protocols, b.Host, s.singBoxPin(ctx, ""), s.config().Updater.Mirrors...)
-	creds := initserver.Creds{Host: b.Host, Port: b.Port, User: b.User, Password: b.Password, Key: b.Key, KnownHostsFile: s.sshKnownHostsPath()}
+	creds := initserver.Creds{Host: b.Host, Port: b.Port, User: b.User, Password: b.Password, Key: b.Key, KnownHostsFile: s.sshKnownHostsPath(), HostKey: b.HostKey}
 	out, ran, err := initserver.Provision(ctx, creds, script)
 	if !ran {
-		job.Fail("auto-provision unavailable on this router",
-			"The router needs the ssh client (and sshpass for password auth). Install them, or use Preview script and run it on the server yourself.")
+		job.Fail(noSignIn, "Enter the SSH password or key, or use Preview script and run it on the server yourself.")
 		job.Logf("one-liner: %s", initserver.OneLiner(creds))
+		return "", false
+	}
+	if signInStopped(job, err) {
 		return "", false
 	}
 	if tl := tail(redactSecrets(out), 1200); tl != "" {
@@ -445,6 +476,58 @@ func (s *Server) provisionReal(ctx context.Context, job *initserver.Job, b provi
 	}
 	job.OK("installer finished")
 	return out, true
+}
+
+// hardenKeyKept is how long a generated key stays readable in its job: long enough to download it.
+const hardenKeyKept = 15 * time.Minute
+
+// askedOnly keeps the first config and the first link of each protocol the setup asked for. 4 MiB of
+// installer output holds tens of thousands of short links, each with a QR code or a profile write.
+func (s *Server) askedOnly(job *initserver.Job, b provisionReq, configs []initserver.TaggedConfig, links []initserver.ShareLink) ([]initserver.TaggedConfig, []initserver.ShareLink) {
+	seen, dropped := map[string]bool{}, 0
+	wanted := func(kind, proto string) bool {
+		if !slices.Contains(b.Protocols, proto) || seen[kind+proto] {
+			dropped++
+			return false
+		}
+		seen[kind+proto] = true
+		return true
+	}
+	configs = slices.DeleteFunc(slices.Clone(configs), func(c initserver.TaggedConfig) bool { return !wanted("config ", c.Proto) })
+	links = slices.DeleteFunc(slices.Clone(links), func(l initserver.ShareLink) bool { return !wanted("link ", l.Proto) })
+	if dropped > 0 {
+		job.Logf("%d more connection(s) in the server's answer were not asked for and were left out", dropped)
+	}
+	return configs, links
+}
+
+// sameHost compares two spellings of a host: case, a trailing dot, an IPv6 address's brackets and form.
+func sameHost(a, b string) bool {
+	norm := func(h string) string {
+		h = strings.ToLower(strings.TrimSuffix(strings.Trim(strings.TrimSpace(h), "[]"), "."))
+		if ip := net.ParseIP(h); ip != nil {
+			return ip.String()
+		}
+		return h
+	}
+	return norm(a) == norm(b)
+}
+
+// freeEndpointID is ep's id, or the next free one when the id belongs to a connection to another server:
+// ids are made of the host with every other character turned into a dash, so vpn-a.example and
+// vpn.a.example share one, and storing would replace the other server's connection in every group and list.
+func (s *Server) freeEndpointID(ep model.Endpoint) string {
+	taken := map[string]string{}
+	for _, e := range s.store.Profile().Endpoints {
+		taken[e.ID] = e.Server
+	}
+	id := ep.ID
+	for n := 2; ; n++ {
+		if server, has := taken[id]; !has || sameHost(server, ep.Server) {
+			return id
+		}
+		id = ep.ID + "-" + strconv.Itoa(n)
+	}
 }
 
 // provisionDemo simulates the whole pipeline (no SSH) so the flow + console can be
@@ -513,6 +596,93 @@ func (s *Server) saveProvisionedServer(job *initserver.Job, b provisionReq, inst
 	}
 }
 
+// ---- the server's host key, before anything is sent to it ----
+
+// noSignIn is a job started with neither a password nor a key.
+const noSignIn = "nothing to sign in with"
+
+// hostKeyStopped reports a sign-in that ended at the server's host key. The panel asks about the key
+// before it starts a job, so this is a key that changed in between, or a caller that did not ask.
+func hostKeyStopped(job *initserver.Job, err error) bool {
+	var hk *initserver.HostKeyError
+	if !errors.As(err, &hk) {
+		return false
+	}
+	for _, k := range hk.Known {
+		job.Logf("host key before: %s %s", k.Type, k.Fingerprint)
+	}
+	job.Logf("host key now: %s %s", hk.Seen.Type, hk.Seen.Fingerprint)
+	if len(hk.Known) > 0 {
+		job.Fail("the server's host key has changed", "Nothing was sent to it. Start again and compare the key: go on only if the server was reinstalled.")
+	} else {
+		job.Fail("the server's host key is not confirmed", "Nothing was sent to it. Start again and confirm the key.")
+	}
+	return true
+}
+
+// signInStopped reports a sign-in that did not get in, each reason in its own words, and says whether
+// that is what err was.
+func signInStopped(job *initserver.Job, err error) bool {
+	switch {
+	case hostKeyStopped(job, err):
+	case errors.Is(err, initserver.ErrSignInRefused):
+		job.Fail("the server refused the sign-in", "Check the user name and the password or key. Many servers do not let root in with a password.")
+	case errors.Is(err, initserver.ErrNoAnswer):
+		job.Fail("no SSH server answered", "Confirm the server is up, the port is right, and no firewall blocks it. Use Check reachability first.")
+	case errors.Is(err, initserver.ErrKeyLocked):
+		job.Fail("the private key is protected with a passphrase", "WayHop cannot enter it. Use a key without a passphrase, or the password.")
+	case errors.Is(err, initserver.ErrKeyUnreadable):
+		job.Fail("the private key could not be read", "Paste the whole private key, from its -----BEGIN line to its -----END line.")
+	default:
+		return false
+	}
+	return true
+}
+
+// handleServerHostKey asks a server for its host key, before the panel sends it anything secret. The
+// answer says whether the key is the one on file, a new one, or another one than before; the panel
+// shows the last two and sends the confirmed fingerprint back with the sign-in.
+func (s *Server) handleServerHostKey(w http.ResponseWriter, r *http.Request) {
+	var b hardenReq
+	if err := decodeJSONBody(r.Body, &b); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if b.User == "" {
+		b.User = "root" // not used: nobody signs in here
+	}
+	if !s.resolveHardenTarget(&b) {
+		writeErr(w, http.StatusBadRequest, "enter a valid host or IP")
+		return
+	}
+	seen, known, err := s.scanHostKey(r.Context(), initserver.Creds{Host: b.Host, Port: b.Port, User: b.User, KnownHostsFile: s.sshKnownHostsPath()})
+	if err != nil {
+		log.Printf("host key of %s: %v", net.JoinHostPort(b.Host, itoa(b.Port)), err)
+		writeErr(w, http.StatusBadGateway, "no SSH server answered: check the address and the port")
+		return
+	}
+	state := "new"
+	if slices.Contains(known, seen) {
+		state = "known"
+	} else if len(known) > 0 {
+		state = "changed"
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"state": state, "host": b.Host, "port": b.Port, "key": seen, "known": known})
+}
+
+func (s *Server) scanHostKey(ctx context.Context, c initserver.Creds) (initserver.HostKey, []initserver.HostKey, error) {
+	if !s.config().Demo {
+		return initserver.ScanHostKey(ctx, c)
+	}
+	// The demo signs in nowhere: a made-up key, new the first time it is asked for.
+	sum := sha256.Sum256([]byte("demo host key " + c.Host))
+	k := initserver.HostKey{Type: "ssh-ed25519", Fingerprint: "SHA256:" + base64.RawStdEncoding.EncodeToString(sum[:])}
+	if _, asked := s.demoHostKeys.LoadOrStore(net.JoinHostPort(c.Host, itoa(c.Port)), true); asked {
+		return k, []initserver.HostKey{k}, nil
+	}
+	return k, nil, nil
+}
+
 // ---- hardening (key install, then gated password lockdown) ----
 
 type hardenReq struct {
@@ -522,12 +692,31 @@ type hardenReq struct {
 	User     string `json:"user"`
 	Password string `json:"password"`
 	Key      string `json:"key"`
+	HostKey  string `json:"host_key"` // the fingerprint confirmed in the panel (handleServerHostKey)
+}
+
+// savedAddress is where a job for a saved server signs in: at the server's own host, with the port and
+// user typed for this run. The saved ones used to win over what was typed, without a word.
+func savedAddress(sv serverstore.Server, port int, user string) (string, int, string) {
+	if port == 0 {
+		port = sv.Port
+	}
+	return sv.Host, port, util.FirstNonEmpty(user, sv.User)
+}
+
+// keepAddress saves the port and user a sign-in just worked with, when they are not the saved ones.
+func (s *Server) keepAddress(b hardenReq) {
+	sv, ok := s.servers.Get(b.ServerID)
+	if !ok || sv.Port == b.Port && sv.User == b.User {
+		return
+	}
+	_ = s.servers.Patch(b.ServerID, func(sv *serverstore.Server) { sv.Port, sv.User = b.Port, b.User })
 }
 
 func (s *Server) resolveHardenTarget(b *hardenReq) bool {
 	if b.ServerID != "" {
 		if sv, ok := s.servers.Get(b.ServerID); ok {
-			b.Host, b.Port, b.User = sv.Host, sv.Port, sv.User
+			b.Host, b.Port, b.User = savedAddress(sv, b.Port, b.User)
 		}
 	}
 	if b.Port == 0 {
@@ -568,12 +757,17 @@ func (s *Server) runHardenKeys(job *initserver.Job, b hardenReq) {
 		priv := "-----BEGIN OPENSSH PRIVATE KEY-----\n(demo key — not usable)\n-----END OPENSSH PRIVATE KEY-----\n"
 		job.OK("key installed into authorized_keys (simulated)")
 		job.Finish(true, map[string]any{"private_key": priv, "public_key": "ssh-ed25519 AAAA...demo wayhop-managed", "filename": keyFilename(b)})
+		job.ForgetAfter("private_key", hardenKeyKept)
 		return
 	}
-	creds := initserver.Creds{Host: b.Host, Port: b.Port, User: b.User, Password: b.Password, Key: b.Key, KnownHostsFile: s.sshKnownHostsPath()}
+	creds := initserver.Creds{Host: b.Host, Port: b.Port, User: b.User, Password: b.Password, Key: b.Key, KnownHostsFile: s.sshKnownHostsPath(), HostKey: b.HostKey}
 	out, ran, err := initserver.Provision(ctx, creds, initserver.HardenKeysScript(b.User))
 	if !ran {
-		job.Fail("auto-hardening needs the ssh client on the router", "Install ssh (and sshpass for password auth), or harden the server manually.")
+		job.Fail(noSignIn, "Enter the SSH password or key.")
+		job.Finish(false, nil)
+		return
+	}
+	if signInStopped(job, err) {
 		job.Finish(false, nil)
 		return
 	}
@@ -587,7 +781,9 @@ func (s *Server) runHardenKeys(job *initserver.Job, b hardenReq) {
 	job.OK("key installed into authorized_keys")
 	job.Logf("DOWNLOAD AND SAVE this key before disabling password login — it is your only way back in.")
 	_ = s.servers.Patch(b.ServerID, func(sv *serverstore.Server) { sv.LastJob = job.ID() })
+	s.keepAddress(b)
 	job.Finish(true, map[string]any{"private_key": priv, "public_key": pub, "filename": keyFilename(b)})
+	job.ForgetAfter("private_key", hardenKeyKept)
 }
 
 // handleServerLockdown disables SSH password auth (destructive — gated behind the
@@ -631,10 +827,14 @@ func (s *Server) runLockdown(job *initserver.Job, b hardenReq) {
 		job.Finish(true, map[string]any{"hardened": true})
 		return
 	}
-	creds := initserver.Creds{Host: b.Host, Port: b.Port, User: b.User, Key: b.Key, KnownHostsFile: s.sshKnownHostsPath()}
+	creds := initserver.Creds{Host: b.Host, Port: b.Port, User: b.User, Key: b.Key, KnownHostsFile: s.sshKnownHostsPath(), HostKey: b.HostKey}
 
 	job.Start("Verify key-based login")
 	if _, ran, err := initserver.Provision(ctx, creds, "echo WR_KEY_OK"); !ran || err != nil {
+		if hostKeyStopped(job, err) {
+			job.Finish(false, nil)
+			return
+		}
 		job.Fail("could not log in with the new key", "Aborting — password login is left ENABLED so you are not locked out. Re-run key install and download the key.")
 		job.Finish(false, nil)
 		return
@@ -650,6 +850,19 @@ func (s *Server) runLockdown(job *initserver.Job, b hardenReq) {
 		return
 	}
 	job.OK("password auth disabled, pubkey enforced")
+	s.keepAddress(b)
+	// Seen from outside: what the server offers now, not what its settings say.
+	job.Start("Check that no password is accepted")
+	switch methods, known := initserver.AuthMethods(ctx, creds); {
+	case !known:
+		job.OK("the server did not say which sign-ins it offers")
+	case slices.Contains(methods, "password") || slices.Contains(methods, "keyboard-interactive"):
+		job.Fail("the server still offers a password sign-in", "The settings were written, but the SSH service has not taken them. Restart it on the server (systemctl restart ssh), then run this step again.")
+		job.Finish(false, nil)
+		return
+	default:
+		job.OK("only " + strings.Join(methods, ", "))
+	}
 	// The lockdown ALREADY happened on the server; only its record can still fail. A discarded error
 	// here left the panel showing the box as un-hardened while password login was in fact disabled -
 	// the operator reads a security state that is not the one in force. The job still succeeded.
@@ -702,10 +915,14 @@ func (s *Server) runCheckVersions(job *initserver.Job, b hardenReq) {
 		job.Finish(true, map[string]any{"binaries": demoServerBinaries(), "arch": "x86_64", "curl": true})
 		return
 	}
-	creds := initserver.Creds{Host: b.Host, Port: b.Port, User: b.User, Password: b.Password, Key: b.Key, KnownHostsFile: s.sshKnownHostsPath()}
+	creds := initserver.Creds{Host: b.Host, Port: b.Port, User: b.User, Password: b.Password, Key: b.Key, KnownHostsFile: s.sshKnownHostsPath(), HostKey: b.HostKey}
 	out, ran, err := initserver.Provision(ctx, creds, initserver.VersionCheckScript())
 	if !ran {
-		job.Fail("version check needs the ssh client on the router", "Install ssh (and sshpass for password auth), or check manually with `sing-box version`.")
+		job.Fail(noSignIn, "Enter the SSH password or key.")
+		job.Finish(false, nil)
+		return
+	}
+	if signInStopped(job, err) {
 		job.Finish(false, nil)
 		return
 	}
@@ -715,6 +932,7 @@ func (s *Server) runCheckVersions(job *initserver.Job, b hardenReq) {
 		job.Finish(false, nil)
 		return
 	}
+	s.keepAddress(b)
 	found := initserver.ExtractVersions(out)
 	binaries := s.resolveBinaryVersions(ctx, found)
 	if len(binaries) == 0 {
@@ -814,11 +1032,15 @@ func (s *Server) runUpdateServerBinary(job *initserver.Job, b serverBinUpdateReq
 	if b.Binary == "singbox" {
 		script = initserver.UpdateSingBoxScriptPinned(b.Version, s.singBoxPin(ctx, b.Version), s.config().Updater.Mirrors...)
 	}
-	creds := initserver.Creds{Host: b.Host, Port: b.Port, User: b.User, Password: b.Password, Key: b.Key, KnownHostsFile: s.sshKnownHostsPath()}
+	creds := initserver.Creds{Host: b.Host, Port: b.Port, User: b.User, Password: b.Password, Key: b.Key, KnownHostsFile: s.sshKnownHostsPath(), HostKey: b.HostKey}
 	job.Logf("the current binary is backed up as <path>.wayhop.bak on the server before the swap")
 	out, ran, err := initserver.Provision(ctx, creds, script)
 	if !ran {
-		job.Fail("update needs the ssh client on the router", "Install ssh, or update the binary on the server manually.")
+		job.Fail(noSignIn, "Enter the SSH password or key.")
+		job.Finish(false, nil)
+		return
+	}
+	if signInStopped(job, err) {
 		job.Finish(false, nil)
 		return
 	}
@@ -831,6 +1053,7 @@ func (s *Server) runUpdateServerBinary(job *initserver.Job, b serverBinUpdateReq
 	}
 	job.OK(name + " → " + updater.ParseVersion(newVer))
 	_ = s.servers.Patch(b.ServerID, func(sv *serverstore.Server) { sv.LastJob = job.ID() })
+	s.keepAddress(b.hardenReq)
 	job.Finish(true, map[string]any{"binary": b.Binary, "new_version": updater.ParseVersion(newVer)})
 }
 

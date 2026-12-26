@@ -409,8 +409,9 @@ func (b *Bot) dispatch(ctx context.Context, u Update) {
 	group := false
 	// A Keep or Roll back press is never dropped: Telegram does not send a press again, and the test
 	// Apply it answers rolls back by itself when its window ends. It waits for a slot like a private
-	// chat's update.
-	if chat, ok := updateChat(u); ok && chat < 0 && !isDecision(u) {
+	// chat's update. Only from a chat that may decide: every other group is refused the press, and a
+	// member sending forged ones in a loop took all the slots, the owner's among them.
+	if chat, ok := updateChat(u); ok && chat < 0 && !(isDecision(u) && b.isOwner(chat)) {
 		select {
 		case b.groupSem <- struct{}{}:
 			group = true
@@ -490,6 +491,11 @@ func (b *Bot) handle(ctx context.Context, u Update) {
 	case u.ChannelPost != nil:
 		b.onMessage(ctx, u.ChannelPost)
 	}
+}
+
+func (b *Bot) isOwner(chat int64) bool {
+	rec, ok := b.chatRecord(chat)
+	return ok && rec.Role == roleOwner
 }
 
 // isDecision reports whether u is a press of Keep or Roll back on a test Apply's prompt.
@@ -574,7 +580,7 @@ func (b *Bot) langOf(rec config.TelegramChat, from *User) string {
 }
 
 func (b *Bot) view(lang string) view {
-	return view{lang: lang, now: b.now(), ref: b.refs.ref}
+	return view{lang: lang, now: b.now(), ref: b.refs.ref, say: func(s string) string { return b.be.Say(lang, s) }}
 }
 
 // chatView is a view for one paired chat: its role decides the buttons, its mute is shown.
@@ -783,6 +789,7 @@ func (b *Bot) pair(ctx context.Context, m *Message, code string) {
 		return
 	}
 	b.logf("telegram: paired chat %d (%s) as %s", rec.ID, rec.Name, rec.Role)
+	b.Notify(accessAlert(rec, b.now()))
 	b.reply(ctx, m.Chat.ID, T(lang, "pair.ok", T(lang, "role."+role)), nil)
 	if role != roleAlerts {
 		// In the chat's own role: an owner's status carries Keep / Roll back while a test runs.
@@ -852,6 +859,9 @@ func (b *Bot) reply(ctx context.Context, chat int64, text string, render func() 
 // provoking 429s for its own chat queued an owner's Keep behind minutes of sleeps, long enough for
 // the test window to roll back.
 func (b *Bot) replyStranger(ctx context.Context, chat int64, text string) {
+	if !b.gate.mayAnswer() {
+		return
+	}
 	if err := b.sendOnce(ctx, chat, text); err != nil {
 		b.logf("telegram: send to unpaired chat %d: %v", chat, err)
 	}
@@ -914,7 +924,10 @@ func (b *Bot) onCallback(ctx context.Context, q *CallbackQuery) {
 	}
 	rec, paired := b.pairedChat(q.Message.Chat)
 	if !paired {
-		b.answer(ctx, q, T(LangFor(q.From.LanguageCode), "err.denied"), true)
+		// A chat that was disconnected keeps the bot's old messages, and their buttons.
+		if b.gate.mayAnswer() {
+			b.answer(ctx, q, T(LangFor(q.From.LanguageCode), "err.denied"), true)
+		}
 		return
 	}
 	lang := b.langOf(rec, &q.From)

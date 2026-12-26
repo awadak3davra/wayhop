@@ -6,9 +6,11 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
+	"wayhop/internal/config"
 	"wayhop/internal/model"
 	"wayhop/internal/store"
 )
@@ -65,6 +67,23 @@ func TestConfigImportKeepsWhatDescribesThisRouter(t *testing.T) {
 	}
 	if out.Note == "" {
 		t.Error("the answer does not say why")
+	}
+
+	// The other router's bot and panel HTTPS are not imported, so a fault in them does not refuse the
+	// rest: its HTTPS port may be this panel's own. The answer names both.
+	imp = s.config()
+	imp.Telegram = config.Telegram{Enabled: true, Token: "not a token"}
+	imp.PanelTLS = &config.PanelTLS{Listen: ":" + strconv.Itoa(before.Ports.UI), Cert: "/x/cert.pem", Key: "/x/key.pem"}
+	imp.BlockQUIC = !before.BlockQUIC
+	body, _ = json.Marshal(imp)
+	w = opshandlers_post(s.handleConfigImport, "/api/config/import", string(body))
+	out.Kept = nil
+	_ = json.Unmarshal(w.Body.Bytes(), &out)
+	if got := s.config(); w.Code != http.StatusOK || got.BlockQUIC == before.BlockQUIC || got.PanelTLS != nil || got.Telegram.Token != "" {
+		t.Errorf("import with another router's bot and HTTPS = %d %s: quic %v, tls %+v", w.Code, w.Body.String(), got.BlockQUIC, got.PanelTLS)
+	}
+	if !slices.Contains(out.Kept, "telegram") || !slices.Contains(out.Kept, "panel_tls") {
+		t.Errorf("the answer does not name the bot and the panel's HTTPS: %v", out.Kept)
 	}
 
 	// An import of this router's own export keeps nothing back and says nothing.

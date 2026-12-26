@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -31,7 +32,7 @@ const maxFeedBytes = 8 << 20
 // de-duplicated entries in first-seen order plus the count of non-empty, non-comment lines
 // that were NOT a valid IP/CIDR (for "fetched N, skipped M" reporting). Overlap-collapse
 // and the v4/v6 split happen downstream (pbr.classifyCIDRs), so a feed mixing families and
-// overlapping aggregates is fine here.
+// overlapping aggregates is fine here. It stops one past MaxCIDRs, which Fetch refuses.
 func ParseList(text string) (cidrs []string, skipped int) {
 	// Strip a leading UTF-8 BOM (U+FEFF) — common on feeds authored/exported on Windows. It is NOT
 	// whitespace (unicode.IsSpace is false), so TrimSpace leaves it on the first token and normalize
@@ -39,8 +40,7 @@ func ParseList(text string) (cidrs []string, skipped int) {
 	// leaking its traffic to the WAN.
 	text = strings.TrimPrefix(text, "\uFEFF")
 	seen := map[string]bool{}
-	for _, raw := range strings.Split(text, "\n") {
-		line := raw
+	for line := range strings.SplitSeq(text, "\n") { // not Split: 8 MiB of line breaks are 128 MiB of slice
 		if i := strings.IndexAny(line, "#;"); i >= 0 {
 			line = line[:i] // strip inline / whole-line comment
 		}
@@ -56,7 +56,9 @@ func ParseList(text string) (cidrs []string, skipped int) {
 		}
 		if !seen[norm] {
 			seen[norm] = true
-			cidrs = append(cidrs, norm)
+			if cidrs = append(cidrs, norm); len(cidrs) > MaxCIDRs {
+				break
+			}
 		}
 	}
 	return cidrs, skipped
@@ -113,6 +115,9 @@ func Fetch(ctx context.Context, client *http.Client, source string) (cidrs []str
 			return nil, 0, err
 		}
 		c, s := ParseList(string(body))
+		if len(c) > MaxCIDRs {
+			return nil, s, errTooManyCIDRs
+		}
 		return c, s, nil
 	default:
 		return nil, 0, fmt.Errorf("unsupported cidr source %q (want https://… or asn:N,N)", source)
@@ -152,6 +157,9 @@ func fetchASNs(ctx context.Context, client *http.Client, list string) (cidrs []s
 				cidrs = append(cidrs, x)
 			}
 		}
+		if len(cidrs) > MaxCIDRs {
+			return nil, 0, errTooManyCIDRs
+		}
 		n++
 	}
 	if n == 0 {
@@ -169,11 +177,16 @@ func get(ctx context.Context, client *http.Client, url string) ([]byte, error) {
 	req.Header.Set("User-Agent", "wayhop")
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, &fetchError{error: err, silent: true}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%s: status %s", url, resp.Status)
+		err := fmt.Errorf("%s: status %s", url, resp.Status)
+		switch resp.StatusCode {
+		case http.StatusForbidden, http.StatusUnavailableForLegalReasons, http.StatusNetworkAuthenticationRequired:
+			return nil, &fetchError{error: err}
+		}
+		return nil, err
 	}
 	// Read ONE byte past the cap so an oversized feed is DETECTED, not silently truncated. A plain
 	// LimitReader stops at the cap with no error; for a line-oriented CIDR feed that yields a
@@ -181,7 +194,7 @@ func get(ctx context.Context, client *http.Client, url string) ([]byte, error) {
 	// the cap from the carve-out (a routing leak). Fail CLOSED so the caller keeps its last-good set.
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxFeedBytes+1))
 	if err != nil {
-		return nil, err
+		return nil, &fetchError{error: err, silent: true} // cut off half way
 	}
 	if int64(len(body)) > maxFeedBytes {
 		return nil, fmt.Errorf("%s: feed exceeds %d bytes — refusing a truncated read", url, int64(maxFeedBytes))
@@ -189,9 +202,35 @@ func get(ctx context.Context, client *http.Client, url string) ([]byte, error) {
 	// A captive portal or a mirror's error page answers 200 with HTML. Parsed as a list it yields the
 	// odd address or name it happens to contain, and that one-entry "feed" replaced the last-good set.
 	if looksLikeHTML(resp.Header.Get("Content-Type"), body) {
-		return nil, fmt.Errorf("%s: answered with an HTML page, not a list — keeping the last good one", url)
+		return nil, &fetchError{error: fmt.Errorf("%s: answered with an HTML page, not a list — keeping the last good one", url)}
 	}
 	return body, nil
+}
+
+// fetchError marks a failure that depends on where the request came from, so the same source may well
+// answer over another path. silent: the source gave no answer at all.
+type fetchError struct {
+	error
+	silent bool
+}
+
+func (e *fetchError) Unwrap() error { return e.error }
+
+// PathMatters reports a fetch that failed for where it was made from, not for what the feed is: no
+// answer (the name not found, no connection, TLS or a timeout, a transfer cut off), an answer refused to
+// this address (403, 451, a captive portal's 511), or an HTML page in the list's place, which is what a
+// provider's block page is. Any other status is the source's own word about the feed and is the same
+// from everywhere, as is a list that is too long or holds nothing usable.
+func PathMatters(err error) bool {
+	var e *fetchError
+	return errors.As(err, &e)
+}
+
+// NoAnswer is the part of PathMatters where the source did not answer at all, which holds for
+// everything on that host.
+func NoAnswer(err error) bool {
+	var e *fetchError
+	return errors.As(err, &e) && e.silent
 }
 
 // looksLikeHTML reports an HTML answer: by its declared type, or by a body that opens with a tag.
@@ -299,6 +338,14 @@ func Screen(cidrs []string) (kept, refused []string) {
 	return kept, refused
 }
 
+// MaxCIDRs bounds an address feed. An entry costs the kernel little, but every one is also saved in the
+// profile, on flash, and held in memory by whatever reads it: 8 MiB of short addresses are a million,
+// and a daemon killed for memory over them would meet them again at every start. Country and block
+// lists run from a few thousand to some 200,000.
+const MaxCIDRs = 250000
+
+var errTooManyCIDRs = fmt.Errorf("the feed has more than %d addresses, over what this router can carry", MaxCIDRs)
+
 // MaxDomains bounds a domain feed. The limit is not about bandwidth: every domain becomes a dnsmasq
 // directive the resolver holds in memory, so a feed's size lands on the router as resolver RSS and
 // reload time — where a CIDR feed of the same coverage lands in a kernel hash set and costs almost
@@ -310,11 +357,12 @@ const MaxDomains = 100000
 // ParseDomains reads a plain-text domain feed: one name per line, `#`/`;`/`//` comments and blanks
 // ignored. A leading dot ("​.ua") is stripped — dnsmasq matches a name and its subdomains either way —
 // and everything that is not a plain domain (an address, a URL, a line with spaces) is skipped and
-// counted rather than passed through to the resolver config.
+// counted rather than passed through to the resolver config. It stops one past MaxDomains, which
+// FetchDomains refuses.
 func ParseDomains(text string) (domains []string, skipped int) {
 	text = strings.TrimPrefix(text, "\uFEFF") // same BOM guard as ParseList
 	seen := map[string]bool{}
-	for _, line := range strings.Split(text, "\n") {
+	for line := range strings.SplitSeq(text, "\n") {
 		s := strings.TrimSpace(line)
 		if i := strings.IndexAny(s, "#;"); i >= 0 {
 			s = strings.TrimSpace(s[:i])
@@ -334,7 +382,9 @@ func ParseDomains(text string) (domains []string, skipped int) {
 			continue
 		}
 		seen[s] = true
-		domains = append(domains, s)
+		if domains = append(domains, s); len(domains) > MaxDomains {
+			break
+		}
 	}
 	return domains, skipped
 }
@@ -383,7 +433,7 @@ func FetchDomains(ctx context.Context, client *http.Client, source string) (doma
 	}
 	d, s := ParseDomains(string(body))
 	if len(d) > MaxDomains {
-		return nil, s, fmt.Errorf("domain feed has %d names, over the %d limit this router can carry in its resolver — use the IP-list version of this feed instead", len(d), MaxDomains)
+		return nil, s, fmt.Errorf("domain feed has more than the %d names this router can carry in its resolver — use the IP-list version of this feed instead", MaxDomains)
 	}
 	return d, s, nil
 }

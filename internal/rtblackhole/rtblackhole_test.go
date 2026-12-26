@@ -62,3 +62,20 @@ func TestDiff(t *testing.T) {
 		t.Fatalf("add-only removed %v", del)
 	}
 }
+
+// The boot hold's routes are added by the hook's `ip` (protocol boot). A delete that names a protocol of
+// its own is answered "no such process", which Del takes for "gone already": the hold then stayed over a
+// complete fill, and the LAN had no internet after a reboot.
+func TestDeleteTakesARouteWhoeverAddedIt(t *testing.T) {
+	for _, p := range []string{"0.0.0.0/0", "::/0", "100.64.0.0/10"} {
+		for _, typ := range []uint8{rtnBlackhole, rtnThrow} {
+			r := encodeRouteType(rtmDelRoute, 1, 407, netip.MustParsePrefix(p), typ)[nlmsgHdrLen:]
+			if r[5] != 0 || r[6] != rtScopeNowhere || r[7] != typ {
+				t.Errorf("%s type %d: protocol %d, scope %d, type %d", p, typ, r[5], r[6], r[7])
+			}
+		}
+	}
+	if r := encodeRoute(rtmNewRoute, 1, 407, netip.MustParsePrefix("10.0.0.0/8"))[nlmsgHdrLen:]; r[5] != rtprotStatic || r[6] != rtScopeUniv {
+		t.Errorf("an add names protocol %d, scope %d", r[5], r[6])
+	}
+}

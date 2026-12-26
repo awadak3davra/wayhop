@@ -1097,3 +1097,112 @@ func TestCoreGuardOpenWrtModesOtherThanFastSayWhy(t *testing.T) {
 		t.Fatalf("KeeneticOS: %q", why)
 	}
 }
+
+// dnsWithoutCoreProfile is a fast-mode plane whose default resolver goes through a connection only
+// sing-box carries, with an encrypted one beside it that goes straight out, under leak protection.
+func dnsWithoutCoreProfile() model.Profile {
+	return model.Profile{
+		Endpoints: []model.Endpoint{
+			{ID: "v1", Name: "NL vless", Engine: model.EngineSingBox, Protocol: model.ProtoVLESS, Server: "198.51.100.1", Port: 443, Enabled: true,
+				Params: map[string]any{"uuid": "11111111-2222-3333-4444-555555555555"}},
+			{ID: "w1", Name: "wg0", Engine: model.EngineExternal, Protocol: model.ProtoWireGuard, Owner: model.OwnerExternal, Enabled: true,
+				Params: map[string]any{"interface": "lo"}},
+		},
+		RoutingLists: []model.RoutingList{{ID: "wg", Name: "Tunnel", Manual: []string{"192.0.2.0/24"}, Outbound: "w1", Enabled: true}},
+		DNS: &model.DNSSettings{Enabled: true, ServeClients: true, LeakProof: true, Final: "far",
+			Servers: []model.DNSServer{
+				{Tag: "local", Type: "local", Enabled: true},
+				{Tag: "near", Type: "https", Server: "1.1.1.1", Detour: model.OutboundDirect, Enabled: true},
+				{Tag: "far", Type: "https", Server: "1.0.0.1", Detour: "v1", Enabled: true},
+			}},
+	}
+}
+
+// Without sing-box WayHop's own resolver goes on answering the home, encrypted. On OpenWrt the form
+// counted every encrypted server as sing-box's, fell to the router's plain resolver, and leak protection
+// refused that: a router whose sing-box a firmware update had removed could not switch routing on.
+func TestCoreGuardKeepsEncryptedDNSOnOpenWrt(t *testing.T) {
+	fixture := func(p model.Profile) openwrtCoreFreeFixture {
+		return openwrtCoreFreeTestFixture(t, func(_ *config.Config, profile *model.Profile) {
+			profile.RoutingLists = profile.RoutingLists[:1] // the kernel list; the remote one needs a copy on flash
+			profile.Endpoints = append(profile.Endpoints, p.Endpoints[0])
+			profile.DNS = p.DNS
+		})
+	}
+	src := dnsWithoutCoreProfile()
+	f := fixture(src)
+	if !f.server.datapathRequiresCore(f.desired.Config, f.desired.Profile) {
+		t.Fatal("fixture: the committed configuration must need the core")
+	}
+	form, _, moved, err := coreFreeProfile(f.desired.Profile, f.desired.Config, coreguardtest_required, nativeResolverHere(platform.OpenWrt, f.desired.Config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := form.Validate(); err != nil {
+		t.Fatalf("the form is not a valid configuration: %v", err)
+	}
+	if text := strings.Join(moved, "; "); !strings.Contains(text, `("far") are replaced by WayHop's own resolver`) {
+		t.Fatalf("moved = %s", text)
+	}
+	bare := src
+	bare.Endpoints, bare.DNS = []model.Endpoint{*form.EndpointByID("v1")}, form.DNS
+	g := fixture(bare)
+	if g.server.datapathRequiresCore(g.desired.Config, g.desired.Profile) {
+		t.Fatal("the form still needs the core")
+	}
+	if m := g.materialize(t); m.Core.Action != ExecutionEnsureAbsent {
+		t.Fatalf("core action of the form = %v", m.Core.Action)
+	}
+	// WayHop's own resolver asks the server the form kept: the record's Desired is the committed one, whose
+	// default went with the core, and read from it the resolver did not run and nothing answered the home.
+	f.server.recordApplied(true, &appliedRevision{Rev: "c", At: 1, Desired: &appliedDesired{Profile: f.desired.Profile, Config: f.desired.Config},
+		Materialization: g.materialize(t)})
+	if _, _, _, ok := f.server.nativeResolverWantedFor(nil, false); ok {
+		t.Fatal("fixture: the committed plane's default needs the core")
+	}
+	f.server.committedRevision().form = &form
+	dns, _, _, ok := f.server.nativeResolverWantedFor(nil, false)
+	if !ok || len(dns.Upstreams) == 0 || dns.Upstreams[len(dns.Upstreams)-1].Tag != "near" {
+		t.Fatalf("the resolver of the form: wanted %v, %+v", ok, dns.Upstreams)
+	}
+	// The guard asks for that form. The test host is no router, so the build itself ends at the kernel plane.
+	s, _ := applytest_server(t)
+	s.platformOf = func() platform.Platform { return platform.OpenWrt }
+	s.cfg.RoutingMode = "fast"
+	committed := &appliedRevision{Rev: "c", At: 1, Desired: &appliedDesired{Profile: src, Config: s.config()},
+		Materialization: *applytest_materialization(ExecutionEnsurePresent, ExecutionEnsurePresent, ExecutionEnsureAbsent, false)}
+	if _, err := s.buildCoreGuardForm(context.Background(), committed); err == nil || strings.Contains(err.Error(), "leak protection") {
+		t.Fatalf("build: %v", err)
+	}
+}
+
+func TestCoreFreeDNSDefault(t *testing.T) {
+	dns := func(change func(*model.Profile), native bool) *model.DNSSettings {
+		t.Helper()
+		src := dnsWithoutCoreProfile()
+		if change != nil {
+			change(&src)
+		}
+		p, _, _, err := coreFreeProfile(src, *config.Default(), coreguardtest_required, native)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p.DNS
+	}
+	if d := dns(nil, true); d.Final != "near" || !d.ServeClients {
+		t.Errorf("the default went with its connection: final %q, serves %v; want the encrypted one left", d.Final, d.ServeClients)
+	}
+	if d := dns(func(p *model.Profile) { p.DNS.Final = "near" }, true); d.Final != "near" || !d.ServeClients {
+		t.Errorf("a default that stays: final %q, serves %v", d.Final, d.ServeClients)
+	}
+	if d := dns(nil, false); d.Final != "" || d.ServeClients {
+		t.Errorf("without WayHop's own resolver: final %q, serves %v", d.Final, d.ServeClients)
+	}
+	// Reached through a kill-switched connection: its queries are refused, never asked another way.
+	if d := dns(func(p *model.Profile) {
+		p.Groups = []model.Group{{ID: "ks", Name: "safe", Type: "selector", Members: []string{"v1"}, KillSwitch: true}}
+		p.DNS.Servers[2].Detour = "ks"
+	}, true); d.Final != "" || d.ServeClients {
+		t.Errorf("kill-switched default: final %q, serves %v; want no other server asked", d.Final, d.ServeClients)
+	}
+}

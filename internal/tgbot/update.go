@@ -55,6 +55,8 @@ func (v view) Update(info UpdateInfo) (string, *Keyboard) {
 	var b strings.Builder
 	var extra []InlineButton
 	switch {
+	case info.Busy:
+		b.WriteString(v.t("up.busy"))
 	case info.Managed != "" && !info.Available:
 		b.WriteString(v.t("up.managed", esc(info.Managed)))
 	case info.NoChannel:
@@ -74,8 +76,8 @@ func (v view) Update(info UpdateInfo) (string, *Keyboard) {
 	default:
 		b.WriteString(v.t("up.unknown", esc(info.Current)))
 	}
-	if info.Note != "" {
-		b.WriteString("\n" + v.t("up.lastnote", esc(info.Note)))
+	if info.Note != nil {
+		b.WriteString("\n⚠️ " + esc(info.Note(v.lang)))
 	}
 	return b.String(), v.maintBack(extra...)
 }
@@ -102,7 +104,7 @@ func (b *Bot) askInstall(ctx context.Context, v view, m *Message) {
 	info := b.checkUpdate(ctx)
 	if !info.Available {
 		text, kb := v.Update(info)
-		if !info.Available && info.Managed == "" && info.Err == "" && !info.NoChannel {
+		if !info.Available && info.Managed == "" && info.Err == "" && !info.NoChannel && !info.Busy {
 			text = v.t("up.none") + "\n" + text
 		}
 		b.show(ctx, m, text, kb)

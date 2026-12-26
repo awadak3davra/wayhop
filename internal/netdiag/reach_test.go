@@ -30,6 +30,9 @@ func TestTargetURL(t *testing.T) {
 		"https://a.b/generate": "https://a.b/generate",
 		"1.1.1.1":              "https://1.1.1.1",
 		"web.telegram.org":     "https://web.telegram.org",
+		"2001:4860:4860::8888": "https://[2001:4860:4860::8888]",
+		"[2001:db8::1]:8443":   "https://[2001:db8::1]:8443",
+		"netflix.com:443":      "https://netflix.com:443",
 	}
 	for in, want := range ok {
 		got, valid := TargetURL(in)

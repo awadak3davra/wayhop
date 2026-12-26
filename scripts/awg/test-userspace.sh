@@ -81,8 +81,8 @@ OPKG_CHECKS='
   [ -z "$extra" ] && ok "no maintainer scripts" || no "maintainer scripts: $extra"
   opkg remove amneziawg-go >/dev/null 2>&1 && [ ! -e /usr/bin/amneziawg-go ] && ok "remove takes the binary" || no "remove left /usr/bin/amneziawg-go"
   # Entware packages
-  A="--add-arch x86-64-3.2:200"
-  log=$(opkg $A install /d/entware/x86-64-3.2/amneziawg-go_${GO_VER}_x86-64-3.2.ipk /d/entware/x86-64-3.2/amneziawg-tools_${TOOLS_VER}_x86-64-3.2.ipk 2>&1) \
+  A="--add-arch x64-3.2:200"
+  log=$(opkg $A install /d/entware/x64-3.2/amneziawg-go_${GO_VER}_x64-3.2.ipk /d/entware/x64-3.2/amneziawg-tools_${TOOLS_VER}_x64-3.2.ipk 2>&1) \
     && ok "Entware amneziawg-go and amneziawg-tools install" || no "install: $log"
   v=$(/opt/sbin/amneziawg-go --version 2>&1) && ok "/opt/sbin/amneziawg-go runs: $(echo "$v" | head -n1)" || no "/opt/sbin/amneziawg-go: $v"
   v=$(/opt/bin/awg --version 2>&1) && ok "/opt/bin/awg runs: $v" || no "/opt/bin/awg: $v"

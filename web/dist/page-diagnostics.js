@@ -34,7 +34,11 @@ const HC_SERVER_TITLES = [L("Router clock is off"), L("Router clock"), L("Some V
   L("WayHop's KeeneticOS tunnels were changed"), L("WayHop's KeeneticOS tunnels"),
   L("WAN uplink differs from the applied plane"), L("WAN uplink"),
   L("sing-box build lacks support for your endpoints"), L("sing-box build"),
-  L("Subscription auto-refresh has problems"), L("Subscription auto-refresh")];
+  L("Subscription auto-refresh has problems"), L("Subscription auto-refresh"),
+  L("Router firmware"), L("checked on OpenWrt only"), L("the firmware version was not recognised"),
+  L("OpenWrt {0}: any device in the home network can take over this router through its own web page (LuCI)"),
+  L("OpenWrt {0} gets no more security fixes"), L("OpenWrt {0} lacks security fixes that are already out"), L("OpenWrt {0} has the security fixes known to this WayHop"),
+  L("Update the router to OpenWrt 25.12.7 or newer. First switch routing off here and save a backup (Settings); afterwards install sing-box again if it is missing (Components).")];
 // diagRowTitle is hcLabel with the title matched to the value (C4B-G1): "Some routing lists are not in
 // force" over "2 of 2 configured lists match nothing" said "some" for all of them. A summary that opens
 // with "N of N" takes the all-of-them title.
@@ -347,7 +351,27 @@ function buildReport(h, mask) {
   // would name what the operator routes).
   const fast = fastestLines(state.fastestInfo);
   if (fast.length) { out += "\n### Fastest lists\n"; fast.forEach(l => out += "- " + l + "\n"); }
-  return mask ? scrubText(out) : out;
+  return mask ? scrubText(maskServers(out, (state.profile || {}).endpoints)) : out;
+}
+// maskServers hides the servers' names and addresses: scrubText knows an address by its shape, and a name
+// (a home server's DuckDNS one) or an imported connection's id made of its address has none.
+function maskServers(s, endpoints) {
+  const alias = new Map();
+  let n = 0;
+  (endpoints || []).forEach(e => {
+    const p = e.params || {};
+    [e.server, p.endpoint_ip, (e.tls || {}).sni, (e.transport || {}).host,
+      ...(Array.isArray(p.peers) ? p.peers.map(x => x && x.server) : [])].forEach(h => {
+      h = String(h || "").trim().toLowerCase();
+      if (!h || alias.has(h)) return;
+      n++;
+      [h, h.replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "")].forEach(f => { if (f && !alias.has(f)) alias.set(f, "server" + n); });
+    });
+  });
+  if (!n) return s;
+  const re = [...alias.keys()].sort((a, b) => b.length - a.length)
+    .map(f => (/^\w/.test(f) ? "\\b" : "") + f.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + (/\w$/.test(f) ? "\\b" : ""));
+  return s.replace(new RegExp(re.join("|"), "gi"), m => alias.get(m.toLowerCase()) || m);
 }
 // scrubText masks secrets + public IPs so a copied report is safe to share. Private /
 // LAN addresses (10/8, 192.168/16, 172.16-31, 127/8, 0.x) are kept — they aren't
@@ -551,8 +575,10 @@ async function renderDiagnostics(view) {
   const egress = egressSelect((state.diag && state.diag.egress) || "direct");
   const target = el("input", { type: "text", value: (state.diag && state.diag.target) || "", placeholder: "host, IP or URL — e.g. youtube.com, 1.1.1.1, https://chat.openai.com" });
   const ndOut = el("div", { style: "margin-top:14px" });
+  // An empty host is said at the host field (it was a toast); a run needs one.
+  const run = f => () => target.value.trim() ? f() : checkFields([[target, t("Enter a host, IP or URL")]]);
   // Hero action: test the target across every exit at once — the universal answer.
-  const testAll = el("button", { class: "btn btn-primary", onclick: () => runDiagAll(target.value, ndOut) }, "Test all exits");
+  const testAll = el("button", { class: "btn btn-primary", onclick: run(() => runDiagAll(target.value, ndOut)) }, "Test all exits");
   const btnRow = el("div", { style: "margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center" });
   // An interface-backed egress (an external endpoint bound to a kernel iface like
   // awg0/awg1) can run real ICMP through that link, so it gets ping/traceroute too —
@@ -578,17 +604,17 @@ async function renderDiagnostics(view) {
     const iface = diagIface();
     const proxy = egress.value && egress.value !== "direct" && !iface;
     if (proxy) {
-      btnRow.appendChild(el("button", { class: "btn btn-primary btn-sm", type: "button", "aria-label": t("Reachability"), title: t("Reachability"), onclick: () => runDiagReach(target.value, egress.value, ndOut) }, "Reachability"));
+      btnRow.appendChild(el("button", { class: "btn btn-primary btn-sm", type: "button", "aria-label": t("Reachability"), title: t("Reachability"), onclick: run(() => runDiagReach(target.value, egress.value, ndOut)) }, "Reachability"));
       btnRow.appendChild(el("span", { class: "hint" }, "ICMP can't traverse a proxy — this GETs the target through it."));
     } else {
       [["Ping", "ping"], ["Traceroute", "traceroute"], ["Resolve (DNS)", "dns"], ["Full", "all"]].forEach(([lbl, tool]) =>
-        btnRow.appendChild(el("button", { class: "btn btn-sm" + (tool === "all" ? " btn-primary" : ""), type: "button", "aria-label": t(lbl), title: t(lbl), onclick: () => runDiagStream(tool, target.value, egress.value, ndOut) }, lbl)));
+        btnRow.appendChild(el("button", { class: "btn btn-sm" + (tool === "all" ? " btn-primary" : ""), type: "button", "aria-label": t(lbl), title: t(lbl), onclick: run(() => runDiagStream(tool, target.value, egress.value, ndOut)) }, lbl)));
       if (iface) btnRow.appendChild(el("span", { class: "hint" }, t("↳ bound to {0}", iface)));
     }
   }
   egress.onchange = diagButtons;
   diagButtons();
-  target.addEventListener("keydown", e => { if (e.key === "Enter") runDiagAll(target.value, ndOut); });
+  target.addEventListener("keydown", e => { if (e.key === "Enter") run(() => runDiagAll(target.value, ndOut))(); });
   const advanced = el("details", { class: "nd-advanced", style: "margin-top:14px" },
     // "one exit" is true of three of the four. The DNS lookup resolves through the router's own
     // resolver whatever is selected here — see the note the stream emits — and listing it beside
@@ -677,14 +703,20 @@ async function renderDiagnostics(view) {
   const logPre = el("pre", { class: "log-view", tabindex: "0" });
   const logCount = el("div", { class: "hint", style: "margin-top:6px" });
   const logBody = el("div", {});
-  const LOG_ERR = /\b(error|fatal|panic|failed)\b/i, LOG_WARN = /\b(warn|warning)\b/i;
+  // QA-251: WayHop's own log never says "warn" and rarely "error": "cannot read", "could not persist",
+  // "is unreadable", "is malformed", "did not exit", "SECURITY:" were all hidden by both filters.
+  const LOG_ERR = /\b(error|fatal|panic|failed|cannot|could not|unreadable|malformed|refused|denied)\b/i,
+    LOG_WARN = /\b(warn|warning|security|did not|not applied|not started|timed out|timeout)\b/i;
   let logLines = null;
   function paintLog() {
     if (!logLines) return;
     const q = logFind.value.trim().toLowerCase(), lvl = logLevel.value;
     const shown = logLines.filter(l => (!q || l.toLowerCase().includes(q)) &&
       (!lvl || LOG_ERR.test(l) || (lvl === "warn" && LOG_WARN.test(l))));
-    logPre.textContent = shown.length ? shown.join("\n") : t("No lines match.");
+    // An empty sing-box log on a router without sing-box read "No lines match. 0 of 0 lines", as if a
+    // filter had hidden them: say why there is none.
+    const noCore = !logLines.length && logSrc.value === "sing-box" && state.health && state.health.singbox && state.health.singbox.available === false;
+    logPre.textContent = shown.length ? shown.join("\n") : noCore ? t("sing-box is not installed, so it has no log.") : t("No lines match.");
     logCount.textContent = t("{0} of {1} lines", shown.length, logLines.length);
     logPre.scrollTop = logPre.scrollHeight;
   }
@@ -697,10 +729,12 @@ async function renderDiagnostics(view) {
       paintLog();
     } catch (e) { logBody.innerHTML = ""; logBody.appendChild(el("div", { class: "hint", style: "color:var(--err)" }, errNode(e.message))); }
   }
-  function downloadLog() {
-    if (!logLines) return;
+  // QA-250: before "Load", Download did nothing at all; it loads the log first.
+  async function downloadLog() {
+    if (!logLines) await loadLog();
+    if (!logLines) return; // loadLog said why under the card
     const a = el("a", { href: URL.createObjectURL(new Blob([logLines.join("\n") + "\n"], { type: "text/plain" })),
-      download: "wayhop-" + logSrc.value + "-log.txt" });
+      download: logSrc.value === "wayhop" ? "wayhop-log.txt" : "wayhop-" + logSrc.value + "-log.txt" }); // not "wayhop-wayhop-log.txt"
     document.body.appendChild(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   }
@@ -714,7 +748,7 @@ async function renderDiagnostics(view) {
       el("div", { class: "log-actions" },
         el("button", { class: "btn btn-sm", type: "button", onclick: loadLog }, t("Refresh now")),
         el("button", { class: "btn btn-sm", type: "button", onclick: downloadLog }, t("Download")))),
-    el("div", { class: "hint", style: "margin-bottom:8px" },
+    el("div", { class: "hint full", style: "margin-bottom:8px" },
       t("What WayHop and sing-box printed since they started, kept in memory only. Lines can name devices, addresses and servers: read them before you share them.")),
     el("div", { class: "log-filters" }, logSrc, logLevel, logFind),
     logBody));
@@ -1076,6 +1110,12 @@ function healthBatteryCard() {
   return card;
 }
 
+// diagCopyOff: "Copy report" is off until the full check has run, and said nothing about why: the
+// page opens with it greyed out and no hint that the check above makes the report.
+function diagCopyOff(btn, off) {
+  btn.disabled = off;
+  btn.title = off ? t("The report is ready once the full check has run.") : "";
+}
 // diagRunControls: run the full check, copy its report (IPs masked by default). Built once with the
 // verdict card; paintBattery and paintDiagVerdict only change their state.
 function diagRunControls() {
@@ -1083,7 +1123,7 @@ function diagRunControls() {
     onclick: () => { runHealthBattery(); diagOpenCheck(""); } }, t("Run the full check"));
   const copyBtn = el("button", { class: "btn btn-sm", id: "hbat-copy", type: "button", onclick: () => copyReport() }, "Copy report");
   loadFastestInfo(); // the report's fastest-list summary, read ahead so the copy stays synchronous
-  copyBtn.disabled = !(state.hbat && !state.hbat.running);
+  diagCopyOff(copyBtn, !(state.hbat && !state.hbat.running));
   // Mask toggle (default ON): the report carries exit IP + ISP/ASN once geo is in,
   // so scrub public IPs / keys / tokens before it lands on a clipboard or support chat.
   const maskCb = el("input", { type: "checkbox", id: "hbat-mask", style: "margin:0" });
@@ -1161,7 +1201,7 @@ function paintBattery() {
     }
   }
   paintDiagVerdict(); // the page verdict counts the full check's failures too
-  const cb = document.getElementById("hbat-copy"); if (cb) cb.disabled = h.running || !done.length;
+  const cb = document.getElementById("hbat-copy"); if (cb) diagCopyOff(cb, h.running || !done.length);
   const rb = document.getElementById("hbat-run"); if (rb) rb.disabled = h.running;
   const wrap = document.getElementById("hbat-rows");
   if (wrap) {
@@ -1354,6 +1394,69 @@ function diagVerdictCard() {
 // because of it folds under "sing-box is not installed", with the install as its action. DIAG_CORE_IDS
 // are the full-check rows that cannot pass without the core.
 const DIAG_CORE_IDS = new Set(["core", "tunnels", "endpoint_reach", "internet", "censored", "exit", "services", "native_only", "singbox-build"]);
+// diagAddToList adds one site or address to a list's own entries. Saved, not in force: it waits for Apply
+// like every other change, and says so.
+async function diagAddToList(rl, entry) {
+  rl.manual = rl.manual || [];
+  const had = rl.manual.includes(entry);
+  if (!had) rl.manual.push(entry);
+  try {
+    // The whole list goes back, so it must still be the list as saved (QA-152).
+    keepRev(rl, await api.post("/api/routing", rl, ifMatch(rl)));
+    updateDirty();
+    toastSavedPendingApply(t("Added {0} → {1}", entry, rl.name || rl.id));
+    return true;
+  } catch (e) {
+    if (!had) rl.manual.splice(rl.manual.indexOf(entry), 1); // roll back the optimistic add
+    toast(e.message, "err");
+    return false;
+  }
+}
+// diagListPicker is btn with the choice of a list behind it. onNew, when given, is what "New list" does.
+function diagListPicker(btn, entry, lists, onNew) {
+  const sel = el("select", { "aria-label": t("Add to list"), style: "font-size:12px;padding:2px 4px;width:auto;max-width:220px" },
+    ...lists.map(rl => el("option", { value: rl.id }, rl.name || rl.id)), onNew ? el("option", { value: "" }, t("New list")) : null);
+  const add = el("button", { class: "btn btn-sm btn-primary", type: "button" }, t("Add"));
+  const picker = el("span", { hidden: "", style: "display:inline-flex;align-items:center;gap:6px;margin-left:6px" }, sel, add);
+  btn.onclick = () => { if (lists.length) picker.hidden = !picker.hidden; else onNew(); };
+  add.onclick = async () => {
+    const rl = lists.find(x => x.id === sel.value);
+    if (!rl) return onNew && onNew();
+    add.disabled = true;
+    if (await diagAddToList(rl, entry)) { picker.hidden = true; btn.textContent = t("Added, waits for Apply"); btn.disabled = true; }
+    add.disabled = false;
+  };
+  return el("span", { style: "display:inline-flex;align-items:center;flex-wrap:wrap" }, btn, picker);
+}
+// routeDestAction: a per-destination "Route" button that adds the observed destination (its sniffed
+// domain, or the bare IP as an explicit /32-/128 CIDR) to a chosen routing list's manual entries:
+// the "discover what a device reaches → route it" flow (COMMUNITY_BACKLOG Tier-B).
+function routeDestAction(d) {
+  const entry = d.domain || (String(d.dst).includes(":") ? d.dst + "/128" : d.dst + "/32");
+  const btn = el("button", { class: "btn btn-sm", type: "button", title: t("Add this destination to a routing list (staged; apply on the toolbar)") }, t("Route"));
+  return diagListPicker(btn, entry, (state.profile && state.profile.routing_lists) || [], () => diagNewList(entry));
+}
+// diagNewList opens the own-list form on Routing with the site filled in, and the exit that opened it.
+function diagNewList(entry, outbound) {
+  state.newList = Object.assign({ name: entry.replace(/\/(32|128)$/, ""), manual: [entry] }, outbound ? { outbound } : {});
+  location.hash = "#routing";
+}
+// askSendButton is the cure under an answer that has one: the site does not open directly, opens through a
+// connection, and nothing sends it anywhere yet (a list or a default route that does is another cure).
+// Offered are the lists whose own exit opened it and that hold for every device; else a new list.
+function askSendButton(entry, trace, reach) {
+  const rows = (reach && reach.results) || [], direct = rows.find(x => x.egress === "direct"), p = state.profile || {};
+  if (!entry || !direct || direct.reachable) return null;
+  if (trace && ((trace.configured || []).length || (trace.connections || []).some(c => c.exit && c.exit !== "direct"))) return null;
+  if ((p.rules || []).some(r => r.default && r.outbound && r.outbound !== "direct")) return null;
+  // A group's row carries the member it resolved to; the group is known by its "▣ " name (askVerdict).
+  const opens = id => { const g = findGroup(id); return rows.some(x => x.reachable && (g ? x.name === "▣ " + g.name : x.egress === id && !/^▣ /.test(x.name || ""))); };
+  const exit = [...(p.groups || []), ...(p.endpoints || []).filter(e => e.enabled)].map(x => x.id).find(opens);
+  if (!exit) return null;
+  const lists = (p.routing_lists || []).filter(l => l.enabled !== false && !l.scope_mode && opens(l.outbound));
+  return el("div", { style: "margin:8px 0" }, diagListPicker(el("button", { class: "btn btn-primary btn-sm", type: "button" },
+    t("Send {0} through the VPN", entry.replace(/\/(32|128)$/, ""))), entry, lists, () => diagNewList(entry, exit)));
+}
 function diagCoreMissing() {
   const h = (diagLive && diagLive.health) || state.health || {};
   return !!(h.singbox && h.singbox.available === false) && !isNativeOnly(h);
@@ -1379,7 +1482,7 @@ function diagProblems() {
   const h = L.health || state.health || {};
   const eps = (prof.endpoints || []).filter(e => e.enabled);
   if (!h.demo && eps.length && !(h.singbox && h.singbox.running) && !isNativeOnly(h)) {
-    out.push({ kind: "err", text: t("The proxy engine is not running"), href: "#dashboard", cause: "core" });
+    out.push({ kind: "err", text: t("The proxy engine is not running"), row: "core", cause: "core" });
   }
   eps.filter(e => (healthMap[e.id] || {}).state === "down").forEach(e =>
     out.push({ kind: "err", text: t("{0} does not answer", ufShort(e.name || e.id)), href: "#connections", item: diagExitSel(e.id),
@@ -1543,7 +1646,15 @@ function askClassify(raw) {
   if (/^\d{1,3}(\.\d{1,3}){3}$/.test(q)) {
     return isPrivateIPv4(q) ? { kind: "device", value: q } : { kind: "ip", value: q };
   }
+  // An IPv6 address (2001:4860:4860::8888) was "could not tell what this is". Link-local and unique
+  // local ones (fe80::, fd00::) are devices on the network, as the private IPv4 ranges are.
+  if (/^[0-9a-f]{0,4}:[0-9a-f:.]*$/i.test(q) && q.split(":").length > 2) {
+    return /^(fe[89ab]|f[cd])/i.test(q) ? { kind: "device", value: q } : { kind: "ip", value: q };
+  }
   if (/^https?:\/\//i.test(q)) return { kind: "url", value: q };
+  // host:port (netflix.com:443) is an address to reach: read as a URL, the form the reach test takes
+  // (it was "could not tell what this is").
+  if (/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+:\d{1,5}$/i.test(q)) return { kind: "url", value: q };
   if (/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+\.?$/i.test(q)) {
     return { kind: "domain", value: q };
   }
@@ -1709,7 +1820,8 @@ function renderDiagResult(out, r) {
 
 function kbCard(e) {
   return el("div", { class: "card" },
-    el("div", { class: "name", style: "font-size:15px" }, t(e.title), el("span", { class: "badge", style: "margin-left:8px" }, e.engine),
+    // "any" marks an entry about every engine (kb.go): it names none, so it gets no engine badge.
+    el("div", { class: "name", style: "font-size:15px" }, t(e.title), e.engine && e.engine !== "any" ? el("span", { class: "badge", style: "margin-left:8px" }, e.engine) : null,
       (e.count > 1 ? el("span", { class: "badge", style: "margin-left:6px", title: t("matched {0} log lines", e.count) }, "×" + e.count) : null)),
     el("div", { class: "sub", style: "margin-top:8px;line-height:1.55" }, hcText(e.explanation)),
     el("div", { style: "margin-top:10px;line-height:1.55" }, el("b", {}, t("Fix") + ": "), hcText(e.fix)),
@@ -1744,11 +1856,11 @@ function diagNowCard() {
 
   const row = (label, value, note) => el("div", { class: "diag-now-row" },
     el("span", { class: "diag-now-k" }, label),
-    el("span", { class: "diag-now-v" }, value),
+    el("span", { class: "diag-now-v", style: "overflow-wrap:anywhere" }, value),
     note ? el("span", { class: "diag-now-n" }, note) : null);
 
   const load = async () => {
-    const get = async p => { try { const r = await fetch(p); return r.ok ? await r.json() : null; } catch (_) { return null; } };
+    const get = p => api.get(p).catch(() => null);
     const [health, pbrSt, st, traffic] = await Promise.all([
       get("/api/health"), get("/api/pbr/status"), get("/api/state"), get("/api/routing/traffic"),
     ]);
@@ -1757,11 +1869,13 @@ function diagNowCard() {
     const tech = [];
 
     // 1. Which plane carries traffic. The one fact every other line depends on.
+    // An answer that did not come is not "should be running but is not".
     const sb = (health && health.singbox) || {};
-    rows.appendChild(row(t("How traffic is carried"),
+    if (!health) rows.appendChild(row(t("How traffic is carried"), t("unknown")));
+    else rows.appendChild(row(t("How traffic is carried"),
       sb.native_only ? t("by the router's own tunnels") : (sb.running ? t("by the router's tunnels and sing-box") : t("sing-box should be running but is not")),
       sb.native_only ? (sb.available ? t("sing-box is installed but not needed here") : t("sing-box is not installed and is not needed here")) : ""));
-    tech.push([t("Datapath"), sb.native_only ? t("kernel plane only") : (sb.running ? t("kernel plane + sing-box") : t("sing-box expected but not running"))]);
+    if (health) tech.push([t("Datapath"), sb.native_only ? t("kernel plane only") : (sb.running ? t("kernel plane + sing-box") : t("sing-box expected but not running"))]);
 
     // 2. Where unmatched traffic goes — the question behind "why is this site slow/blocked".
     const def = (state.profile.rules || []).find(r => r.default && !r.disabled);
@@ -1838,7 +1952,7 @@ function diagCascadesCard() {
 function diagCascadeRow(u) {
   const rows = el("div", { class: "diag-now" }, el("div", { class: "hint" }, t("reading…")));
   const row = (label, value, note) => el("div", { class: "diag-now-row" },
-    el("span", { class: "diag-now-k" }, label), el("span", { class: "diag-now-v" }, value),
+    el("span", { class: "diag-now-k" }, label), el("span", { class: "diag-now-v", style: "overflow-wrap:anywhere" }, value),
     note ? el("span", { class: "diag-now-n" }, note) : null);
   const out = el("div", {});
   const test = el("button", { class: "btn btn-sm", type: "button", "aria-label": t("Test tunnel {0}", u.name || u.id) }, t("Test tunnel"));
@@ -1966,3 +2080,498 @@ const DIAG_SERVER_TEXTS = [
   L("the running proxy configuration could not be read, so this was not checked"),
 ];
 void DIAG_SERVER_TEXTS;
+
+// ── Ask the router ────────────────────────────────────────────────────────────────────────────
+// Diagnostics had three text inputs — a target, a domain, and a log paste — each in its own card
+// with its own buttons. They ask the same kind of question ("what happens to this thing?") and
+// differ only in what you happen to be holding, so the page made you classify your own problem
+// before it would help. One input classifies it instead.
+//
+// The classification is stated, never silent. A guess that quietly runs the wrong tool is worse
+// than no guess, so every answer says how the input was read and offers the other readings.
+
+const ASK_KINDS = {
+  domain: L("a domain"),
+  url: L("a URL"),
+  ip: L("a public IP"),
+  device: L("a device on your network"),
+  exit: L("one of your exits"),
+  log: L("a pasted log"),
+};
+
+// isPrivateIPv4 decides "device on my LAN" vs "host out on the internet". The distinction changes
+// which question is even answerable: a LAN address has no route to test, it has a client history.
+function isPrivateIPv4(s) {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(s);
+  if (!m) return false;
+  const [a, b] = [Number(m[1]), Number(m[2])];
+  if (m.slice(1).some(x => Number(x) > 255)) return false;
+  return a === 10 || a === 127 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31)
+    || (a === 169 && b === 254);
+}
+
+// askRun answers one question into a feed entry. Every branch reuses the renderer the old dedicated
+// card used, so the answers are the same answers — only the way you ask changed.
+async function askRun(kind, value, body) {
+  body.innerHTML = "";
+  const busy = el("div", { class: "hint" }, t("working…"));
+  body.appendChild(busy);
+  const fail = (e) => { body.innerHTML = ""; body.appendChild(el("div", { class: "hint ask-err" }, errNode(e.message || String(e)))); };
+  try {
+    if (kind === "log") {
+      const r = await api.post("/api/diagnostics", { text: value });
+      body.innerHTML = ""; renderDiagResult(body, r);
+      return;
+    }
+    if (kind === "device") {
+      const r = await api.get("/api/clients/destinations");
+      body.innerHTML = "";
+      // "The scan found nothing for this device" and "the scan could not run" are different answers,
+      // and only the first is about the device. Off a router the connection table does not exist at
+      // all, so reporting "no recent traffic" there would be a measurement claim built on a probe
+      // that never happened — and it would read as a verdict about the device.
+      if (!r || !r.available) {
+        renderClientDests(body, r || {});
+        return;
+      }
+      // The scan returns every client; narrowing to the one asked about is the whole point of
+      // having typed an address. If it is not there, say so rather than showing everyone else.
+      const all = r.clients || [];
+      const want = value.toLowerCase();
+      const hit = all.filter(c => [c.ip, c.mac, c.name].some(x => (x || "").toLowerCase() === want));
+      if (!hit.length) {
+        body.appendChild(el("div", { class: "hint" },
+          t("No recent traffic recorded for {0}. It may be idle, or its traffic may not pass through this router.", value)));
+        if (all.length) {
+          body.appendChild(el("div", { class: "hint" }, tn("{0} other device does have recent traffic.|{0} other devices do have recent traffic.", all.length)));
+        }
+        return;
+      }
+      // The renderer refuses to draw a payload that does not say it is available; passing only the
+      // filtered clients dropped that flag and the answer silently became "this needs the router".
+      renderClientDests(body, Object.assign({}, r, { clients: hit }));
+      return;
+    }
+    if (kind === "exit") {
+      // A named exit is asked "are you working", which is the probe the Connections page runs.
+      const ep = (state.profile.endpoints || []).find(e => e.id === value || (e.name || "").toLowerCase() === value.toLowerCase());
+      const id = ep ? ep.id : value;
+      const h = await api.post("/api/health/test/" + encodeURIComponent(id), {});
+      if (h && h.id) healthMap[h.id] = h;
+      body.innerHTML = "";
+      const alive = h && h.state === "alive";
+      body.appendChild(el("div", { class: "ask-verdict " + (alive ? "ok" : "err") },
+        alive ? t("{0} answered in {1} ms", nameOf(id) || id, h.latency_ms || "?")
+              : t("{0} did not answer", nameOf(id) || id)));
+      if (h && h.cause) body.appendChild(el("div", { class: "hint" }, t(h.cause)));
+      if (h && h.cause_fix) body.appendChild(el("div", { class: "hint" }, "↳ " + t(h.cause_fix)));
+      if (h && h.success_rate != null) {
+        body.appendChild(el("div", { class: "hint" },
+          t("{0}% of the last probes answered", h.success_rate)));
+      }
+      return;
+    }
+    // domain / url / ip — where does it go, and can every exit reach it.
+    body.innerHTML = "";
+    // The one-line answer goes above the tables; it is filled once both halves are in.
+    const verdictBox = el("div", { class: "ask-verdict muted", role: "status" });
+    body.appendChild(verdictBox);
+    let trace = null;
+    // A URL's host is traced as a domain is: asked as https://www.example.org/… the answer skipped the
+    // list that sends it through a dead exit and said "reachable through 1 of 6 exits".
+    const host = kind === "domain" ? value : kind === "url" && (/^(?:https?:\/\/)?([a-z0-9.-]*[a-z][a-z0-9.-]*)(?=:\d|[/?#]|$)/i.exec(value) || [])[1];
+    if (host) {
+      const traceBox = el("div", { class: "ask-part" });
+      body.appendChild(traceBox);
+      try {
+        trace = await api.get("/api/diagnostics/trace?domain=" + encodeURIComponent(host));
+        renderTraceResult(traceBox, trace);
+      } catch (e) {
+        traceBox.appendChild(el("div", { class: "hint ask-err" }, errNode(t("Could not trace it: {0}", e.message))));
+      }
+    }
+    const reachBox = el("div", { class: "ask-part" });
+    body.appendChild(reachBox);
+    await runDiagAll(value, reachBox);
+    const d = state.diag && state.diag.target === value.trim() && state.diag.kind === "matrix" ? state.diag.result : null;
+    const v = askVerdict(trace, d);
+    if (v) { verdictBox.className = "ask-verdict " + v.cls; verdictBox.textContent = v.text; } else verdictBox.remove();
+    const send = askSendButton(host || (kind === "ip" ? value + (value.includes(":") ? "/128" : "/32") : ""), trace, d);
+    if (send) body.insertBefore(send, v ? verdictBox.nextSibling : body.firstChild);
+  } catch (e) { fail(e); }
+}
+
+// askVerdict turns the trace (where the router sends it) and the reach matrix (which exits open it)
+// into the one sentence the question was asked for: reachable, blocked, which exit carries it, or a
+// DNS problem. The tables below stay as the evidence. null when neither half came back.
+function askVerdict(trace, reach) {
+  if (trace && trace.resolve_error) return { cls: "err", text: t("DNS problem: the router cannot resolve this name ({0}).", trace.resolve_error) };
+  const rows = (reach && reach.results) || [];
+  const conns = (trace && trace.connections) || [], cfg = (trace && trace.configured) || [];
+  const via = (conns.find(c => c.exit) || {}).exit || (cfg[0] && (cfg[0].outbound || "direct")) || "";
+  const name = (id) => id === "direct" ? t("your provider (direct)") : (nameOf(id) || id);
+  const okOn = rows.filter(x => x.reachable);
+  // The matrix names WAN in English ("WAN (direct)"), as the table cell the page translates whole.
+  const rowName = x => x.egress === "direct" ? t("WAN (direct)") : x.name || x.egress;
+  if (via) {
+    // A group's row carries the member it resolved to as its egress, so a list routed to a group never
+    // found its row and the answer fell back to "Reachable through 1 of 6 exits" with no word that the
+    // list's own exit is down. The group's row is the one bearing its "▣ " name.
+    const grp = (state.profile.groups || []).find(g => g.id === via);
+    const row = grp ? rows.find(x => x.name === "▣ " + grp.name) : rows.find(x => x.egress === via);
+    if (row && row.reachable) return { cls: "ok", text: t("Reachable. It goes through {0}.", name(via)) };
+    if (row) {
+      const alt = okOn[0];
+      return { cls: "err", text: alt ? t("Blocked through {0}, the exit it is routed to. It opens through {1}.", name(via), rowName(alt))
+        : t("Blocked: it does not open through {0}, the exit it is routed to, or any other.", name(via)) };
+    }
+    if (!rows.length) return { cls: "muted", text: t("It goes through {0}. Reachability was not tested.", name(via)) };
+  }
+  if (!rows.length) return null;
+  if (!okOn.length) return { cls: "err", text: t("Blocked: no exit reaches it.") };
+  if (okOn.length === rows.length) return { cls: "ok", text: t("Reachable through every exit.") };
+  return { cls: "warn", text: t("Reachable through {0} of {1} exits: {2}.", okOn.length, rows.length, okOn.map(rowName).join(", ")) };
+}
+
+// askCard is the input, and the feed the answers land in.
+function askCard() {
+  const card = el("div", { class: "card ask", "data-group": "tools" });
+  card.appendChild(el("div", { class: "card-title" }, t("Ask the router")));
+  card.appendChild(el("div", { class: "hint ask-hint" },
+    t("A domain, an IP, one of your exits, a device on your network, or a pasted log. It works out which and answers below.")));
+  const input = el("input", { type: "text", class: "ask-in",
+    placeholder: t("youtube.com · 1.1.1.1 · 192.168.1.42 · Frankfurt VLESS · paste a log") });
+  input.setAttribute("aria-label", t("Ask the router"));
+  const feed = el("div", { class: "ask-feed" });
+
+  const ask = (forceKind, rawValue) => {
+    // A reclassification chip belongs to the historical answer that contains it. Capture that
+    // answer's value in the callback; otherwise changing the input and then clicking an old chip
+    // silently runs the NEW text under the OLD answer's controls.
+    const c = askClassify(rawValue == null ? input.value : rawValue);
+    if (!c) return input.focus();
+    const kind = forceKind || c.kind;
+    if (kind === "unknown") {
+      feed.prepend(askEntry(c.value, "unknown", null));
+      return;
+    }
+    const entry = askEntry(c.value, kind, (other) => ask(other, c.value));
+    feed.prepend(entry);
+    askRun(kind, c.value, entry.querySelector(".ask-body"));
+  };
+  input.addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); ask(null); } });
+  card.appendChild(el("div", { class: "ask-row" }, input,
+    el("button", { class: "btn btn-primary", onclick: () => ask(null) }, t("Ask"))));
+  card.appendChild(feed);
+  return card;
+}
+
+// askEntry is one answer in the feed: what was asked, how it was read, and room for the answer.
+// The "read as" line is not decoration — it is the only way a wrong guess becomes visible, and the
+// chips beside it are how you overrule it without retyping.
+function askEntry(value, kind, reask) {
+  const entry = el("div", { class: "ask-entry" });
+  const head = el("div", { class: "ask-head" },
+    el("span", { class: "ask-q" }, value.length > 60 ? value.slice(0, 60) + "…" : value.replace(/\s+/g, " ")),
+    el("span", { class: "ask-read" }, kind === "unknown"
+      ? t("could not tell what this is")
+      : t("read as {0}", t(ASK_KINDS[kind] || kind))));
+  entry.appendChild(head);
+  if (kind === "unknown") {
+    entry.appendChild(el("div", { class: "ask-body" },
+      el("div", { class: "hint" },
+        t("Try a domain (youtube.com), an IP, the name of one of your exits, a device address, or paste a log."))));
+    return entry;
+  }
+  if (reask) {
+    const chips = el("div", { class: "ask-chips" });
+    Object.keys(ASK_KINDS).filter(k => k !== kind).forEach(k => {
+      chips.appendChild(el("button", { class: "btn btn-ghost btn-sm",
+        "aria-label": t("Ask again reading it as {0}", t(ASK_KINDS[k])),
+        onclick: () => reask(k) }, t(ASK_KINDS[k])));
+    });
+    head.appendChild(chips);
+  }
+  entry.appendChild(el("div", { class: "ask-body" }));
+  return entry;
+}
+
+// 13 function(s) for the server page now live in web/dist/page-server.js,
+// loaded on demand by loadChunk(). See PAGES.server.chunk.
+
+// renderTraceResult draws a /api/diagnostics/trace explain into wrap: resolved IPs, the LIVE
+// connections + the exit each actually took (ground truth), the configured rules/lists/kernel-zones
+// that reference the domain, and the count of geo/remote matchers that can't be checked statically.
+function renderTraceResult(wrap, r) {
+  const rowStyle = "display:flex;justify-content:space-between;gap:12px;padding:5px 0;border-bottom:1px solid var(--divider);font-size:13px";
+  if (r.resolve_error) {
+    wrap.appendChild(el("div", { class: "hint", style: "color:var(--err)" }, t("Could not resolve this domain: ") + r.resolve_error));
+  } else if (r.ips && r.ips.length) {
+    wrap.appendChild(el("div", { class: "hint", style: "margin-bottom:10px" }, t("Resolved IPs: ") + r.ips.join(", ")));
+  }
+  const conns = r.connections || [];
+  if (conns.length) {
+    wrap.appendChild(el("div", { class: "card-title", style: "margin:6px 0;font-size:13px" }, t("Live connections (ground truth)")));
+    conns.forEach(c => wrap.appendChild(el("div", { style: rowStyle },
+      el("span", { style: "font-family:ui-monospace,Consolas,monospace;overflow-wrap:anywhere" },
+        c.dst + (c.dport ? ":" + c.dport : "") + (c.domain && c.domain !== r.domain ? " (" + c.domain + ")" : "")),
+      el("span", { class: "badge" }, t("via {0}", c.exit ? nameOf(c.exit) : t("direct"))))));
+  }
+  // The daemon's words were shown as sent: "LIST", "“streaming”" (the id, not "Streaming unblock")
+  // and "domain youtube.com". The three match forms (trace.go matchDomainIP) are said here.
+  const why = w => { const m = /^(domain|domain_suffix|ip ∈) (.+)$/.exec(w || "");
+    return m ? t({ "domain": "name {0}", "domain_suffix": "ends in {0}", "ip ∈": "address in {0}" }[m[1]], m[2])
+      : t(w).replace(/ — needs the on-router dataset$/, " — " + t("needs the on-router dataset")); }; // geoMatcherWhy
+  const traceRow = c => el("div", { style: "padding:5px 0;border-bottom:1px solid var(--divider);font-size:13px" },
+    // A kernel-zone match is not a rule on the Rules list: it keeps the daemon's own name for it.
+    el("span", { class: "badge", style: "margin-right:8px" }, c.kind === "list" ? t("routing list") : c.kind === "rule" ? t("rule") : c.kind),
+    // QA-252: English quotes in every language ("“Streaming unblock”" beside «» everywhere else).
+    el("span", {}, t("«{0}»", c.kind === "list" && ((state.profile.routing_lists || []).find(l => l.id === c.id) || {}).name || c.id) + " → " + exitLabel(c.outbound)),
+    c.why ? el("span", { class: "hint", style: "margin-left:8px" }, why(c.why)) : null);
+  const cfg = r.configured || [];
+  if (cfg.length) {
+    wrap.appendChild(el("div", { class: "card-title", style: "margin:14px 0 6px;font-size:13px" }, t("Configured rules & lists that match")));
+    cfg.forEach(c => wrap.appendChild(traceRow(c)));
+  }
+  const uneval = r.unevaluated || [];
+  if (uneval.length) {
+    wrap.appendChild(el("div", { class: "card-title", style: "margin:14px 0 6px;font-size:13px" }, t("May also match (can't check statically)")));
+    uneval.forEach(c => wrap.appendChild(traceRow(c)));
+    wrap.appendChild(el("div", { class: "hint", style: "margin-top:6px" },
+      t("These use geo/remote rule-sets whose contents aren't loaded here — test live to confirm.")));
+  }
+  if (r.note) wrap.appendChild(el("div", { class: "hint", style: "margin-top:10px" }, t(r.note))); // trace.go's three notes are keys
+  if (!conns.length && !cfg.length && !r.resolve_error && !r.note)
+    wrap.appendChild(el("div", { class: "hint" }, t("No live connections and no configured rule matches this domain right now.")));
+}
+
+// renderClientDests draws GET /api/clients/destinations: each LAN client (name + IP) followed by the
+// PUBLIC destinations it reached — the sniffed domain (or bare IP), the exit it took, and its bytes.
+function renderClientDests(wrap, r) {
+  if (!r || !r.available) {
+    wrap.appendChild(el("div", { class: "hint" }, t("The connection table isn't available here (this needs the router).")));
+    return;
+  }
+  const clients = r.clients || [];
+  if (!clients.length) {
+    wrap.appendChild(el("div", { class: "hint" }, t("No active external connections right now.")));
+    return;
+  }
+  clients.forEach(c => {
+    wrap.appendChild(el("div", { class: "card-title", style: "margin:12px 0 4px;font-size:13px" },
+      // A device with no DHCP lease name rendered as "(192.168.88.11)" — parentheses around the only
+      // thing there, which reads as a name that failed to load. Measured on a live Keenetic:
+      // every one of the three devices Scan found is nameless, so the whole report was bracketed.
+      c.name ? c.name + " (" + c.ip + ")" : c.ip));
+    (c.dests || []).forEach(d => wrap.appendChild(el("div", { style: "display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:4px 0;border-bottom:1px solid var(--divider);font-size:12.5px" },
+      el("span", { style: "font-family:ui-monospace,Consolas,monospace;overflow-wrap:anywhere" }, d.domain || d.dst),
+      el("span", { style: "white-space:nowrap;display:inline-flex;align-items:center;gap:8px" },
+        el("span", { class: "hint" }, fmtBytes((d.up_bytes || 0) + (d.down_bytes || 0))),
+        // The exit by the name the operator gave it. The daemon sends the outbound TAG, and the badge
+        // printed it raw: measured on a live Keenetic, every tunnelled row read "via
+        // grp-primary" while the Failover page calls that same group "Primary group". nameOf
+        // resolves an endpoint or a group and falls back to the id, so an outbound the profile no
+        // longer holds still shows something rather than nothing.
+        el("span", { class: "badge" }, t("via {0}", d.exit ? nameOf(d.exit) : t("direct"))),
+        routeDestAction(d)))));
+  });
+}
+
+function diagToolLabel(tool) {
+  return ({ ping: "Ping", traceroute: "Traceroute", dns: "DNS lookup", all: "Full diagnostic", reach: "Reachability", matrix: "All exits" })[tool] || "Test";
+}
+
+// renderDiagOutput (re)draws state.diag into wrap and (re)binds the live refs, so
+// a still-running stream's diagAppend lands in the freshly-mounted node.
+function renderDiagOutput(wrap) {
+  diagWrap = wrap; diagOut = null;
+  wrap.innerHTML = "";
+  const d = state.diag;
+  if (!d) return;
+  if (d.kind === "reach") { renderReach(wrap, d.result); return; }
+  if (d.kind === "matrix") { renderReachMatrix(wrap, d.result); return; }
+  if (d.kind === "pending") { wrap.appendChild(el("div", { class: "hint" }, d.note || "running…")); return; }
+  // errNode, as the other answers: the daemon's refusal ("enter a valid host, IP or http(s) URL") was
+  // shown in its English here, in Ask the router and the reachability tools.
+  if (d.kind === "error") { wrap.appendChild(el("div", { class: "hint", style: "color:var(--err)" }, errNode(d.message || "error"))); return; }
+  // streamed tool (ping / traceroute / dns / all)
+  const st = d.status || "done";
+  const right = el("div", { style: "display:flex;gap:8px;align-items:center" },
+    el("span", { class: "pill st " + (st === "running" ? "warn" : st === "error" ? "err" : "ok") },
+      st === "running" ? "running…" : st === "stopped" ? "stopped" : st === "error" ? "error" : "done"));
+  if (st === "running") right.appendChild(el("button", { class: "btn btn-sm", onclick: () => { if (state.diag && state.diag.abort) state.diag.abort.abort(); } }, "Stop"));
+  wrap.appendChild(el("div", { class: "row-between", style: "margin-bottom:8px" },
+    el("div", { class: "card-title" }, t(diagToolLabel(d.tool)) + " · " + d.target), right));
+  const lines = el("div", { class: "diag-out" });
+  (d.lines || []).forEach(l => lines.appendChild(el("div", { class: "diag-line" }, l || " ")));
+  wrap.appendChild(lines);
+  diagOut = lines;
+  lines.scrollTop = lines.scrollHeight;
+}
+
+// diagAppend pushes one streamed line into state (always) and the live DOM (only
+// when the Diagnostics page is currently mounted) — that split is what lets a
+// stream keep accumulating across navigation without losing data.
+function diagAppend(line) {
+  if (!state.diag) return;
+  (state.diag.lines = state.diag.lines || []).push(line);
+  if (diagOut && diagOut.isConnected) {
+    diagOut.appendChild(el("div", { class: "diag-line" }, line || " "));
+    diagOut.scrollTop = diagOut.scrollHeight;
+  }
+}
+function diagRefresh() { if (diagWrap && diagWrap.isConnected) renderDiagOutput(diagWrap); }
+
+// runDiagStream streams a WAN tool (ping/traceroute/dns/all) over SSE, appending
+// each line live. myDiag-vs-state.diag guards keep a superseded stream from
+// writing into a newer one's output.
+async function runDiagStream(tool, target, egress, wrap) {
+  target = (target || "").trim();
+  if (!target) { toast("Enter a host, IP or URL", "err"); return; }
+  if (state.diag && state.diag.abort) state.diag.abort.abort();
+  const abort = new AbortController();
+  const myDiag = { kind: "stream", tool, target, egress, lines: [], status: "running", abort };
+  state.diag = myDiag;
+  renderDiagOutput(wrap);
+  try {
+    await waitForAuthentication();
+    const r = await fetchRead("/api/netdiag/stream?tool=" + encodeURIComponent(tool) + "&target=" + encodeURIComponent(target) + "&egress=" + encodeURIComponent(egress || ""), { signal: abort.signal });
+    if (!r.ok) { let m = "stream failed (" + r.status + ")"; try { m = (await r.json()).error || m; } catch (_) {} throw new Error(m); }
+    if (!r.body) throw new Error("no stream body");
+    const reader = r.body.getReader(), dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      if (state.diag !== myDiag || !wrap.isConnected) { reader.cancel(); abort.abort(); return; } // superseded, OR the user navigated away (wrap detached) — free the stream
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf("\n\n")) >= 0) {
+        const frame = buf.slice(0, i); buf = buf.slice(i + 2);
+        if (frame.indexOf("event: done") === 0) continue;
+        const m = frame.match(/^data: ?([\s\S]*)$/);
+        if (m && state.diag === myDiag) diagAppend(m[1]);
+      }
+    }
+    if (state.diag === myDiag) {
+      // A tool that could not start answers one "<tool> unavailable: ..." line (netdiag): that run is an
+      // error, not DONE, and a missing binary is said in words above the raw line (U-C5).
+      const unavail = tool !== "all" && (myDiag.lines || []).find(l => /^\w+ unavailable: /.test(l || ""));
+      myDiag.status = unavail ? "error" : "done";
+      if (unavail && /executable file not found/.test(unavail)) myDiag.lines.unshift(t("{0} is not installed on this router.", tool));
+      diagRefresh();
+    }
+  } catch (e) {
+    if (state.diag !== myDiag) return;
+    myDiag.status = e.name === "AbortError" ? "stopped" : "error";
+    const human = e.name !== "AbortError" ? errHuman(e.message) : null;
+    if (e.name !== "AbortError") diagAppend(human ? human.text : "error: " + e.message);
+    diagRefresh();
+  }
+}
+
+// runDiagReach / runDiagAll: tunnel reachability + the all-exits matrix. Both park
+// their result in state.diag so they persist across navigation like the streams.
+// myDiag is an ownership token (like runDiagStream's): a slow earlier probe that
+// resolves after a newer action started must NOT clobber it. And we re-render via
+// diagRefresh() (current diagWrap), not the captured wrap — otherwise a result
+// that lands after you navigate away+back paints into the now-detached node and
+// the visible page stays stuck on "testing…".
+async function runDiagReach(target, egress, wrap) {
+  target = (target || "").trim();
+  if (!target) { toast("Enter a host, IP or URL", "err"); return; }
+  if (state.diag && state.diag.abort) state.diag.abort.abort();
+  const myDiag = { kind: "pending", tool: "reach", target, egress, note: "testing reachability through the tunnel…" };
+  state.diag = myDiag;
+  renderDiagOutput(wrap);
+  try {
+    const r = await api.post("/api/netdiag", { target, egress });
+    if (state.diag !== myDiag) return;
+    state.diag = { kind: "reach", tool: "reach", target, egress, result: r };
+  } catch (e) {
+    if (state.diag !== myDiag) return;
+    state.diag = { kind: "error", tool: "reach", target, egress, message: e.message };
+  }
+  diagRefresh();
+}
+async function runDiagAll(target, wrap) {
+  target = (target || "").trim();
+  if (!target) { toast("Enter a host, IP or URL", "err"); return; }
+  if (state.diag && state.diag.abort) state.diag.abort.abort();
+  const myDiag = { kind: "pending", tool: "matrix", target, note: "testing reachability through every exit…" };
+  state.diag = myDiag;
+  renderDiagOutput(wrap);
+  try {
+    const r = await api.post("/api/netdiag/all", { target });
+    if (state.diag !== myDiag) return;
+    state.diag = { kind: "matrix", tool: "matrix", target, result: r };
+  } catch (e) {
+    if (state.diag !== myDiag) return;
+    state.diag = { kind: "error", tool: "matrix", target, message: e.message };
+  }
+  diagRefresh();
+}
+
+function renderReach(out, r) {
+  const ok = r.reachable;
+  out.appendChild(el("div", { class: "row-between", style: "margin-bottom:8px" },
+    el("div", { class: "card-title" }, t("Reachability via {0}", r.name || r.egress)),
+    el("span", { class: "pill st " + (ok ? "ok" : "err") }, el("span", { class: "dot" }),
+      ok ? t("{0} ms", r.latency_ms) : "unreachable")));
+  out.appendChild(el("div", { class: "hint", style: "word-break:break-all" }, t("GET {0}", r.url) + (r.err ? "  —  " + r.err : "")));
+}
+
+function renderReachMatrix(out, r) {
+  const rows = (r.results || []).slice();
+  const reached = rows.filter(x => x.reachable).length;
+  out.appendChild(el("div", { class: "card-title", style: "margin-bottom:4px" }, t("Reachability of {0} by exit", r.target)));
+  out.appendChild(el("div", { class: "hint", style: "margin-bottom:10px" }, t("{0} of {1} exits reached it", reached, rows.length)));
+  // Sort state persists on state.diag so it survives re-render / tab nav. Unreachable
+  // exits sink (latency = Infinity) regardless of direction's effect on the rest.
+  if (state.diag && !state.diag.sort) state.diag.sort = { col: "latency", dir: 1 };
+  const sort = (state.diag && state.diag.sort) || { col: "latency", dir: 1 };
+  const lat = x => x.reachable ? (x.latency_ms || 0) : Infinity;
+  const cmp = ({
+    name: (a, b) => (a.name || a.egress || "").localeCompare(b.name || b.egress || ""),
+    status: (a, b) => (a.reachable ? 0 : 1) - (b.reachable ? 0 : 1),
+    latency: (a, b) => lat(a) - lat(b),
+  })[sort.col] || (() => 0);
+  rows.sort((a, b) => cmp(a, b) * sort.dir);
+  const setSort = (col) => { const s = state.diag.sort = state.diag.sort || { col: "latency", dir: 1 }; if (s.col === col) s.dir = -s.dir; else { s.col = col; s.dir = 1; } diagRefresh(); };
+  const th = (label, col, alignR) => {
+    const active = sort.col === col;
+    return el("th", { class: alignR ? "rm-r" : "", "aria-sort": active ? (sort.dir > 0 ? "ascending" : "descending") : "none" },
+      el("button", { class: "rm-th" + (active ? " active" : ""), onclick: () => setSort(col) }, label, active ? el("span", { class: "rm-arr" }, sort.dir > 0 ? "▴" : "▾") : null));
+  };
+  const table = el("table", { class: "rm-table" },
+    el("thead", {}, el("tr", {}, th(t("Exit"), "name"), th(t("Status"), "status"), th(t("Latency"), "latency", true))),
+    el("tbody", {}, ...rows.map(x => {
+      const ok = x.reachable, ms = ok ? x.latency_ms : null;
+      const band = ms == null ? null : ms < 150 ? "fast" : ms < 600 ? "moderate" : "slow";
+      const latCls = ms == null ? "" : ms < 150 ? "lat-ok" : ms < 600 ? "lat-warn" : "lat-err";
+      // Color alone conveys latency quality, which is invisible to colorblind users. Add a
+      // tiny fixed-width leading glyph (monochrome-distinguishable: blank/"~"/"!") that differs
+      // by band plus an aria-label, without disturbing the tabular-nums right-alignment or sort.
+      const glyph = band === "moderate" ? "~" : band === "slow" ? "!" : ""; // fast = no glyph (baseline); fixed cue width keeps numbers aligned
+      const latCue = ms == null ? null : el("span", { class: "lat-cue", "aria-hidden": "true", style: "display:inline-block;width:1.1em;text-align:center" }, glyph);
+      const latText = ok ? t("{0} ms", ms) : "—";
+      const latAria = ms == null ? latText : (ms + " ms, " + band);
+      return el("tr", {},
+        el("td", { "data-label": t("Exit") }, x.name || x.egress),
+        el("td", { "data-label": t("Status") }, el("span", { class: "pill st " + (ok ? "ok" : "err") }, el("span", { class: "dot" }), ok ? t("reachable") : t("unreachable"))),
+        el("td", { "data-label": t("Latency"), class: "rm-r " + latCls, title: x.err || "", "aria-label": latAria }, latCue, latText));
+    })));
+  out.appendChild(table);
+  const wan = rows.find(x => x.egress === "direct");
+  // "too" was the whole sentence: it was written for the run where the tunnels failed AND the WAN
+  // failed as well, but the condition only ever asked about the WAN. So a target that is simply
+  // blocked on the provider — the ordinary reason these tunnels exist — was reported as a fault of
+  // the router. Measured on a live Keenetic asking about youtube.com: WAN (direct)
+  // unreachable, all five tunnels and the group reachable at 291-641 ms, and the page told him to
+  // check the uplink the operator's own six successful probes had just exercised.
+  const tunnelsReach = rows.some(x => x.egress !== "direct" && x.reachable);
+  if (wan && !wan.reachable) out.appendChild(el("div", { class: "hint", style: "margin-top:10px" + (tunnelsReach ? "" : ";color:var(--warn)") },
+    tunnelsReach
+      ? t("The direct path to this target is blocked or filtered — your exits reach it, which is what they are for.")
+      : t("WAN (direct) failed too — the router itself can't reach this target; check the uplink/DNS.")));
+}

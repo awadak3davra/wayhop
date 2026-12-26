@@ -61,7 +61,7 @@ try {
   })()`);
 
   // 1. block the chunk, open the page
-  await send('Network.setBlockedURLs', { urls: ['*page-dns.js*'] }); // the chunk URL carries ?v=<build> (loadChunk)
+  await send('Network.setBlockedURLs', { urls: ['*page-dns.js*'] }); // the chunk URL carries ?b=<build> (loadChunk)
   await ev(`location.hash = '#dns'`);
   await sleep(6000);
   const blocked = await state();

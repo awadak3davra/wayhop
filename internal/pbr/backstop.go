@@ -789,15 +789,36 @@ func (pl *Plan) renderBootRestore(b *strings.Builder, io IpsetOptions) {
 func (pl *Plan) writeBackstopRules(b *strings.Builder, opt Options, io IpsetOptions, bs Backstop, specs []string) {
 	p, stage := backstopRulePref(opt, io), backstopStagePref(opt, io)
 	for _, ip := range bs.families() {
-		for _, s := range specs {
+		for _, pair := range backstopRulePairs(specs) {
 			var body strings.Builder
-			fmt.Fprintf(&body, "%s rule add %s priority %d 2>/dev/null || true\n", ip, s, stage)
-			fmt.Fprintf(&body, "while %s rule del %s priority %d 2>/dev/null; do :; done\n", ip, s, p)
-			fmt.Fprintf(&body, "%s rule add %s priority %d\n", ip, s, p)
-			fmt.Fprintf(&body, "while %s rule del %s priority %d 2>/dev/null; do :; done\n", ip, s, stage)
-			guardRule(b, ip, s, p, body.String())
+			for _, s := range pair {
+				fmt.Fprintf(&body, "%s rule add %s priority %d 2>/dev/null || true\n", ip, s, stage)
+			}
+			delAll := func(pref int) {
+				for i := len(pair) - 1; i >= 0; i-- {
+					fmt.Fprintf(&body, "while %s rule del %s priority %d 2>/dev/null; do :; done\n", ip, pair[i], pref)
+				}
+			}
+			delAll(p)
+			for _, s := range pair {
+				fmt.Fprintf(&body, "%s rule add %s priority %d\n", ip, s, p)
+			}
+			delAll(stage)
+			guardRules(b, ip, pair, p, body.String())
 		}
 	}
+}
+
+// backstopRulePairs groups backstopRuleSpecs' two rules of each interface, which are written together: a
+// kernel from 4.18 on takes a delete with a zero mark for every mark under that mask (fib_rules.c,
+// rule_find), so rewriting the unmarked rule alone also removed the other one, and the check of that one
+// still saw it in the list read before.
+func backstopRulePairs(specs []string) [][]string {
+	var out [][]string
+	for i := 0; i+1 < len(specs); i += 2 {
+		out = append(out, specs[i:i+2])
+	}
+	return out
 }
 
 // needsV6Rules reports whether the program writes any v6 rule a guard checks.
@@ -859,6 +880,23 @@ func (pl *Plan) renderBackstopTeardown(b *strings.Builder, opt Options, io Ipset
 	}
 }
 
+// RenderKeeneticOffHold is the program of the hook that stays while routing is switched off with a kill
+// switch on: the backstop's rules, its boot hold and the boot fill, nothing that marks or routes. Without
+// it a reboot left the kill-switched destinations to the provider until the daemon had started. "" when
+// the plan has no backstop.
+func (pl *Plan) RenderKeeneticOffHold(opt Options, io IpsetOptions) string {
+	io.withDefaults()
+	bs := pl.KillSwitchBackstop(io)
+	if !bs.Active() || len(pl.backstopRuleSpecs(opt, io.LANIfaces)) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	writeRuleDump(&b, len(bs.families()) > 1)
+	pl.renderBackstopRules(&b, opt, io)
+	pl.renderBootFill(&b, opt, io)
+	return b.String()
+}
+
 // RenderKeeneticScript is the whole Keenetic program: the filter section, the kill switch backstop's
 // rules, the ip rules and tables (the hand-off's included), and only then the marking chains, NAT, MSS
 // and DNS redirect.
@@ -882,6 +920,9 @@ func (pl *Plan) RenderKeeneticScript(opt Options, io IpsetOptions) string {
 	pl.renderBootFill(&b, opt, io)
 	b.WriteString(pl.RenderIPScript(opt))
 	pl.renderHandoffIP(&b, opt, io)
+	for _, t := range pl.CoreTuns {
+		b.WriteString(CheckRepliesByMark(t.Iface))
+	}
 	pl.renderMangleAndNat(&b, io)
 	pl.renderFakeIPNat(&b, io)
 	return b.String()

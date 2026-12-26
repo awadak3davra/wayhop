@@ -94,3 +94,14 @@ func TestClassifyStartFailure_Unrecognized(t *testing.T) {
 		}
 	}
 }
+
+// A list that could not be downloaded is no reason to clear the cache: it holds the other lists' last copies.
+func TestDiagnoseStartFailure_DownloadFailedKeepsTheCache(t *testing.T) {
+	f := ClassifyStartFailure([]string{`FATAL[0005] start service: initialize rule-set[0]: initial rule-set: rs-names: Get "https://lists.example/names.srs": dial tcp 192.0.2.1:443: i/o timeout`})
+	if f.Kind != "rule-set" || !strings.Contains(f.Remedy, "Download via") || !strings.Contains(f.Remedy, "do not clear") || strings.Contains(f.Detail, "corrupt") {
+		t.Fatalf("got %+v", f)
+	}
+	if f := ClassifyStartFailure([]string{realFatal}); !strings.Contains(f.Remedy, "then clear the sing-box cache file") {
+		t.Errorf("a broken file: %q", f.Remedy)
+	}
+}

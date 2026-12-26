@@ -28,6 +28,7 @@ func openWrtAWGCapabilities() platform.CapabilitySet {
 func awgComponentServer(p platform.Platform, capset platform.CapabilitySet, probe awg.Probe, demo bool) *Server {
 	cfg := *config.Default()
 	cfg.Demo = demo
+	cfg.NativeFirewallZone = "vpn" // OpenWrt's own interfaces are made only into a named zone
 	s := &Server{cfg: &cfg, platformOf: func() platform.Platform { return p },
 		awgProbeOf: func() awg.Probe { return probe }}
 	s.caps.set = capset

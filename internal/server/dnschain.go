@@ -65,27 +65,42 @@ func (s *Server) chainHost() nativedns.ChainHost {
 		ConfDir:      keeneticConfDir,
 		StateDir:     stateDir,
 		Usable:       keeneticChainUsable,
-		Test: func(ctx context.Context) (string, error) {
-			cmd := exec.CommandContext(ctx, keeneticDnsmasqBin, "--test", "-C", keeneticMainConf)
-			cmd.WaitDelay = 5 * time.Second
-			out, err := cmd.CombinedOutput()
-			return string(out), err
-		},
-		Restart: func(ctx context.Context) error {
-			cmd := exec.CommandContext(ctx, keeneticDnsmasqInitScript, "restart")
-			// The service daemonizes. If it kept the script's output open, waiting for it would never end.
-			cmd.WaitDelay = 5 * time.Second
-			out, err := cmd.CombinedOutput()
-			if err != nil {
-				return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
-			}
-			return nil
-		},
+		Test:         keeneticDnsmasqTest,
+		Restart:      keeneticDnsmasqServiceRestart,
 		Trial: func(ctx context.Context, row nativedns.ChainRow) error {
 			return nativedns.TrialDnsmasq(ctx, keeneticDnsmasqBin, stateDir, keeneticMainConf, row)
 		},
 		Verify: func(ctx context.Context) error { return verifyDnsmasqAnswers(ctx, dnsExecRunner) },
 	}
+}
+
+// keeneticDnsmasqTest is `dnsmasq --test` over Entware's whole configuration.
+func keeneticDnsmasqTest(ctx context.Context) (string, error) {
+	cmd := exec.CommandContext(ctx, keeneticDnsmasqBin, "--test", "-C", keeneticMainConf)
+	cmd.WaitDelay = 5 * time.Second
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+// keeneticDnsmasqServiceRestart restarts Entware's dnsmasq through its service script.
+func keeneticDnsmasqServiceRestart(ctx context.Context) error {
+	return restartKeeneticService(ctx, keeneticDnsmasqInitScript)
+}
+
+// restartKeeneticService runs script's restart to its end, whatever becomes of ctx: killed between its
+// stop and its start it leaves the service down, and the restart that puts the previous file back comes
+// when the caller's time is often already spent.
+func restartKeeneticService(ctx context.Context, script string) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), exactKeeneticKernelCommandTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, script, "restart")
+	// The service daemonizes. If it kept the script's output open, waiting for it would never end.
+	cmd.WaitDelay = 5 * time.Second
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }
 
 // keeneticChainUsable says why this router cannot take a chain from here.
@@ -276,9 +291,10 @@ func expandChainRows(p *model.Profile, reqs []chainRowReq, devices map[string]st
 			return nil, fmt.Errorf("upstream %d: %q is no longer in the profile", i+1, req.Via)
 		}
 		before := len(rows)
-		for _, id := range g.Members {
+		members, _ := model.GroupMembersHeld(p, g)
+		for _, id := range members {
 			if id == model.OutboundDirect {
-				add(base) // the operator's own "then the provider"
+				add(base) // the operator's own "then the provider"; never under a kill switch
 				continue
 			}
 			if e := p.EndpointByID(id); e != nil && e.Enabled {

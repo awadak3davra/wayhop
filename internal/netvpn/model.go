@@ -132,6 +132,9 @@ func InterfaceFromEndpointFor(endpoint model.Endpoint, name string, protocol Pro
 		MTU:         endpoint.MTU,
 		Obfuscation: map[string]string{},
 	}
+	for i, a := range iface.Addresses {
+		iface.Addresses[i] = util.TunnelAddr(a, nil) // netifd adds a route to the whole prefix
+	}
 	if iface.PrivateKey == "" {
 		return AWGInterface{}, fmt.Errorf("endpoint %q has no private key, so the interface could never come up", endpoint.Name)
 	}

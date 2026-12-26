@@ -192,6 +192,8 @@ const checks = [
   // that actually matters, because it looks exactly like a passing one — cannot slip in.
   { name: 'inert tests', cmd: 'node', args: ['scripts/check-skips.mjs'] },
   { name: 'dom nulls', cmd: 'node', args: ['scripts/check-dom.mjs'] },
+  { name: 'name service', cmd: 'node', args: ['scripts/check-nameservice.mjs'],
+    evidence: { re: /name service: (\d+) tests pass/, min: 50, what: 'tests of the panel name service' } },
   // A release/feed job must package exactly the event tag's commit. The self-test pins both the
   // accepted shape and every refusal that prevents branch builds, moved tags, version drift and
   // shell-shaped workflow input from becoming signed artefacts.
@@ -251,7 +253,12 @@ const checks = [
   // The one-command bootstrap is the release trust entrypoint. These cases prove mandatory digest
   // parsing plus capability-conditional signature refusal before install.sh can run.
   { name: 'bootstrap trust', cmd: 'sh', args: ['packaging/test/bootstrap_harness.sh'],
-    evidence: { re: /(\d+) passed, 0 failed/, min: 19, what: 'bootstrap trust and handoff cases' } },
+    evidence: { re: /(\d+) passed, 0 failed/, min: 21, what: 'bootstrap trust and handoff cases' } },
+  // The one line people paste on a router. Every system by every command, and the refusals: nothing
+  // changes before them, settings go only after a yes, github.com is never asked through the wget
+  // that hangs on it. The minimum is one shell's worth: busybox may be missing here.
+  { name: 'wayhop.sh', cmd: 'sh', args: ['packaging/test/wayhop_sh_harness.sh'],
+    evidence: { re: /(\d+) checks passed, 0 failed/, min: 500, what: 'one-line installer cases' } },
   // Uninstall removes only what WayHop owns: its ip rules by priority, table and mask range, its nft
   // tables, its dnsmasq snippets and loopback forward; foreign rules and tables must survive.
   { name: 'openwrt uninstall', cmd: 'sh', args: ['packaging/test/openwrt_uninstall_harness.sh'],

@@ -113,6 +113,7 @@ jobs:
           CGO_ENABLED: '0'
           GOOS: linux
           WAYHOP_ARTIFACT_VERSION: ${{ needs.source.outputs.artifact_version }}
+          WAYHOP_NAMESERVICE: ${{ vars.WAYHOP_NAMESERVICE }}
         run: |
           set -eu
           v="$WAYHOP_ARTIFACT_VERSION"
@@ -150,9 +151,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # The kernel module's own tag may carry a hyphen (v3.1.20261113-02), so the release tag has two.
           tag="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate \
             --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' \
-            | grep -E '^awg-v[0-9][0-9A-Za-z.]*-[0-9]+$' | sort -V | tail -n 1 || true)"
+            | grep -E '^awg-v[0-9][0-9A-Za-z.-]*-[0-9]+$' | sort -V | tail -n 1 || true)"
           if [ -z "$tag" ]; then
             echo "no awg-v* release exists yet - this feed carries no AmneziaWG packages"
             exit 0
@@ -361,6 +363,12 @@ jobs:
           rm -f "$PWD/.apk-sign.pem" 2>/dev/null || true
           cp packaging/feed/keys/wayhop.pub          feed/wayhop.pub
           cp packaging/feed/keys/wayhop-apk.pem.pub  feed/wayhop-apk.pem.pub
+          # The one line people paste, and the uninstallers it uses: they come from here, not from
+          # github.com, whose answers the wget of OpenWrt before 25.12.7 hangs on.
+          cp packaging/wayhop.sh             feed/wayhop.sh
+          cp packaging/openwrt/uninstall.sh  feed/uninstall-openwrt.sh
+          cp packaging/uninstall.sh          feed/uninstall-entware.sh
+          for f in feed/wayhop.sh feed/uninstall-openwrt.sh feed/uninstall-entware.sh; do sh -n "$f"; done
           touch feed/.nojekyll
           BASE="https://awadak3davra.github.io/wayhop-feed"
           {
@@ -370,8 +378,12 @@ jobs:
             echo "pre{padding:.8rem 1rem;overflow:auto}code{padding:.1rem .35rem}a{color:#0097dc}.v{color:#6b7684}</style>"
             echo "<h1>WayHop package feed</h1>"
             echo "<p class=v>Native OpenWrt / Entware / Keenetic packages for <a href=https://github.com/awadak3davra/wayhop>WayHop</a>"
-            echo " &mdash; <b>${WAYHOP_ARTIFACT_VERSION}</b>. Prefer a one-shot install instead? See the"
-            echo " <a href=https://github.com/awadak3davra/wayhop#install>README install guide</a>.</p>"
+            echo " &mdash; <b>${WAYHOP_ARTIFACT_VERSION}</b>.</p>"
+            echo "<h2>One line for every router</h2>"
+            echo "<pre>wget -qO- $BASE/wayhop.sh | sh</pre>"
+            echo "<p class=v>Run it on the router as root. It installs WayHop and prints the panel's address; run again, it offers"
+            echo " to update or remove it. Step by step: the <a href=https://github.com/awadak3davra/wayhop#install>install guide</a>."
+            echo " The same by hand:</p>"
             echo "<h2>OpenWrt 25.12+ &middot; apk</h2>"
             # apk 3 treats a repository line that does not end in .adb as an apk 2 repository and asks
             # it for APKINDEX.tar.gz, which this feed does not serve: the line names packages.adb.
@@ -380,14 +392,14 @@ jobs:
             echo "apk update &amp;&amp; apk add wayhop</pre>"
             echo "<h2>OpenWrt 21.02&ndash;24.10 &middot; opkg</h2>"
             echo "<pre>wget -O /tmp/wayhop.pub $BASE/wayhop.pub &amp;&amp; opkg-key add /tmp/wayhop.pub"
-            echo "echo \"src/gz wayhop $BASE/ipk/\$(opkg print-architecture | awk '\$1==\"arch\" && \$2!=\"all\" && \$2!=\"noarch\"{print \$2; exit}')\" &gt;&gt; /etc/opkg/customfeeds.conf"
+            echo "echo \"src/gz wayhop $BASE/ipk/\$(opkg print-architecture | awk '\$3+0&gt;m{m=\$3+0;a=\$2}END{print a}')\" &gt;&gt; /etc/opkg/customfeeds.conf"
             echo "opkg update &amp;&amp; opkg install wayhop</pre>"
             # Entware's opkg package ships no opkg-key and no `option check_signature` (both are
             # commented out of its Makefile), so it verifies no feed signature, and opkg-key would write
             # under /etc, which KeeneticOS owns. No key step: packages are still checked against the
             # SHA-256 sums in the index.
             echo "<h2>Entware / Keenetic &middot; opkg (installs under /opt)</h2>"
-            echo "<pre>echo \"src/gz wayhop $BASE/entware/\$(opkg print-architecture | awk '\$1==\"arch\" && \$2!=\"all\" && \$2!=\"noarch\"{print \$2; exit}')\" &gt;&gt; /opt/etc/opkg/customfeeds.conf"
+            echo "<pre>echo \"src/gz wayhop $BASE/entware/\$(opkg print-architecture | awk '\$3+0&gt;m{m=\$3+0;a=\$2}END{print a}')\" &gt;&gt; /opt/etc/opkg/customfeeds.conf"
             echo "opkg update &amp;&amp; opkg install wayhop</pre>"
             echo "<p class=v>Entware's opkg checks no feed signatures, so there is no key to add; it checks every package against the SHA-256 sum in the feed index.</p>"
             echo "<p class=v>Then open <code>http://&lt;router-ip&gt;:8088</code>. Upgrades: <code>opkg upgrade wayhop</code> (or <code>apk add -u wayhop</code> on 25.12+)."

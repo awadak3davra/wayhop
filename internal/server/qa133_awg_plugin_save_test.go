@@ -181,13 +181,15 @@ func TestQA133UnknownNativeStillAsksAgain(t *testing.T) {
 	}
 }
 
-// OpenWrt without a native AmneziaWG is refused as before: its planner keeps no plugin lane there.
+// OpenWrt set to make its own interfaces (a firewall zone is named), without a native AmneziaWG, is refused
+// as before: its planner keeps no plugin lane there. Without a zone WayHop runs it (openwrttunnels_test.go).
 func TestQA133OpenWrtUnchanged(t *testing.T) {
 	set := platform.Evaluate(platform.Capabilities{Platform: string(platform.OpenWrt), Native: map[string]bool{},
 		NetifdProtos: map[string]bool{"wireguard": true}, Installable: map[string]string{"amneziawg": "kmod-amneziawg"}},
 		platform.RuntimeFacts{})
 	set.ProbedAt = time.Now()
 	s := qa133Server(t, platform.OpenWrt, set, true, true)
+	s.cfg.NativeFirewallZone = "vpn"
 	if code, msg := s.gateEndpoint(context.Background(), qa133Endpoint("awg-new")); code != http.StatusUnprocessableEntity {
 		t.Fatalf("gate = %d %q, want 422 as before", code, msg)
 	}
@@ -238,6 +240,7 @@ func TestQA133PanelOffer(t *testing.T) {
 	set := platform.Evaluate(platform.Capabilities{Platform: string(platform.OpenWrt), Native: map[string]bool{},
 		NetifdProtos: map[string]bool{"wireguard": true}, Installable: map[string]string{}}, platform.RuntimeFacts{})
 	s = qa133Server(t, platform.OpenWrt, set, true, true)
+	s.cfg.NativeFirewallZone = "vpn"
 	if offers := s.enginePluginOffers(set); len(offers) != 0 {
 		t.Fatalf("OpenWrt offers = %+v, want none", offers)
 	}

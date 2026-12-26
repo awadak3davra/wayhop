@@ -56,7 +56,13 @@ func (m subMatcher) match(s string) bool {
 	return false
 }
 
-// parseSubMatcher reads "/regexp/" (case-insensitive, RE2) or comma-separated substrings.
+// subRegexForm is "/regexp/" with the flags a JavaScript literal may carry after it. QA-242: "/de/i",
+// as guides write it, did not end in "/", so it was a substring filter for the literal text "/de/i":
+// it matched no server's name, and as an include dropped every server at the next refresh.
+var subRegexForm = regexp.MustCompile(`^/(.*)/([gimsuy]*)$`)
+
+// parseSubMatcher reads "/regexp/" (case-insensitive, RE2; flags s and m apply, i is always on, g, u
+// and y mean nothing for one name) or comma-separated substrings.
 func parseSubMatcher(raw, what string) (subMatcher, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -65,8 +71,14 @@ func parseSubMatcher(raw, what string) (subMatcher, error) {
 	if len(raw) > maxSubFilterLen {
 		return subMatcher{}, fmt.Errorf("%s: at most %d characters", what, maxSubFilterLen)
 	}
-	if len(raw) >= 2 && strings.HasPrefix(raw, "/") && strings.HasSuffix(raw, "/") {
-		re, err := regexp.Compile("(?i)" + raw[1:len(raw)-1])
+	if f := subRegexForm.FindStringSubmatch(raw); f != nil {
+		flags := "i"
+		for _, c := range "sm" {
+			if strings.ContainsRune(f[2], c) {
+				flags += string(c)
+			}
+		}
+		re, err := regexp.Compile("(?" + flags + ")" + f[1])
 		if err != nil {
 			return subMatcher{}, fmt.Errorf("%s: not a valid regular expression: %v", what, err)
 		}

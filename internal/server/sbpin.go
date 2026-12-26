@@ -8,10 +8,12 @@ import (
 	"wayhop/internal/updater"
 )
 
-// singBoxPin resolves a sing-box release over the router's own updater (its api.github.com path,
-// mirrors and cache) and returns its version and tarball digests for the server script. version ""
-// means the newest stable release. nil on any failure or in demo: the server script then asks
-// api.github.com itself and still refuses a tarball it cannot check (SEC-02).
+// singBoxPin resolves a sing-box release over api.github.com directly, never through a mirror, and
+// returns its version and tarball digests for the server script. The server downloads the tarball
+// through the same mirrors, so a mirror that answered this question too would supply both the binary
+// and the checksum it is checked against. version "" means the newest stable release. nil on any
+// failure or in demo: the server script then asks api.github.com itself and still refuses a tarball it
+// cannot check (SEC-02).
 func (s *Server) singBoxPin(ctx context.Context, version string) *initserver.SingBoxPin {
 	if s.updater == nil || s.config().Demo {
 		return nil
@@ -20,32 +22,19 @@ func (s *Server) singBoxPin(ctx context.Context, version string) *initserver.Sin
 	if e == nil {
 		return nil
 	}
+	want := updater.ParseVersion(version)
+	if version != "" && want == "" {
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	var rels []updater.Release
-	if version == "" {
-		r, err := s.updater.Latest(ctx, *e)
-		if err != nil {
-			return nil
-		}
-		rels = []updater.Release{r}
-	} else {
-		rs, err := s.updater.List(ctx, *e, 15)
-		if err != nil {
-			return nil
-		}
-		rels = rs
+	rel, err := s.updater.ReleaseDirect(ctx, *e, want)
+	if err != nil {
+		return nil
 	}
-	want := updater.ParseVersion(version)
-	for _, r := range rels {
-		if version != "" && (want == "" || updater.ParseVersion(r.Tag) != want) {
-			continue
-		}
-		digests := make(map[string]string, len(r.Assets))
-		for _, a := range r.Assets {
-			digests[a.Name] = a.Digest
-		}
-		return initserver.PinFromAssets(r.Tag, digests)
+	digests := make(map[string]string, len(rel.Assets))
+	for _, a := range rel.Assets {
+		digests[a.Name] = a.Digest
 	}
-	return nil
+	return initserver.PinFromAssets(rel.Tag, digests)
 }

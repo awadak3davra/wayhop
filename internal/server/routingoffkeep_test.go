@@ -60,6 +60,12 @@ func keeneticOffServer(t *testing.T) (*Server, *appliedRevision, *fakeRouteTable
 	table := &fakeRouteTable{routes: map[netip.Prefix]bool{}}
 	s.ksb.open = func(int) (rtblackhole.Table, error) { return table, nil }
 	s.ksb.runRules = func(context.Context, executionKernelIpsetArtifactV1, string) error { return nil }
+	s.ksb.readRules = func(context.Context, executionKernelIpsetArtifactV1) (string, error) { return "", nil }
+	s.ksb.probeIfaces = func() []string { return []string{"br0"} }
+	s.ksb.hookPath = filepath.Join(t.TempDir(), "netfilter.d", "50-wayhop-policy.sh")
+	if err := os.MkdirAll(filepath.Dir(s.ksb.hookPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	oldHold := keeneticTeardownHoldRun
 	keeneticTeardownHoldRun = func(context.Context, *exactKeeneticKernelAdapter, executionKernelIpsetArtifactV1, *pbr.Plan) error {
 		return nil

@@ -36,6 +36,7 @@ func (s *Server) handlePBRStatus(w http.ResponseWriter, r *http.Request) {
 	// DNS plane when the installed plan has it. Bare options gave a names-only list no zone here and the
 	// page read "stale" forever after an Apply of exactly this profile (OPUS-D21).
 	opts.CollectDomainZones = s.detectedPlatform() == platform.Keenetic
+	opts.CoreTuns = opts.CollectDomainZones // the zones of the lists sent to a proxy
 	opts.ListEgresses = true
 	if installedPlan != nil {
 		opts.FastDNS = installedPlan.FastDNS

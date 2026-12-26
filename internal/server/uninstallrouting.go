@@ -53,6 +53,26 @@ func (s *Server) UninstallRouting(ctx context.Context, startupConfigPath string)
 			errs = append(errs, err)
 		}
 	}
+	if err := s.removePanelDNSRecords(ctx, keeneticHere); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+// removePanelDNSRecords takes the panel's names out of the router's own DNS: the hosts file on
+// OpenWrt (RAM, but there until a reboot) and the saved `ip host` lines on KeeneticOS, which
+// otherwise outlive WayHop for good. The public DuckDNS record is the operator's and is left alone.
+func (s *Server) removePanelDNSRecords(ctx context.Context, keenetic bool) error {
+	p := s.panelACMEState()
+	var errs []error
+	if _, err := p.hosts.sync(nil, nil); err != nil {
+		errs = append(errs, err)
+	}
+	if keenetic && !p.ndm.idle() {
+		if _, err := p.ndm.sync(ctx, nil, nil); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	return errors.Join(errs...)
 }
 

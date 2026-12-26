@@ -214,6 +214,12 @@ if [ -e "$POLICY_CONF" ]; then
   if rm -f "$POLICY_CONF"; then ok "removed $POLICY_CONF"; CLEANED=1; POLICY_DNS=1
   else warn "could not remove $POLICY_CONF"; fi
 fi
+# The panel's own name (wayhop.lan) in Entware's dnsmasq: routing-off removes it, and this does when
+# there was no binary to run.
+if [ -e "${POLICY_CONF%/*}/wayhop-panel.conf" ]; then
+  if rm -f "${POLICY_CONF%/*}/wayhop-panel.conf"; then ok "removed the panel's name from dnsmasq"; CLEANED=1; POLICY_DNS=1
+  else warn "could not remove ${POLICY_CONF%/*}/wayhop-panel.conf"; fi
+fi
 # WayHop's ip rules, told apart the way the daemon's own sweep tells them (internal/pbr:
 # sweep.go SweepStrandedRules, backstop.go foreignRulePrefs) with its fixed defaults (pbr.go
 # withDefaults: RulePref 150, TableBase 151, mark mask 0x00ff0000; the server never overrides them):
@@ -330,6 +336,9 @@ EOF_RULES
     done
   done
 fi
+# What only RAM remembers: the kill switch's stamps (its hook writes them, so after the hook) and the
+# work directory. The update log stays.
+rm -rf "$R/tmp/wayhop" "$R/tmp/wayhop-policy-hook.stamp" "$R/tmp/wayhop-backstop.ready" "$R/tmp/wayhop-backstop.ready."*
 if [ "$POLICY_DNS" = 1 ] && [ -x "$DNS_INIT" ]; then
   if "$DNS_INIT" restart >/dev/null 2>&1; then ok "dnsmasq restarted without WayHop's policy file"
   else warn "could not restart dnsmasq: run $DNS_INIT restart"; fi
@@ -426,7 +435,7 @@ fi
 # ===========================================================================
 hdr "Remove"
 REMOVED=""
-for f in "$INIT" "$BINARY" "$BACKUP"; do
+for f in "$INIT" "$BINARY" "$BACKUP" "$BACKUP.gz"; do
   if [ -e "$f" ]; then
     if rm -f "$f"; then ok "removed $f"; REMOVED="$REMOVED $f"
     else warn "could not remove $f"; fi
@@ -434,10 +443,14 @@ for f in "$INIT" "$BINARY" "$BACKUP"; do
     info "$f already absent"
   fi
 done
-# stray staging artifact from an interrupted install
-if [ -e "$SBIN/wayhop.new" ]; then
-  rm -f "$SBIN/wayhop.new" && ok "removed $SBIN/wayhop.new (stale staging file)"
-fi
+# stray staging artifacts from an interrupted install or panel self-update
+for f in "$SBIN/wayhop.new" "$SBIN/wayhop.bak.new" "$SBIN/wayhop.bak.gz.new" "$SBIN/wayhop.bak.tmp" \
+         "$SBIN/wayhop.rb" "$SBIN/.wayhop.new" "$INIT.new"; do
+  if [ -e "$f" ]; then
+    if rm -f "$f"; then ok "removed $f (stale staging file)"
+    else warn "could not remove $f (stale staging file)"; fi
+  fi
+done
 [ -z "$REMOVED" ] && info "nothing to remove (WayHop binary/service not present)"
 
 # ===========================================================================

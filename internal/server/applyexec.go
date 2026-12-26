@@ -167,7 +167,9 @@ func executeMaterialization(
 		if target == nil {
 			return result, &applyExecError{Step: stepNativePrepare, Err: errors.New("the native program has no target plan")}
 		}
-		if err := step(stepNativePrepare, func() error { return ops.prepareNative(ctx, *target) }); err != nil {
+		if err := step(stepNativePrepare, func() error {
+			return ops.prepareNative(withRetiringNative(ctx, m.Native.Delta.Reconcile.KeeneticTeardown), *target)
+		}); err != nil {
 			return result, err
 		}
 	}
@@ -460,9 +462,12 @@ func (s *Server) coreStep(ctx context.Context, artifact executionCoreArtifactV1)
 	if err := context.Cause(ctx); err != nil {
 		return err
 	}
+	s.askTunnelNames(ctx, artifact.Config)
 	// A plan with a core answers clients' DNS from the core's own inbound, on the port WayHop's
 	// forwarder holds while a core-free plan runs: let it go first, or the core cannot bind it.
 	s.stopNativeResolver()
+	// Before the core captures anything: what the router's firewall blocks stays blocked.
+	s.keepFirewall(ctx, artifact.Config, true)
 	if s.singbox.Running() {
 		if err := s.singbox.Reload(); err != nil {
 			return fmt.Errorf("reload sing-box: %w", err)
@@ -514,6 +519,11 @@ var coreDirAvail = updater.AvailBytes
 // the store and the logs, and a filesystem run to zero fails the next of those writes instead.
 const coreConfigSpaceReserve = 1 << 20
 
+// coreNoSpaceError is coreConfigSpaceError's refusal, told apart from a config sing-box rejected.
+type coreNoSpaceError string
+
+func (e coreNoSpaceError) Error() string { return string(e) }
+
 // coreConfigSpaceError refuses an Apply whose core config would not fit where it is written. An Apply
 // holds about three copies at its peak - the staged check copy here, the temp the live file is swapped
 // in from, and the Apply record, which keeps the config base64-encoded for the committed and the
@@ -530,10 +540,10 @@ func coreConfigSpaceError(dir string, size int, avail func(string) (uint64, bool
 		return nil
 	}
 	mb := func(n uint64) string { return fmt.Sprintf("%.1f MB", float64(n)/(1<<20)) }
-	return fmt.Errorf("not enough free space in %s for the proxy core's config: an Apply needs about %s there "+
+	return coreNoSpaceError(fmt.Sprintf("not enough free space in %s for the proxy core's config: an Apply needs about %s there "+
 		"(the %s config, its check copy and the Apply record) and %s is free - make large routing lists "+
 		"smaller or send them to a WireGuard/AmneziaWG connection in hybrid or fast mode, or free space on the router",
-		dir, mb(need), mb(uint64(size)), mb(free))
+		dir, mb(need), mb(uint64(size)), mb(free)))
 }
 
 // kernelStep installs the target kernel plane (nft/ip on OpenWrt, ipset/iptables + the netfilter.d
@@ -605,6 +615,12 @@ func (s *Server) kernelStep(ctx context.Context, target executionKernelArtifactV
 				return fmt.Errorf("%w: %v", errExactProductionKernelApply, err)
 			}
 		}
+		var policyBefore keeneticPolicyFile
+		if !fastPolicy && len(target.Ipset.DnsmasqConf) != 0 && !s.config().Demo {
+			if policyBefore, err = readKeeneticPolicy(); err != nil {
+				return fmt.Errorf("%w: read the dnsmasq policy it replaces: %v", errExactProductionKernelApply, err)
+			}
+		}
 		// The hook goes in before the old plane is retired. A plane installed without one survives only
 		// until NDM's next firewall rebuild, so a failed hook write fails the step and the Apply rolls
 		// back. The plane that is running stays as it is: tearing it (and the replaced one, with the kill
@@ -636,13 +652,14 @@ func (s *Server) kernelStep(ctx context.Context, target executionKernelArtifactV
 		// is installed and the domains start filling at the resolver's next start.
 		// In fast mode the restart is guarded instead: a dnsmasq that refuses the file or stops answering
 		// gets the previous file back, and the step fails so the Apply rolls back.
+		s.keeneticNamesUnread.Store(false)
 		if fastPolicy {
 			return s.keeneticFastReload(ctx, adapter.runner.Run, *target.Ipset, target.Plan, pre)
 		}
 		s.keeneticFastLeft()
 		if len(target.Ipset.DnsmasqConf) != 0 {
-			if reloadErr := reloadKeeneticDnsmasq(ctx, adapter.runner); reloadErr != nil {
-				log.Printf("apply: domain sets will fill only after the resolver restarts: %v", reloadErr)
+			if err := s.keeneticPolicyReload(ctx, adapter.runner.Run, policyBefore, target.Ipset.DnsmasqConf); err != nil {
+				return fmt.Errorf("%w: %v", errExactProductionKernelApply, err)
 			}
 			// Also the rollback of a fast Apply to an earlier plane: a dnsmasq that did
 			// not come back is restarted by the loop.

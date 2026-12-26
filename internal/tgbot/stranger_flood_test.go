@@ -102,3 +102,33 @@ func TestAlertsOnlyGroupAnswersNeverWaitOutFloodControl(t *testing.T) {
 		t.Fatalf("%d sends to the group, want each of the three answers tried once", n)
 	}
 }
+
+// The limits above are per chat. A crowd of chats the bot has never seen, or one chat that was
+// disconnected and presses the buttons it still has, got an answer to each: a slot each time, with the
+// owner's messages behind them.
+func TestUnpairedChatsShareAFewAnswersAMinute(t *testing.T) {
+	h := newHarness(t, owner)
+	now := testNow
+	h.bot.gate.now = func() time.Time { return now }
+	for i := range int64(100) {
+		h.text(9000+i, "private", "hello", "en")
+		h.press(8000, cbStatus)
+	}
+	if n := len(h.sent()) + len(h.api.callsTo("answerCallbackQuery")); n != strangerAnswers {
+		t.Fatalf("%d answers to a crowd in one minute, want %d", n, strangerAnswers)
+	}
+	if n := len(h.bot.gate.Strangers()); n != maxStrangers {
+		t.Fatalf("the panel lists %d of them, want %d", n, maxStrangers)
+	}
+	// The right code is not one of those answers: it pairs in the middle of the crowd.
+	code, _ := h.bot.gate.NewCode(roleViewer)
+	h.text(9500, "private", code, "en")
+	if h.chat(9500).Role != roleViewer || len(h.sendsTo(9500)) == 0 {
+		t.Fatal("a good code did not pair, or the chat was not told")
+	}
+	now = now.Add(time.Minute)
+	h.text(9999, "private", "hello", "en")
+	if len(h.sendsTo(9999)) != 1 {
+		t.Fatal("a stranger is not answered once the minute has passed")
+	}
+}

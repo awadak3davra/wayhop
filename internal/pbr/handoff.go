@@ -109,7 +109,8 @@ func (pl *Plan) Handoff() Handoff {
 	fc := map[string]bool{}
 	kind := map[string]EgressKind{}
 	for _, e := range pl.Egresses {
-		fc[e.Tag] = e.Kind == EgressInterface && e.FailClosed
+		// A TUN of the core's is no way out for the core's own hand-off either (coretun.go).
+		fc[e.Tag] = e.Kind == EgressInterface && (e.FailClosed || e.Core)
 		kind[e.Tag] = e.Kind
 	}
 	var h Handoff

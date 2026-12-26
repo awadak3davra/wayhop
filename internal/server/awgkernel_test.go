@@ -106,6 +106,7 @@ func TestAWGModuleIdentity(t *testing.T) {
 // last Apply's materialization committed.
 func awgKernelServer(probe awg.Probe, handler string, module string, last *executionMaterializationV1) *Server {
 	cfg := *config.Default()
+	cfg.NativeFirewallZone = "vpn" // OpenWrt's own interfaces are made only into a named zone
 	s := &Server{cfg: &cfg, platformOf: func() platform.Platform { return platform.OpenWrt },
 		awgProbeOf: func() awg.Probe { return probe },
 		awgKernelReadsOf: &awgKernelReads{

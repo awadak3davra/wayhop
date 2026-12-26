@@ -496,6 +496,57 @@ func TestExactKernelAdapterKeepsThePlaneWhenATunnelDeviceIsMissing(t *testing.T)
 	}
 }
 
+// A device that is there but down answers ENETDOWN, and one whose IPv6 is switched off answers EACCES
+// to its v6 route. Only "Cannot find device" was known, so either took the whole plane down, the
+// kill switch's blackhole with it. The answers are the kernel's (net/ipv4/fib_semantics.c,
+// net/ipv6/route.c) as iproute2 and BusyBox print them.
+func TestExactKernelAdapterKeepsThePlaneWhenATunnelDeviceRefusesItsRoute(t *testing.T) {
+	artifact := exactKernelTestArtifact()
+	artifact.Plan.Egresses[1].FailClosed = true
+	artifact.Plan.Zones[0].V6 = []string{"2001:db8:5::/48"}
+	artifact.Nft = []byte(artifact.Plan.RenderNft())
+	artifact.IP = artifact.Plan.RenderIP(pbr.Options{})
+	artifact.Offload = []byte(artifact.Plan.RenderOffload())
+	artifact.Teardown = artifact.Plan.RenderTeardown(pbr.Options{})
+	const (
+		route4 = "ip route replace default dev awg0 table 100"
+		route6 = "ip -6 route replace default dev awg0 table 100"
+		hold4  = "ip route replace blackhole default metric 1000 table 100"
+	)
+	for _, command := range []string{route4, route6, hold4} {
+		if !slices.Contains(artifact.IP, command) {
+			t.Fatalf("the fixture lacks %q: %#v", command, artifact.IP)
+		}
+	}
+	for _, tc := range []struct {
+		command, answer string
+		skipped         bool
+	}{
+		{route4, "ip: can't find device 'awg0'", true}, // BusyBox, the `ip` of a stock OpenWrt
+		{route6, "ip: can't find device 'awg0'", true},
+		{hold4, "ip: can't find device 'awg0'", false},
+		{route4, "Error: Device for nexthop is not up.", true},
+		{route4, "ip: RTNETLINK answers: Network is down", true},
+		{route6, "Error: Nexthop device is not up.", true},
+		{route6, "Error: IPv6 is disabled on nexthop device.", true},
+		{route6, "ip: RTNETLINK answers: Permission denied", true},
+		{route4, "RTNETLINK answers: Permission denied", false},
+		{route6, "RTNETLINK answers: Operation not permitted", false},
+		{hold4, "RTNETLINK answers: Network is down", false},
+	} {
+		runner := &exactKernelRecordRunner{fail: map[string]error{tc.command: errors.New("exit status 2: " + tc.answer)}}
+		adapter, _ := newExactKernelAdapter(runner)
+		err := adapter.apply(context.Background(), artifact)
+		tornDown := slices.Contains(runner.calls, artifact.Teardown[0])
+		if tc.skipped && (err != nil || tornDown || !slices.Contains(runner.calls, hold4)) {
+			t.Errorf("%q answered %q: err %v, plane torn down %v", tc.command, tc.answer, err, tornDown)
+		}
+		if !tc.skipped && err == nil {
+			t.Errorf("%q answered %q: tolerated", tc.command, tc.answer)
+		}
+	}
+}
+
 // TestExactKernelAdapterRerendersAnOlderBuildsArtifact (live 22.11): after a binary upgrade the stored
 // artifact, rendered by the previous build, no longer equals this build's rendering of the same plan.
 // It is re-rendered from its plan and installed, not refused; tools that are not authenticated are
@@ -555,14 +606,49 @@ func TestRerenderNeedsAMatchingRendering(t *testing.T) {
 	}
 }
 
+// A reboot after an update, before any Apply: the lists of fast mode keep their tunnels, large ones routed
+// by a table of their own included.
+func TestRerenderOfAnotherBuildsFastPlan(t *testing.T) {
+	a := exactKernelTestArtifact()
+	plan := *a.Plan
+	plan.FastDNS, plan.LANIfaces = true, []string{"br-lan"}
+	plan.Zones = append(append([]pbr.Zone(nil), a.Plan.Zones...), pbr.Zone{
+		Name: "large", EgressTag: "native", Mark: 0x00010000, Routed: true, RouteList: "l", RouteV4: []string{"203.0.112.0/24"},
+	})
+	a.Plan = &plan
+	a.Nft = append([]byte(plan.RenderNft()), "\n# as the other build wrote it"...)
+	a.IP, a.Teardown = plan.RenderIP(pbr.Options{}), plan.RenderTeardown(pbr.Options{})
+	a.Renderer = "0.6.6+other"
+	if staleFastPlan(a) {
+		t.Error("Review and Diagnostics ask for an Apply that is not needed")
+	}
+	re := rerenderKernelArtifact(a)
+	if !validExactKernelPresentArtifact(re) || !strings.Contains(strings.Join(re.IP, "\n"), "iif br-lan fwmark") {
+		t.Fatalf("not rendered again: %q", re.IP)
+	}
+	adapter, _ := newExactKernelAdapter(&exactKernelRecordRunner{})
+	if err := adapter.apply(context.Background(), a); errors.Is(err, errExactKernelArtifact) && err.Error() == errExactKernelArtifact.Error() {
+		t.Fatalf("the plane was refused after the update: %v", err)
+	}
+}
+
 // TestNoRerenderOfAnotherBuildsFastPlan: a fast-mode plan with the resolver plane, or
 // one carrying routed tables, from another build is not re-rendered (it would keep that build's choice
 // of what leaves nft); the same plan rendered by this build still runs. Superseded cleanup treats a
 // route added by the old rendering as the one the new rendering replaces.
 func TestNoRerenderOfAnotherBuildsFastPlan(t *testing.T) {
 	for name, mutate := range map[string]func(*pbr.Plan){
-		"fast dns": func(p *pbr.Plan) { p.FastDNS = true },
-		"routed":   func(p *pbr.Plan) { p.Zones[0].Routed, p.Zones[0].RouteV4 = true, []string{"0.0.0.0/0"} },
+		"its table is not in the old rendering": func(p *pbr.Plan) {
+			p.LANIfaces, p.Zones[0].Routed, p.Zones[0].RouteList, p.Zones[0].RouteV4 = []string{"br-lan"}, true, "l", []string{"203.0.112.0/24"}
+		},
+		"kill switch": func(p *pbr.Plan) {
+			p.Egresses = append([]pbr.Egress(nil), p.Egresses...)
+			p.Egresses[1].FailClosed = true
+			p.Zones[0].Routed, p.Zones[0].RouteList, p.Zones[0].RouteV4 = true, "l", []string{"203.0.112.0/24"}
+		},
+		"everything": func(p *pbr.Plan) {
+			p.Zones[0].Routed, p.Zones[0].RouteList, p.Zones[0].RouteV4 = true, "l", []string{"0.0.0.0/0"}
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			a := exactKernelTestArtifact()
@@ -571,6 +657,9 @@ func TestNoRerenderOfAnotherBuildsFastPlan(t *testing.T) {
 			mutate(&plan)
 			a.Plan = &plan
 			a.Renderer = ""
+			if !staleFastPlan(a) {
+				t.Error("Review and Diagnostics do not ask for an Apply")
+			}
 			a.Nft = append(append([]byte(nil), a.Nft...), []byte("\n# the other build's rendering")...)
 			runner := &exactKernelRecordRunner{}
 			adapter, _ := newExactKernelAdapter(runner)

@@ -39,6 +39,8 @@ type Upstream struct {
 	SNI   string
 	Path  string
 	Iface string
+	// Names, when set, are the only names this upstream is asked for (dotted, lower case).
+	Names []string
 }
 
 // Config controls listeners, caching, failover, and socket binding.
@@ -92,6 +94,7 @@ type Exchanger interface {
 
 type upstreamState struct {
 	ex          Exchanger
+	names       map[string]bool // nil: asked for every name
 	tag         string
 	failures    int
 	downUntil   time.Time
@@ -181,6 +184,12 @@ func newPreparedServer(cfg Config, exchangers []Exchanger) (*Server, error) {
 			return nil, errors.New("dnsfwd: nil exchanger")
 		}
 		states[i] = &upstreamState{ex: ex, tag: cfg.Upstreams[i].Tag, nextBackoff: 30 * time.Second}
+		for _, n := range cfg.Upstreams[i].Names {
+			if states[i].names == nil {
+				states[i].names = map[string]bool{}
+			}
+			states[i].names[n] = true
+		}
 	}
 	now := cfg.Now
 	if now == nil {
@@ -596,11 +605,23 @@ func responseWithID(msg []byte, id uint16) []byte {
 	return out
 }
 
+// upstreamsFor is the upstreams asked for this question, in order.
+func (s *Server) upstreamsFor(info queryInfo) []*upstreamState {
+	out := make([]*upstreamState, 0, len(s.upstreams))
+	for _, up := range s.upstreams {
+		if up.names == nil || up.names[strings.ToLower(dottedName(info.qname))] {
+			out = append(out, up)
+		}
+	}
+	return out
+}
+
 func (s *Server) exchange(ctx context.Context, query []byte, info queryInfo) ([]byte, error) {
 	now := s.now()
+	upstreams := s.upstreamsFor(info)
 	s.mu.Lock()
 	allDown := true
-	for _, up := range s.upstreams {
+	for _, up := range upstreams {
 		if !now.Before(up.downUntil) {
 			allDown = false
 			break
@@ -608,7 +629,7 @@ func (s *Server) exchange(ctx context.Context, query []byte, info queryInfo) ([]
 	}
 	s.mu.Unlock()
 
-	for _, up := range s.upstreams {
+	for _, up := range upstreams {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}

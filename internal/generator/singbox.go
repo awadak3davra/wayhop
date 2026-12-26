@@ -13,7 +13,9 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"net/netip"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -41,7 +43,7 @@ func canonicalOutbound(o string) string {
 }
 
 const (
-	defaultHealthURL = "http://cp.cloudflare.com/generate_204"
+	defaultHealthURL = model.DefaultHealthURL
 	basePluginPort   = 17900 // local SOCKS port block for engine plugins
 )
 
@@ -120,6 +122,21 @@ func kernelRoutedList(p *model.Profile, rl *model.RoutingList, fastDNS bool) boo
 	return rl.Source == "" && len(domains) == 0 && len(ips) > 0
 }
 
+// ListDeviceByAddress reports a device-scoped list that finds its devices by their stored IP address:
+// the core carries it, or its names, and matches no MAC address. What the kernel carries in this
+// routing mode it matches by either of the two.
+func ListDeviceByAddress(p *model.Profile, rl *model.RoutingList, mode string) bool {
+	if !rl.Enabled || !listKernelSourceScoped(p, rl) {
+		return false
+	}
+	out := canonicalOutbound(rl.Outbound)
+	if mode != "hybrid" && mode != "fast" || out != model.OutboundDirect && out != model.OutboundBlock && !kernelEgress(p, out) {
+		return true
+	}
+	domains, _ := listEntries(rl)
+	return mode == "hybrid" && (rl.Source != "" || len(domains) > 0)
+}
+
 // listKernelSourceScoped mirrors pbr.Compile: an "only" or "except" scope naming at least one device
 // (by MAC or IP) becomes a source-scoped zone. "except nobody" routes for everyone there, so it is not
 // scoped; "only nobody" is not kernel-routed at all, and routingFrom drops it on its own.
@@ -186,6 +203,9 @@ func hybridReachableFor(p *model.Profile, fastDNS bool) map[string]bool {
 		// A pure-IP manual list (no remote Source, no domains, no device scope) to a kernel
 		// egress is dropped (pbr routes it); any other list stays and keeps its outbound referenced.
 		if kernelRoutedList(p, rl, fastDNS) {
+			if fastDNS && dnsRuleNames(p, rl.ID) {
+				addRoot(rl.DownloadVia) // its rule-set is in the core for the DNS rule (dnsListTagsFor)
+			}
 			continue
 		}
 		addRoot(rl.Outbound)
@@ -246,8 +266,17 @@ type Options struct {
 	// TunV6 gives a hybrid TUN an IPv6 address as well, so the core carries the LAN's IPv6 like
 	// its IPv4. Set when a kill switch covers names: only the core can match those, and IPv6 that
 	// passes beside it would take a kill-switched name's AAAA straight to the provider.
-	TunV6     bool
-	CacheFile string // experimental.cache_file path (caches remote rule-sets); "" = sing-box default
+	TunV6 bool
+	// RouterDNS leaves port 53 with the router's own resolver (routerdns.go). OpenWrt with a TUN.
+	RouterDNS bool
+
+	// RouterAddrs are the router's own private addresses on its home networks, for RouterDNS: they stay out
+	// of the TUN even inside a private range the profile routes.
+	RouterAddrs []netip.Addr
+	CacheFile   string // experimental.cache_file path (caches remote rule-sets); "" = sing-box default
+	// NamesFile is the hosts file the daemon keeps for WireGuard servers dialled by name (wgNamesFromFile);
+	// "" leaves their names to the core.
+	NamesFile string
 	// RuleSetDetour is the DEFAULT outbound used to download remote rule-sets when a routing list
 	// does not name its own DownloadVia. "" keeps the historical default of `direct`.
 	//
@@ -275,6 +304,10 @@ type Options struct {
 	// TUN, when TunEnabled, is there only for the lists the core carries (pbr's wr_corepin lets only
 	// their destinations through to it).
 	FastDNS bool
+	// KernelLists are the lists (by id) whose names the kernel plane routes. The kernel moves such a list between its tunnels by itself, so the lookups of a list with
+	// OwnDNS go through a selector of their own there, which the daemon keeps on the tunnel the table
+	// holds. Nil where the core routes the list: the lookups then take the very outbound its traffic does.
+	KernelLists map[string]bool
 
 	// NDMPolicies is KeeneticOS's access policies by name → mark, read from the router for this
 	// generation. A routing list sent to "ndm-policy:<name>" needs its policy here (see
@@ -337,6 +370,7 @@ func Generate(p *model.Profile, opts Options) (*Result, error) {
 	if err := p.Validate(); err != nil {
 		return nil, err
 	}
+	p = listDNSExits(p.WithListDNS(), opts.KernelLists) // from here on p.DNS is what the router runs
 
 	// Hybrid plane partition (computed once so every emission point agrees). In hybrid
 	// mode pbr owns the kernel plane: a kernel-class outbound/group is OMITTED only when
@@ -473,7 +507,16 @@ func Generate(p *model.Profile, opts Options) (*Result, error) {
 		if hybrid && kernelEgress(p, g.ID) && !reachable[g.ID] {
 			continue
 		}
-		outbounds = append(outbounds, groupOutbound(g))
+		held := *g
+		var dropped bool
+		if held.Members, dropped = model.GroupMembersHeld(p, g); dropped && len(held.Members) == 0 {
+			// Nothing is left for the group, and what is sent there must not leave by the provider. A proxy at a
+			// closed port of the router itself never connects; refusing the config stopped every Apply, the
+			// unattended ones too, over a group that nothing may even use.
+			outbounds = append(outbounds, map[string]any{"type": "socks", "tag": g.ID, "server": "127.0.0.1", "server_port": 1})
+			continue
+		}
+		outbounds = append(outbounds, groupOutbound(&held))
 		groupsEmitted = true
 	}
 	policyOutbounds, err := ndmPolicyOutbounds(p, opts.NDMPolicies)
@@ -497,6 +540,7 @@ func Generate(p *model.Profile, opts Options) (*Result, error) {
 			"type": "direct", "tag": "dns-in", "listen": "127.0.0.1", "listen_port": opts.DNSPort,
 		})
 	}
+	var tun map[string]any
 	if opts.TunEnabled {
 		// Gateway mode: capture LAN traffic. `address` gives the tun device its IP;
 		// auto_route installs the route + auto_redirect the (eBPF/nftables) redirect
@@ -527,7 +571,7 @@ func Generate(p *model.Profile, opts Options) (*Result, error) {
 			// prefixes stay out of the TUN through route_exclude_address, as the IPv4 ones do.
 			addrs = append(addrs, "fdfe:dcba:9876::1/126")
 		}
-		tun := map[string]any{
+		tun = map[string]any{
 			"type": "tun", "tag": "tun-in",
 			"address": addrs, "mtu": mtu,
 			"auto_route": true, "auto_redirect": true, "stack": "system",
@@ -601,6 +645,9 @@ func Generate(p *model.Profile, opts Options) (*Result, error) {
 		var dnsSets []map[string]any
 		dnsBlock, dnsSets = dnsFrom(p, opts, seen)
 		sets = append(sets, dnsSets...)
+		nameSets, nameFiles := dnsNameSets(p, dnsBlock, hybrid, opts.RuleSetDir)
+		sets = append(append(sets, nameSets...), kernelListSets(p, dnsBlock, opts)...)
+		res.RuleSetFiles = append(res.RuleSetFiles, nameFiles...)
 	}
 	if len(sets) > 0 {
 		route["rule_set"] = sets
@@ -611,6 +658,11 @@ func Generate(p *model.Profile, opts Options) (*Result, error) {
 	guards := probeRules(opts, probeTags)
 	if serveClients {
 		guards = append(guards, map[string]any{"inbound": []string{"dns-in"}, "action": "hijack-dns"})
+	}
+	if tun != nil && opts.RouterDNS {
+		if r := routerDNSRule(tun); r != nil {
+			guards = append(guards, r)
+		}
 	}
 	if opts.TunEnabled {
 		// TUN captures raw IP packets, so the destination domain is unknown — sniff
@@ -637,6 +689,7 @@ func Generate(p *model.Profile, opts Options) (*Result, error) {
 	if len(rules) > 0 {
 		route["rules"] = rules
 	}
+	var names namesResolver
 	if dnsBlock != nil {
 		// sing-box ≥1.12 wants route.default_domain_resolver once a DNS system is present — it's how an
 		// outbound SERVER's hostname is resolved at dial time. Missing it is a deprecation WARN on 1.12.x
@@ -644,11 +697,14 @@ func Generate(p *model.Profile, opts Options) (*Result, error) {
 		// whole config (not just DNS) fails to load. Point it at a resolver that dials DIRECT (a `local`
 		// server, else a detour-less one) so an outbound's own hostname never needs its tunnel already up
 		// — no bootstrap cycle. Verified via `sing-box check` on real 1.12.17 AND 1.13.3 binaries.
-		if rtag := dnsDefaultResolverTag(dnsBlock); rtag != "" {
-			route["default_domain_resolver"] = map[string]any{"server": rtag}
+		if names = tunnelNamesResolver(p, dnsBlock, serveClients); names.tag != "" {
+			route["default_domain_resolver"] = map[string]any{"server": names.tag}
 		}
 	}
 	res.Config["route"] = route
+	if tun != nil && opts.RouterDNS {
+		keepRouterDNS(tun, route, dnsBlock, endpoints, res.RuleSetFiles, opts, blockDefault)
+	}
 	if dnsBlock != nil {
 		res.Config["dns"] = dnsBlock
 	}
@@ -701,6 +757,8 @@ func Generate(p *model.Profile, opts Options) (*Result, error) {
 	if err := ApplyCoreOverride(res.Config, opts.CoreOverride, routeGuards); err != nil {
 		return nil, err
 	}
+	names.settle(res.Config)
+	wgNamesFromFile(res.Config, opts)
 	return res, nil
 }
 
@@ -742,6 +800,33 @@ func routingFromFor(p *model.Profile, hybrid, fastDNS bool, ruleSetDetour string
 	return sets, rules
 }
 
+// remoteRuleSet is the set the core downloads itself for a list's Source.
+func remoteRuleSet(rl *model.RoutingList, ruleSetDetour string) map[string]any {
+	set := map[string]any{"tag": "rs-" + rl.ID, "type": "remote", "url": rl.Source, "format": ruleSetFormat(rl)}
+	// A remote rule-set is fetched over its download_detour. Honor an explicit
+	// DownloadVia; otherwise default to direct so the list downloads over the WAN
+	// even before any tunnel route exists AND can't be blocked from refreshing by
+	// a down proxy that the list itself might route around (a chicken-and-egg
+	// fetch-through-the-thing-being-configured trap). This mirrors the geosite/
+	// geoip remote sets (geoRuleSets), which also fetch direct + cache via
+	// cache_file. Omitting the field would make sing-box fetch via the route's
+	// default outbound; defaulting it to direct is the safer, always-reachable
+	// choice and keeps the auto-update self-healing.
+	// Per-list DownloadVia wins; else the profile-wide default (opts.RuleSetDetour) when set;
+	// else direct. On a censored WAN `direct` is what makes every remote rule-set fail (and a
+	// failing rule-set aborts the whole core), so RuleSetDetour is the escape hatch.
+	switch {
+	case rl.DownloadVia != "":
+		set["download_detour"] = canonicalOutbound(rl.DownloadVia)
+	case ruleSetDetour != "":
+		set["download_detour"] = canonicalOutbound(ruleSetDetour)
+	default:
+		set["download_detour"] = model.OutboundDirect
+	}
+	set["update_interval"] = refreshInterval(rl.RefreshHours)
+	return set
+}
+
 // routingFromDir is routingFromFor with the downloaded feeds put in local rule-set files under
 // ruleSetDir (Options.RuleSetDir); "" keeps them inline.
 func routingFromDir(p *model.Profile, hybrid, fastDNS bool, ruleSetDetour, ruleSetDir string) (sets []map[string]any, rules []map[string]any, files []RuleSetFile) {
@@ -779,31 +864,9 @@ func routingFromDir(p *model.Profile, hybrid, fastDNS bool, ruleSetDetour, ruleS
 		// at startup (see singboxConsumableSource). Skip the remote set — any Manual entries below still
 		// produce an inline set, and the kernel/ipset plane consumes the text list separately.
 		if rl.Source != "" && singboxConsumableSource(rl) {
-			tag := "rs-" + rl.ID
-			set := map[string]any{"tag": tag, "type": "remote", "url": rl.Source, "format": ruleSetFormat(rl)}
-			// A remote rule-set is fetched over its download_detour. Honor an explicit
-			// DownloadVia; otherwise default to direct so the list downloads over the WAN
-			// even before any tunnel route exists AND can't be blocked from refreshing by
-			// a down proxy that the list itself might route around (a chicken-and-egg
-			// fetch-through-the-thing-being-configured trap). This mirrors the geosite/
-			// geoip remote sets (geoRuleSets), which also fetch direct + cache via
-			// cache_file. Omitting the field would make sing-box fetch via the route's
-			// default outbound; defaulting it to direct is the safer, always-reachable
-			// choice and keeps the auto-update self-healing.
-			// Per-list DownloadVia wins; else the profile-wide default (opts.RuleSetDetour) when set;
-			// else direct. On a censored WAN `direct` is what makes every remote rule-set fail (and a
-			// failing rule-set aborts the whole core), so RuleSetDetour is the escape hatch.
-			switch {
-			case rl.DownloadVia != "":
-				set["download_detour"] = canonicalOutbound(rl.DownloadVia)
-			case ruleSetDetour != "":
-				set["download_detour"] = canonicalOutbound(ruleSetDetour)
-			default:
-				set["download_detour"] = model.OutboundDirect
-			}
-			set["update_interval"] = refreshInterval(rl.RefreshHours)
+			set := remoteRuleSet(rl, ruleSetDetour)
 			sets = append(sets, set)
-			tags = append(tags, tag)
+			tags = append(tags, "rs-"+rl.ID)
 		}
 		domains, ips, feedDomains, feedIPs := listCoreEntries(p, rl, hybrid, ruleSetDir != "")
 		if len(domains) > 0 || len(ips) > 0 {
@@ -982,7 +1045,8 @@ func dnsFrom(p *model.Profile, opts Options, seen map[string]bool) (map[string]a
 			listTags = append(listTags, dnsListTagsFor(p, listID, opts.Hybrid, opts.FastDNS, opts.RuleSetDir)...)
 		}
 		if len(r.RuleSets) > 0 && len(listTags) == 0 {
-			// Every list the rule names emits no set here (switched off, kernel-routed in hybrid, gone).
+			// Every list the rule names emits no names here (switched off, kernel-routed in hybrid, gone, only
+			// prefixes).
 			// Its other matchers would then stand alone and widen it: {lists, query_type: A} became
 			// "every A query" to that server. A rule whose list matcher can never match is dropped.
 			continue
@@ -1017,6 +1081,18 @@ func dnsFrom(p *model.Profile, opts Options, seen map[string]bool) (map[string]a
 		case len(geoTags) > 0:
 			m["rule_set"] = geoTags
 		}
+		if own := listDNSRule(d, r.ID); own != nil && slices.Contains(listTags, "rs-"+own.ListID) {
+			// A downloaded list may hold addresses too, and a rule of addresses alone in it would make this one
+			// take every name at home, or ask every name here and then weigh the answer (DNSRemoteLists). Read
+			// as the asker's, addresses do neither; what makes the rule go by the set's names alone was measured
+			// on 1.13.13 (a name of its own beside the set) and 1.14.3 (an asker of its own).
+			m["rule_set_ip_cidr_match_source"] = true
+			if VPNDNSCarried(opts.CoreVersion) {
+				m["source_ip_cidr"] = []string{"0.0.0.0/0", "::/0"}
+			} else {
+				m["domain"] = []string{listDNSNoName}
+			}
+		}
 		if len(m) == 0 {
 			continue // every matcher degraded away (e.g. all rule_sets dropped) — never emit a catch-all
 		}
@@ -1050,6 +1126,9 @@ func dnsFrom(p *model.Profile, opts Options, seen map[string]bool) (map[string]a
 				break
 			}
 		}
+	}
+	if fakeipUsed {
+		fakeIPDefault(block, servers)
 	}
 	if d.Strategy != "" {
 		block["strategy"] = d.Strategy
@@ -1121,9 +1200,10 @@ func dnsDefaultResolverTag(block map[string]any) string {
 	return ""
 }
 
-// dnsListTags returns the route.rule_set tags an ENABLED RoutingList produces — "rs-<id>" for a
+// dnsListTags returns the route.rule_set tags holding an ENABLED RoutingList's names — "rs-<id>" for a
 // remote source, "rsm-<id>" for manual entries — the SAME tags routingFrom emits, so a DNS rule
-// referencing a list resolves via that list's already-emitted set. A disabled/absent list yields
+// referencing a list resolves via that list's already-emitted set, or, where that set holds prefixes
+// too, those dnsNameSets emits. A disabled/absent list yields
 // nothing (the reference silently drops), never a dangling tag that would fail `sing-box check`.
 func dnsListTags(p *model.Profile, listID string, hybrid bool) []string {
 	return dnsListTagsFor(p, listID, hybrid, false, "")
@@ -1147,7 +1227,20 @@ func dnsListTagsFor(p *model.Profile, listID string, hybrid, fastDNS bool, ruleS
 		// Mirror routingFrom: a plain-text Source emits no remote set there, so naming it here left the
 		// DNS rule pointing at a rule_set that does not exist and `sing-box check` refused the config.
 		if hybrid && fastDNS && kernelRoutedList(p, rl, true) {
-			return nil // mirrors routingFromFor: the list emits nothing into the core
+			// The list routes nothing here (routingFromFor), but the core still answers the home's questions:
+			// left out, "ask this list's names at the office's resolver" was dropped without a word. Its names
+			// are emitted for the DNS rule alone (dnsNameSets, kernelListSets).
+			if rl.Source != "" && singboxConsumableSource(rl) {
+				tags = append(tags, "rs-"+rl.ID)
+			}
+			dom, _, feedDom, _ := listCoreEntries(p, rl, hybrid, ruleSetDir != "")
+			if len(dom) > 0 {
+				tags = append(tags, dnsNamesTag(rl.ID))
+			}
+			if len(feedDom) > 0 {
+				tags = append(tags, ruleSetFileTag(dnsNamesFileID(rl.ID)))
+			}
+			return tags
 		}
 		if rl.Source != "" && singboxConsumableSource(rl) {
 			tags = append(tags, "rs-"+rl.ID)
@@ -1159,10 +1252,15 @@ func dnsListTagsFor(p *model.Profile, listID string, hybrid, fastDNS bool, ruleS
 		if !hybrid || !hybridKernelRoutedList(p, rl) {
 			// The same split routingFromDir makes, so each tag named here is a set emitted there.
 			dom, ips, feedDom, feedIPs := listCoreEntries(p, rl, hybrid, ruleSetDir != "")
-			if len(dom) > 0 || len(ips) > 0 {
+			// Names only (dnsnames.go).
+			if len(dom) > 0 && len(ips) > 0 {
+				tags = append(tags, dnsNamesTag(rl.ID))
+			} else if len(dom) > 0 {
 				tags = append(tags, "rsm-"+rl.ID)
 			}
-			if len(feedDom) > 0 || len(feedIPs) > 0 {
+			if len(feedDom) > 0 && len(feedIPs) > 0 {
+				tags = append(tags, ruleSetFileTag(dnsNamesFileID(rl.ID)))
+			} else if len(feedDom) > 0 {
 				tags = append(tags, ruleSetFileTag(rl.ID))
 			}
 		}
@@ -1200,13 +1298,7 @@ func ruleSetFormat(rl *model.RoutingList) string {
 // skipped for the sing-box plane instead of bricking it (an explicit Format on the list still wins,
 // for a user who knows better).
 func singboxConsumableSource(rl *model.RoutingList) bool {
-	if rl.Format == "binary" || rl.Format == "source" {
-		return true // explicit user intent — trust it
-	}
-	// As ruleSetFormat: read case-sensitively, "list.SRS" was taken for a text list and the whole
-	// list left out of the core, while every other layer called it a rule set and said nothing.
-	kind := model.RuleSetURLKind(rl.Source)
-	return kind == "binary" || kind == "source"
+	return rl.CoreReadsSource()
 }
 
 // SingboxConsumableSource is singboxConsumableSource for the apply plan: a list whose Source this
@@ -1387,11 +1479,12 @@ func endpointBypass(p *model.Profile) []string {
 		if !e.Enabled {
 			continue
 		}
-		add(e.ServerAddress()) // none for a Realm connection: a stale Server is not where it goes
+		for _, s := range e.ServerAddresses() { // none for a Realm connection: a stale Server is not where it goes
+			add(s)
+		}
 		if eip, ok := e.Params["endpoint_ip"].(string); ok {
 			add(eip)
 		}
-		add(e.XHTTPDownloadAddress()) // an XHTTP download connection dials a server of its own
 	}
 	return out
 }
@@ -2327,7 +2420,16 @@ func tlsJSON(t *model.TLS) map[string]any {
 
 // validRealityPubKey reports whether s is a usable x25519 reality public key:
 // base64 (std or url, padded or not) decoding to exactly 32 bytes.
+// ValidRealityPubKey reports whether s is a Reality public key the generator renders (x25519,
+// base64 of 32 bytes); the write path refuses a Reality connection without one.
+func ValidRealityPubKey(s string) bool { return validRealityPubKey(s) }
+
+// Both trim first. The write checks (server.realityKeyProblem, model.RealityKeyProblem) judge the
+// trimmed key and the key is stored as it came, so a key with a space or a tab around it (a link's
+// `pbk=...%20`, an API client) passed the check and was then rendered as plain TLS: Go's base64
+// skips only CR and LF.
 func validRealityPubKey(s string) bool {
+	s = strings.TrimSpace(s)
 	if s == "" {
 		return false
 	}
@@ -2348,6 +2450,7 @@ func validRealityPubKey(s string) bool {
 // validRealityPubKey so the decode is expected to succeed; on the impossible miss
 // return s unchanged.
 func normalizeRealityPubKey(s string) string {
+	s = strings.TrimSpace(s)
 	for _, enc := range []*base64.Encoding{base64.RawURLEncoding, base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding} {
 		if b, err := enc.DecodeString(s); err == nil && len(b) == 32 {
 			return base64.RawURLEncoding.EncodeToString(b)

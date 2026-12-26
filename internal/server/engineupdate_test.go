@@ -13,7 +13,9 @@ import (
 	"time"
 
 	"wayhop/internal/changeset"
+	"wayhop/internal/model"
 	"wayhop/internal/pbr"
+	"wayhop/internal/platform"
 )
 
 // engineupdate.go: a new WayHop build that generates another configuration for the same saved state
@@ -272,13 +274,52 @@ func TestEngineUpdate_ComparesPlanesNotEvidence(t *testing.T) {
 	next := *base
 	next.Kernel.Plan = &pbr.Plan{Egresses: []pbr.Egress{{Tag: "g", Iface: "wg1", Ifaces: []string{"wg0", "wg1"}}}}
 	next.Kernel.Renderer, next.Kernel.Nft, next.Kernel.Retire = "new+build", []byte("new rendering"), []string{"x"}
-	if d := materializationPlanesDiffer(base, &next); len(d) != 0 {
+	if d := materializationPlanesDiffer(base, &next, nil); len(d) != 0 {
 		t.Errorf("the elector's device and the rendering are not the build's output: %v", d)
 	}
 	next.Kernel.Plan = &pbr.Plan{Egresses: []pbr.Egress{{Tag: "g2", Iface: "wg1", Ifaces: []string{"wg0", "wg1"}}}}
 	next.PluginAction = ExecutionEnsurePresent
-	if d := materializationPlanesDiffer(base, &next); !slices.Equal(d, []string{enginePlaneKernel, enginePlanePlugins}) {
+	if d := materializationPlanesDiffer(base, &next, nil); !slices.Equal(d, []string{enginePlaneKernel, enginePlanePlugins}) {
 		t.Errorf("planes = %v", d)
+	}
+}
+
+// KeeneticOS runs the program an Apply stored until the next Apply. When this build renders another one
+// from the same plan, that is an update to announce: with nothing pending the panel has no Apply to press.
+func TestEngineUpdate_AnotherKeeneticProgramFromTheSamePlan(t *testing.T) {
+	desired, facts, capture := keeneticKernelListTuple(t)
+	profile := desired.Profile
+	profile.RoutingLists[0].Manual = []string{"203.0.113.0/24", "2001:db8:1::/48", "example.org"}
+	profile.DNS = &model.DNSSettings{Enabled: true, Intercept: true, InterceptRejectEncrypted: true}
+	desired, err := newDesiredSnapshot(desired.Config, profile, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := hostTestProbe(desired)
+	probe.Platform, probe.RawCapabilities.Platform = string(platform.Keenetic), string(platform.Keenetic)
+	probe.RawCapabilities.Native = map[string]bool{"amneziawg": true, "wireguard": true}
+	probe.RawCapabilities.NetifdProtos = nil
+	probe.NativeOperations = keeneticProductionNativeOperations()
+	if facts.Host, err = newHostSnapshot(desired, probe, nil); err != nil {
+		t.Fatal(err)
+	}
+	facts.KernelLANIfaces = []string{"br0"}
+	now := materializeKeeneticKernel(t, desired, facts, capture)
+	if len(keeneticUserspaceDevices(now.Native)) == 0 {
+		t.Fatal("the fixture has no tunnel of WayHop's own engine")
+	}
+	if d := materializationPlanesDiffer(&now, &now, &desired.Profile); len(d) != 0 {
+		t.Fatalf("this build's own program reads as another one: %v", d)
+	}
+	stored := now
+	older := *now.Kernel.Ipset
+	older.Script = bytes.Replace(older.Script, []byte("--mark 0xff0000/0xff0000"), []byte("--mark 0xfe0000/0xff0000"), 1)
+	if bytes.Equal(older.Script, now.Kernel.Ipset.Script) {
+		t.Fatal("the program has no DNS redirect for access policies")
+	}
+	stored.Kernel.Ipset = &older
+	if d := materializationPlanesDiffer(&stored, &now, &desired.Profile); !slices.Equal(d, []string{enginePlaneKernel}) {
+		t.Errorf("planes = %v, want the kernel plane", d)
 	}
 }
 

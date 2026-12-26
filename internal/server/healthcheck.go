@@ -79,6 +79,7 @@ func (s *Server) healthBattery(parent context.Context) []healthRow {
 		func(ctx context.Context) healthRow { return s.listsInForceCheck(ctx) },
 		func(ctx context.Context) healthRow { return s.fastDNSCheck(ctx) },
 		func(ctx context.Context) healthRow { return s.nativeOnlyCheck(ctx) },
+		func(ctx context.Context) healthRow { return s.dnsForwardCheck(ctx) },
 		func(ctx context.Context) healthRow { return s.keeneticLeftAsIsCheck(ctx) },
 		func(ctx context.Context) healthRow { return s.endpointReachCheck(ctx) },
 		func(ctx context.Context) healthRow { return s.groupDepthCheck(ctx) },
@@ -87,6 +88,7 @@ func (s *Server) healthBattery(parent context.Context) []healthRow {
 		func(ctx context.Context) healthRow { return s.rttCeilingCheck(ctx) },
 		func(ctx context.Context) healthRow { return s.singboxBuildCheck(ctx) },
 		func(ctx context.Context) healthRow { return s.diskSpaceCheck(ctx) },
+		func(ctx context.Context) healthRow { return s.firmwareCheck(ctx) },
 		func(ctx context.Context) healthRow { return s.subscriptionCheck(ctx) }}
 	// The cascade rows run their tunnel tests on their own budget (a 30-ping test can outlast the 15 s
 	// the rest share), beside the other checks.
@@ -99,7 +101,7 @@ func (s *Server) healthBattery(parent context.Context) []healthRow {
 		go func(i int, fn func(context.Context) healthRow) { defer wg.Done(); rows[i] = titleFromResult(fn(ctx)) }(i, fn)
 	}
 	wg.Wait()
-	return append(rows, <-cascade...)
+	return append(append(rows, s.openPanelRows()...), <-cascade...)
 }
 
 // clockSkewCheck compares the router clock to a remote server's Date header.

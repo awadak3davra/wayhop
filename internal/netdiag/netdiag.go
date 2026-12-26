@@ -239,6 +239,10 @@ func TargetURL(target string) (string, bool) {
 		}
 		return u.String(), true
 	}
+	// A bare IPv6 address needs brackets in a URL: "https://2001:db8::1" named host "2001" and port "db8".
+	if ip := net.ParseIP(target); ip != nil && ip.To4() == nil {
+		return "https://[" + target + "]", true
+	}
 	if !ValidTarget(HostOf(target)) {
 		return "", false
 	}

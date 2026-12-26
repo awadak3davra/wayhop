@@ -91,6 +91,12 @@ func TestListEgressNeedsTwoKernelCandidates(t *testing.T) {
 	p := fastestKeenetic()
 	p.Endpoints = append(p.Endpoints, model.Endpoint{ID: "proxy", Engine: model.EngineSingBox, Protocol: model.ProtoVLESS, Enabled: true})
 	p.RoutingLists[1].Candidates = []string{"czech", "proxy"}
+	if pl, _, _ := Compile(p, Options{CollectDomainZones: true, ListEgresses: true}); len(pl.Egresses) > 0 {
+		if e, ok := listEgressByTag(pl, model.ListEgressTag("iplist")); !ok || !e.FailClosed || e.Iface != "nwg4" {
+			t.Fatalf("the list's block is lost with one kernel candidate: %+v", e)
+		}
+	}
+	p.RoutingLists[1].Fastest = &model.FastestPolicy{Enabled: true}
 	pl, warns, _ := Compile(p, Options{CollectDomainZones: true, ListEgresses: true})
 	if _, ok := listEgressByTag(pl, model.ListEgressTag("iplist")); ok {
 		t.Fatal("one kernel candidate must not get a list egress")
@@ -142,5 +148,45 @@ func TestListEgressCap32(t *testing.T) {
 	}
 	if pl.Egresses[len(pl.Egresses)-1].Mark&^pl.Mask != 0 {
 		t.Fatal("mark escaped the mask")
+	}
+}
+
+// A list that blocks when every tunnel is down had an egress of its own only while two of its tunnels
+// were usable: with one left it shared that tunnel's table, which falls through to the provider.
+func TestListBlockHoldsWithOneTunnelLeft(t *testing.T) {
+	compile := func(allDown string, second bool) *Plan {
+		p := nftListProfile()
+		p.RoutingLists = p.RoutingLists[1:]
+		p.RoutingLists[0].Manual = []string{"149.154.160.0/20"}
+		p.RoutingLists[0].Fastest = &model.FastestPolicy{Enabled: true, OnAllDown: allDown}
+		n := 0
+		for i := range p.Endpoints {
+			if p.Endpoints[i].Enabled {
+				if n++; n > 1 && !second {
+					p.Endpoints[i].Enabled = false
+				}
+			}
+		}
+		pl, _, err := Compile(p, Options{CollectDomainZones: true, ListEgresses: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pl
+	}
+	closed := func(pl *Plan) bool {
+		for _, e := range pl.Egresses {
+			if e.Tag == pl.Zones[0].EgressTag {
+				return e.FailClosed
+			}
+		}
+		return false
+	}
+	for _, second := range []bool{true, false} {
+		if !closed(compile(model.OnAllDownBlock, second)) {
+			t.Errorf("second tunnel %v: the list does not block", second)
+		}
+	}
+	if pl := compile(model.OnAllDownWAN, false); closed(pl) {
+		t.Error("a list that asks for the provider blocks")
 	}
 }

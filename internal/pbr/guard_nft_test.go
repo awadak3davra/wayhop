@@ -159,6 +159,29 @@ func TestNftGuardDropsIPv6ThePlaneCannotCarry(t *testing.T) {
 			t.Fatalf("guard lacks %q:\n%s", line, g)
 		}
 	}
+	// Limited to some devices, the list's IPv6 is held for those: by MAC, by their own IPv6 address, or for
+	// everyone but them.
+	p.DeviceGroups = []model.DeviceGroup{{ID: "tv", Name: "tv", Members: []model.DeviceMember{
+		{MAC: "aa:bb:cc:dd:ee:01"}, {IP: "192.0.2.5"}, {IP: "fd00::5"}}}}
+	for mode, lines := range map[string][]string{
+		"only": {
+			"\t\tether saddr { aa:bb:cc:dd:ee:01 } ip6 daddr @wh_uncarried_0_6 counter drop\n",
+			"\t\tip6 saddr @wh_uncarried_1_s6 ip6 daddr @wh_uncarried_1_6 counter drop\n",
+			"\tset wh_uncarried_1_s6 { type ipv6_addr; flags interval; elements = { fd00::5/128 } }\n",
+		},
+		"except": {"\t\tether saddr != { aa:bb:cc:dd:ee:01 } ip6 saddr != @wh_uncarried_0_s6 ip6 daddr @wh_uncarried_0_6 counter drop\n"},
+	} {
+		p.RoutingLists[1].ScopeMode, p.RoutingLists[1].ScopeGroups = mode, []string{"tv"}
+		scoped := compileGuard(t, p)
+		if len(scoped.GuardV6) != 0 {
+			t.Fatalf("%s: GuardV6 = %v, for every device", mode, scoped.GuardV6)
+		}
+		for _, line := range append(lines, "_6 { type ipv6_addr; flags interval; elements = { 2001:67c:4e8::/48, 2606:4700:4700::/48 } }\n") {
+			if g := scoped.RenderNftGuard(); !strings.Contains(g, line) {
+				t.Fatalf("%s: guard lacks %q:\n%s", mode, line, g)
+			}
+		}
+	}
 	// A list made of IPv6 only has no zone and no egress, and is held all the same.
 	only6 := guardProfile()
 	only6.RoutingLists = only6.RoutingLists[1:2]

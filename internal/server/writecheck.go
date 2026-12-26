@@ -2,9 +2,12 @@ package server
 
 import (
 	"fmt"
+	"math"
 	"net"
+	"strconv"
 	"strings"
 
+	"wayhop/internal/awg"
 	"wayhop/internal/generator"
 	"wayhop/internal/model"
 )
@@ -51,8 +54,90 @@ func wgFieldProblem(stored *model.Endpoint, e model.Endpoint) string {
 			return fmt.Sprintf("Local address %q is not an IP address or prefix. Use a form such as 10.0.0.2/32 or fd00::2/128, several separated by commas.", a)
 		}
 	}
+	if e.Protocol == model.ProtoAmneziaWG {
+		if msg := awgParamProblem(e.Params, changed); msg != "" {
+			return msg
+		}
+	}
 	if e.MTU != 0 && (stored == nil || stored.MTU != e.MTU) && (e.MTU < model.MinLinkMTU || e.MTU > model.MaxLinkMTU) {
 		return fmt.Sprintf("MTU %d is out of range: use a value from %d to %d, or leave it blank for the default.", e.MTU, model.MinLinkMTU, model.MaxLinkMTU)
+	}
+	return ""
+}
+
+// realityKeyProblem refuses a connection set to TLS "reality" whose public key is missing or not
+// base64 of 32 bytes. The generator renders Reality only for a valid key and falls back to plain
+// TLS otherwise, so such a connection was saved and then spoke TLS to a Reality server, failing
+// with nothing saying why. One stored that way before keeps saving while its TLS is unchanged.
+func realityKeyProblem(stored *model.Endpoint, e model.Endpoint) string {
+	if e.TLS == nil || e.TLS.Type != "reality" || generator.ValidRealityPubKey(strings.TrimSpace(e.TLS.PublicKey)) {
+		return ""
+	}
+	if stored != nil && stored.TLS != nil && stored.TLS.Type == "reality" && stored.TLS.PublicKey == e.TLS.PublicKey {
+		return ""
+	}
+	if strings.TrimSpace(e.TLS.PublicKey) == "" {
+		return "the Reality public key is missing: enter the one your provider gave (base64, 43-44 characters)."
+	}
+	return "the Reality public key is not a valid key: it must be base64 of 32 bytes (43-44 characters)."
+}
+
+// awgParamProblem refuses, at save, the AmneziaWG junk/padding/header values that bring-up refuses
+// (plugin.awgUAPI) or that break the tunnel: saved from the manual form, Jc 200, Jmin 900 above
+// Jmax 100 and H1 "abc" were stored without a word and failed only when the tunnel came up. The
+// bounds are bring-up's: Jc up to 128, Jmin/Jmax one datagram, S1-S4 16-bit, H1-H4 a 32-bit number
+// or lo-hi range. Only values this save adds or changes are checked, so a stored config keeps saving.
+func awgParamProblem(p map[string]any, changed func(string) bool) string {
+	str := func(v any) string {
+		switch t := v.(type) {
+		case nil:
+			return ""
+		case float64:
+			return strconv.FormatFloat(t, 'f', -1, 64)
+		case string:
+			return strings.TrimSpace(t)
+		default:
+			return strings.TrimSpace(fmt.Sprint(t))
+		}
+	}
+	num := func(k, name string, max uint64) (uint64, string) {
+		s := str(p[k])
+		if s == "" {
+			return 0, ""
+		}
+		v, err := strconv.ParseUint(s, 10, 64)
+		if err != nil || v > max {
+			return 0, fmt.Sprintf("%s is %q; it takes a whole number from 0 to %d.", name, s, max)
+		}
+		return v, ""
+	}
+	junk := changed("jc") || changed("jmin") || changed("jmax")
+	jc, msg := num("jc", "Jc", 128)
+	if msg != "" && junk {
+		return msg
+	}
+	jmin, msg := num("jmin", "Jmin", awg.MaxDatagram)
+	if msg != "" && junk {
+		return msg
+	}
+	jmax, msg := num("jmax", "Jmax", awg.MaxDatagram)
+	if msg != "" && junk {
+		return msg
+	}
+	if junk && jc > 0 && jmin > jmax {
+		return fmt.Sprintf("Jmin %d is above Jmax %d: the smallest junk packet cannot be larger than the largest.", jmin, jmax)
+	}
+	for i := 1; i <= 4; i++ {
+		k := fmt.Sprintf("s%d", i)
+		if _, msg := num(k, fmt.Sprintf("S%d", i), math.MaxUint16); msg != "" && changed(k) {
+			return msg
+		}
+		k = fmt.Sprintf("h%d", i)
+		if s := str(p[k]); s != "" && changed(k) {
+			if _, _, err := awg.ParseRange(s, math.MaxUint32); err != nil {
+				return fmt.Sprintf("H%d: %v; it takes a number or a lo-hi range up to %d.", i, err, uint64(math.MaxUint32))
+			}
+		}
 	}
 	return ""
 }

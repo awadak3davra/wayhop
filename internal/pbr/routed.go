@@ -119,6 +119,44 @@ func (pl *Plan) routeLarge(p *model.Profile, lan []string, remote map[string]Rem
 	}
 }
 
+// ForeignRoutedZone says which of a stored plan's large lists this build would not have moved to a
+// table ("" = none): the conditions of routeLarge that a plan shows by itself. A plan stored by another
+// build is rendered again only without one.
+func (pl *Plan) ForeignRoutedZone() string {
+	egress := map[string]Egress{}
+	for _, e := range pl.Egresses {
+		egress[e.Tag] = e
+	}
+	n := 0
+	for _, z := range pl.Zones {
+		if !z.Routed && len(z.RouteV4)+len(z.RouteV6) == 0 && !z.RemoteRouted {
+			continue
+		}
+		e, ok := egress[z.EgressTag]
+		_, fastest := model.ListEgressID(e.Tag)
+		switch {
+		case !ok || !z.Routed || z.RouteList == "":
+			return z.Name + ": its table is not described"
+		case z.NDMPolicy != "" || z.SrcScoped || len(z.SrcV4)+len(z.SrcV6)+len(z.SrcMAC)+len(z.SrcIface)+len(z.SrcPort) > 0:
+			return z.Name + ": it is for some devices only"
+		case pl.CorePin && len(z.RouteV4)+len(z.RouteV6) > 0:
+			return z.Name + ": its prefixes belong beside the core's TUN"
+		case touchesPrivate(z.RouteV4, z.RouteV6):
+			return z.Name + ": it holds private addresses"
+		case e.Kind == EgressWAN:
+			continue
+		case e.Kind != EgressInterface:
+			return z.Name + ": its exit cannot be a table"
+		case e.FailClosed || len(e.Ifaces) > 0 || fastest || e.Iface == "":
+			return z.Name + ": its exit is a kill switch or changes its device"
+		}
+		if n++; n > routedMax {
+			return "too many tables"
+		}
+	}
+	return ""
+}
+
 // TouchesPrivate is touchesPrivate for the daemon (a remote refresh of a routed list).
 func TouchesPrivate(lists ...[]string) bool { return touchesPrivate(lists...) }
 

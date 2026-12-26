@@ -36,6 +36,7 @@ import (
 	"wayhop/internal/atomicfile"
 	"wayhop/internal/cidrfeed"
 	"wayhop/internal/config"
+	"wayhop/internal/core"
 	"wayhop/internal/model"
 	"wayhop/internal/pbr"
 	"wayhop/internal/platform"
@@ -98,6 +99,10 @@ const (
 	// fastRemoteMaxPrefixes bounds the prefixes internal/srs produces from one rule-set (a refusal,
 	// where more than fastRemoteMaxCIDRs is content the kernel does not carry).
 	fastRemoteMaxPrefixes = 1 << 20
+	// fastRemoteMaxNames is the same for names (cidrfeed.MaxDomains is what the resolver carries), and
+	// fastRemoteMaxRules for rules: an empty one is three bytes, compressed to nothing.
+	fastRemoteMaxNames = 4 * cidrfeed.MaxDomains
+	fastRemoteMaxRules = 1 << 16
 	// fastNamesMax bounds the names the snippet carries across every list (Review refuses beyond).
 	fastNamesMax = 50000
 	// fastListMaxBytes bounds one read of the dlist sets.
@@ -294,8 +299,9 @@ func (s *Server) fastRemoteRefresh(ctx context.Context, now time.Time) {
 		e = s.fastDNS.remote[rl.ID]
 		e.tried = now
 		if err != nil {
-			e.err = err.Error()
-			log.Printf("fast path: remote list %q: %v (the last good content stays)", rl.ID, err)
+			// The transport's error quotes the whole address, a token in its query included.
+			e.err = redactSubscriptionError(err.Error())
+			log.Printf("fast path: remote list %q: %s (the last good content stays)", rl.ID, e.err)
 		} else {
 			changed := e.fetched.IsZero() || !sameRemoteSet(e.set, set)
 			e.set, e.fetched, e.err = set, now, ""
@@ -350,14 +356,15 @@ func (s *Server) fetchRemoteSet(ctx context.Context, rl model.RoutingList) (pbr.
 	src := body
 	viaCore := false
 	if fastRemoteFormat(rl) == "binary" {
-		rs, err := srs.DecodeLimits(bytes.NewReader(body), srs.Limits{MaxNameBytes: fastRemoteMaxJSON, MaxPrefixes: fastRemoteMaxPrefixes})
+		rs, err := srs.DecodeLimits(bytes.NewReader(body), srs.Limits{MaxDecompressed: 32 << 20,
+			MaxNameBytes: fastRemoteMaxJSON, MaxNames: fastRemoteMaxNames, MaxPrefixes: fastRemoteMaxPrefixes, MaxRules: fastRemoteMaxRules})
 		switch {
 		case err == nil:
 			set := remoteSetFromSRS(rs)
 			set.Source = rl.Source
 			return set, nil
 		case errors.Is(err, srs.ErrTooLarge):
-			return pbr.RemoteSet{}, fmt.Errorf("rule-set: larger than WayHop reads (%d MiB of names, %d prefixes): %w", fastRemoteMaxJSON>>20, fastRemoteMaxPrefixes, err)
+			return pbr.RemoteSet{}, fmt.Errorf("rule-set: larger than WayHop reads (%d MiB of names, %d prefixes, %d rules): %w", fastRemoteMaxJSON>>20, fastRemoteMaxPrefixes, fastRemoteMaxRules, err)
 		case !errors.Is(err, srs.ErrUnknownVersion):
 			return pbr.RemoteSet{}, fmt.Errorf("rule-set: %w", err)
 		}
@@ -378,7 +385,7 @@ func (s *Server) fetchRemoteSet(ctx context.Context, rl model.RoutingList) (pbr.
 		if bin == "" {
 			bin = "sing-box"
 		}
-		if err := fastDNSDecompile(ctx, bin, in, out); err != nil {
+		if err := fastDNSDecompile(ctx, core.Located(bin), in, out); err != nil {
 			return pbr.RemoteSet{}, fmt.Errorf("decompile: %w", err)
 		}
 		if st, err := os.Stat(out); err == nil && st.Size() > fastRemoteMaxJSON {
@@ -519,14 +526,29 @@ func safeFileName(id string) string {
 // domain_suffix and ip_cidr of its default rules. Every other matcher (domain_keyword, domain_regex,
 // a port, a process, a logical or inverted rule) is named in Unrepresentable.
 func parseRuleSetSource(src []byte) (pbr.RemoteSet, error) {
+	// Rule by rule: decoded whole, 16 MiB of "{}" would be some gigabyte.
 	var doc struct {
-		Rules []map[string]json.RawMessage `json:"rules"`
+		Rules json.RawMessage `json:"rules"`
 	}
 	if err := json.Unmarshal(src, &doc); err != nil {
 		return pbr.RemoteSet{}, fmt.Errorf("rule-set source: %w", err)
 	}
 	var acc remoteSetAcc
-	for _, r := range doc.Rules {
+	if len(doc.Rules) == 0 || string(doc.Rules) == "null" {
+		return acc.finish(), nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(doc.Rules))
+	if t, err := dec.Token(); err != nil || t != json.Delim('[') {
+		return pbr.RemoteSet{}, errors.New("rule-set source: rules is not a list")
+	}
+	for n := 1; dec.More(); n++ {
+		if n > fastRemoteMaxRules {
+			return pbr.RemoteSet{}, fmt.Errorf("rule-set source: more than %d rules", fastRemoteMaxRules)
+		}
+		r, others, err := ruleSetRule(dec)
+		if err != nil {
+			return pbr.RemoteSet{}, fmt.Errorf("rule-set source: rule %d: %w", n, err)
+		}
 		if t := jsonString(r["type"]); t != "" && t != "default" {
 			acc.refuse(t + " rule")
 			continue
@@ -535,21 +557,51 @@ func parseRuleSetSource(src []byte) (pbr.RemoteSet, error) {
 			acc.refuse("invert")
 			continue
 		}
-		ok := true
-		for k := range r {
-			switch k {
-			case "type", "invert", "domain", "domain_suffix", "ip_cidr":
-			default:
+		if len(others) > 0 {
+			for _, k := range others {
 				acc.refuse(k)
-				ok = false
 			}
-		}
-		if !ok {
 			continue
 		}
 		acc.add(append(jsonStrings(r["domain"]), jsonStrings(r["domain_suffix"])...), jsonStrings(r["ip_cidr"]))
 	}
 	return acc.finish(), nil
+}
+
+// ruleSetRule reads the next rule of a source's list: the fields WayHop reads, and the names of the
+// others, the first few and cut short, since the panel shows them.
+func ruleSetRule(dec *json.Decoder) (known map[string]json.RawMessage, others []string, err error) {
+	t, err := dec.Token()
+	if err != nil {
+		return nil, nil, err
+	}
+	if t != json.Delim('{') {
+		return nil, nil, errors.New("not an object")
+	}
+	known = map[string]json.RawMessage{}
+	for dec.More() {
+		k, err := dec.Token()
+		if err != nil {
+			return nil, nil, err
+		}
+		var v json.RawMessage
+		if err := dec.Decode(&v); err != nil {
+			return nil, nil, err
+		}
+		switch name, _ := k.(string); name {
+		case "type", "invert", "domain", "domain_suffix", "ip_cidr":
+			if bytes.Count(v, []byte{','}) > fastRemoteMaxPrefixes {
+				return nil, nil, fmt.Errorf("%s has more than %d entries", name, fastRemoteMaxPrefixes)
+			}
+			known[name] = v
+		default:
+			if len(others) < 64 { // the matchers sing-box has are some thirty
+				others = append(others, name[:min(len(name), 40)])
+			}
+		}
+	}
+	_, err = dec.Token() // the closing brace
+	return known, others, err
 }
 
 // remoteSetFromSRS reads a natively decoded binary rule-set exactly as parseRuleSetSource reads the
@@ -907,6 +959,7 @@ func (s *Server) syncFastDNSMode(ctx context.Context, plan *pbr.Plan, keep bool)
 	if err := fastDNSRestartVerified(ctx, content != "", upBefore); err != nil {
 		if content == "" {
 			record(content, append(errs, "dnsmasq restart: "+err.Error()), time.Time{})
+			s.oweRestartIfSilent(ctx)
 			return nil
 		}
 		// Take ours out (or put the last working one back) and bring dnsmasq back with it.
@@ -918,6 +971,9 @@ func (s *Server) syncFastDNSMode(ctx context.Context, plan *pbr.Plan, keep bool)
 		failed := fmt.Errorf("dnsmasq did not answer as itself with the fast path snippet (%d lines): %v; %s", lines, err, what)
 		if back := fastDNSRestartVerified(ctx, fallback != "", false); back != nil {
 			failed = fmt.Errorf("%v, and dnsmasq still does not answer with it: %v", failed, back)
+			// The Apply's rollback finds the snippet gone already and restarts nothing: the loop does,
+			// until dnsmasq answers, or the LAN is left without DNS.
+			s.oweRestartIfSilent(ctx)
 		}
 		if keep {
 			advance = false

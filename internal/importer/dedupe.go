@@ -2,8 +2,11 @@ package importer
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -96,6 +99,99 @@ func ContentKey(e model.Endpoint) string {
 	return b.String()
 }
 
+// agreedParams are, per protocol, the settings outside ContentKey that both ends must have alike: a
+// server given another one drops the client that keeps the old. They are not in the key, which says
+// which connection this is: a link pasted again with a new one updates its connection in place.
+var agreedParams = map[model.Protocol][]string{
+	model.ProtoVLESS:       {"flow"},
+	model.ProtoShadowsocks: {"plugin", "plugin_opts"},
+	model.ProtoHysteria2:   {"obfs", "obfs_password", "hop_ports"},
+	model.ProtoSnell:       {"psk"},
+	model.ProtoWireGuard:   {"pre_shared_key", "local_address", "reserved"},
+	model.ProtoAmneziaWG: {"pre_shared_key", "local_address", "s1", "s2", "s3", "s4", "h1", "h2", "h3", "h4",
+		"header_protection_key", "content_padding_addition", "random_trailers"},
+	model.ProtoOpenVPN: {"ca", "cert", "key", "static_key", "control_key"},
+}
+
+// AgreedKey is what e has for its protocol's agreedParams. A stored connection with the ContentKey of a
+// subscription's entry and another AgreedKey no longer reaches the server: read by the ContentKey alone,
+// a new preshared key or AmneziaWG header was "unchanged" and the connection stayed dead.
+func AgreedKey(e model.Endpoint) string {
+	var b strings.Builder
+	for _, k := range agreedParams[e.Protocol] {
+		if v := agreedParam(e.Params, k); v != "" {
+			b.WriteString("|" + k + "=")
+			b.WriteString(v)
+		}
+	}
+	return b.String()
+}
+
+// agreedParam is one of agreedParams as AgreedKey holds it: the same whether a parser, the form or a
+// decoded profile wrote it (a list or its comma-separated spelling), and "" for a value that means the
+// setting is off, which the form leaves out. Of a tunnel address only the address counts: the prefix
+// length is this router's own, and the order of plugin options means nothing.
+func agreedParam(p map[string]any, k string) string {
+	var parts []string
+	switch v := p[k].(type) {
+	case []string:
+		parts = append(parts, v...)
+	case []int:
+		for _, n := range v {
+			parts = append(parts, strconv.Itoa(n))
+		}
+	case []any:
+		for _, x := range v {
+			parts = append(parts, fmt.Sprint(x))
+		}
+	default:
+		sep := ","
+		if k == "plugin_opts" {
+			sep = ";"
+		}
+		parts = strings.Split(paramStr(p, k), sep)
+	}
+	on := false
+	for i := range parts {
+		parts[i] = strings.TrimSpace(parts[i])
+		if k == "local_address" {
+			parts[i], _, _ = strings.Cut(strings.ToLower(parts[i]), "/")
+		}
+		on = on || (parts[i] != "" && parts[i] != "0" && parts[i] != "false")
+	}
+	if !on {
+		return ""
+	}
+	if k == "plugin_opts" {
+		sort.Strings(parts)
+	}
+	return strings.Join(parts, ",")
+}
+
+// EntryDigest is everything a subscription's entry says about a server except how it is called. An
+// entry with the ContentKey it had and another digest is one whose provider changed a setting: also one
+// the operator may set as well (a certificate pin, allowInsecure, an ECH config, AmneziaWG's junk
+// packets), where the stored value differing from the entry's says nothing about who changed it. The
+// lowest bit is the entry's own Insecure (InsecureRestated).
+func EntryDigest(e model.Endpoint) uint64 {
+	insecure := uint64(0)
+	if e.TLS != nil && e.TLS.Insecure {
+		insecure = 1
+	}
+	e.ID, e.Name, e.Origin, e.Import = "", "", "", ""
+	raw, err := json.Marshal(e)
+	if err != nil {
+		return 0
+	}
+	sum := sha256.Sum256(raw)
+	return binary.BigEndian.Uint64(sum[:8])&^1 | insecure
+}
+
+// InsecureRestated reports that the provider itself switched certificate checks on or off between two
+// EntryDigests of one entry. When it did not, or was is unknown (0), a stored connection's differing
+// switch is the operator's, whatever else the entry changed.
+func InsecureRestated(was, now uint64) bool { return was != 0 && now != 0 && was&1 != now&1 }
+
 // paramStr renders a Params value as a stable string for the content key.
 func paramStr(p map[string]any, k string) string {
 	v, ok := p[k]
@@ -117,17 +213,25 @@ func paramStr(p map[string]any, k string) string {
 // the user owns carried over, never the bare parse that would revert the user's edits.
 // Returns the kept endpoints and the count dropped as content-duplicates.
 func DedupeNew(existing, incoming []model.Endpoint) (unique []model.Endpoint, dupes int) {
-	ids := make(map[string]int, len(existing)) // ID -> its index in existing
-	cks := make([]string, len(existing))       // existing[i]'s ContentKey
-	keys := make(map[string]bool, len(existing))
+	unique, _, dupes = DedupeIDs(existing, incoming)
+	return unique, dupes
+}
+
+// DedupeIDs is DedupeNew that also says, per incoming entry, the ID it is stored under: another than its own
+// when that one belongs to a different connection, or when it is a duplicate of one already there.
+func DedupeIDs(existing, incoming []model.Endpoint) (unique []model.Endpoint, stored []string, dupes int) {
+	ids := make(map[string]int, len(existing))     // ID -> its index in existing
+	cks := make([]string, len(existing))           // existing[i]'s ContentKey
+	keys := make(map[string]string, len(existing)) // ContentKey -> the ID that has it
+	stored = make([]string, len(incoming))
 	// seenIDs is every ID that will exist after this merge — existing endpoints plus ones kept so far
 	// this pass — so a freshly-minted ID can't collide with any of them.
-	seenIDs := make(map[string]bool, len(existing)+len(incoming))
+	seenIDs := make(map[string]int, len(existing)+len(incoming))
 	for i := range existing {
 		cks[i] = ContentKey(existing[i])
 		ids[existing[i].ID] = i
-		keys[cks[i]] = true
-		seenIDs[existing[i].ID] = true
+		keys[cks[i]] = existing[i].ID
+		seenIDs[existing[i].ID] = 1
 	}
 	updated := make(map[string]bool)
 	unique = make([]model.Endpoint, 0, len(incoming))
@@ -142,6 +246,7 @@ func DedupeNew(existing, incoming []model.Endpoint) (unique []model.Endpoint, du
 			// — fall through to content-dedup so it is treated as a new endpoint or
 			// dropped as a content-duplicate.
 			if at, ok := ids[e.ID]; ok && cks[at] == ck {
+				stored[i] = e.ID
 				if updated[e.ID] {
 					dupes++ // the same link twice in one batch updates it once
 					continue
@@ -151,26 +256,27 @@ func DedupeNew(existing, incoming []model.Endpoint) (unique []model.Endpoint, du
 				continue
 			}
 		}
-		if keys[ck] {
+		if id, ok := keys[ck]; ok {
+			stored[i] = id
 			dupes++
 			continue
 		}
-		keys[ck] = true
 		// Content is genuinely new. If its NON-EMPTY import-generated ID COLLIDES with a different
 		// endpoint (an existing one, or one already kept this pass), re-slug it to a fresh unique ID —
 		// otherwise the downstream ID-keyed UpsertEndpoint would OVERWRITE that other endpoint, the
 		// exact data loss the ID-match guard above is meant to prevent. An empty ID is left untouched:
 		// importers always assign IDs, and the caller (bulk handler) decides how to treat an empty one.
 		if e.ID != "" {
-			if seenIDs[e.ID] {
+			if seenIDs[e.ID] != 0 {
 				e.ID = uniqueID(e.ID, seenIDs)
 			} else {
-				seenIDs[e.ID] = true
+				seenIDs[e.ID] = 1
 			}
 		}
+		keys[ck], stored[i] = e.ID, e.ID
 		unique = append(unique, e)
 	}
-	return unique, dupes
+	return unique, stored, dupes
 }
 
 // userPins returns the pins in t that the user added rather than an import brought.

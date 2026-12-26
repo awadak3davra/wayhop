@@ -49,13 +49,14 @@ case "$(uname -m)" in
   aarch64|arm64) TMA=aarch64; TMSUM=` + telemtSHA256["aarch64"] + `;;
   *) log "telemt has no build for $(uname -m)"; exit 1;;
 esac
-wr_fetch "https://github.com/telemt/telemt/releases/download/` + TelemtVersion + `/telemt-${TMA}-linux-musl.tar.gz" /tmp/telemt.tgz || { log "failed to download telemt ` + TelemtVersion + `"; exit 1; }
-echo "${TMSUM}  /tmp/telemt.tgz" | sha256sum -c - >/dev/null 2>&1 || { log "the telemt download does not match its pinned checksum - refusing it"; rm -f /tmp/telemt.tgz; exit 1; }
-rm -rf /tmp/telemt-x && mkdir -p /tmp/telemt-x && tar -xzf /tmp/telemt.tgz -C /tmp/telemt-x telemt || { log "failed to extract telemt"; exit 1; }
+TMT=$(mktemp -d) || { log "could not create a temporary directory"; exit 1; }
+wr_fetch "https://github.com/telemt/telemt/releases/download/` + TelemtVersion + `/telemt-${TMA}-linux-musl.tar.gz" "$TMT/telemt.tgz" || { log "failed to download telemt ` + TelemtVersion + `"; exit 1; }
+echo "${TMSUM}  $TMT/telemt.tgz" | sha256sum -c - >/dev/null 2>&1 || { log "the telemt download does not match its pinned checksum - refusing it"; rm -rf "$TMT"; exit 1; }
+tar -xzf "$TMT/telemt.tgz" -C "$TMT" telemt || { log "failed to extract telemt"; exit 1; }
 id telemt >/dev/null 2>&1 || useradd -r -s /usr/sbin/nologin -d /opt/telemt telemt 2>/dev/null || true
 systemctl stop telemt >/dev/null 2>&1 || true
-install -m 755 /tmp/telemt-x/telemt /usr/local/bin/telemt
-rm -rf /tmp/telemt-x /tmp/telemt.tgz
+install -m 755 "$TMT/telemt" /usr/local/bin/telemt
+rm -rf "$TMT"
 mkdir -p /etc/telemt /opt/telemt/tlsfront
 [ -f /etc/telemt/wr-secret ] || head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n' > /etc/telemt/wr-secret
 chmod 600 /etc/telemt/wr-secret

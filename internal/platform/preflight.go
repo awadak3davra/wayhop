@@ -34,6 +34,16 @@ type Unsupported struct {
 	Severity string `json:"severity"`         // "blocked" | "degraded"
 	Reason   string `json:"reason"`           // what will actually happen, in the user's terms
 	Remedy   string `json:"remedy,omitempty"` // the concrete way out, when one exists
+	// Note is what the panel shows in place of Reason and Remedy; Reason then stands under its
+	// "Technical details".
+	Note *Note `json:"-"`
+}
+
+// Note is an Unsupported in sentences the panel can translate: the values ({0}, {1}… in Text) stand
+// apart. An empty Text or Remedy is the finding template's.
+type Note struct {
+	Text, Remedy, Item string
+	Args               []string
 }
 
 // Severity constants — compared by value in the UI, so they must stay stable.

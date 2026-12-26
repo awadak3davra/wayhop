@@ -177,6 +177,22 @@ func ListCandidates(p *Profile, rl RoutingList) []string {
 	return out
 }
 
+// GroupMembersHeld is the group's members as the proxy core may use them, and whether "direct" was left
+// out. A group may hold the provider's own connection as its last way out, but not under a kill switch,
+// its own or one of a group above or below it: the core would pick it like any other member, by the
+// lowest delay even while the tunnels work. The kernel planes never route a group to it.
+func GroupMembersHeld(p *Profile, g *Group) (members []string, dropped bool) {
+	if !containsID(g.Members, OutboundDirect) || !ListKillSwitch(p, RoutingList{Outbound: g.ID}) && !EndpointKillSwitch(p, g.ID) {
+		return g.Members, false
+	}
+	for _, m := range g.Members {
+		if m != OutboundDirect {
+			members = append(members, m)
+		}
+	}
+	return members, true
+}
+
 // EndpointKillSwitch reports whether a kill switch covers the endpoint: it is a member of a group
 // with KillSwitch on, directly or through nested groups (the same reach ListKillSwitch has).
 func EndpointKillSwitch(p *Profile, id string) bool {
@@ -245,9 +261,11 @@ func ListKillSwitch(p *Profile, rl RoutingList) bool {
 // choice, except that "wan" becomes "block" under a kill switch (ListKillSwitch). "keep" stays: the
 // table keeps its last tunnel, and the kill switch's blackhole catches the traffic if that tunnel's
 // link goes away.
+//
+// A policy that is switched off keeps its fields for the next time and decides nothing.
 func EffectiveAllDown(p *Profile, rl RoutingList) string {
 	mode := OnAllDownWAN
-	if rl.Fastest != nil {
+	if rl.Fastest != nil && rl.Fastest.Enabled {
 		mode = rl.Fastest.AllDown()
 	}
 	if mode == OnAllDownWAN && ListKillSwitch(p, rl) {
@@ -262,14 +280,28 @@ func FastestActive(p *Profile, rl RoutingList) bool {
 	return rl.Enabled && rl.Fastest != nil && rl.Fastest.Enabled && len(ListCandidates(p, rl)) >= 2
 }
 
+// BlocksAllDown reports a list saved with "block when every tunnel is down". Unlike the choice between
+// tunnels it needs no second one: a list whose other tunnel was deleted or switched off lost the block
+// with it, and went to the provider while its last tunnel was down.
+func BlocksAllDown(rl RoutingList) bool {
+	return rl.Enabled && rl.Fastest != nil && rl.Fastest.Enabled && rl.Fastest.AllDown() == OnAllDownBlock
+}
+
+// ListFailsClosed reports a list whose traffic must never leave by the provider: a kill switch covers
+// its tunnels, or it blocks by its own choice when every tunnel is down. The one question every plane,
+// the form without the core and Review ask about a list.
+func ListFailsClosed(p *Profile, rl RoutingList) bool {
+	return rl.Enabled && !isBuiltin(rl.Outbound) && (BlocksAllDown(rl) || ListKillSwitch(p, rl))
+}
+
 // NormalizeRoutingList applies the write-time rules a saved list follows: Outbound is the first
 // candidate when candidates are given, and the fastest choice is switched off when there is only one
-// tunnel to choose from (reported by the review, never an error).
+// tunnel to choose from (reported by the review, never an error), unless it also blocks (BlocksAllDown).
 func NormalizeRoutingList(p *Profile, rl *RoutingList) {
 	if len(rl.Candidates) > 0 {
 		rl.Outbound = rl.Candidates[0]
 	}
-	if rl.Fastest != nil && rl.Fastest.Enabled && len(ListCandidates(p, *rl)) < 2 {
+	if rl.Fastest != nil && rl.Fastest.Enabled && rl.Fastest.AllDown() != OnAllDownBlock && len(ListCandidates(p, *rl)) < 2 {
 		rl.Fastest.Enabled = false
 	}
 }

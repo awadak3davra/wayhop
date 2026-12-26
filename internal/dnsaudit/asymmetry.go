@@ -78,6 +78,7 @@ func DetectAsymmetric(p model.Profile, plane Plane) []Asymmetry {
 	if p.DNS == nil || !p.DNS.Enabled {
 		return nil // no DNS plane of our own: nothing to be inconsistent with
 	}
+	p = *p.WithListDNS() // the lookups of lists that make their own, as they will run
 
 	type resolver struct {
 		tag, detour string
@@ -219,6 +220,9 @@ func DetectAsymmetric(p model.Profile, plane Plane) []Asymmetry {
 				KillSwitch: model.ListKillSwitch(&p, rl),
 			})
 			continue
+		}
+		if own := p.DNS.ListDNSOf(rl.ID); own != nil && own.Tag == res.tag {
+			continue // asked through the exit the traffic takes, whichever that is
 		}
 		if !res.noLookup && !isDirect(res.detour) && model.ListKillSwitch(&p, rl) && fallsBackDirect(p, res.detour) {
 			out = append(out, killSwitchFallback(rl, res.tag, res.detour, res.encrypted, "its DNS rule sends its lookups to that server"))

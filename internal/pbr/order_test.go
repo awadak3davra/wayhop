@@ -117,8 +117,8 @@ func orderViolations(pl *Plan, script string) []string {
 			ip = "ip -6 "
 		}
 		for mark, at := range marks {
-			if wan[mark] {
-				continue // the WAN egress is the main table: no rule of its own
+			if wan[mark] || mark == 0 {
+				continue // the WAN egress is the main table: no rule of its own; 0 takes a mark away
 			}
 			ns, known := needs[mark]
 			if !known {

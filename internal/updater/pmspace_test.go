@@ -27,9 +27,9 @@ func tightBox(t *testing.T, howFree uint64) (*Updater, Engine, *scriptRunner) {
 		"apk query --format json --fields name,version,installed-size,file-size --all-matches sing-box": `[` +
 			`{"name":"sing-box","version":"1.12.17-r1","installed-size":40537528,"file-size":14485215},` +
 			`{"name":"sing-box","version":"1.13.21-r1","installed-size":44466473,"file-size":15591117}]`,
-		"apk del sing-box":     "(1/2) Purging sing-box (1.12.17-r1)\nOK: 37.9 MiB in 187 packages",
-		"apk add sing-box":     "(1/2) Installing sing-box (1.13.21-r1)\nOK: 80.4 MiB in 189 packages",
-		"apk upgrade sing-box": "(1/1) Upgrading sing-box (1.12.17-r1 -> 1.13.21-r1)",
+		"apk del sing-box": "(1/2) Purging sing-box (1.12.17-r1)\nOK: 37.9 MiB in 187 packages",
+		"apk add sing-box": "(1/2) Installing sing-box (1.13.21-r1)\nOK: 80.4 MiB in 189 packages",
+		"apk upgrade --force-missing-repositories sing-box": "(1/1) Upgrading sing-box (1.12.17-r1 -> 1.13.21-r1)",
 	})
 	u.availBytes = func(string) (uint64, bool) { return howFree, true }
 	return u, e, r
@@ -70,7 +70,7 @@ func TestPlanPM_LowSpaceUpgradeRemovesTheInstalledBuildFirst(t *testing.T) {
 func TestPlanPM_UpgradeStaysOneCommandWhenItFits(t *testing.T) {
 	u, e, _ := tightBox(t, 200<<20)
 	p := u.PlanPM(context.Background(), e, PlanUpgrade, "")
-	if !p.Runnable() || len(p.Steps) != 1 || !sameArgv(p.Steps[0], []string{"apk", "upgrade", "sing-box"}) {
+	if !p.Runnable() || len(p.Steps) != 1 || !sameArgv(p.Steps[0], []string{"apk", "upgrade", "--force-missing-repositories", "sing-box"}) {
 		t.Fatalf("steps = %v (blocked: %q)", p.Steps, p.Blocked)
 	}
 	if p.Space == nil || p.Space.Strategy != PMSpaceDirect || !p.Space.Measured {

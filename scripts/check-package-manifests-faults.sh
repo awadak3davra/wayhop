@@ -80,7 +80,7 @@ case_ 'a pre-remove that deletes config.json is refused' 1 "$r"
 
 # Seeding unconditionally overwrites an existing config on every install.
 fresh "$r"
-sed -i 's/\[ ! -f/[ -e/' "$r/packaging/feed/postinst"
+sed -i 's/\[ ! -s/[ -e/' "$r/packaging/feed/postinst"
 case_ 'seeding without the absent-check is refused' 1 "$r"
 
 fresh "$r"

@@ -660,24 +660,21 @@ func TestAWGEndpoint(t *testing.T) {
 		look func(context.Context, string) ([]netip.Addr, error)
 		want string
 	}{
-		{"192.0.2.1", nil, "192.0.2.1:51820"},
-		{"2001:db8::1", nil, "[2001:db8::1]:51820"},
-		{"[2001:db8::1]", nil, "[2001:db8::1]:51820"},
-		{"vpn.example.test", lookup("2001:db8::7", "192.0.2.7"), "192.0.2.7:51820"},
-		{"vpn.example.test", lookup("2001:db8::7"), "[2001:db8::7]:51820"},
-		{"vpn.example.test", lookup("::ffff:192.0.2.9"), "192.0.2.9:51820"},
+		{"192.0.2.1", nil, "192.0.2.1"},
+		{"2001:db8::1", nil, "2001:db8::1"},
+		{"[2001:db8::1]", nil, "2001:db8::1"},
+		{"vpn.example.test", lookup("2001:db8::7", "192.0.2.7"), "192.0.2.7"},
+		{"vpn.example.test", lookup("2001:db8::7"), "2001:db8::7"},
+		{"vpn.example.test", lookup("::ffff:192.0.2.9"), "192.0.2.9"},
 	}
 	for _, c := range cases {
-		got, err := awgEndpoint(context.Background(), c.look, c.host, 51820)
+		got, err := awgAddress(context.Background(), c.look, c.host)
 		if err != nil || got.String() != c.want {
-			t.Errorf("awgEndpoint(%q) = %v, %v; want %s", c.host, got, err, c.want)
+			t.Errorf("awgAddress(%q) = %v, %v; want %s", c.host, got, err, c.want)
 		}
 	}
-	if _, err := awgEndpoint(context.Background(), lookup(), "vpn.example.test", 51820); err == nil {
+	if _, err := awgAddress(context.Background(), lookup(), "vpn.example.test"); err == nil {
 		t.Error("a name with no address resolved")
-	}
-	if _, err := awgEndpoint(context.Background(), nil, "192.0.2.1", 0); err == nil {
-		t.Error("port 0 was accepted")
 	}
 }
 

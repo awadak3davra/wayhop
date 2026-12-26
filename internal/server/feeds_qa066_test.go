@@ -31,28 +31,19 @@ func TestDomainPresetsNeedTheCoreOffKeenetic(t *testing.T) {
 	}
 }
 
-// Off KeeneticOS a domain preset carries the "needs sing-box" badge, so its description must
-// not say "no proxy core needed"; on KeeneticOS, where that is true, the text is left as written.
-func TestDomainPresetTextMatchesTheCoreBadge(t *testing.T) {
+// A preset's text says what is in the list, on every platform the same: whether the proxy core reads it
+// is the badge's to say, and a sentence about it was wrong on one platform or untranslated on the other.
+func TestPresetTextSaysNothingAboutTheCore(t *testing.T) {
 	keen := map[string]string{}
 	for _, p := range routingPresetsFor(platform.Keenetic) {
 		keen[p.ID] = p.Description
 	}
-	rewritten := 0
 	for _, p := range routingPresetsFor(platform.OpenWrt) {
-		if p.RequiresCore && strings.Contains(p.Description, "no proxy core needed") {
-			t.Errorf("%s needs the core here but says: %q", p.ID, p.Description)
+		if strings.Contains(p.Description, "proxy core") || strings.Contains(p.Description, "Resolver-carried") {
+			t.Errorf("%s: %q", p.ID, p.Description)
 		}
 		if p.Description != keen[p.ID] {
-			rewritten++
-		}
-	}
-	if rewritten == 0 {
-		t.Fatal("test setup: no description promised a coreless domain feed")
-	}
-	for _, p := range model.RoutingPresets() {
-		if keen[p.ID] != p.Description {
-			t.Errorf("%s: KeeneticOS text changed: %q", p.ID, keen[p.ID])
+			t.Errorf("%s: the text differs by platform: %q and %q", p.ID, p.Description, keen[p.ID])
 		}
 	}
 }

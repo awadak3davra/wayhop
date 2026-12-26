@@ -51,6 +51,7 @@ if (fromFile) {
 } else {
   res = spawnSync('go', ['test', './...', '-count=1', '-v'], {
     encoding: 'utf8',
+    maxBuffer: 256 * 1024 * 1024, // the verbose log is past Node's default of 1 MB
     env: { ...process.env, GOTOOLCHAIN: 'local' },
   });
   out = (res.stdout || '') + (res.stderr || '');
@@ -282,7 +283,8 @@ const problems = validateSkipContract(entries, found, ran);
 // A failing run is the go test gate's job, not this one's, but a run that did not complete cannot
 // support any claim about skips either.
 if (/^FAIL/m.test(out) && res.status !== 0) {
-  console.error('the test run failed, so its skip list is not a reliable picture; fix the failures first');
+  const failed = out.split('\n').filter((l) => /^\s*--- FAIL|^FAIL\s+\S|^panic: /.test(l)).slice(0, 12);
+  console.error('the test run failed, so its skip list is not a reliable picture; fix the failures first:\n' + failed.join('\n'));
   process.exit(1);
 }
 

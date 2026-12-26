@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/netip"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -332,6 +334,50 @@ func (o *CoreOverride) Keys() []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// overrideWriteKeys are the sing-box settings, wherever they stand, whose value is a file or directory
+// the core writes (the Clash API's downloaded page, ACME and Tailscale state, received files, service
+// caches, the DERP key, the ccm and ocm sign-ins it renews) or a program it starts: a tor outbound runs
+// whatever executable_path names, with extra_args after its own, and torrc names more of both.
+var overrideWriteKeys = map[string]bool{
+	"external_ui": true, "external_ui_download_url": true, "data_directory": true, "state_directory": true,
+	"cache_path": true, "usages_path": true, "taildrop_directory": true, "config_path": true, "credential_path": true,
+	"executable_path": true, "extra_args": true, "torrc": true,
+}
+
+// OverrideWrites names the settings of a core override that make the core write files or start a program,
+// as root and anywhere: sing-box can log into a hotplug script or unpack an archive into a directory the
+// router runs at boot. nil for an override that names none, or that does not parse (it is refused elsewhere).
+func OverrideWrites(text string) []string {
+	o, err := ParseCoreOverride(text)
+	if err != nil || o == nil {
+		return nil
+	}
+	var out []string
+	var walk func(path string, v any)
+	walk = func(path string, v any) {
+		switch v := v.(type) {
+		case map[string]any:
+			for _, k := range slices.Sorted(maps.Keys(v)) {
+				at := strings.TrimPrefix(path+"."+k, ".")
+				if v[k] != nil && (overrideWriteKeys[k] || at == "log.output" || at == "experimental.cache_file.path") {
+					out = append(out, at)
+					continue
+				}
+				walk(at, v[k])
+			}
+		case []any:
+			for _, item := range v {
+				walk(path, item)
+			}
+		}
+	}
+	walk("", o.patch)
+	for _, path := range slices.Sorted(maps.Keys(o.prepend)) {
+		walk(path, o.prepend[path])
+	}
+	return slices.Compact(out)
 }
 
 // OpenListeners names every listener the override sets that is not on loopback: an inbound in a

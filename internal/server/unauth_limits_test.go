@@ -63,6 +63,12 @@ func TestRequestLogCutsALongPath(t *testing.T) {
 	if !strings.Contains(sink.String(), "... 404 (") {
 		t.Errorf("the cut is not marked: %q", sink.String())
 	}
+	// The method is the caller's as well: net/http takes any token for one.
+	*sink = lockedBuffer{}
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(strings.Repeat("M", 30_000), "/x", nil))
+	if got := sink.String(); len(got) > 200 || !strings.Contains(got, "MMMM... /x 404 (") {
+		t.Errorf("a 30 kB method wrote %d bytes of log: %.120q", len(got), got)
+	}
 }
 
 // A login whose body never finishes arriving does not hold up anyone else's. The handlers read the

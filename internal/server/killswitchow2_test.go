@@ -372,6 +372,7 @@ func TestNamesHoldFollowsTheGeneratedTun(t *testing.T) {
 	}
 	// Fast mode: no TUN and no broad hold; a learned address may leave by a tunnel only.
 	s.cfg.RoutingMode = "fast"
+	named.CoreTun, named.CoreTunV6 = "", false
 	g = s.nftGuardProgram(&named)
 	if strings.Contains(g, "wh_hold") || strings.Contains(g, "whtun0") ||
 		!strings.Contains(g, "\tchain ks_names {\n\t\toifname { \"awg0\", \"awg1\", \"awg2\" } accept\n") ||

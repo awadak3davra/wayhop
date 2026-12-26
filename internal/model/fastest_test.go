@@ -51,6 +51,21 @@ func TestNormalizeOneCandidateSwitchesFastestOff(t *testing.T) {
 	}
 }
 
+// "Block when every tunnel is down" is a promise about the provider: it outlives the second tunnel, and a
+// policy that is switched off promises nothing.
+func TestBlockHoldsWithOneTunnel(t *testing.T) {
+	p := fastestProfile()
+	rl := RoutingList{ID: "l", Enabled: true, Candidates: []string{"a"}, Fastest: &FastestPolicy{Enabled: true, OnAllDown: OnAllDownBlock}}
+	NormalizeRoutingList(p, &rl)
+	if !rl.Fastest.Enabled || !BlocksAllDown(rl) || EffectiveAllDown(p, rl) != OnAllDownBlock {
+		t.Fatal("the block went away with the second tunnel")
+	}
+	rl.Fastest.Enabled = false
+	if BlocksAllDown(rl) || EffectiveAllDown(p, rl) != OnAllDownWAN {
+		t.Fatal("a policy that is switched off still blocks")
+	}
+}
+
 func TestValidateFastest(t *testing.T) {
 	base := func(mut func(*RoutingList)) error {
 		p := fastestProfile()

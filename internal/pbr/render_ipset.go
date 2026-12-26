@@ -138,14 +138,28 @@ type dnsRule struct {
 }
 
 // dnsRedirectRules send clients' plain DNS arriving on lan to the router's own resolver.
+//
+// A device in a KeeneticOS access policy needs a rule of its own, ahead of NDM's: NDM answers its
+// lookups to the router from another resolver (`_NDM_HOTSPOT_DNSREDIR ... --mark 0xffffaaa ... -j
+// REDIRECT --to-ports 41100`), so a rule after that never sees them, dnsmasq never learns the names, and
+// the lists' names went by the policy's own route, the provider's as likely as not, for that device
+// alone. NDM's policy marks are all ones in our mask, which no mark of ours is (see backstopRulePref).
 func dnsRedirectRules(lan string) []dnsRule {
 	var out []dnsRule
+	for _, proto := range []string{"udp", "tcp"} {
+		out = append(out, dnsRule{table: "nat", chain: "PREROUTING", add: "-I",
+			spec: "-i " + lan + " -p " + proto + " -m mark --mark " + ndmPolicyMark + " --dport 53 -j REDIRECT --to-ports 53"})
+	}
 	for _, proto := range []string{"udp", "tcp"} {
 		out = append(out, dnsRule{table: "nat", chain: "PREROUTING", add: "-A",
 			spec: "-i " + lan + " -p " + proto + " --dport 53 -j REDIRECT --to-ports 53"})
 	}
 	return out
 }
+
+// ndmPolicyMark matches the mark of any KeeneticOS access policy: every bit of the default mark mask,
+// the one the KeeneticOS plane is always rendered with.
+const ndmPolicyMark = "0xff0000/0xff0000"
 
 // dnsFastRedirectRules are the fast-mode redirects: the legacy interception's rules. No addrtype match:
 // KeeneticOS does not load xt_addrtype (live 22.11, the rule never landed and every Apply's postcheck
@@ -256,8 +270,8 @@ func (o IpsetOptions) EnforcedLANs() []string { return o.fastDNSLANs() }
 // it. Apply runs the script without $table, so it never stops here.
 const FilterSectionEnd = "case \"$table:$type\" in filter:iptables) exit 0 ;; esac\n"
 
-// FastFilterSectionEnd closes the filter section of a Keenetic fast-mode program, which also refuses
-// IPv6 DNS in ip6tables' filter table: a filter rebuild of either family re-runs only that section.
+// FastFilterSectionEnd closes a filter section that also writes ip6tables' filter table (fast mode's
+// IPv6 DNS refusals, an engine tunnel's IPv6): a filter rebuild of either family re-runs only that section.
 const FastFilterSectionEnd = "case \"$table:$type\" in filter:iptables|filter:ip6tables) exit 0 ;; esac\n"
 
 func (o *IpsetOptions) withDefaults() {
@@ -610,15 +624,26 @@ func (pl *Plan) HasFakeIPZone() bool {
 	return false
 }
 
-// renderFilterSection writes the encrypted-DNS refusals. They are the plane's only filter-table rules,
-// so they come first, as a section of their own that ends at FilterSectionEnd (see there).
+// renderFilterSection writes the encrypted-DNS refusals and what lets the LAN into WayHop's own devices
+// (forwardaccept.go). They are the plane's only filter-table rules, so they come first, as a section of
+// their own that ends at FilterSectionEnd (see there).
 func (pl *Plan) renderFilterSection(b *strings.Builder, io IpsetOptions) {
 	legacy := io.DNSIntercept && io.DNSInterceptLAN != "" && io.DNSRejectEncrypted
 	fastLANs := io.fastDNSLANs()
+	accepts := pl.forwardAccepts(io)
+	accept6 := false
+	for _, a := range accepts {
+		accept6 = accept6 || a.v6
+	}
 	if !legacy && len(fastLANs) == 0 {
-		if pl.FakeIPOn(io) {
+		if pl.FakeIPOn(io) || len(accepts) > 0 {
 			pl.renderFakeIPFilter(b, io)
-			b.WriteString(FilterSectionEnd)
+			pl.renderForwardAccepts(b, io)
+			if accept6 {
+				b.WriteString(FastFilterSectionEnd)
+			} else {
+				b.WriteString(FilterSectionEnd)
+			}
 		}
 		return
 	}
@@ -647,6 +672,9 @@ func (pl *Plan) renderFilterSection(b *strings.Builder, io IpsetOptions) {
 	}
 	if len(fastLANs) > 0 {
 		b.WriteString(fastDNSOpenFi)
+	}
+	pl.renderForwardAccepts(b, io)
+	if len(fastLANs) > 0 || accept6 {
 		b.WriteString(FastFilterSectionEnd)
 		return
 	}
@@ -756,11 +784,19 @@ func writeMangleChain(b *strings.Builder, ipt, hook, match, ch string, specs []s
 //
 // Both need xt_conntrack, which the plane already relies on (the dynamic sets' refresh, FakeIP's
 // gap drop).
-func (pl *Plan) iptablesInboundGuardSpecs(io IpsetOptions) []string {
+//
+// An IPv6 reply loses a tunnel's restored mark: it goes to the LAN client, whose address is a public one
+// of the delegated prefix, and the mark sent it into the tunnel it came from (the private destinations
+// alone are looked up in the main table). An access policy's mark, all of the mask's bits, stays: its
+// table knows the LAN. IPv4 keeps the mark, as on the nft plane.
+func (pl *Plan) iptablesInboundGuardSpecs(io IpsetOptions, fam string) []string {
 	var out []string
 	for _, ps := range pl.NDMPolicySlots() {
 		out = append(out, fmt.Sprintf("-m conntrack --ctdir REPLY -m mark --mark %s/%s -j MARK --set-xmark %s/0xffffffff",
 			hexMark(ps.Slot), hexMark(pl.Mask), hexMark(ps.Mark)))
+	}
+	if mask := hexMark(pl.Mask); fam == "6" {
+		out = append(out, fmt.Sprintf("-m conntrack --ctdir REPLY -m mark ! --mark %s/%s -j MARK --set-xmark 0x00000000/%s", mask, mask, mask))
 	}
 	out = append(out, "-m conntrack --ctdir REPLY -j RETURN")
 	if ValidIfaceName(io.WanIface) {
@@ -807,7 +843,7 @@ func (pl *Plan) renderMangleAndNat(b *strings.Builder, io IpsetOptions) {
 		// ipset — e.g. a DNS-populated domain entry expiring after its timeout — instead of
 		// silently falling back to the WAN default mid-connection (a censored-traffic leak).
 		add("-j CONNMARK --restore-mark --nfmask %s --ctmask %s", mask, mask)
-		specs = append(specs, pl.iptablesInboundGuardSpecs(io)...)
+		specs = append(specs, pl.iptablesInboundGuardSpecs(io, fam)...)
 		for _, z := range pl.Zones {
 			if z.SrcScoped {
 				// Source-scoped zone: the bypass RETURN above already exited peer-dst traffic, so a
@@ -947,6 +983,12 @@ func (pl *Plan) renderMangleAndNat(b *strings.Builder, io IpsetOptions) {
 	for _, dev := range io.masqDevices() {
 		fmt.Fprintf(b, "iptables -t nat -C POSTROUTING -o %s -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -o %s -j MASQUERADE\n", dev, dev)
 	}
+	// IPv6 leaves a tunnel with the tunnel's address, as on the nft plane: a LAN client's own is a public
+	// one of the provider's prefix, which the tunnel's server drops or answers past the tunnel. By mark, so
+	// only what WayHop routed is rewritten. A kernel without an IPv6 nat table refuses it, as before.
+	for _, s := range pl.masq6Specs() {
+		fmt.Fprintf(b, "ip6tables -t nat -C %s 2>/dev/null || ip6tables -t nat -A %s 2>/dev/null || true\n", s, s)
+	}
 	// DNS interception: clients' plain DNS is answered by THIS router, whatever server they asked
 	// for. REDIRECT (not DNAT) because the destination is the router itself — it rewrites to the
 	// interface's own address without us having to know it, which matters on a box whose LAN address
@@ -981,6 +1023,26 @@ func (pl *Plan) renderMangleAndNat(b *strings.Builder, io IpsetOptions) {
 				ipt, e.Iface, ipt, e.Iface)
 		}
 	}
+}
+
+// masq6Specs is the IPv6 masquerade: a rule per tunnel egress and device it may hold. None on a plan that
+// marks no IPv6.
+func (pl *Plan) masq6Specs() []string {
+	if !pl.hasV6Zone() {
+		return nil
+	}
+	var out []string
+	for _, e := range pl.nonWanEgresses() {
+		if e.Kind != EgressInterface {
+			continue
+		}
+		for _, dev := range e.Devices() {
+			if ValidIfaceName(dev) {
+				out = append(out, fmt.Sprintf("POSTROUTING -o %s -m mark --mark %s/%s -j MASQUERADE", dev, hexMark(e.Mark), hexMark(pl.Mask)))
+			}
+		}
+	}
+	return out
 }
 
 func (pl *Plan) hasV6Zone() bool {
@@ -1068,9 +1130,7 @@ func (pl *Plan) RenderIPScript(opt Options) string {
 	// IPv6 datapath, symmetric with v4 — a MARKED v6 packet to a censored dst must route
 	// THROUGH the tunnel table, not fall through to the main v6 table (which on a device
 	// whose v6 default is the WAN egresses the WAN = a censorship leak). Emitted only when
-	// the plan actually marks v6 (mirrors the ip6tables mangle chain). v6 forwarded-NAT
-	// (MASQUERADE) is intentionally NOT wired — a v6 LAN is absent on the target — so a v6
-	// forwarded flow fails CLOSED in the tunnel table rather than ever leaking to the WAN.
+	// the plan actually marks v6 (mirrors the ip6tables mangle chain).
 	if pl.hasV6Zone() || len(pl.BypassV6) > 0 {
 		for _, x := range privateExcludesV6(opt) {
 			writeRule(&b, "ip -6", "to "+x.CIDR+" lookup main", x.Priority)
@@ -1184,6 +1244,9 @@ func (pl *Plan) RenderTeardownScript(opt Options, io IpsetOptions) string {
 	for _, dev := range io.masqDevices() {
 		fmt.Fprintf(&b, "iptables -t nat -D POSTROUTING -o %s -j MASQUERADE 2>/dev/null || true\n", dev)
 	}
+	for _, s := range pl.masq6Specs() {
+		fmt.Fprintf(&b, "ip6tables -t nat -D %s 2>/dev/null || true\n", s)
+	}
 	// The DNS redirect and the refusals go whatever this plane's own switches say. This script runs
 	// when the plane is replaced (a switch turned off), when the mode leaves the kernel plane and when
 	// routing is turned off, and the plane it removes may have been rendered with them on. They sit in
@@ -1199,6 +1262,7 @@ func (pl *Plan) RenderTeardownScript(opt Options, io IpsetOptions) string {
 			b.WriteString(r.deleteEveryCopy())
 		}
 	}
+	pl.renderForwardAcceptTeardown(&b, io)
 	// TCP MSS clamping teardown (QW1): remove TCPMSS rules from the FORWARD chain.
 	seenMSS := map[string]bool{}
 	for _, e := range pl.nonWanEgresses() {
@@ -1460,6 +1524,18 @@ func (pl *Plan) KillSwitchScopedZones() []string {
 // presence — names exactly what the renderer created instead of re-deriving the rule and drifting
 // from it. fam is "4" or "6".
 func ListZoneName(listID string) string { return "list_" + nftName(listID) }
+
+// ListZoneNames is every zone name a list can have: its own, and the two Compile makes of a list limited
+// to some devices, for those told by MAC and those told by address.
+func ListZoneNames(listID string) []string {
+	base := ListZoneName(listID)
+	return []string{base, base + zoneByMAC, base + zoneByIP}
+}
+
+const (
+	zoneByMAC = "_dm"
+	zoneByIP  = "_di"
+)
 
 func (io IpsetOptions) ZoneSetName(zone, fam string) string {
 	io.withDefaults()

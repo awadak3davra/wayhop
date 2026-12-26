@@ -84,16 +84,30 @@ type ksFillData struct {
 	missing         []string // why it is incomplete; empty = complete
 }
 
-// readStaticKS reads the static members of sets from an ipset restore stream.
+// readStaticKS reads the static members of sets from an ipset restore stream. A file cut short (fewer
+// entries than its header says), or one that does not make every set of sets (another configuration's: an
+// Apply cut between this file and the hook), is an error; what it holds is still used.
 func readStaticKS(r io.Reader, sets []string) ([]netip.Prefix, error) {
 	var out []netip.Prefix
+	adds, want := 0, -1 // -1: a file of an older build, without the header
+	made := map[string]bool{}
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64<<10), 1<<20)
 	for n := 0; sc.Scan(); n++ {
 		if n > ksFillMaxLines {
 			return out, errors.New("too many lines")
 		}
+		if n == 0 && pbr.HasDrainHeader(sc.Bytes()) {
+			want = drainHeaderAdds(sc.Text())
+			continue
+		}
 		f := strings.Fields(sc.Text())
+		if len(f) > 0 && f[0] == "add" {
+			adds++
+		}
+		if len(f) > 1 && f[0] == "create" {
+			made[f[1]] = true
+		}
 		if len(f) < 3 || f[0] != "add" || !slices.Contains(sets, f[1]) {
 			continue
 		}
@@ -101,7 +115,29 @@ func readStaticKS(r io.Reader, sets []string) ([]netip.Prefix, error) {
 			out = append(out, p)
 		}
 	}
-	return out, sc.Err()
+	if err := sc.Err(); err != nil {
+		return out, err
+	}
+	if want >= 0 && want != adds {
+		return out, fmt.Errorf("damaged: %d entries, header says %d", adds, want)
+	}
+	for _, s := range sets {
+		if !made[s] {
+			return out, fmt.Errorf("of another configuration: it does not make the set %s", s)
+		}
+	}
+	return out, nil
+}
+
+// drainHeaderAdds is the entry count of a drain header (pbr.KeyedRestore), 0 when it cannot be read:
+// a header that says nothing is not a whole file's.
+func drainHeaderAdds(line string) int {
+	f := strings.Fields(line)
+	if len(f) < 4 {
+		return 0
+	}
+	n, _ := strconv.Atoi(f[3])
+	return n
 }
 
 // parseSetEntry reads an ipset member: an address or a prefix.
@@ -300,5 +336,29 @@ func BackstopFill(args []string, stderr io.Writer) int {
 		return 1
 	}
 	defer t.Close()
-	return runBackstopFill(t, *ready, d, stderr)
+	return runBackstopFill(rtblackhole.Paced(t, fillPace(singBoxRuns)), *ready, d, stderr)
+}
+
+// fillPace says when the fill spreads its routes out: once a core runs. Normally none does yet, but the
+// hook can run its first fill after the daemon started one, and the daemon can start one during it.
+// Asked at most once a second until then.
+func fillPace(runs func() bool) func() bool {
+	up, asked := false, time.Time{}
+	return func() bool {
+		if !up && time.Since(asked) >= time.Second {
+			asked, up = time.Now(), runs()
+		}
+		return up
+	}
+}
+
+// singBoxRuns reports a process named sing-box.
+func singBoxRuns() bool {
+	comms, _ := filepath.Glob("/proc/[0-9]*/comm")
+	for _, f := range comms {
+		if b, err := os.ReadFile(f); err == nil && strings.TrimSpace(string(b)) == "sing-box" {
+			return true
+		}
+	}
+	return false
 }

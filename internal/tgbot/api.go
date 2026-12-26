@@ -15,6 +15,7 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -180,13 +181,12 @@ func (c *Client) callAt(ctx context.Context, method string, params any, out any,
 func (c *Client) do(ctx context.Context, method, contentType string, body io.Reader, out any, at *time.Time) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+"/bot"+c.token+"/"+method, body)
 	if err != nil {
-		return c.scrub(fmt.Errorf("telegram %s: %w", method, err))
+		return c.scrub(fmt.Errorf("telegram %s: %w", method, withoutAddress(err)))
 	}
 	req.Header.Set("Content-Type", contentType)
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		// *url.Error prints the request URL, and the URL carries the token.
-		return c.scrub(fmt.Errorf("telegram %s: %w", method, err))
+		return c.scrub(fmt.Errorf("telegram %s: %w", method, withoutAddress(err)))
 	}
 	defer resp.Body.Close()
 	if at != nil {
@@ -231,6 +231,16 @@ func (c *Client) do(ctx context.Context, method, contentType string, body io.Rea
 		return fmt.Errorf("telegram %s: decode result: %w", method, err)
 	}
 	return nil
+}
+
+// withoutAddress is the cause inside a *url.Error, whose own text prints the request URL: the bot token
+// stands in it, and so does a relay's own key (its path, or the user name before the host).
+func withoutAddress(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) && ue.Err != nil {
+		return ue.Err
+	}
+	return err
 }
 
 // scrub removes the token from err's text. The token is a bearer credential for the whole bot, and

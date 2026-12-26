@@ -103,7 +103,10 @@ func TestCaptureExecutionHostFactsAllowsLegacyExternalForReviewOnly(t *testing.T
 		t.Fatalf("legacy Keenetic interface must be observable for a repair review: facts=%#v err=%v", keeneticFacts, err)
 	}
 	// The plan refuses to materialize a legacy Keenetic external endpoint until it is re-adopted.
-	keeneticServer := &Server{cfg: &desired.Config, platformOf: func() platform.Platform { return platform.Keenetic }}
+	keeneticServer := &Server{cfg: &desired.Config, platformOf: func() platform.Platform { return platform.Keenetic },
+		interfaceProbe: func(context.Context, string) (executionInterfaceObservationV1, error) {
+			return executionInterfaceObservationV1{Index: 17, AdminUp: true}, nil
+		}}
 	findings := keeneticServer.endpointFindings(desired.Profile, keeneticHost.CapabilitySet)
 	if len(findings) != 1 || findings[0].ID != "endpoint.external.keenetic_identity" ||
 		findings[0].Blocks != platform.BlocksApply {
@@ -339,7 +342,10 @@ func TestCaptureExecutionNativeKeeneticProvesForeignTunnel(t *testing.T) {
 
 func TestEndpointFindingsAcceptForeignKeeneticTunnel(t *testing.T) {
 	desired, hostFacts := keeneticForeignTuple(t, map[string]any{"interface": "awg1", "source": "runtime"})
-	s := &Server{cfg: &desired.Config, platformOf: func() platform.Platform { return platform.Keenetic }}
+	s := &Server{cfg: &desired.Config, platformOf: func() platform.Platform { return platform.Keenetic },
+		interfaceProbe: func(context.Context, string) (executionInterfaceObservationV1, error) {
+			return executionInterfaceObservationV1{Index: 17, AdminUp: true}, nil
+		}}
 	for _, f := range s.endpointFindings(desired.Profile, hostFacts.Host.CapabilitySet) {
 		if f.ID == "endpoint.external.keenetic_identity" {
 			t.Fatalf("a tunnel run outside KeeneticOS was sent to an NDM re-adoption that cannot exist: %#v", f)

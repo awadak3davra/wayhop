@@ -358,7 +358,7 @@ func fastestUnitsFrom(plan *pbr.Plan, profile *model.Profile, ifaceOf map[string
 	var out []failover.TableUnit
 	for _, eg := range plan.Egresses {
 		id, ok := model.ListEgressID(eg.Tag)
-		if !ok || eg.Kind != pbr.EgressInterface || eg.Table == 0 {
+		if !ok || eg.Kind != pbr.EgressInterface || eg.Table == 0 || eg.Core { // a core's TUN: one way out
 			continue
 		}
 		var rl *model.RoutingList
@@ -368,13 +368,19 @@ func fastestUnitsFrom(plan *pbr.Plan, profile *model.Profile, ifaceOf map[string
 				break
 			}
 		}
-		if rl == nil || rl.Fastest == nil {
+		if rl == nil {
 			continue
 		}
-		f := *rl.Fastest
+		// A list whose choice is off has an egress of its own only for its kill switch: it keeps its
+		// first tunnel (a group's members in their order), and its table is looked after like any other.
+		f, policy, from := model.FastestPolicy{}, failover.PolicyOrdered, model.RoutingList{Outbound: rl.Outbound}
+		if rl.Fastest != nil && rl.Fastest.Enabled {
+			f, from = *rl.Fastest, *rl
+			policy = electionPolicy(f.ElectionFor(*rl))
+		}
 		iface := map[string]string{}
 		var cands []string
-		for _, c := range model.ListCandidates(profile, *rl) {
+		for _, c := range model.ListCandidates(profile, from) {
 			if link := ifaceOf[c]; link != "" {
 				iface[c] = link
 				cands = append(cands, c)
@@ -386,6 +392,12 @@ func fastestUnitsFrom(plan *pbr.Plan, profile *model.Profile, ifaceOf map[string
 		}
 		// Under a kill switch "wan" runs as "block": the list's traffic never leaves by the provider.
 		lp := &failover.ListPolicy{List: rl.ID, OnAllDown: model.EffectiveAllDown(profile, *rl), Fresh: fresh[rl.ID]}
+		if lp.OnAllDown == model.OnAllDownBlock && (len(cands) < 2 || rl.Fastest == nil || !rl.Fastest.Enabled) {
+			// No choice between tunnels, so silent targets decide nothing: the tunnel may work and only they
+			// not answer. The block does not depend on it: with the link down the table drops, and the kill
+			// switch guard lets the list leave by its tunnels only.
+			lp.OnAllDown = model.OnAllDownKeep
+		}
 		if f.PinActive(now/1000) && iface[f.Pinned] != "" {
 			lp.Pinned = f.Pinned
 			if f.PinnedUntil > 0 {
@@ -413,7 +425,7 @@ func fastestUnitsFrom(plan *pbr.Plan, profile *model.Profile, ifaceOf map[string
 		out = append(out, failover.TableUnit{
 			Key:        failover.UnitKey{Owner: eg.Tag, Table: eg.Table},
 			Name:       name,
-			Policy:     electionPolicy(f.ElectionFor(*rl)),
+			Policy:     policy,
 			Candidates: cands,
 			Iface:      iface,
 			Targets:    t,
@@ -816,10 +828,10 @@ func (s *Server) fastestSupported() (bool, string) {
 	switch s.routingMode(s.config()) {
 	case "hybrid", "fast":
 	default:
-		return false, "fastest tunnel per list needs the kernel routing plane: switch routing to hybrid or fast mode; in the current mode the list uses its first tunnel"
+		return false, "The fastest tunnel is chosen in the hybrid and fast routing modes only. In the current mode the list uses its first tunnel."
 	}
 	if !s.kernelPBRAvailable() {
-		return false, "fastest tunnel per list needs the kernel routing plane, and this router has no nftables; the list uses its first tunnel"
+		return false, "The fastest tunnel is chosen with nftables, which this router does not have. The list uses its first tunnel."
 	}
 	return true, ""
 }
@@ -973,7 +985,7 @@ func (s *Server) fastestRuns(id string) bool {
 		return false
 	}
 	for _, eg := range plan.Egresses {
-		if got, ok := model.ListEgressID(eg.Tag); ok && got == id && eg.Kind == pbr.EgressInterface && eg.Table != 0 {
+		if got, ok := model.ListEgressID(eg.Tag); ok && got == id && eg.Kind == pbr.EgressInterface && eg.Table != 0 && !eg.Core {
 			return true
 		}
 	}
@@ -1314,7 +1326,7 @@ func (s *Server) fastestFindings(prof *model.Profile) []PlanFinding {
 				Severity: platform.SeverityDegraded, Reason: platform.ReasonPlatformUnsupported, Blocks: platform.BlocksNothing,
 				Detail: "the choice is made between tunnels with an interface of their own on the router (WireGuard, AmneziaWG), and this list has fewer than two; " +
 					endpointNames(prof, unlinked) + " run inside the proxy core, which the router cannot switch a list between",
-				Remedy: "Add a second WireGuard or AmneziaWG tunnel to this list, or switch \"fastest tunnel\" off for it.",
+				Remedy: "Add a second WireGuard or AmneziaWG tunnel to this list, or switch \"Fastest tunnel for this list\" off for it.",
 			})
 		case len(unlinked) > 0:
 			out = append(out, PlanFinding{
@@ -1345,7 +1357,7 @@ func (s *Server) fastestFindings(prof *model.Profile) []PlanFinding {
 				Requested: "through the provider when every tunnel is down", Effective: "blocked",
 				Severity: platform.SeverityDegraded, Reason: platform.ReasonOperatorChoice, Blocks: platform.BlocksNothing,
 				Detail: "a kill switch covers this list's tunnels, so its traffic is dropped, never sent by the provider, while no tunnel works",
-				Remedy: "Choose \"Block\" (or \"Stay on the last tunnel\") for this list, or switch the kill switch off.",
+				Remedy: "Choose \"Block\" (or \"Keep the last tunnel\") for this list, or switch the kill switch off.",
 			})
 		}
 		if rl.Fastest.PinActive(now) {
@@ -1370,7 +1382,7 @@ func (s *Server) fastestFindings(prof *model.Profile) []PlanFinding {
 			Requested: fmt.Sprintf("%d lists in fastest mode", active), Effective: "refused",
 			Severity: platform.SeverityBlocked, Reason: platform.ReasonSavedValueIncompat, Blocks: platform.BlocksApply,
 			Detail: fmt.Sprintf("%d lists ask for the fastest tunnel; each needs its own mark and routing table, and at most %d fit", active, model.MaxFastestLists),
-			Remedy: fmt.Sprintf("Switch \"fastest tunnel\" off on %d of them.", active-model.MaxFastestLists),
+			Remedy: fmt.Sprintf("Switch \"Fastest tunnel for this list\" off on %d of them.", active-model.MaxFastestLists),
 		})
 	}
 	return out

@@ -146,9 +146,14 @@ type Brutal struct {
 
 // Health configures an availability check (used by endpoints and groups).
 type Health struct {
-	URL       string `json:"url,omitempty"`       // default http://cp.cloudflare.com/generate_204
-	Interval  int    `json:"interval,omitempty"`  // seconds
-	Tolerance int    `json:"tolerance,omitempty"` // ms
+	URL string `json:"url,omitempty"` // default DefaultHealthURL
+	// Backup are the addresses asked when URL does not answer through a member: the member works when
+	// any of them does (at most MaxHealthBackups). See BackupURLs for what an empty list means.
+	Backup []string `json:"backup_urls,omitempty"`
+	// DataCheck asks more of a group's member than an answer: that it carries data (server/datacheck.go).
+	DataCheck bool `json:"data_check,omitempty"`
+	Interval  int  `json:"interval,omitempty"`  // seconds
+	Tolerance int  `json:"tolerance,omitempty"` // ms
 	// FailCycles is how many consecutive probe cycles without a success make the group's elected
 	// member dead on the kernel plane (a link that is down is dead at once). 0 = the default (3);
 	// valid 1..MaxFailCycles.
@@ -159,8 +164,35 @@ type Health struct {
 	FailbackMin int `json:"failback_min,omitempty"`
 }
 
+// DefaultHealthURL is what a connection or a group without an address of its own is checked by.
+const DefaultHealthURL = "http://cp.cloudflare.com/generate_204"
+
+// MaxHealthBackups bounds Health.Backup: each costs handshakes through every member that is failing.
+const MaxHealthBackups = 3
+
+// builtinHealthBackups stand behind DefaultHealthURL: another operator's page, and an address that
+// needs no DNS, so neither one operator's outage nor a resolver the provider cut off reads as every
+// tunnel being dead.
+var builtinHealthBackups = []string{"http://www.gstatic.com/generate_204", "https://1.1.1.1/"}
+
+// BackupURLs is what to ask when URL does not answer: the operator's own list, else the built-in one
+// behind the default address. An address of the operator's own with no backups stands alone: it was
+// chosen for what its silence says.
+func (h *Health) BackupURLs() []string {
+	switch {
+	case h != nil && len(h.Backup) > 0:
+		return h.Backup
+	case h == nil || h.URL == "" || h.URL == DefaultHealthURL:
+		return builtinHealthBackups
+	}
+	return nil
+}
+
 // MaxFailCycles bounds Health.FailCycles: more cycles than this leaves a dead exit elected too long.
 const MaxFailCycles = 10
+
+// MaxTolerance bounds Health.Tolerance (ms): sing-box's urltest tolerance is a uint16.
+const MaxTolerance = 65535
 
 // DefaultFailbackMin and MaxFailbackMin bound Health.FailbackMin (minutes).
 const (
@@ -486,6 +518,10 @@ type RoutingList struct {
 	// and is not rewritten until the user saves the list. It is a daemon preference, not routing: it
 	// stays outside the desired revision and the change review.
 	AutoApply *bool `json:"auto_apply,omitempty"`
+	// OwnDNS asks for this list's names through the exit its traffic takes, so that a site answers with an
+	// address near that exit and the provider does not see the question. Only the tick is stored: the
+	// resolver and the rule are derived (listdns.go).
+	OwnDNS bool `json:"own_dns,omitempty"`
 }
 
 // FeedAutoApply is the effective "Apply updates automatically" of a list: its own setting when it has
@@ -505,7 +541,7 @@ const (
 
 // DeviceMember identifies one LAN device by MAC and/or IP; at least one must be set. MAC is the stable,
 // IP-independent matcher (nft `ether saddr`; same-L2 clients only), IP/CIDR is broader and survives
-// behind a repeater. Both set ⇒ that device on that address.
+// behind a repeater. With both set the kernel's rules match either one, and the core the IP alone.
 type DeviceMember struct {
 	MAC string `json:"mac,omitempty"` // e.g. aa:bb:cc:dd:ee:ff
 	IP  string `json:"ip,omitempty"`  // IPv4/IPv6 address or CIDR

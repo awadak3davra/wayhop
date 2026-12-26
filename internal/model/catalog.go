@@ -126,12 +126,12 @@ func RoutingPresets() []RoutingPreset {
 		// from: ~1.2k curated names, which the resolver carries without a core. Verified live before
 		// it went in — 200, 1183 names, 16 KB.
 		domains("ru-inside", "RU inside (itdoginfo)", "https://raw.githubusercontent.com/itdoginfo/allow-domains/main/Russia/inside-raw.lst",
-			ruBlocked, "Domains blocked inside Russia (RKN-relevant), curated by itdoginfo. Carried by the router's own resolver — no proxy core needed.", "proxy"),
+			ruBlocked, "Domains blocked inside Russia (RKN-relevant), curated by itdoginfo.", "proxy"),
 		// The mirror image for a router in Ukraine: the Russian services blocked there, as a resolver-carried
 		// feed. itdoginfo still maintains this list (its "Update lists" commits of 2026-09-14 and 10-19 touch
 		// only Ukraine/), 1555 names when added.
 		domains("ua-inside", "UA inside (itdoginfo)", "https://raw.githubusercontent.com/itdoginfo/allow-domains/main/Ukraine/inside-raw.lst",
-			uaBlocked, "Domains blocked inside Ukraine (mostly Russian services), curated by itdoginfo. Carried by the router's own resolver on KeeneticOS, by the proxy core elsewhere.", "proxy"),
+			uaBlocked, "Domains blocked inside Ukraine (mostly Russian services), curated by itdoginfo.", "proxy"),
 		srs("refilter-domains", "Re:filter domains", "https://github.com/1andrevich/Re-filter-lists/releases/latest/download/ruleset-domain-refilter_domains.srs",
 			"domain", ruBlocked, "Curated domains blocked / throttled for RU users (Re:filter).", "proxy"),
 		srs("refilter-ip", "Re:filter IPs", "https://github.com/1andrevich/Re-filter-lists/releases/latest/download/ruleset-ip-refilter_ipsum.srs",
@@ -145,18 +145,18 @@ func RoutingPresets() []RoutingPreset {
 		// itdoginfo's list of sites hosted on the networks Russian ISPs throttle (Hetzner, OVH,
 		// DigitalOcean, Cloudflare, AWS, Akamai) - the per-site alternative to the cidr-* hosting presets.
 		domains("svc-hodca", "Sites on throttled hosting (itdoginfo)", "https://raw.githubusercontent.com/itdoginfo/allow-domains/main/Categories/hodca.lst",
-			ruBlocked, "Sites on Hetzner, OVH, DigitalOcean, Cloudflare, AWS and Akamai that stall from Russia. Resolver-carried, no proxy core needed.", "proxy"),
+			ruBlocked, "Sites on Hetzner, OVH, DigitalOcean, Cloudflare, AWS and Akamai that stall from Russia.", "proxy"),
 		domains("ru-news", "Independent news (itdoginfo)", "https://raw.githubusercontent.com/itdoginfo/allow-domains/main/Categories/news.lst",
-			ruBlocked, "News sites blocked in Russia. Resolver-carried, no proxy core needed.", "proxy"),
+			ruBlocked, "News sites blocked in Russia.", "proxy"),
 		domains("ru-anime", "Anime sites (itdoginfo)", "https://raw.githubusercontent.com/itdoginfo/allow-domains/main/Categories/anime.lst",
-			ruBlocked, "Anime streaming and catalogue sites blocked in Russia. Resolver-carried, no proxy core needed.", "proxy"),
+			ruBlocked, "Anime streaming and catalogue sites blocked in Russia.", "proxy"),
 		// Sites that geo-BLOCK Russian IPs — also route abroad to reach them.
 		srs("no-russia", "Sites that block RU", "https://github.com/legiz-ru/sb-rule-sets/raw/main/no-russia-hosts.srs",
 			"domain", antiGeo, "ChatGPT/Spotify-class services that refuse Russian IPs (dartraiden no-russia-hosts).", "proxy"),
 		domains("ru-geoblock", "Sites that block RU (itdoginfo)", "https://raw.githubusercontent.com/itdoginfo/allow-domains/main/Categories/geoblock.lst",
-			antiGeo, "Services that refuse Russian IPs, curated by itdoginfo (~470 names). Resolver-carried, no proxy core needed.", "proxy"),
+			antiGeo, "Services that refuse Russian IPs, curated by itdoginfo (~470 names).", "proxy"),
 		domains("ru-outside", "RU outside (itdoginfo)", "https://raw.githubusercontent.com/itdoginfo/allow-domains/main/Russia/outside-raw.lst",
-			antiGeo, "RU services that geo-restrict foreigners — the ones to send back INTO Russia. Resolver-carried, no proxy core needed.", "proxy"),
+			antiGeo, "RU services that geo-restrict foreigners — the ones to send back INTO Russia.", "proxy"),
 		// RU services that must keep the subscriber's own Russian address while everything else goes
 		// through a tunnel: banks and Mir/SBP refuse or flag foreign addresses, Gosuslugi and FNS
 		// geo-restrict. kyoresuas/ru-direct (MIT) rebuilds its `release` branch daily (its GitHub
@@ -164,11 +164,11 @@ func RoutingPresets() []RoutingPreset {
 		// IPv4 prefixes, standard 1638 names and 618 prefixes, plain lines, nothing shorter than /8.
 		// For a router abroad "direct" means the RU exit, so the operator picks the target.
 		domains("ru-direct", "RU services, lite (kyoresuas ru-direct)", "https://raw.githubusercontent.com/kyoresuas/ru-direct/release/ru-lite.domains.txt",
-			ruDirect, "Banks, Mir and SBP, Gosuslugi, FNS, VK, OK, Mail.ru, MAX, Dzen, Rutube (~480 names), kept on your ISP while the rest goes through a tunnel. Resolver-carried, no proxy core needed.", "direct"),
+			ruDirect, "Banks, Mir and SBP, Gosuslugi, FNS, VK, OK, Mail.ru, MAX, Dzen, Rutube (~480 names), kept on your ISP while the rest goes through a tunnel.", "direct"),
 		domains("ru-direct-standard", "RU services, standard (kyoresuas ru-direct)", "https://raw.githubusercontent.com/kyoresuas/ru-direct/release/ru-standard.domains.txt",
-			ruDirect, "Lite plus Ozon, Wildberries, Yandex, Avito, 2GIS, operators, streaming and delivery (~1.6k names). Resolver-carried, no proxy core needed.", "direct"),
+			ruDirect, "Lite plus Ozon, Wildberries, Yandex, Avito, 2GIS, operators, streaming and delivery (~1.6k names).", "direct"),
 		cidr("cidr-ru-direct", "RU services' networks, standard (kyoresuas ru-direct)", "https://raw.githubusercontent.com/kyoresuas/ru-direct/release/ru-standard.ipv4.txt",
-			ruDirect, "The networks of the standard tier (~620 IPv4 prefixes), for apps that connect by address. Kernel-carried, no proxy core needed.", "direct"),
+			ruDirect, "The networks of the standard tier (~620 IPv4 prefixes), for apps that connect by address.", "direct"),
 		// Per-service — pick a tunnel per service.
 		srs("svc-discord", "Discord", "https://github.com/itdoginfo/allow-domains/releases/latest/download/discord.srs", "domain", service, "Discord domains.", "proxy"),
 		srs("svc-discord-voice", "Discord voice IPs", "https://github.com/legiz-ru/sb-rule-sets/raw/main/discord-voice-ip-list.srs", "ip", service, "Discord voice server IPs.", "proxy"),
@@ -176,23 +176,23 @@ func RoutingPresets() []RoutingPreset {
 		// svc-ai below. As .srs they sat in the "needs sing-box" fold on a Keenetic that routes domains
 		// through its own resolver (UI review cycle 2), although nothing about them needs the core.
 		domains("svc-telegram", "Telegram", "https://raw.githubusercontent.com/itdoginfo/allow-domains/main/Services/telegram.lst",
-			service, "Telegram domains. Resolver-carried, no proxy core needed.", "proxy"),
+			service, "Telegram domains.", "proxy"),
 		srs("svc-telegram-calls", "Telegram calls (voice IPs)", "https://raw.githubusercontent.com/vernette/rulesets/master/srs/telegram-voice-chats.srs", "ip", service, "Telegram voice/call server IPs — calls use raw UDP IPs the Telegram domain list misses, so add this too to keep calls on the tunnel.", "proxy"),
 		domains("svc-youtube", "YouTube", "https://raw.githubusercontent.com/itdoginfo/allow-domains/main/Services/youtube.lst",
-			service, "YouTube domains. Resolver-carried, no proxy core needed.", "proxy"),
+			service, "YouTube domains.", "proxy"),
 		srs("svc-meta", "Meta (IG/FB/WA)", "https://github.com/itdoginfo/allow-domains/releases/latest/download/meta.srs", "domain", service, "Instagram / Facebook / WhatsApp.", "proxy"),
 		srs("svc-twitter", "Twitter / X", "https://github.com/itdoginfo/allow-domains/releases/latest/download/twitter.srs", "domain", service, "Twitter / X domains.", "proxy"),
 		srs("svc-tiktok", "TikTok", "https://github.com/itdoginfo/allow-domains/releases/latest/download/tiktok.srs", "domain", service, "TikTok domains.", "proxy"),
 		// The text file itdoginfo compiles into google_ai.srs. As a .srs the list needed the core, and a
 		// Keenetic in routing mode "fast" (no core TUN) dropped it with nothing routed.
 		domains("svc-ai", "Google AI", "https://raw.githubusercontent.com/itdoginfo/allow-domains/main/Services/google_ai.lst",
-			service, "Google AI (Gemini) domains. Carried by the router's own resolver — no proxy core needed.", "proxy"),
+			service, "Google AI (Gemini) domains.", "proxy"),
 		domains("svc-roblox", "Roblox", "https://raw.githubusercontent.com/itdoginfo/allow-domains/main/Services/roblox.lst",
-			service, "Roblox domains. Resolver-carried, no proxy core needed.", "proxy"),
+			service, "Roblox domains.", "proxy"),
 		domains("svc-google-meet", "Google Meet", "https://raw.githubusercontent.com/itdoginfo/allow-domains/main/Services/google_meet.lst",
-			service, "Google Meet calls. Resolver-carried, no proxy core needed.", "proxy"),
+			service, "Google Meet calls.", "proxy"),
 		domains("svc-google-play", "Google Play", "https://raw.githubusercontent.com/itdoginfo/allow-domains/main/Services/google_play.lst",
-			service, "Google Play store and downloads. Also carries Android's connectivity check, so phones report no internet while the tunnel is down. Resolver-carried, no proxy core needed.", "proxy"),
+			service, "Google Play store and downloads. Also carries Android's connectivity check, so phones report no internet while the tunnel is down.", "proxy"),
 		srs("svc-hdrezka", "HDrezka", "https://github.com/itdoginfo/allow-domains/releases/latest/download/hdrezka.srs", "domain", service, "HDrezka streaming.", "proxy"),
 		srs("svc-crypto", "Crypto / exchanges", "https://github.com/SagerNet/sing-geosite/raw/rule-set/geosite-category-cryptocurrency.srs", "domain", service, "Crypto exchanges, wallets, DeFi/dapps, block explorers and node RPCs (v2fly cryptocurrency category via sing-geosite). Route via a tunnel to reach services that geo-block, or to keep crypto traffic off the local ISP.", "proxy"),
 		// Streaming geo-unblock: these refuse datacenter/VPN IPs, so pair them with a CLEAN residential-ish

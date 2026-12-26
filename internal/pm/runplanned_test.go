@@ -11,7 +11,7 @@ import (
 // command, however alike they looked when Upgrade was written as an alias of Install.
 func TestUpgradeArgv_IsNotInstallArgvOnApk(t *testing.T) {
 	apk := Manager{Kind: Apk, Runner: &recordRunner{}}
-	if got := strings.Join(apk.UpgradeArgv("sing-box"), " "); got != "apk upgrade sing-box" {
+	if got := strings.Join(apk.UpgradeArgv("sing-box"), " "); got != "apk upgrade --force-missing-repositories sing-box" {
 		t.Fatalf("apk upgrade argv = %q", got)
 	}
 	if got := strings.Join(apk.InstallArgv("sing-box"), " "); got != "apk add sing-box" {
@@ -29,12 +29,12 @@ func TestUpgradeArgv_IsNotInstallArgvOnApk(t *testing.T) {
 // The command that was planned is the command that runs. Upgrade goes through the same builder the
 // plan showed, so the two cannot drift again.
 func TestUpgrade_RunsTheCommandItsArgvNames(t *testing.T) {
-	r := &recordRunner{answers: map[string]string{"apk upgrade sing-box": "(1/1) Upgrading sing-box"}}
+	r := &recordRunner{answers: map[string]string{"apk upgrade --force-missing-repositories sing-box": "(1/1) Upgrading sing-box"}}
 	m := Manager{Kind: Apk, Runner: r}
 	if _, err := m.Upgrade(context.Background(), "sing-box"); err != nil {
 		t.Fatalf("upgrade: %v", err)
 	}
-	if len(r.seen) != 1 || r.seen[0] != "apk upgrade sing-box" {
+	if len(r.seen) != 1 || r.seen[0] != "apk upgrade --force-missing-repositories sing-box" {
 		t.Fatalf("ran %v", r.seen)
 	}
 }
@@ -52,6 +52,8 @@ func TestRunPlanned_RefusesAnythingItDidNotBuild(t *testing.T) {
 		{"apk", "add", "sing-box=; rm"},       // a bad version pin
 		{"apk", "add"},                        // nothing to act on
 		{"apk", "add", "sing-box", "--force"}, // an extra token the planner never emits
+		{"apk", "add", "--force-missing-repositories", "x"},
+		{"apk", "upgrade", "--force-missing-repositories", "--allow-untrusted"},
 	} {
 		if _, err := m.RunPlanned(context.Background(), argv); err == nil {
 			t.Fatalf("ran %v", argv)

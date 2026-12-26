@@ -44,8 +44,12 @@ const (
 	// ksUnreadBackoffEvery-th tick (once a minute) instead of every tick.
 	ksUnreadBackoffAfter = 3
 	ksUnreadBackoffEvery = 12
-	// ksSetReadLimit bounds one `ipset list` read: 60k members of about 45 bytes.
-	ksSetReadLimit = 4 << 20
+	// ksSetReadLimit bounds one `ipset list` read: a full set, 131072 members of at most 55 bytes.
+	ksSetReadLimit = 8 << 20
+	// ksSetFull members in a set the resolver fills (half of what it takes) have the mirror cut it back
+	// to ksSetKeep, so that two such sets still fit ksBackstopDefaultMax.
+	ksSetFull = 65536
+	ksSetKeep = 24576
 )
 
 // ksBackstopMax is the configured cap, the default when unset.
@@ -81,7 +85,7 @@ func keeneticKillSwitchRefusal(plan *pbr.Plan, io pbr.IpsetOptions, cfg config.C
 	if plan.KillSwitchDomains() && io.KillSwitchDNS == "" {
 		return newMaterializeError("kernel",
 			"a kill-switched list holds domain names, and WayHop's DNS listener is off, so the router's resolver would look them up by its own upstreams",
-			"On the DNS page turn on the DNS plane with \"Serve clients\", or switch the kill switch off.")
+			"On the DNS page turn on \"Answer clients through these encrypted resolvers\", or switch the kill switch off.")
 	}
 	// The Apply refuses a kill-switched zone scoped to some devices itself, not only the
 	// review preflight: the backstop holds by interface, so those devices' traffic would leave by the
@@ -105,6 +109,7 @@ type ksBackstop struct {
 	open      func(table int) (rtblackhole.Table, error) // nil: rtblackhole.Open
 	installed map[netip.Prefix]bool                      // nil: unknown, read from the kernel
 	capped    bool                                       // the cap was hit (logged once per episode)
+	trimSaid  time.Time                                  // when a cut-back set was last logged (the mirror's tick only)
 	// polls counts every mirror tick (the periodic re-read keys on it; a count of successful syncs
 	// would stay at 0 while every sync fails), unreadStreak the syncs in a row that could not read a
 	// set or failed. Atomic: the tick reads them before applyMu.
@@ -150,9 +155,23 @@ type ksBackstop struct {
 	ready string
 	// no6Said: the kernel's refusal of IPv6 routes was logged (once per process); under mu.
 	no6Said bool
+	// coreUp reports a running core (nil: none): the routes then change in bursts with a pause between
+	// (paced). Set once by New.
+	coreUp func() bool
 	// uptime reads the seconds since boot (nil: /proc/uptime; tests stand in), for the daemon's own
 	// lift of the boot hold.
 	uptime func() (int, bool)
+}
+
+// paced is t with its route changes spread out while the core runs (rtblackhole.Paced): a list's update
+// changes hundreds of routes at once under a core that keeps running, and sing-box 1.13 stalls on that.
+// A daemon that is stopping does not wait; a caller's deadline changes nothing, or the rest of a long
+// sync would go out in one burst.
+func (b *ksBackstop) paced(ctx context.Context, t rtblackhole.Table) rtblackhole.Table {
+	if b.coreUp == nil {
+		return t
+	}
+	return rtblackhole.Paced(t, func() bool { return !errors.Is(ctx.Err(), context.Canceled) && b.coreUp() })
 }
 
 // readUptime is the whole seconds of /proc/uptime.
@@ -298,6 +317,7 @@ func (b *ksBackstop) installStaticForLift(bs pbr.Backstop) error {
 		return fmt.Errorf("open the backstop table: %w", err)
 	}
 	defer t.Close()
+	t = b.paced(context.Background(), t)
 	have, readErr := t.List()
 	present := map[netip.Prefix]bool{}
 	if readErr == nil {
@@ -674,7 +694,10 @@ func ksSpareNext(program string, next *executionKernelIpsetArtifactV1) string {
 type ksMembers func(ctx context.Context, set string) ([]netip.Prefix, error)
 
 // ksWant is the backstop's routes: static first, then mirrored members not inside a static prefix,
-// up to max. Members already installed keep their place, so a full table does not churn.
+// up to max. Members already installed keep their place, so a full table does not churn. A private
+// address answered for a name is no member: the plane sends it to the main table, never to a tunnel,
+// so the route would only drop what other segments answer to that device of the home's own, for
+// whoever can put a record under a kill-switched name.
 func ksWant(bs pbr.Backstop, members []netip.Prefix, installed map[netip.Prefix]bool, max int) ([]netip.Prefix, bool, error) {
 	want := append(append([]netip.Prefix(nil), bs.V4...), bs.V6...)
 	if len(want) > max {
@@ -696,6 +719,9 @@ func ksWant(bs pbr.Backstop, members []netip.Prefix, installed map[netip.Prefix]
 	seen := map[netip.Prefix]bool{}
 	for _, p := range members {
 		p = p.Masked()
+		if a := p.Addr(); p.IsSingleIP() && (a.IsPrivate() || a.IsLinkLocalUnicast() || a.IsLoopback()) {
+			continue
+		}
 		if seen[p] || covered(p) {
 			continue
 		}
@@ -718,6 +744,28 @@ func ksWant(bs pbr.Backstop, members []netip.Prefix, installed map[netip.Prefix]
 	return want, capped, nil
 }
 
+// load reads the table into installed. Caller holds b.mu.
+func (b *ksBackstop) load() error {
+	open := b.open
+	if open == nil {
+		open = rtblackhole.Open
+	}
+	t, err := open(pbr.BackstopTable(pbr.Options{}))
+	if err != nil {
+		return fmt.Errorf("open the backstop table: %w", err)
+	}
+	defer t.Close()
+	have, err := t.List()
+	if err != nil {
+		return fmt.Errorf("read the backstop table: %w", err)
+	}
+	b.installed = map[netip.Prefix]bool{}
+	for _, p := range have {
+		b.installed[p] = true
+	}
+	return nil
+}
+
 // sync makes the table hold the plan's backstop (nil plan: nothing). addOnly keeps routes the plan
 // does not want, for the moment between installing a plane and retiring the one it replaces.
 // fromKernel re-reads the table first instead of trusting the daemon's copy.
@@ -730,6 +778,14 @@ func (b *ksBackstop) sync(ctx context.Context, plan *pbr.Plan, io pbr.IpsetOptio
 	}
 	if !bs.Active() && b.installed != nil && len(b.installed) == 0 && !fromKernel {
 		return nil // nothing installed, nothing wanted
+	}
+	loaded := b.installed == nil && bs.Active()
+	if loaded {
+		// The first sync of a process: a set that cannot be read below keeps what the table holds
+		// (the boot fill's routes, an earlier process's), so that has to be known before the reads.
+		if err := b.load(); err != nil {
+			return err
+		}
 	}
 	var members []netip.Prefix
 	readFailed := false
@@ -770,7 +826,8 @@ func (b *ksBackstop) sync(ctx context.Context, plan *pbr.Plan, io pbr.IpsetOptio
 		return fmt.Errorf("open the backstop table: %w", err)
 	}
 	defer t.Close()
-	if b.installed == nil || fromKernel {
+	t = b.paced(ctx, t)
+	if b.installed == nil || fromKernel && !loaded {
 		have, err := t.List()
 		if err != nil {
 			return fmt.Errorf("read the backstop table: %w", err)
@@ -978,6 +1035,77 @@ func ksPreRead(ctx context.Context, bs pbr.Backstop, read ksMembers) ksMembers {
 	return func(_ context.Context, set string) ([]netip.Prefix, error) { return got[set], errs[set] }
 }
 
+// ksTrimFull is read, with a set the resolver has filled past ksSetFull cut back to its first and
+// its latest addresses (ksTrimProgram). ipset refuses every new address once a set is full, until old ones time out
+// up to a day later: the kill-switched names resolved then were marked by nothing and left by the
+// provider. A household's names come nowhere near the bound; the answers of one hostile zone under a
+// listed name do (about 4000 addresses each).
+func (s *Server) ksTrimFull(a executionKernelIpsetArtifactV1, read ksMembers) ksMembers {
+	return func(ctx context.Context, set string) ([]netip.Prefix, error) {
+		got, err := read(ctx, set)
+		if err != nil || len(got) < ksSetFull {
+			return got, err
+		}
+		es, err := s.learnedReader()(ctx, set)
+		if err != nil {
+			return got, nil
+		}
+		program, kept := ksTrimProgram(set, es, ksSetKeep)
+		if program == "" {
+			return got, nil
+		}
+		if err := ksIpsetRestore(ctx, a, program); err != nil {
+			log.Printf("kill switch: %s holds %d addresses and could not be cut back: %v", set, len(es), err)
+			return got, nil
+		}
+		if s.ksb.trimSaid.IsZero() || time.Since(s.ksb.trimSaid) > time.Hour {
+			s.ksb.trimSaid = time.Now()
+			log.Printf("kill switch: %s held %d addresses of its names; %d stay, the first and the latest, so that new ones fit "+
+				"(a name in the list answers with very many addresses)", set, len(es), len(kept))
+		}
+		return kept, nil
+	}
+}
+
+// ksTrimProgram is the `ipset restore` program that leaves keep entries of set, and those entries. "" when
+// they all may stay. A third are the ones with the least time left: they were there before a flood, and
+// a device that goes on using one it no longer finds in the set would leave by the provider. The rest are
+// the ones added or renewed last.
+func ksTrimProgram(set string, es []ksEntry, keep int) (string, []netip.Prefix) {
+	if len(es) <= keep {
+		return "", nil
+	}
+	sort.Slice(es, func(i, j int) bool {
+		if es[i].ttl != es[j].ttl {
+			return es[i].ttl > es[j].ttl
+		}
+		return es[i].p.Addr().Less(es[j].p.Addr())
+	})
+	oldest := keep / 3
+	first, last := keep-oldest, len(es)-oldest
+	kept := make([]netip.Prefix, 0, keep)
+	var b strings.Builder
+	for i, e := range es {
+		if i < first || i >= last {
+			kept = append(kept, e.p)
+		} else {
+			fmt.Fprintf(&b, "del %s %s\n", set, e.p)
+		}
+	}
+	return b.String(), kept
+}
+
+// ksIpsetRestore runs an `ipset restore` program through an artifact's authenticated ipset; a member
+// that timed out meanwhile is no error (-!). A variable for tests.
+var ksIpsetRestore = func(ctx context.Context, a executionKernelIpsetArtifactV1, program string) error {
+	adapter, err := newExactKeeneticKernelAdapter(a)
+	if err != nil {
+		return err
+	}
+	_, err = adapter.runner.Run(ctx, program, executionToolIpset, "restore", "-!")
+	return err
+}
+
 func (s *Server) killSwitchMirrorTick(ctx context.Context) {
 	if s.applyInProgress.Load() || s.config().Demo || s.routingIsOff() {
 		return
@@ -1029,7 +1157,7 @@ func (s *Server) killSwitchMirrorTick(ctx context.Context) {
 				return ipsetMembers(adapter)
 			}
 		}
-		read = ksPreRead(tickCtx, bs, reader(*k.Ipset))
+		read = ksPreRead(tickCtx, bs, s.ksTrimFull(*k.Ipset, reader(*k.Ipset)))
 	}
 	// Under applyMu, and only if the plane read above is still the one installed: a tick working from
 	// the previous baseline while an Apply installs the next one could take away routes the new plane
@@ -1042,6 +1170,7 @@ func (s *Server) killSwitchMirrorTick(ctx context.Context) {
 		return
 	}
 	s.hok.tick(ctx, k.Plan, *k.Ipset)
+	s.ctk.tick(ctx, k.Plan, *k.Ipset)
 	if fromKernel {
 		// A rebuild is when NDM adds a new policy's rules: the place is re-derived then.
 		s.keepBackstopAhead(ctx, k.Plan, *k.Ipset)

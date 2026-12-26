@@ -55,7 +55,7 @@ func Reconcile(previous, target *Plan, capabilities platform.CapabilitySet, netw
 			return nil, fmt.Errorf("native reconcile: Keenetic baseline or target plan is missing")
 		}
 		for _, decision := range previous.Decisions {
-			if nativeManagedPath(decision.Path) {
+			if nativeManagedPath(decision.Path) && !keeneticPathGone(capabilities, decision.RollbackCap) {
 				if err := requireCapability(capabilities, decision.RollbackCap, decision.EndpointID); err != nil {
 					return nil, fmt.Errorf("native reconcile: Keenetic teardown authority: %w", err)
 				}
@@ -83,6 +83,17 @@ func Reconcile(previous, target *Plan, capabilities platform.CapabilitySet, netw
 		result.KeeneticPriorityRestore = keenetic.StaleGlobalPriorityBlocks(previous.Keenetic, target.Keenetic)
 	}
 	return result, nil
+}
+
+// keeneticPathGone reports that KeeneticOS itself says it no longer runs this protocol: its WireGuard
+// component was removed, or an older firmware came back. That is an answer, not a failed probe. Asking
+// for the authority to remove what the previous Apply created would refuse every later Apply, the one
+// that moves the connection to WayHop's plugin included; the interface went with the component, and a
+// `no interface` for one that is gone succeeds.
+func keeneticPathGone(capabilities platform.CapabilitySet, id string) bool {
+	capability := capabilities.Get(id)
+	return capability.Reason == platform.ReasonMissingFirmwareComp ||
+		(capability.Reason == platform.ReasonPlatformUnsupported && capability.HostSupport == platform.VerdictNo)
 }
 
 // validateManagedTargetOwnership prevents a live interface name from granting its own write

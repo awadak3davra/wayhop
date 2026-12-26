@@ -30,7 +30,7 @@ for _p in $(pgrep -f '/etc/wayhop/singbox.json' 2>/dev/null); do kill "$_p" 2>/d
 # otherwise be dead-on-arrival. The package never SHIPS /etc/wayhop (protection-by-omission:
 # opkg/apk only touch files they own, so upgrades/removes can't clobber user config) — seeding at
 # postinst keeps that invariant while making first boot work.
-if [ ! -f /etc/wayhop/config.json ]; then
+if [ ! -s /etc/wayhop/config.json ]; then
   mkdir -p /etc/wayhop /var/lib/wayhop
   _sb="$(command -v sing-box 2>/dev/null || echo /usr/bin/sing-box)"
   cat > /etc/wayhop/config.json <<JSON
@@ -45,6 +45,7 @@ if [ ! -f /etc/wayhop/config.json ]; then
 }
 JSON
   chmod 0600 /etc/wayhop/config.json 2>/dev/null
+  sync   # a power cut soon after could keep the name and lose the text
 fi
 
 /usr/libexec/wayhop/harden-state.sh /etc/wayhop /var/lib/wayhop || exit 1

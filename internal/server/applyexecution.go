@@ -475,6 +475,7 @@ func executionGeneratorOptions(
 		TunEnabled: mode == "tun" || mode == "hybrid",
 		TunMTU:     desired.Config.GatewayMTU, TunAddr: desired.Config.GatewayAddr,
 		CacheFile:     path.Join(path.Dir(desired.Config.SingBox.Config), "cache.db"),
+		NamesFile:     tunnelNamesFile(desired.Config),
 		RuleSetDetour: desired.Config.RuleSetDetour,
 		BlockQUIC:     desired.Config.BlockQUIC,
 		CoreOverride:  desired.Config.CoreOverride,
@@ -493,6 +494,7 @@ func executionGeneratorOptions(
 		return generator.Options{}, errExecutionInvalidCapture
 	}
 	opts.Hybrid = true
+	opts.KernelLists = kernelLists(&desired.Profile, reviewedPlan)
 	if mode == "fast" {
 		// With the TUN back the core keeps every list as hybrid emits it.
 		opts.FastDNS = reviewedPlan.FastDNS && !reviewedPlan.CorePin
@@ -528,6 +530,7 @@ func executionKeeneticCompatibilityOptions(desired DesiredSnapshot) generator.Op
 		TunEnabled: true,
 		TunMTU:     desired.Config.GatewayMTU, TunAddr: desired.Config.GatewayAddr,
 		CacheFile:     path.Join(path.Dir(desired.Config.SingBox.Config), "cache.db"),
+		NamesFile:     tunnelNamesFile(desired.Config),
 		RuleSetDetour: desired.Config.RuleSetDetour,
 		BlockQUIC:     desired.Config.BlockQUIC,
 		CoreOverride:  desired.Config.CoreOverride,

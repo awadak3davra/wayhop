@@ -16,6 +16,10 @@
 // rows: [{ e, checked }] already in the desired initial order.
 function memberPicker(rows) {
   const box = el("div", { class: "checks checks-members" });
+  // The order as a field, so the dialog sees a move as an edit: ▲/▼ touch no input, and Escape
+  // dropped a new order of an "in order" group without "Close without saving?".
+  const order = el("input", { type: "hidden", value: rows.map(({ e }) => e.id).join(",") });
+  box.appendChild(order);
   // A protocol badge tells members apart only when they differ; five identical "amneziawg" badges say nothing.
   const protos = new Set(rows.map(({ e }) => e.protocol || ""));
   rows.forEach(({ e, checked }) => {
@@ -53,9 +57,11 @@ function memberPicker(rows) {
     row._up = up; row._dn = dn;
     const move = (dir) => (ev) => {
       ev.preventDefault(); ev.stopPropagation();
-      if (dir < 0 && row.previousElementSibling) box.insertBefore(row, row.previousElementSibling);
+      if (dir < 0 && row.previousElementSibling && row.previousElementSibling._up) box.insertBefore(row, row.previousElementSibling);
       else if (dir > 0 && row.nextElementSibling) box.insertBefore(row.nextElementSibling, row);
       syncEnds();
+      order.value = [...box.children].filter(r => r._up).map(r => r.querySelector("input[type=checkbox]").value).join(",");
+      order.dispatchEvent(new Event("input", { bubbles: true }));
     };
     up.onclick = move(-1);
     dn.onclick = move(1);
@@ -68,7 +74,7 @@ function memberPicker(rows) {
   // the row order byte-identical with nothing said. Re-run after every move, because which row sits
   // at an end changes with each one.
   const syncEnds = () => {
-    const rows = [...box.children];
+    const rows = [...box.children].filter(r => r._up);
     rows.forEach((r, i) => {
       if (r._up) r._up.disabled = i === 0;
       if (r._dn) r._dn.disabled = i === rows.length - 1;
@@ -124,21 +130,34 @@ function testTuningFields(test, opts) {
   const keepAbsent = !!(opts && opts.keepAbsent);
   test = test || {};
   const url = el("input", { type: "text", value: test.url || "", placeholder: "http://cp.cloudflare.com/generate_204" });
-  const interval = el("input", { type: "number", min: "5", step: "5", value: String(test.interval || 60) });
+  // backup_urls: asked when the address above does not answer; empty means what model.Health.BackupURLs says.
+  const backup = el("textarea", { rows: "2", placeholder: "http://www.gstatic.com/generate_204\nhttps://1.1.1.1/" });
+  backup.value = (test.backup_urls || []).join("\n");
+  const backups = () => backup.value.split(/\s+/).filter(Boolean);
+  const interval = el("input", { type: "number", min: "5", max: "3600", step: "5", value: String(test.interval || 60) });
   const tolerance = el("input", { type: "number", min: "0", step: "10", value: String(test.tolerance != null ? test.tolerance : 50) });
   // fail_cycles: how many probe cycles in a row the current exit may fail before the group leaves it
   // (0/absent = the daemon default 3; a link that is down switches at once regardless).
   const failCycles = el("input", { type: "number", min: "1", max: "10", step: "1", value: String(test.fail_cycles > 0 ? test.fail_cycles : 3) });
+  // data_check: off unless asked for, it costs traffic (server/datacheck.go). Not for a manual group.
+  const data = el("input", { type: "checkbox" });
+  if (test.data_check) data.checked = true;
+  let dataField = null;
   let tolField = null; // shown only for a fastest group, the one type that compares delays (G3-05)
   // The tuning note rides along as data-note instead of a paragraph under the fields: the dialog's
   // footer shows it while these inputs are in use (see dialogNotes).
   const node = el("div", { "data-note": t("Higher tolerance = stickier exit on a jittery/DPI link (try 100–150 ms); lower interval = faster failover (floored to 5 s). Tunes urltest/fallback auto-failover; a selector group only uses the URL for its health badge.") },
     el("div", { class: "field" }, el("label", {}, t("Health check URL")), url),
+    el("div", { class: "field" }, el("label", {}, t("Backup check addresses (one per line)")), backup,
+      el("small", { class: "hint" }, t("Asked when the address above does not answer: a connection works if any of them answers. Empty: the standard address has two built-in backups, your own address has none."))),
     el("div", { style: "display:flex;gap:12px;flex-wrap:wrap" },
       el("div", { class: "field", style: "flex:1;min-width:120px" }, el("label", {}, t("Probe interval (s)")), interval),
       tolField = el("div", { class: "field", style: "flex:1;min-width:120px" }, el("label", {}, t("Flap tolerance (ms)")), tolerance),
       el("div", { class: "field", style: "flex:1;min-width:120px", title: t("How many checks in a row the current connection may fail before the group leaves it. A connection whose link is down is left at once.") },
-        el("label", {}, t("Failed checks before switching")), failCycles)));
+        el("label", {}, t("Failed checks before switching")), failCycles)),
+    dataField = el("label", { class: "check", style: "margin:0 0 12px" }, data,
+      el("span", {}, t("Also check that data gets through"),
+        el("small", { class: "hint", style: "display:block" }, t("Some tunnels answer short checks but stop after the first kilobytes. When the connection in use stays idle for an hour or gets no replies, the router downloads 64 KB through it. For WireGuard and AmneziaWG connections; the traffic counts towards the monthly limit of speed measurements.")))));
   const read = () => {
     const iv = parseInt(interval.value, 10);
     const tol = parseInt(tolerance.value, 10);
@@ -150,6 +169,9 @@ function testTuningFields(test, opts) {
     });
     // The default (3) is stored as absent so an untouched group stays byte-identical.
     if (Number.isFinite(fc) && fc >= 1 && fc <= 10 && fc !== 3) out.fail_cycles = fc; else delete out.fail_cycles;
+    const more = backups();
+    if (more.length) out.backup_urls = more; else delete out.backup_urls;
+    if (data.checked) out.data_check = true; else delete out.data_check;
     if (keepAbsent) {
       if (test.url == null && !url.value.trim()) delete out.url;
       if (test.interval == null && out.interval === 60) delete out.interval;
@@ -159,18 +181,24 @@ function testTuningFields(test, opts) {
     return out;
   };
   // setType: the tolerance compares the delays of two working members, which only a fastest group does.
-  const setType = v => { if (tolField) tolField.hidden = v !== "urltest"; };
+  const setType = v => {
+    if (tolField) tolField.hidden = v !== "urltest";
+    if (dataField) { dataField.hidden = v === "selector"; dataField.style.display = dataField.hidden ? "none" : ""; }
+  };
   // problems: a value read() would quietly replace with its default (a -5 interval saved as 60) is said
   // at its field instead, before Save. An emptied box still means the default.
   const problems = () => {
     const bad = (inp, ok) => inp.value.trim() !== "" && !ok(Number(inp.value));
     const out = [];
     // 5 s at least, as the server holds it (minGroupProbeInterval): 1 to 4 was refused there in English.
-    if (bad(interval, v => Number.isInteger(v) && v >= 5)) out.push([interval, t("Enter a whole number of seconds, 5 or more")]);
+    // And an hour at most (maxGroupProbeInterval): 99999999 was saved, a group that never checked again.
+    if (bad(interval, v => Number.isInteger(v) && v >= 5 && v <= 3600)) out.push([interval, t("Enter a whole number of seconds from 5 to 3600")]);
     // The core is handed the probe URL verbatim: one it cannot fetch fails every probe of every member.
-    const u = url.value.trim();
-    if (u && !/^https?:\/\/[^\s/?#]+\S*$/i.test(u)) out.push([url, t("Enter a full address such as http://cp.cloudflare.com/generate_204, with no spaces.")]);
-    if (!tolField.hidden && bad(tolerance, v => Number.isInteger(v) && v >= 0)) out.push([tolerance, t("Enter 0 ms or more")]);
+    const u = url.value.trim(), full = /^https?:\/\/[^\s/?#]+\S*$/i;
+    if (backups().length > 3 || backups().some(b => !full.test(b))) out.push([backup, t("Enter at most 3 full addresses such as https://1.1.1.1/, one per line.")]);
+    if (u && !full.test(u)) out.push([url, t("Enter a full address such as http://cp.cloudflare.com/generate_204, with no spaces.")]);
+    // QA-260: at most 65535 (the core's uint16): 100000 was saved and broke the next Apply.
+    if (!tolField.hidden && bad(tolerance, v => Number.isInteger(v) && v >= 0 && v <= 65535)) out.push([tolerance, t("Enter 0 to 65535 ms")]);
     if (bad(failCycles, v => Number.isInteger(v) && v >= 1 && v <= 10)) out.push([failCycles, t("Enter 1 to 10")]);
     return out;
   };
@@ -317,9 +345,12 @@ function groupDialog(g) {
   const coreMsg = el("span", {});
   const coreWarn = el("div", { class: "hint field-warn", role: "status" }, coreMsg, " ",
     el("a", { class: "btn-link", href: "#updater", onclick: ev => { const m = ev.currentTarget.closest(".modal-backdrop"); if (m) m.remove(); } }, t("Install")));
+  // One member that is no group itself: a group looks like a reserve and has none.
+  const oneWarn = el("div", { class: "hint field-warn", role: "status", hidden: "" }, t("Only one connection: if it stops, there is nothing to switch to. Add a second one."));
   const syncCore = () => {
     const sb = (state.health && state.health.singbox) || {};
     const members = picked();
+    oneWarn.hidden = members.length !== 1 || !!findGroup(members[0]);
     const needs = members.length > 0 && typeof foGroupNeedsCore === "function" && foGroupNeedsCore({ members }, 1);
     // Which ones, and the way out, beside the warning.
     const who = needs ? members.filter(id => foGroupNeedsCore({ members: [id] }, 1)).map(id => nameOf(id) || id) : [];
@@ -349,7 +380,10 @@ function groupDialog(g) {
   const orderWarn = el("div", { class: "hint field-warn", role: "status", hidden: "" });
   const membersLabel = el("label", {}, t("Members (priority order)"));
   let tuning = null;
-  checks.addEventListener("change", () => { syncCore(); syncType(); });
+  checks.addEventListener("change", () => {
+    syncCore(); syncType();
+    const fb = $$("input[type=checkbox]", checks)[0]; if (fb && fb._fieldErr) fieldError(fb, "");
+  });
   type.addEventListener("change", syncType);
   syncType();
   syncCore();
@@ -367,7 +401,9 @@ function groupDialog(g) {
   async function save(btn) {
     const members = picked();
     if (!name.value.trim()) return typeof checkFields === "function" ? checkFields([[name, t("Name required")]]) : toast("Name required", "err");
-    if (!members.length) return toast(t("Pick at least one member"), "err");
+    // Said under the member list (was a toast away from it); with no connection at all there is no box.
+    const firstBox = $$("input[type=checkbox]", checks)[0];
+    if (!members.length) return firstBox ? checkFields([[firstBox, t("Pick at least one member")]]) : toast(t("Pick at least one member"), "err");
     if (type.value === "fallback" && failback.read() == null) {
       return typeof checkFields === "function" ? checkFields([[failback.input, t("Enter 1 to 120 minutes")]]) : toast(t("Enter 1 to 120 minutes"), "err");
     }
@@ -408,7 +444,8 @@ function groupDialog(g) {
       return;
     }
     back.remove(); await loadProfile(); route();
-    toast(edit ? t("Saved {0}", out.name) : t("Created {0}", out.name), "ok");
+    // Saved, not applied, as the lists and device groups say it.
+    toastSavedPendingApply(edit ? out.name : t("Created {0}", out.name));
     // The default route is a separate, confirmed step (setDefault / unsetDefault name the risk and
     // the way back); the group is saved either way, so a refusal there costs nothing here.
     if (asDefault.checked && !wasDefault) await setDefault(out);
@@ -430,7 +467,7 @@ function groupDialog(g) {
     el("div", { class: "field" }, el("label", {}, "Group name"), name),
     el("div", { class: "field" }, el("label", {}, "Type"), type, typeCards, typeHint),
     election.node,
-    el("div", { class: "field" }, membersLabel, checks, coreWarn, orderWarn, fedBy),
+    el("div", { class: "field" }, membersLabel, checks, oneWarn, coreWarn, orderWarn, fedBy),
     allDown.node,
     interrupt.node,
     failback.node,

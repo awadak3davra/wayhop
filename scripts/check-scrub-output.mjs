@@ -323,6 +323,7 @@ try {
     ['scripts/check-dom.mjs'],
     ['scripts/check-a11y.mjs'],
     ['scripts/check-perf-budget.mjs'],
+    ['scripts/check-nameservice.mjs'],
     // These two have no subject in a published tree and must ANNOUNCE that rather than pass;
     // running them here is how that path is exercised at all.
     ['scripts/check-docs.mjs'],

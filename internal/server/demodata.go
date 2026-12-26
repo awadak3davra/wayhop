@@ -136,7 +136,9 @@ func DemoProfile() model.Profile {
 			{
 				ID: "vless-de", Name: "Reality DE", Engine: model.EngineSingBox, Protocol: model.ProtoVLESS,
 				Server: "203.0.113.10", Port: 443, Enabled: true,
-				Params: map[string]any{"flow": "xtls-rprx-vision"},
+				// A UUID (and Hysteria2's password below), so the demo's own connections can be edited and
+				// saved: without one the form refused every save of Reality DE with "Enter the UUID".
+				Params: map[string]any{"flow": "xtls-rprx-vision", "uuid": "00000000-0000-4000-8000-000000000001"},
 			},
 			{
 				ID: "awg-example", Name: "AmneziaWG NL", Engine: model.EngineExternal, Protocol: model.ProtoAmneziaWG,
@@ -146,6 +148,11 @@ func DemoProfile() model.Profile {
 			{
 				ID: "hy2-jp", Name: "Hysteria2 JP", Engine: model.EngineSingBox, Protocol: model.ProtoHysteria2,
 				Server: "203.0.113.23", Port: 8443, Enabled: true,
+				Params: map[string]any{"password": "demo-only"},
+				// Hysteria2 is TLS always, and the editor writes it so: without it here, opening the
+				// demo's Hysteria2 JP and pressing Save with nothing changed queued "TLS off -> tls,
+				// SNI 203.0.113.23" and a core restart.
+				TLS: &model.TLS{Enabled: true, Type: "tls", SNI: "203.0.113.23"},
 			},
 		},
 		Groups: []model.Group{

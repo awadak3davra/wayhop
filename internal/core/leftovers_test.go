@@ -19,7 +19,9 @@ type fakeKernel struct {
 	routes map[string]map[string]string // family → table → `ip route show table` output
 	nft    []string                     // "inet sing-box", "inet fw4"
 	noV6   bool
-	cmds   []string
+	// busybox: ip takes no table number above 1023, and deletes by priority alone the first rule there.
+	busybox bool
+	cmds    []string
 }
 
 func (k *fakeKernel) run(_ context.Context, name string, args ...string) (string, error) {
@@ -58,6 +60,14 @@ func (k *fakeKernel) run(_ context.Context, name string, args ...string) (string
 			f := strings.Fields(strings.TrimPrefix(rest, "rule del priority "))
 			want := f[0] + ":\t" + strings.Join(f[1:], " ")
 			i := slices.Index(k.rules[fam], want)
+			if k.busybox {
+				if n, err := strconv.Atoi(f[len(f)-1]); len(f) > 1 && err == nil && n > 1023 {
+					return "", errors.New("invalid argument to 'table ID'")
+				}
+				if len(f) == 1 {
+					i = slices.IndexFunc(k.rules[fam], func(r string) bool { return strings.HasPrefix(r, want) })
+				}
+			}
 			if i < 0 {
 				return "", errors.New("RTNETLINK answers: No such file or directory")
 			}
@@ -231,6 +241,30 @@ func TestCleanupLeftoversFromRecord(t *testing.T) {
 	// failed to delete, so it is gone.
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("record still present: %v", err)
+	}
+}
+
+// BusyBox's ip refuses the core's table number: the rule goes by its priority, unless another rule has it.
+func TestCleanupLeftoversWithBusyBoxIP(t *testing.T) {
+	const own, foreign = "9001:\tfrom all fwmark 0x2023 lookup 2022", "9001:\tfrom all lookup 77"
+	const second = "9001:\tfrom all lookup 1910314524"
+	for name, c := range map[string]struct{ before, after []string }{
+		"alone at its priority": {[]string{own, "9010:\tfrom all lookup 300"}, []string{"9010:\tfrom all lookup 300"}},
+		"beside another rule":   {[]string{foreign, own}, []string{foreign, own}},
+		"of two killed cores":   {[]string{own, second, "9010:\tfrom all lookup 300"}, []string{"9010:\tfrom all lookup 300"}},
+	} {
+		k := &fakeKernel{busybox: true, rules: map[string][]string{"-4": slices.Clone(c.before), "-6": {}}}
+		installFakeKernel(t, k, false)
+		path := filepath.Join(t.TempDir(), "rec.json")
+		if err := saveRecord(path, &leftoverRecord{Rules: parseRules("-4", own+"\n"+second)}); err != nil {
+			t.Fatal(err)
+		}
+		s := New("/opt/bin/sing-box", "/opt/etc/sb.json")
+		s.SetLeftoverStateFile(path)
+		_, err := s.CleanupLeftovers(context.Background(), nil)
+		if !slices.Equal(k.rules["-4"], c.after) || (err != nil) != slices.Equal(c.before, c.after) {
+			t.Errorf("%s: rules left %q, error %v", name, k.rules["-4"], err)
+		}
 	}
 }
 

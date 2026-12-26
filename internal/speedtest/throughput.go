@@ -101,6 +101,14 @@ type SourceAttempt struct {
 	Error  string `json:"error"`
 }
 
+// TimedOut reports a source that gave no response at all within its time.
+func (a SourceAttempt) TimedOut() bool {
+	return a.Status == 0 && (a.Error == errSourceTimeout.Error() || strings.Contains(a.Error, "TLS handshake timeout"))
+}
+
+// TooSmall reports a source whose object is too small to measure with.
+func (a SourceAttempt) TooSmall() bool { return strings.HasPrefix(a.Error, ErrObjectTooSmall.Error()) }
+
 // DownloadResult describes the accepted source. TotalBytes also includes
 // bodies read from rejected sources and Telegram channel pages.
 type DownloadResult struct {

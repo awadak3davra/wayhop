@@ -5,6 +5,8 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -59,6 +61,12 @@ func (s *Server) handleUpdaterPMRefreshPlan(w http.ResponseWriter, r *http.Reque
 	})
 }
 
+// apkUpdatedList is the line `apk update` prints for a list it has: "[<address>]", after the list's
+// description if it carries one.
+var apkUpdatedList = regexp.MustCompile(`(?m)^[^\n]*\[[a-z]+:[^\]\n]+\]\s*$`)
+
+var apkStaleLists = regexp.MustCompile(`(?m)^\d+ unavailable, (\d+) stale;`)
+
 func (s *Server) handleUpdaterPMRefreshApply(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Argv []string `json:"argv"`
@@ -82,16 +90,26 @@ func (s *Server) handleUpdaterPMRefreshApply(w http.ResponseWriter, r *http.Requ
 		// and installed successfully. Treating that as an all-or-nothing failure leaves the page on
 		// stale data and lies about the useful work that did complete. Count only opkg's own fixed
 		// success marker; never return command output or repository URLs to the browser.
-		if s.updater.PMKind() == "opkg" {
-			updated := strings.Count(output, "Updated list of available packages in ")
-			if updated > 0 {
-				writeJSON(w, http.StatusOK, map[string]any{
-					"manager": string(s.updater.PMKind()), "refreshed": true,
-					"partial": true, "updated_sources": updated,
-					"warning": "some package repositories failed; check their configuration",
-				})
-				return
+		// apk does the same: it exits with the number of lists it could not get, after one
+		// " [<address>]" line for each it has.
+		updated := 0
+		switch s.updater.PMKind() {
+		case "opkg":
+			updated = strings.Count(output, "Updated list of available packages in ")
+		case "apk":
+			updated = len(apkUpdatedList.FindAllString(output, -1))
+			if m := apkStaleLists.FindStringSubmatch(output); m != nil {
+				stale, _ := strconv.Atoi(m[1])
+				updated -= stale // the line names those too: the copy apk had from before stays in use
 			}
+		}
+		if updated > 0 {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"manager": string(s.updater.PMKind()), "refreshed": true,
+				"partial": true, "updated_sources": updated,
+				"warning": "some package repositories failed; check their configuration",
+			})
+			return
 		}
 		writeJSON(w, http.StatusBadGateway, map[string]any{
 			"error": "package lists could not be refreshed; check the router's internet connection and repository configuration",

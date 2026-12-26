@@ -87,7 +87,10 @@ case "$kind:$1" in
     [ -n "$v" ] && printf 'Package: %s\nVersion: %s\nStatus: install user installed\nArchitecture: %s\n\n' "$2" "$v" "$(cat "$S/arch")"
     exit 0 ;;
   opkg:list-installed) awk '{ print $1 " - " $2 }' "$inst"; exit 0 ;;
-  opkg:print-architecture) printf 'arch all 1\narch noarch 1\narch %s 10\n' "$(cat "$S/arch")"; exit 0 ;;
+  opkg:print-architecture)
+    # Entware on little-endian MIPS names two, the one its packages carry last.
+    if [ "$(cat "$S/arch")" = mipsel-3.4 ]; then printf 'arch all 100\narch mipsel-3x 150\narch mipsel-3.4 160\n'; exit 0; fi
+    printf 'arch all 1\narch noarch 1\narch %s 10\n' "$(cat "$S/arch")"; exit 0 ;;
   opkg:update|apk:update) exit "$(cat "$S/update_rc" 2>/dev/null || echo 0)" ;;
   opkg:install) shift; do_install "$@"; exit $? ;;
   opkg:remove) shift; do_remove "$@"; exit $? ;;
@@ -105,8 +108,13 @@ case "$kind:$1" in
     [ "${1:-}" = -I ] && shift
     if [ $# -eq 0 ]; then cat "$inst"; else for p in "$@"; do v="$(iv "$p")"; [ -n "$v" ] && echo "$p $v"; done; fi
     exit 0 ;;
-  apk:add) shift; [ "${1:-}" = -u ] && shift; do_install "$@"; exit $? ;;
-  apk:del) shift; do_remove "$@"; exit $? ;;
+  # /etc/apk/world gets the names before the packages are there, and keeps them when they never come.
+  apk:add) shift; [ "${1:-}" = -u ] && shift
+    w="$AWG_INSTALL_ROOT/etc/apk/world"; for p in "$@"; do grep -qx "$p" "$w" || echo "$p" >> "$w"; done
+    do_install "$@"; exit $? ;;
+  apk:del) shift
+    w="$AWG_INSTALL_ROOT/etc/apk/world"; for p in "$@"; do grep -vx "$p" "$w" > "$S/world"; cat "$S/world" > "$w"; done
+    do_remove "$@"; exit $? ;;
   apk:version) [ "$2" = -t ] && vcmp "$3" "$4"; exit 0 ;;
   apk:adbdump) cat "$2"; exit $? ;;   # the fixture feed's packages.adb is already the dump text
 esac

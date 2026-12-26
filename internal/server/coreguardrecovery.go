@@ -238,7 +238,7 @@ func (s *Server) routerResolverAddr(address string) string {
 var routerResolverOwner atomic.Pointer[Server]
 
 // InstallRouterResolver makes the process's default resolver ask the daemon's server where to send
-// each lookup (routerResolverAddr). Called once at the very start of the daemon, before anything
+// each lookup (dialLookup: routerResolverAddr, then lookupfallback.go). Called once at the very start of the daemon, before anything
 // resolves a name; until UseRouterResolver names the server, lookups go where resolv.conf says.
 func InstallRouterResolver() {
 	if runtime.GOOS != "linux" {
@@ -247,7 +247,7 @@ func InstallRouterResolver() {
 	net.DefaultResolver.PreferGo = true
 	net.DefaultResolver.Dial = func(ctx context.Context, network, address string) (net.Conn, error) {
 		if s := routerResolverOwner.Load(); s != nil {
-			address = s.routerResolverAddr(address)
+			return s.dialLookup(ctx, network, address)
 		}
 		var d net.Dialer
 		return d.DialContext(ctx, network, address)

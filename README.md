@@ -7,7 +7,7 @@
 **English** · [Русский](README.ru.md) · [Українська](readme/README.uk.md) · [Беларуская](readme/README.be.md) · [Deutsch](readme/README.de.md) · [Español](readme/README.es.md) · [Français](readme/README.fr.md) · [Português](readme/README.pt.md) · [Türkçe](readme/README.tr.md) · [فارسی](readme/README.fa.md) · [简体中文](readme/README.zh-CN.md)
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-22a06b?style=flat-square)](LICENSE)
-[![Release](https://img.shields.io/badge/release-v0.6.6-0097dc?style=flat-square)](../../releases/latest)
+[![Release](https://img.shields.io/badge/release-v0.6.7-0097dc?style=flat-square)](../../releases/latest)
 [![Go](https://img.shields.io/badge/go-1.25+-00ADD8?style=flat-square&logo=go&logoColor=white)](go.mod)
 [![Platforms](https://img.shields.io/badge/router-OpenWrt%20%C2%B7%20Keenetic%20%C2%B7%20Entware-151c28?style=flat-square)](#supported-platforms-and-cpus)
 [![Arches](https://img.shields.io/badge/arch-mipsle%20%C2%B7%20mips%20%C2%B7%20arm%20%C2%B7%20arm64%20%C2%B7%20amd64-555?style=flat-square)](#supported-platforms-and-cpus)
@@ -56,23 +56,6 @@ installer takes a backup before it swaps the binary.
 | <img src=".github/assets/routing.png" width="400"> | <img src=".github/assets/diagnostics.png" width="400"> |
 
 </details>
-
-## What's new in 0.6.6
-
-- **Several subscriptions,** each with its own refresh interval, filter and group, picked, renamed
-  and deleted in Settings.
-- **Traffic history** per connection over 5 minutes, an hour and a day, kept in memory only.
-- **Cloudflare WARP** as a ready-made exit: the router registers a free WARP device once and picks
-  the WARP address that answers fastest.
-- **Provider channels (Multi-WAN)** on OpenWrt: a WireGuard or AmneziaWG tunnel moves to the next
-  provider channel when the one in use fails.
-- **API tokens** for scripts, read-only or read and write, with a list of every API route.
-- **Hints for sites that do not open directly,** and an **AmneziaWG helper** that checks the
-  settings and makes I1-I5 signature packets.
-- **Access through KeenDNS is off by default.** If you use it, switch it on in Settings › Security
-  from your home network.
-
-Everything else is in the [changelog](CHANGELOG.md).
 
 ## What makes it different
 
@@ -151,7 +134,7 @@ without root, and hands back a `tg://proxy` link with a QR code (Settings → Te
 | Every protocol, failover, health, diagnostics | yes | yes |
 | `mixed` and `tun` routing | yes | yes |
 | Kernel policy routing (`fast` / `hybrid`) | needs `nftables` | needs `ipset` + `iptables` |
-| Domain carve-outs in `fast` mode (no TUN) | not available | via `dnsmasq` ipsets |
+| Domain carve-outs in `fast` mode (no TUN) | via `dnsmasq-full` nftables sets | via `dnsmasq` ipsets |
 
 Init systems: `procd` on OpenWrt (`/usr/sbin`, `/etc/wayhop`, `/etc/init.d`), busybox sysvinit on
 Entware (`/opt/sbin`, `/opt/etc/wayhop`, `/opt/etc/init.d/S99wayhop`). Package managers: `opkg`
@@ -162,35 +145,78 @@ CPUs: `mipsle`, `mips` (big-endian), `arm` (ARMv7), `arm64`, `amd64`. MIPS build
 an older core, and the installer stops rather than install it. A bare `arm` from `uname -m` is
 ambiguous and is also refused; pass `--arch arm` if you know the CPU is ARMv7.
 
+### Tested firmware
+
+Only what was really run. Anything else may work, but nobody here has tried it.
+
+| Firmware | CPU | What was tested |
+|---|---|---|
+| OpenWrt 25.12.6, earlier 25.12.2 | arm64 (MediaTek Filogic) | On a home router: install and update, `fast` routing with domain lists, WireGuard and AmneziaWG, failover, the panel over HTTPS |
+| KeeneticOS 5.2.1, earlier 5.1 | arm64, with Entware | On a home router: install and update, `fast` routing with domain lists, KeeneticOS's own WireGuard and AmneziaWG connections, failover, the panel over HTTPS |
+| OpenWrt 25.12.0, 24.10.4, 23.05.5, 22.03.6, 21.02.7 | x86-64 | In a container, before every release: the package installs, upgrades and is removed. No routing |
+
+**Not tested on a router:** the `mipsle`, `mips` and `arm` builds, KeeneticOS before 5.1 and after 5.2.1,
+and Entware on other firmware. They are built and checked for each release, no more. If WayHop runs, or
+does not, on yours, an issue with the model and the firmware version helps to fill this table.
+
 ## Requirements
 
 - **Root shell on the router** (SSH). The installer writes an init script and kernel routing rules;
   there is no unprivileged mode.
-- **~20 MB free** on the filesystem WayHop installs into (`/opt` on Entware, the overlay on
-  OpenWrt). The installer warns below that: an upgrade stages the new binary beside the old one, so
-  a swap needs room for both. Installed size is about 12 MB; the download is about 5 MB. sing-box
-  adds a few MB on top of that, which is why the OpenWrt installer only offers to install it when
-  the overlay has at least 25 MB free.
+- **About 30 MB free** on the filesystem WayHop installs into (`/opt` on Entware, the overlay on
+  OpenWrt): the binary is about 26 MB on arm64 and 30 MB on MIPS, the download about 10 MB. The
+  installer measures the room first and changes nothing when it does not fit; an upgrade with too
+  little room keeps the old binary compressed instead of beside the new one. sing-box, if you need
+  it, takes about 45 MB more; the OpenWrt installer offers it only when there is room for it.
 - **Entware already set up** if you are on Keenetic or another stock firmware — WayHop installs into
   `/opt` and does not bootstrap Entware for you. On OpenWrt nothing extra is needed.
 - **RAM**: it runs in the tens of megabytes at idle. It is reported by the installer rather than
   enforced, because the real ceiling is whatever core you run beside it — sing-box, not WayHop, is
-  the memory-hungry half.
+  the memory-hungry half. The one line below asks for a router with 128 MB or more.
 - `curl` or `wget`, and `sha256sum` or `openssl`, for the installer itself.
 
 ## Install
 
-One command, over SSH on the router, as root:
+One line for every router, over SSH on the router, as root:
+
+```sh
+wget -qO- https://awadak3davra.github.io/wayhop-feed/wayhop.sh | sh
+```
+
+It checks the router first, installs WayHop and prints the panel's address. The same line later shows a
+menu to update or remove it. New to this? [Step by step](docs/INSTALL_SIMPLE.md), in plain words.
+
+On Entware (Keenetic and others) add curl first: the `wget` there does not check certificates.
+
+```sh
+opkg update && opkg install curl ca-bundle && curl -fsSL https://awadak3davra.github.io/wayhop-feed/wayhop.sh | sh
+```
+
+Without the menu, a command goes after `sh -s --`:
+
+```sh
+wget -qO- https://awadak3davra.github.io/wayhop-feed/wayhop.sh | sh -s -- update     # or: status, remove, remove --all, install
+```
+
+`remove` keeps settings and connections; `remove --all` deletes them too, after a question. `--dry-run`
+says what would be done and changes nothing, `--yes` answers the questions, `--lang ru` or `--lang en`
+sets the language. A router it cannot serve (32-bit x86, ARMv6, a Keenetic without Entware, less than
+128 MB of memory, too little free space, a wrong clock) is told why before anything is changed.
+
+On OpenWrt it installs the package from WayHop's signed feed: the keys are embedded in the script and the
+package manager checks the signature. On Entware, whose `opkg` checks no signatures, it runs the
+release's own installer, described next.
+
+### From a release
+
+The same without the feed, straight from the latest release:
 
 ```sh
 curl -fsSL https://github.com/awadak3davra/wayhop/releases/latest/download/bootstrap.sh | sh
 ```
 
-No `curl`? `wget` works the same way:
-
-```sh
-wget -qO- https://github.com/awadak3davra/wayhop/releases/latest/download/bootstrap.sh | sh
-```
+On OpenWrt before 25.12.7 its own `wget` hangs on github.com's answers, so this way needs `curl`
+(`apk add curl` or `opkg install curl`). Elsewhere `wget -qO-` works in its place.
 
 The bootstrap detects the CPU and the flavour (OpenWrt vs. Entware), resolves the latest stable
 release, and downloads `SHA256SUMS.txt` **before** the tarball. It refuses to continue if the asset
@@ -264,8 +290,9 @@ The exit code reflects the real outcome: a UI that did not come up exits non-zer
    too small to hold it). If you declined or the router had no package for it, add it later with `opkg install
    sing-box`, or from the **Components** page, which can install and update sing-box and
    `amneziawg-go` on the router. WayHop detects the core and enables Apply. (WireGuard
-   and AmneziaWG route natively in the kernel and need none of this, except an AmneziaWG 3
-   connection the router's own AmneziaWG cannot carry: that one runs on `amneziawg-go`.)
+   and AmneziaWG route natively in the kernel and need none of this, except a connection with newer
+   settings than the router's own AmneziaWG takes: that one runs on `amneziawg-go`. On Keenetic look
+   for a KeeneticOS update first: 4.2 brings AmneziaWG 1, 5.1 AmneziaWG 2 and 5.2 AmneziaWG 3.)
 
 3. **Add a connection**: paste a link, a subscription URL, a `.conf` or a Clash config.
 
@@ -286,18 +313,26 @@ browser, and Persian renders right-to-left.
 
 ## Update
 
-Re-run the same one command. On an upgrade the installer keeps your existing config and UI port,
-backs up the current binary, swaps the new one in atomically and health-checks it. If the new
-version does not come up, it restores the previous binary, restarts it and exits non-zero; the old
-version keeps running. Only WayHop's own service is stopped; a foreign `sing-box` is never touched.
+Paste the same line again and choose 1, or run it with `update`. A package stays with the package
+manager; an install from a release is updated from a release. On such an upgrade the installer keeps
+your existing config and UI port, backs up the current binary, swaps the new one in atomically and
+health-checks it. If the new version does not come up, it restores the previous binary, restarts it
+and exits non-zero; the old version keeps running. Only WayHop's own service is stopped; a foreign
+`sing-box` is never touched.
 
 The **Components** page can also update WayHop itself from the panel, with an optional automatic
-check. Installs from the package feed can use `opkg upgrade wayhop` (or `apk add -u wayhop` on
-OpenWrt 25.12+) instead.
+check. It installs a release only with the maintainer's signature, on every router. Installs from the
+package feed can use `opkg upgrade wayhop` (or `apk add -u wayhop` on OpenWrt 25.12+) instead.
+
+After an update open **Review & Apply** and apply once: until then the router keeps the rules the
+previous version made. What changed is in the [changelog](CHANGELOG.md).
 
 ## Uninstall
 
-The installer saves the uninstaller next to your config and prints the path at the end:
+Paste the same line again and choose 2, or run it with `remove` (`remove --all` deletes the settings and
+connections too). It removes a package, a release install, or one on top of the other.
+
+By hand: the release installer saves the uninstaller next to your config and prints the path at the end:
 
 ```sh
 sh /opt/etc/wayhop/uninstall.sh     # OpenWrt: sh /etc/wayhop/uninstall.sh
@@ -347,7 +382,7 @@ commits:
 
 - **OpenWrt: the kernel module.** `kmod-amneziawg`, `amneziawg-tools` (with netifd's `amneziawg`
   protocol) and `luci-proto-amneziawg`, built per release and target, because a kernel module only
-  loads on the exact kernel it was built for. Built for OpenWrt 24.10.8 and 25.12.5 on ramips/mt7621,
+  loads on the exact kernel it was built for. Built for OpenWrt 24.10.8, 25.12.5 and 25.12.7 on ramips/mt7621,
   ramips/mt76x8, mediatek/filogic, mediatek/mt7622, ath79/generic, ipq40xx/generic,
   qualcommax/ipq807x, mvebu/cortexa9, bcm27xx/bcm2711, x86/64, rockchip/armv8, malta/le and
   armsr/armv8 (packaging/awg/targets.txt has the full list). About 0.3 MB installed and no RAM to speak of, so
@@ -392,11 +427,11 @@ Four routing modes trade throughput against how finely traffic can be matched:
 | `mixed` *(default)* | not intercepted; only apps pointed at the local SOCKS/HTTP proxy | none | nothing |
 | `tun` | all through the sing-box TUN | domain or IP | sing-box |
 | `hybrid` | through the TUN | kernel IP/CIDR carve-outs, plus domains sniffed by the TUN | sing-box + kernel plane |
-| `fast` | stays on the kernel fast path | kernel IP/CIDR carve-outs only | kernel plane |
+| `fast` | stays on the kernel fast path | kernel IP/CIDR carve-outs, plus domains the router's `dnsmasq` resolves | kernel plane |
 
 `fast` has no capture-all TUN, which is exactly why it is fast and exactly what it costs: with no TUN
-to read SNI, domain lists do not apply to general LAN traffic. On KeeneticOS domains still reach the
-kernel plane through `dnsmasq` ipsets, where `dnsmasq` is present. The mode is picked in Settings and
+to read SNI, a name is matched when the router's `dnsmasq` resolves it (`dnsmasq-full` on OpenWrt,
+Entware's `dnsmasq` on KeeneticOS), so a name an app looks up over its own encrypted DNS is missed. The mode is picked in Settings and
 takes effect on the next Apply; a mode the router cannot realise is refused rather than stored.
 
 A list can also be scoped to named device groups, so a rule applies to some LAN devices and not
@@ -412,6 +447,10 @@ whether it is encrypted, and it states the limit plainly: a client running its o
 resolver bypasses every row above it, and nothing here blocks that. In `fast` mode WayHop's own forwarder
 carries plain, DoH and DoT upstreams with no core; DoQ, DoH3, fake-IP and a client subnet need the
 proxy core.
+
+WayHop's own requests (list downloads, updates, DuckDNS, the Telegram bot) use the router's DNS too.
+When it stays silent, WayHop looks those names up over HTTPS at 1.1.1.1, 8.8.8.8 or 9.9.9.9; devices on
+the network are not affected.
 
 ## Exit groups, health and diagnostics
 
@@ -477,7 +516,9 @@ answer" after 8 seconds.
 
 ## Access and security
 
-**WayHop is a LAN admin panel served over plain HTTP.** It has no TLS of its own.
+**WayHop is a LAN admin panel, served over plain HTTP until you give it a certificate** (Settings >
+Account > Panel HTTPS: your own, or a free one through a DuckDNS name). The same port then answers
+HTTPS as well.
 
 > [!IMPORTANT]
 > Do not expose the panel to the internet. Reach the router over a VPN, or put it behind a reverse
@@ -519,10 +560,10 @@ every start that uses it. Do not run a router with it.
 
 ## Limitations
 
-- No TLS on the panel, and no built-in remote access to it; the [Telegram bot](#telegram-bot) covers
-  status, alerts and a few controls from outside.
-- `fast` mode cannot apply domain lists to general LAN traffic on OpenWrt; use `hybrid` or `tun` if
-  you need them.
+- No built-in remote access to the panel; the [Telegram bot](#telegram-bot) covers status, alerts and a
+  few controls from outside.
+- In `fast` mode a domain list matches only names the router's `dnsmasq` resolves; use `hybrid` or `tun`
+  if apps on your network look names up over their own encrypted DNS.
 - `amneziawg-go` has no prebuilt upstream releases; WayHop's own releases and feed carry a build for
   each router arch. Under sustained traffic it holds packet buffers, which WayHop caps by the
   router's RAM: on a test stand the peak was about 28 MiB below 128 MB of RAM, 33-39 MiB below
@@ -550,7 +591,7 @@ One arch by hand:
 
 ```sh
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath \
-  -ldflags "-s -w -X wayhop/internal/version.Version=0.6.6" \
+  -ldflags "-s -w -X wayhop/internal/version.Version=0.6.7" \
   -o wayhop-arm64 ./cmd/wayhop
 ```
 

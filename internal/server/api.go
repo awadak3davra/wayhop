@@ -20,10 +20,11 @@ const (
 	// background read observes a client close/RST, which never happens for a peer that
 	// keeps the socket open, and there is no http.Server WriteTimeout either.
 	sseWriteTimeout = 10 * time.Second
-	// sseHeartbeat emits a comment frame during quiet periods so a dead/stalled peer
-	// surfaces a write error even when no samples are flowing.
-	sseHeartbeat = 15 * time.Second
 )
+
+// sseHeartbeat emits a comment frame during quiet periods so a dead/stalled peer
+// surfaces a write error even when no samples are flowing. A variable for tests.
+var sseHeartbeat = 15 * time.Second
 
 type healthResp struct {
 	Status  string `json:"status"`
@@ -42,6 +43,9 @@ type healthResp struct {
 		Available  bool `json:"available"`
 		Running    bool `json:"running"`
 		NativeOnly bool `json:"native_only"`
+		// StartFailed: it is installed and cannot start on this router (coreStartCause). This route is
+		// public, so the cause itself is only in the component list.
+		StartFailed bool `json:"start_failed,omitempty"`
 	} `json:"singbox"`
 }
 
@@ -84,6 +88,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if s.singbox != nil {
 		resp.SingBox.Available = s.singbox.Available()
 		resp.SingBox.Running = s.singbox.Running()
+		resp.SingBox.StartFailed = resp.SingBox.Available && !resp.SingBox.Running && s.coreStartError() != ""
 	}
 	// Monitor mode: the daemon doesn't manage sing-box, so Running() stays false even
 	// when sing-box is up independently and serving the Clash API (the same API that
@@ -164,7 +169,9 @@ func (s *Server) handleTrafficStream(w http.ResponseWriter, r *http.Request) {
 			// dashboard that stays open (the browser's EventSource reconnects to the new daemon).
 			return
 		case <-ping.C:
-			if !send(": ping\n\n") {
+			// The sign-in was checked when the stream opened, and a stream has no end of its own: a
+			// browser signed out elsewhere, or a deleted API token, went on reading.
+			if !s.stillAllowed(r) || !send(": ping\n\n") {
 				return
 			}
 		case sample, ok := <-ch:

@@ -3,6 +3,7 @@ package tgbot
 import (
 	"crypto/rand"
 	"crypto/subtle"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -34,6 +35,10 @@ const (
 	maxStrangers = 20
 	// refuseEvery limits the refusal reply to one per chat per this interval.
 	refuseEvery = 10 * time.Minute
+	// strangerAnswers is how many answers a minute all unpaired chats get together. Each holds a
+	// handler slot for as long as Telegram takes, and the limits above are per chat: a crowd of new
+	// chats, or one disconnected chat pressing its old buttons, kept the owner waiting.
+	strangerAnswers = 20
 )
 
 // Gate decides who may talk to the bot: one-time pairing codes, a wrong-code limit, and the list
@@ -48,6 +53,8 @@ type Gate struct {
 	// limitTold is when each chat locked out of pairing was last told so. Only chats in bad are kept,
 	// so it is bounded the same way.
 	limitTold map[int64]time.Time
+	// answered is when unpaired chats were answered in the last minute (see mayAnswer).
+	answered []time.Time
 }
 
 type pending struct {
@@ -91,6 +98,14 @@ func (g *Gate) NewCode(role string) (string, time.Time) {
 	exp := g.now().Add(CodeTTL)
 	g.codes[code] = pending{role: role, exp: exp}
 	return code, exp
+}
+
+// RevokeCodes ends every pairing code not used yet. For a change of the panel's password: whoever held
+// the panel before it may still hold a code, and one used afterwards let them in as an owner.
+func (g *Gate) RevokeCodes() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	clear(g.codes)
 }
 
 func randomCode() string {
@@ -229,6 +244,19 @@ func (g *Gate) tellLimited(chatID int64) bool {
 		return false
 	}
 	g.limitTold[chatID] = now
+	return true
+}
+
+// mayAnswer says whether one more unpaired chat may be answered now, and counts it when it may.
+func (g *Gate) mayAnswer() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := g.now()
+	g.answered = slices.DeleteFunc(g.answered, func(at time.Time) bool { return now.Sub(at) >= time.Minute || at.After(now) })
+	if len(g.answered) >= strangerAnswers {
+		return false
+	}
+	g.answered = append(g.answered, now)
 	return true
 }
 

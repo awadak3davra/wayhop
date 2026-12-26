@@ -1,6 +1,9 @@
 package server
 
 import (
+	"net"
+	"net/netip"
+	"slices"
 	"strings"
 
 	"wayhop/internal/config"
@@ -33,6 +36,26 @@ func nativeResolverHere(plat platform.Platform, cfg config.Config) bool {
 		return desiredRoutingMode(cfg) == "fast" && cfg.NativeResolverOn()
 	}
 	return false
+}
+
+// routerResolverAddrs is the router's private addresses, IPv4 and IPv6, on the networks of the home:
+// where its devices ask dnsmasq. Sorted, so that the config made from them does not change by itself. The
+// provider's own IPv6 addresses are not among them: they change, and the config would with them.
+func routerResolverAddrs(ifaces []panelIface) []netip.Addr {
+	lan := panelLANAddrs(ifaces)
+	var out []netip.Addr
+	for _, i := range ifaces {
+		if !slices.ContainsFunc(i.addrs, func(a net.IP) bool { return slices.ContainsFunc(lan, a.Equal) }) {
+			continue
+		}
+		for _, ip := range i.addrs {
+			if a, ok := netip.AddrFromSlice(ip); ok && a.Unmap().IsPrivate() {
+				out = append(out, a.Unmap())
+			}
+		}
+	}
+	slices.SortFunc(out, netip.Addr.Compare)
+	return slices.Compact(out)
 }
 
 // openwrtNativeDNS reports an OpenWrt DNS plane WayHop's own resolver carries whole, so that serving

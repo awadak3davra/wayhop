@@ -336,13 +336,15 @@ func (s *Server) handleTelegramBridgeGet(w http.ResponseWriter, r *http.Request)
 
 // tgBridgeIn is the PUT body. Secret: omitted, "" or the redaction mark keeps the saved one; 32 hex
 // digits replace it; RegenerateSecret makes a new one (every client then needs the new link).
+// tgBridgeIn: what a save leaves out stays as saved. A script that sent only {"enabled":true} put the
+// bridge back on its default port, and every link already on the phones stopped working.
 type tgBridgeIn struct {
-	Enabled          bool   `json:"enabled"`
-	Port             int    `json:"port"`
-	Secret           string `json:"secret"`
-	RegenerateSecret bool   `json:"regenerate_secret"`
-	CFDomain         string `json:"cf_domain"`
-	CFWorkerDomain   string `json:"cf_worker_domain"`
+	Enabled          *bool   `json:"enabled"`
+	Port             *int    `json:"port"`
+	Secret           string  `json:"secret"`
+	RegenerateSecret bool    `json:"regenerate_secret"`
+	CFDomain         *string `json:"cf_domain"`
+	CFWorkerDomain   *string `json:"cf_worker_domain"`
 }
 
 func (s *Server) handleTelegramBridgePut(w http.ResponseWriter, r *http.Request) {
@@ -360,10 +362,10 @@ func (s *Server) handleTelegramBridgePut(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	err := s.updateTelegramBridge(func(b *config.TelegramBridge) error {
-		b.Enabled = in.Enabled
-		b.Port = in.Port
-		b.CFDomain = strings.ToLower(strings.TrimSpace(in.CFDomain))
-		b.CFWorkerDomain = strings.ToLower(strings.TrimSpace(in.CFWorkerDomain))
+		b.Enabled = sentOr(in.Enabled, b.Enabled)
+		b.Port = sentOr(in.Port, b.Port)
+		b.CFDomain = strings.ToLower(strings.TrimSpace(sentOr(in.CFDomain, b.CFDomain)))
+		b.CFWorkerDomain = strings.ToLower(strings.TrimSpace(sentOr(in.CFWorkerDomain, b.CFWorkerDomain)))
 		switch sec := strings.TrimSpace(in.Secret); {
 		case in.RegenerateSecret:
 			b.Secret = fresh

@@ -30,6 +30,17 @@ func TestLocalProxyCause(t *testing.T) {
 			t.Errorf("%s: tunnel advice for a local proxy: %q", tc.name, fix)
 		}
 	}
+	// QA-238: with sing-box AND ciadpi missing, the remedy names both, not sing-box alone.
+	if _, _, fix, _ := localProxyCause(model.EngineByeDPI, PluginState{NeedsBinary: true}, true, true, false); !strings.Contains(fix, "sing-box and the ByeDPI component") {
+		t.Errorf("both missing: %q", fix)
+	}
+	if _, _, fix, _ := localProxyCause(model.EngineByeDPI, PluginState{}, false, true, false); strings.Contains(fix, "ByeDPI component") {
+		t.Errorf("ciadpi not known missing, yet named: %q", fix)
+	}
+	var v View
+	if !applyCannotRun(&v, model.EngineByeDPI, "", true, false, true) || !strings.Contains(v.CauseFix, "sing-box and the ByeDPI component") {
+		t.Errorf("applyCannotRun, both missing: %q", v.CauseFix)
+	}
 	if _, _, _, ok := localProxyCause(model.EngineSingBox, PluginState{}, true, true, true); ok {
 		t.Error("a sing-box exit keeps the existing causes")
 	}

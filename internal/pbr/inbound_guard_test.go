@@ -1,6 +1,7 @@
 package pbr
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -120,5 +121,66 @@ func TestInboundGuard_DNSTable(t *testing.T) {
 	lines := chainBody(t, nft, "wr_mark")
 	if r := linePrefixIndex(lines, "ct direction reply return"); r < 0 || linePrefixIndex(lines, "ct mark & 0x00ff0000 == ") > r {
 		t.Errorf("wr_mark of the fast plan:\n%s", strings.Join(lines, "\n"))
+	}
+}
+
+// TestIPv6ReplyKeepsNoTunnelMark: a reply that got the tunnel's mark back was routed by the tunnel's
+// table, as the LAN client's address is a public one: it went back into the tunnel, and IPv6 of the
+// tunnelled lists did not work on a LAN with a delegated prefix. The WAN mark (a port forward's) stays.
+func TestIPv6ReplyKeepsNoTunnelMark(t *testing.T) {
+	const line = "meta nfproto ipv6 ct direction reply ct mark & 0x00ff0000 != 0x00010000 return"
+	p := nftListProfile()
+	if plan := compileGuard(t, p); strings.Contains(plan.RenderNft(), line) {
+		t.Fatal("a plan without IPv6 has the IPv6 rule")
+	}
+	p.RoutingLists[0].Manual = append(p.RoutingLists[0].Manual, "2001:db8:5::/48")
+	nft := compileGuard(t, p).RenderNft()
+	for _, chain := range []string{"wr_mark", "wr_mark_late"} {
+		lines := chainBody(t, nft, chain)
+		at, restore := linePrefixIndex(lines, line), linePrefixIndex(lines, "ct mark & 0x00ff0000 == ")
+		if at < 0 || restore < at {
+			t.Errorf("%s: the replies' rule is at %d, the restore at %d:\n%s", chain, at, restore, strings.Join(lines, "\n"))
+		}
+	}
+}
+
+// TestReplyLosesTheTunnelMarkLast: the last chain before routing takes a tunnel's mark off a reply to any
+// address the ip rules do not look up in the main table, whoever put it there.
+func TestReplyLosesTheTunnelMarkLast(t *testing.T) {
+	nft := compileGuard(t, nftListProfile()).RenderNft()
+	want := []string{
+		"type filter hook prerouting priority dstnat + 10; policy accept;",
+		"ct direction original return",
+		"ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } return",
+		"meta mark & 0x00ff0000 == { 0x00020000, 0x00030000 } meta mark set meta mark & 0xff00ffff",
+	}
+	if got := chainBody(t, nft, "wr_reply"); !slices.Equal(got, want) {
+		t.Errorf("wr_reply:\n%s", strings.Join(got, "\n"))
+	}
+	plan, _, err := Compile(fastProfile(), fastOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := chainBody(t, plan.RenderNft(), "wr_reply"); len(got) != len(want) {
+		t.Errorf("wr_reply of the fast plan:\n%s", strings.Join(got, "\n"))
+	}
+}
+
+// TestSlotOfTailscaleIsLeftFree: the seventh exit does not get the mark tailscaled puts on its own
+// packets, unless the applied plan has it there already or nothing else is left.
+func TestSlotOfTailscaleIsLeftFree(t *testing.T) {
+	tags := []string{"a", "b", "c", "d", "e", "f", "g", "h"}
+	if got := assignSlots(tags, nil, 253); got["f"] != 5 || got["g"] != 7 || got["h"] != 8 {
+		t.Errorf("fresh: %v", got)
+	}
+	if got := assignSlots(tags, map[string]int{"h": tailscaleSlot}, 253); got["h"] != tailscaleSlot || got["g"] != 7 {
+		t.Errorf("stored: %v", got)
+	}
+	seen := map[int]bool{}
+	for tag, slot := range assignSlots(tags, nil, 7) {
+		if seen[slot] || slot > 7 {
+			t.Errorf("full: %s got slot %d", tag, slot)
+		}
+		seen[slot] = true
 	}
 }

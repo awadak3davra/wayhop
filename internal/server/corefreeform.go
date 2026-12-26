@@ -7,6 +7,7 @@ import (
 
 	"wayhop/internal/config"
 	"wayhop/internal/generator"
+	"wayhop/internal/keenetic"
 	"wayhop/internal/model"
 	"wayhop/internal/pbr"
 )
@@ -87,7 +88,8 @@ func coreFreeProfile(src model.Profile, cfg config.Config, singboxRequired []str
 				return false
 			}
 			seen[tag] = true
-			for _, m := range g.Members {
+			members, _ := model.GroupMembersHeld(&p, g) // under a kill switch "direct" is no way out
+			for _, m := range members {
 				if carriable(m, seen) {
 					return true
 				}
@@ -121,8 +123,9 @@ func coreFreeProfile(src model.Profile, cfg config.Config, singboxRequired []str
 		}
 	}
 	// A kill switch covers a list when any candidate, or any group nested under its exit, has one
-	// (model.ListKillSwitch): judged on the committed configuration, and again on the form below.
-	ksSrc := func(rl model.RoutingList) bool { return model.ListKillSwitch(&src, rl) }
+	// (model.ListKillSwitch), and a list may block by its own choice (model.ListFailsClosed): judged on the
+	// committed configuration, and again on the form below.
+	ksSrc := func(rl model.RoutingList) bool { return model.ListFailsClosed(&src, rl) }
 	ksTag := func(prof *model.Profile, tag string) bool {
 		return tag != "" && model.ListKillSwitch(prof, model.RoutingList{Outbound: tag})
 	}
@@ -237,7 +240,7 @@ func coreFreeProfile(src model.Profile, cfg config.Config, singboxRequired []str
 	// left) would leave by the provider the moment that exit drops: it is blocked instead.
 	for i := range p.RoutingLists {
 		rl := &p.RoutingLists[i]
-		if !rl.Enabled || rl.Outbound == model.OutboundBlock || !ksSrc(src.RoutingLists[i]) || model.ListKillSwitch(&p, *rl) {
+		if !rl.Enabled || rl.Outbound == model.OutboundBlock || !ksSrc(src.RoutingLists[i]) || model.ListFailsClosed(&p, *rl) {
 			continue
 		}
 		rl.Outbound, rl.Candidates, rl.Fastest = model.OutboundBlock, nil, nil
@@ -364,10 +367,6 @@ func coreFreeDNS(p *model.Profile, src model.Profile, coreOnly func(string) bool
 			sv.Detour = "" // off; it must not name a connection that is off
 		}
 	}
-	var out []string
-	if len(names) > 0 {
-		out = append(out, "DNS servers only sing-box speaks ("+strings.Join(names, ", ")+") are replaced by the router's own resolver")
-	}
 	for i := range dns.Rules {
 		if dropped[dns.Rules[i].Server] {
 			dns.Rules[i].Disabled = true
@@ -376,11 +375,22 @@ func coreFreeDNS(p *model.Profile, src model.Profile, coreOnly func(string) bool
 	if dropped[dns.Final] {
 		dns.Final = ""
 	}
-	if dns.ServeClients {
+	dns.FakeIP = false
+	served, by := dns.ServeClients, "the router's own resolver"
+	if tag := nativeDefault(p, src, nativeResolver); tag != "" {
+		// WayHop's own resolver goes on answering the home, encrypted: the clients do not fall back to
+		// the provider's plain DNS because sing-box is gone. It sends no client subnet.
+		dns.Final, dns.ClientSubnet, by = tag, "", "WayHop's own resolver"
+	} else {
 		dns.ServeClients = false
+	}
+	var out []string
+	if len(names) > 0 {
+		out = append(out, "DNS servers only sing-box speaks ("+strings.Join(names, ", ")+") are replaced by "+by)
+	}
+	if served && !dns.ServeClients {
 		out = append(out, "sing-box's DNS listener for clients is replaced by the router's own resolver")
 	}
-	dns.FakeIP = false
 	left := false
 	for _, sv := range dns.Servers {
 		left = left || sv.Enabled
@@ -389,6 +399,50 @@ func coreFreeDNS(p *model.Profile, src model.Profile, coreOnly func(string) bool
 		dns.Enabled = false
 	}
 	return out
+}
+
+// nativeDefault is the server WayHop's own resolver asks by default in p, the core-free form of src
+// with its core-only servers already off: src's own default when it is still there, otherwise the first
+// encrypted one the resolver carries. "" when it cannot serve the clients: it does not run here, the
+// plane served nobody, no such server is left, or the default was reached through a kill-switched
+// connection (its queries are refused, coreFreeRefusals, and must not go another way).
+func nativeDefault(p *model.Profile, src model.Profile, nativeResolver bool) string {
+	d := p.DNS
+	if !nativeResolver || !d.ServeClients {
+		return ""
+	}
+	was := src.DNS.DefaultServer(false)
+	if was != nil && was.Detour != "" && model.ListKillSwitch(&src, model.RoutingList{Outbound: was.Detour}) &&
+		!serverOn(d, dnsServerTag(*was)) {
+		return ""
+	}
+	carries := func(tag string) bool {
+		try := *p
+		plane := *d
+		plane.Final = tag
+		try.DNS = &plane
+		ok, _ := keenetic.NativeResolverCarriesDefault(&try, keenetic.RoutePlanes{NativeResolver: true})
+		return ok
+	}
+	if was != nil && was.Tag != "" && serverOn(d, was.Tag) && carries(was.Tag) {
+		return was.Tag
+	}
+	for _, sv := range d.Servers {
+		if sv.Enabled && sv.Tag != "" && model.IsEncryptedDNSType(sv.Type) && carries(sv.Tag) {
+			return sv.Tag
+		}
+	}
+	return ""
+}
+
+// serverOn reports whether the DNS plane has the server tag names, switched on.
+func serverOn(d *model.DNSSettings, tag string) bool {
+	for _, sv := range d.Servers {
+		if sv.Enabled && dnsServerTag(sv) == tag {
+			return true
+		}
+	}
+	return false
 }
 
 // quoteName quotes a configured name for a daemon sentence.
@@ -437,17 +491,20 @@ func coreFreeRefusals(src, form model.Profile, remote remoteContentOf) (coreFree
 		if remote != nil {
 			set, ok = remote(rl)
 		}
+		// Only the host: the address may carry a token, and this error stands in GET /api/state, the log
+		// and the alert.
+		source := redactSubscriptionSource(rl.Source)
 		switch {
 		case !ok:
 			return fmt.Errorf("%s a remote rule-set (%s) whose content WayHop has not loaded (no copy on flash and no fetch yet), so its names cannot be refused without sing-box; the configuration is kept as it is (fail closed)",
-				subject, rl.Source)
+				subject, source)
 		case len(set.Unrepresentable) > 0:
 			return fmt.Errorf("%s a remote rule-set (%s) that holds %s, matchers the router's resolver cannot refuse without sing-box; the configuration is kept as it is (fail closed)",
-				subject, rl.Source, strings.Join(set.Unrepresentable, ", "))
+				subject, source, strings.Join(set.Unrepresentable, ", "))
 		}
 		if bad := pbr.UnrefusableNames(set.Domains); len(bad) > 0 {
 			return fmt.Errorf("%s a remote rule-set (%s) that matches names (%s) %s",
-				subject, rl.Source, strings.Join(shortList(bad, 3), ", "), errNamesUnrefusable)
+				subject, source, strings.Join(shortList(bad, 3), ", "), errNamesUnrefusable)
 		}
 		out.RemoteLists = append(out.RemoteLists, rl.ID)
 		return nil
@@ -465,7 +522,7 @@ func coreFreeRefusals(src, form model.Profile, remote remoteContentOf) (coreFree
 	for i, rl := range src.RoutingLists {
 		f := form.RoutingLists[i]
 		if !rl.Enabled || rl.Outbound == model.OutboundBlock || !f.Enabled || f.Outbound != model.OutboundBlock ||
-			!model.ListKillSwitch(&src, rl) || !listHasNames(rl) {
+			!model.ListFailsClosed(&src, rl) || !listHasNames(rl) {
 			continue
 		}
 		subject := "list " + quoteName(listName(&rl))
@@ -525,7 +582,12 @@ func coreFreeRefusals(src, form model.Profile, remote remoteContentOf) (coreFree
 		return form.DNS != nil && form.DNS.Enabled && i < len(form.DNS.Servers) && form.DNS.Servers[i].Enabled
 	}
 	for i, sv := range d.Servers {
-		if !sv.Enabled || sv.Detour == "" || formOn(i) || !model.ListKillSwitch(&src, model.RoutingList{Outbound: sv.Detour}) {
+		held := sv.Enabled && sv.Detour != "" && model.ListKillSwitch(&src, model.RoutingList{Outbound: sv.Detour})
+		for _, own := range d.ListDNS() {
+			// A list may block by its own choice when its tunnels are down.
+			held = held || own.Tag == sv.Tag && model.ListFailsClosed(&src, *src.RoutingListByID(own.ListID))
+		}
+		if !held || formOn(i) {
 			continue
 		}
 		tag := dnsServerTag(sv)
@@ -667,7 +729,7 @@ func killSwitchBlocks(src, form model.Profile) map[string]bool {
 	}
 	for i, rl := range src.RoutingLists {
 		f := form.RoutingLists[i]
-		if rl.Enabled && rl.Outbound != model.OutboundBlock && f.Enabled && f.Outbound == model.OutboundBlock && model.ListKillSwitch(&src, rl) {
+		if rl.Enabled && rl.Outbound != model.OutboundBlock && f.Enabled && f.Outbound == model.OutboundBlock && model.ListFailsClosed(&src, rl) {
 			mark(pbr.ZoneFromList + ":" + rl.ID)
 		}
 	}

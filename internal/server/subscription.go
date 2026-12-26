@@ -84,7 +84,9 @@ func subscriptionTitle(h http.Header) string {
 
 const hiddenSubscriptionSource = "configured source (details hidden)"
 
-var subscriptionURLPattern = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://[^\s\"'<>]+`)
+// An apostrophe is a legal character of an address, so it does not end one: what stood after it, a
+// token included, was left in the text.
+var subscriptionURLPattern = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://[^\s\"<>]+`)
 
 // redactSubscriptionSource returns a display-only provider identity. Subscription
 // URLs routinely put the account credential in userinfo, a query parameter, or a
@@ -123,7 +125,7 @@ func redactSubscriptionError(raw string) string {
 	return subscriptionURLPattern.ReplaceAllStringFunc(raw, func(found string) string {
 		// Error formatting commonly puts punctuation immediately after a URL. Keep it
 		// outside the replacement so the surrounding sentence remains readable.
-		core := strings.TrimRight(found, ".,;:)]}")
+		core := strings.TrimRight(found, ".,;:)]}'")
 		suffix := found[len(core):]
 		u, err := url.Parse(core)
 		if err == nil {
@@ -264,10 +266,11 @@ func newSubID(c *config.Config) (string, error) {
 // maxSubNameLen bounds a subscription's name.
 const maxSubNameLen = 64
 
-// cleanSubName is a name as stored: trimmed, control characters dropped, at most maxSubNameLen runes.
+// cleanSubName is a name as stored: trimmed, control characters and marks that turn the writing direction
+// dropped, at most maxSubNameLen runes.
 func cleanSubName(v string) string {
 	v = strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
+		if unicode.IsControl(r) || r >= 0x2028 && r <= 0x202e || r >= 0x2066 && r <= 0x2069 {
 			return -1
 		}
 		return r
@@ -281,14 +284,18 @@ func cleanSubName(v string) string {
 // handleSubRename sets a subscription's name: POST {"sub": id, "name": "..."}.
 func (s *Server) handleSubRename(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Sub  string `json:"sub"`
-		Name string `json:"name"`
+		Sub  string  `json:"sub"`
+		Name *string `json:"name"`
 	}
 	if err := decodeJSONBody(r.Body, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	name := cleanSubName(body.Name)
+	if body.Name == nil {
+		writeErr(w, http.StatusBadRequest, `"name" must be the new name, or "" for none`)
+		return
+	}
+	name := cleanSubName(*body.Name)
 	err := s.editSub(body.Sub, func(sub *config.Subscription) { sub.Name = name })
 	if err != nil {
 		writeSubEditErr(w, err)

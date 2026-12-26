@@ -2,7 +2,25 @@
 # opkg pre-remove: stop + disable the service on a live device (no-op on the build host).
 [ -n "${IPKG_INSTROOT:-}" ] && exit 0
 /etc/init.d/wayhop stop 2>/dev/null
+# procd only sends the signal, and the daemon has 20 s to finish: what follows counts on it and its core
+# being gone.
+i=0
+while pidof wayhop >/dev/null 2>&1 && [ "$i" -lt 25 ]; do sleep 1; i=$((i + 1)); done
+# opkg runs this for an upgrade too (PKG_UPGRADE=1, as OpenWrt's own default_prerm reads it). The
+# routing stays up then, as it does across the daemon's own restart: taken down here, the lists' traffic
+# went out through the provider until the new daemon had built it again.
+{ [ "${PKG_UPGRADE:-0}" = 1 ] || [ "${1:-}" = upgrade ]; } && exit 0
 /etc/init.d/wayhop disable 2>/dev/null
+# WayHop's routing goes with it, by the panel's own switch run by the binary (`wayhop routing-off`):
+# the planes, the kill switch, the ip rules, dnsmasq's forward to WayHop's resolver and the panel's
+# name. Left behind, the kill switch held its addresses until a reboot, and a LAN whose DNS went
+# through WayHop had none, reboot or not. What follows removes the kernel side by name either way.
+if [ -x /usr/sbin/wayhop ] && [ -f /etc/wayhop/config.json ]; then
+	/usr/sbin/wayhop --config /etc/wayhop/config.json routing-off >/dev/null 2>&1 ||
+		echo "wayhop: routing could not be switched off completely; run uninstall.sh from the release to remove the rest" >&2
+fi
+rm -f /etc/rc.d/S18wayhop-guard /etc/init.d/wayhop-guard /etc/wayhop/ks-guard.nft /etc/wayhop/ks-learned.nft
+[ -e /tmp/hosts/wayhop-panel ] && rm -f /tmp/hosts/wayhop-panel && restart_dnsmasq=1
 # The fast path's dnsmasq snippet: a pointer on flash (in any conf-dir uci names) and the snippet in
 # RAM (reviews FASTPATH-3 F5, FASTPATH-4 R5).
 confdirs="$(uci -q show dhcp 2>/dev/null | sed -n "s/^dhcp\.[^.]*\.confdir='\{0,1\}\([^']*\)'\{0,1\}$/\1/p")"
@@ -16,4 +34,12 @@ f=/var/run/dnsmasq/nftset.wayhop-fastpath
 # The daemon is stopped: its nft tables go too (the routing plane and the fast path's DNS sets).
 nft delete table inet wayhop_dns 2>/dev/null
 nft delete table inet wayhop_pbr 2>/dev/null
+nft delete table inet wayhop_ks 2>/dev/null
+nft delete table inet wayhop_fw 2>/dev/null
+nft -a list table inet fw4 2>/dev/null | awk '$1=="chain"{c=$2} /comment "!wayhop: /{print "delete rule inet fw4 " c " handle " $NF}' | nft -f - 2>/dev/null
+# And the redirect a killed sing-box leaves: it would send every TCP connection to a dead port.
+pidof sing-box >/dev/null 2>&1 || nft delete table inet sing-box 2>/dev/null
+# And the rules sing-box adds to the firewall for WayHop's TUN: they stay even after a clean stop.
+f=/etc/nftables.d/0-sing-box-auto-redirect.nft
+pidof sing-box >/dev/null 2>&1 || { grep -q '"whtun0"' "$f" 2>/dev/null && rm -f "$f"; }
 exit 0

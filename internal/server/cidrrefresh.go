@@ -107,14 +107,14 @@ func (s *Server) fetchOne(ctx context.Context, rl model.RoutingList) (cidrs []st
 	if rl.CIDRSource == "" {
 		return nil, false, nil
 	}
-	via := s.feedVia(rl)
-	iface, err := s.feedIface(via)
+	var got []string
+	var skipped int
+	err = s.fetchFeed(ctx, rl, rl.CIDRSource, func(ctx context.Context, client *http.Client) (err error) {
+		got, skipped, err = cidrfeed.Fetch(ctx, client, rl.CIDRSource)
+		return err
+	})
 	if err != nil {
 		return nil, false, fmt.Errorf("refresh %q: %w", rl.ID, err)
-	}
-	got, skipped, err := cidrfeed.Fetch(ctx, s.listFetchClientNoting(via, feedDialNoteOf(ctx)), rl.CIDRSource)
-	if err != nil {
-		return nil, false, fmt.Errorf("refresh %q: %w", rl.ID, feedFetchError(iface, err))
 	}
 	got, refused := cidrfeed.Screen(got)
 	if len(got) == 0 {
@@ -220,7 +220,7 @@ func (s *Server) refreshOne(ctx context.Context, rl model.RoutingList) (changed 
 	// it holds against is the path of the fetch that brought it: this one, not the loop's last.
 	if feedFault(cidrErr) == nil && feedFault(domainErr) == nil {
 		at, viaWAN := s.feedNow(), s.feedFetchedOverWAN(&path, rl)
-		s.feedStateUpdate(rl.ID, func(st *feedListState) { st.Fetched, st.ViaWAN = at, viaWAN })
+		s.feedStateUpdate(rl.ID, func(st *feedListState) { st.Fetched, st.ViaWAN, st.Through = at, viaWAN, path.through() })
 	}
 	// One list can carry both feeds. Each keeps its own last-good on failure, and a list where one
 	// feed fails and the other succeeds still persists the half that worked — reporting both errors.
@@ -250,14 +250,14 @@ func (s *Server) fetchDomainsOne(ctx context.Context, rl model.RoutingList) (dom
 	if rl.DomainSource == "" {
 		return nil, false, nil
 	}
-	via := s.feedVia(rl)
-	iface, err := s.feedIface(via)
+	var got []string
+	var skipped int
+	err = s.fetchFeed(ctx, rl, rl.DomainSource, func(ctx context.Context, client *http.Client) (err error) {
+		got, skipped, err = cidrfeed.FetchDomains(ctx, client, rl.DomainSource)
+		return err
+	})
 	if err != nil {
 		return nil, false, fmt.Errorf("refresh %q domains: %w", rl.ID, err)
-	}
-	got, skipped, err := cidrfeed.FetchDomains(ctx, s.listFetchClientNoting(via, feedDialNoteOf(ctx)), rl.DomainSource)
-	if err != nil {
-		return nil, false, fmt.Errorf("refresh %q domains: %w", rl.ID, feedFetchError(iface, err))
 	}
 	if len(got) == 0 {
 		return nil, false, fmt.Errorf("refresh %q domains: source returned 0 usable names (%d skipped) — keeping last-good", rl.ID, skipped)
@@ -275,6 +275,7 @@ func (s *Server) fetchDomainsOne(ctx context.Context, rl model.RoutingList) (dom
 // manual "refresh now") reports what changed, and it waits in Review & Apply. Lists with no CIDRSource, or
 // disabled, are skipped.
 func (s *Server) refreshAll(ctx context.Context) (changed bool, errs []error) {
+	ctx = withFeedPass(ctx)
 	p := s.store.Profile()
 	for i := range p.RoutingLists {
 		rl := p.RoutingLists[i]
@@ -327,7 +328,7 @@ func (s *Server) refreshListByID(ctx context.Context, id string) (changed bool, 
 	if rl.CIDRSource == "" && rl.DomainSource == "" {
 		return false, nil
 	}
-	ch, err := s.refreshOne(ctx, *rl)
+	ch, err := s.refreshOne(withFeedPass(ctx), *rl)
 	s.noteFeedRefresh(*rl, time.Now(), err)
 	if ch {
 		s.feedAutoSoon()
@@ -470,6 +471,7 @@ func (s *Server) cidrRefreshTick(ctx context.Context, due map[string]time.Time, 
 	// Fetch each due list under its OWN bounded timeout so a slow multi-ASN feed can't stall the loop
 	// goroutine for minutes; accumulate changed caches; reschedule each attempt regardless of outcome.
 	caches := map[string]store.CacheUpdate{}
+	ctx = withFeedPass(ctx)
 	for _, rl := range dueList {
 		var path feedDialNote
 		fctx, cancel := context.WithTimeout(withFeedDialNote(ctx, &path), 60*time.Second)
@@ -486,6 +488,9 @@ func (s *Server) cidrRefreshTick(ctx context.Context, due map[string]time.Time, 
 		}
 		answered := feedFault(cidrErr) == nil && feedFault(domainErr) == nil
 		s.noteFeedFetch(rl.ID, now, due[rl.ID], answered, s.feedFetchedOverWAN(&path, rl))
+		if answered {
+			s.feedStateUpdate(rl.ID, func(st *feedListState) { st.Through = path.through() })
+		}
 		s.noteFeedRefresh(rl, now, errors.Join(cidrErr, domainErr))
 		for _, err := range []error{cidrErr, domainErr} {
 			if err != nil {

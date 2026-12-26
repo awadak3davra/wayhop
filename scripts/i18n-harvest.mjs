@@ -85,6 +85,20 @@ function goSource() {
   return out;
 }
 
+// reviewTexts returns the detail and the remedy of every finding findingTemplate words, and the Go source
+// without that function: a text that is also sent from elsewhere is not Review's alone.
+function reviewTexts(go) {
+  const texts = new Set();
+  const from = go.indexOf('\nfunc findingTemplate('), to = go.indexOf('\n}\n', from);
+  if (from < 0 || to < 0) return { texts, rest: go };
+  const lit = '"((?:[^"\\\\]|\\\\.)*)"';
+  for (const m of go.slice(from, to).matchAll(new RegExp(`return ${lit}, ${lit},\\s*${lit},\\s*${lit}\\n`, 'g'))) {
+    texts.add(interpret(m[3]));
+    texts.add(interpret(m[4]));
+  }
+  return { texts, rest: go.slice(0, from) + go.slice(to) };
+}
+
 // serverTextIn reports whether key k may be a text the daemon sends: the whole key quoted in Go, or,
 // for a {n} template, its longest literal piece anywhere in Go (Sprintf writes %s where the key has
 // {0}). hcText() and errNode() in app.js translate such texts on any page — Review & Apply, toasts,
@@ -108,6 +122,10 @@ function serverTextIn(go, k) {
 // stale entries) — stays in the initial i18n/<lang>.js. Keeping too much costs bytes; moving too much
 // shows English, so every doubt resolves to keeping.
 //
+// One page has no chunk: "review" holds the details and remedies of the findings (reviewTexts), which
+// only Review & Apply shows; app.js loads it when that opens. The findings' titles stay in the initial
+// file: an apply's result names them too.
+//
 // Returns { pages: Map<chunk, Set<key>>, kept: Map<key, reason> } over `keys`.
 export function splitPlan(keys) {
   const { core, chunks, eager } = harvest();
@@ -116,22 +134,49 @@ export function splitPlan(keys) {
   const go = goSource();
   const all = new Set(keys);
   const names = new Map();
+  // Each key is looked for as a whole quoted string (quotedIn), not through stringLiterals' pairing
+  // scan: one apostrophe in a comment ("the daemon's …") misaligned that scan for the rest of the
+  // chunk, and the keys after it silently moved back into the initial file (28 of them, ~250 B gzip).
   for (const f of chunkFiles()) {
     const n = f.slice(0, -3);
-    names.set(n, new Set([...chunks.get(n), ...stringLiterals(fs.readFileSync(`${DIST}/${f}`, 'utf8'))]));
+    const text = fs.readFileSync(`${DIST}/${f}`, 'utf8');
+    names.set(n, new Set([...chunks.get(n), ...[...all].filter((k) => quotedIn(text, k))]));
   }
+  // A chunk may fence server texts that only it shows between /* i18n:page-only */ and
+  // /* /i18n:page-only */: the server-setup job's step names arrive from initserver.go, but only that
+  // page polls the job and paints them, so app.js never has to translate them first. Kept in the
+  // initial file by the server-text rule they cost ~2 KB gzip of it.
+  const pageOnly = new Set();
+  for (const f of chunkFiles()) {
+    const text = fs.readFileSync(`${DIST}/${f}`, 'utf8');
+    for (const m of text.matchAll(/\/\* i18n:page-only \*\/([\s\S]*?)\/\* \/i18n:page-only \*\//g)) {
+      for (const k of all) if (quotedIn(m[1], k)) pageOnly.add(k);
+    }
+  }
+  // Review names a connection's setting by its key (changeset.go fieldLabel: local_address is "Local
+  // address"), so no Go string holds the label: one a page also shows moved to that page's file, and
+  // Review said it in English until the page had been opened.
+  const settingLabels = new Set([...go.matchAll(/Params\["([a-z][a-z0-9_]*)"\]/g)]
+    .map(([, k]) => k[0].toUpperCase() + k.slice(1).replace(/_/g, ' ')));
   const kept = new Map();
   const movable = new Set();
   for (const ks of names.values()) {
     for (const k of ks) {
       if (!all.has(k) || core.has(k) || movable.has(k) || kept.has(k)) continue;
       if (quotedIn(eagerText, k)) kept.set(k, 'named by app.js, nav.js or index.html');
-      else if (serverTextIn(go, k)) kept.set(k, 'may arrive as a server text');
+      else if (serverTextIn(go, k) && !pageOnly.has(k)) kept.set(k, 'may arrive as a server text');
+      else if (settingLabels.has(k)) kept.set(k, 'names a setting in Review');
       else movable.add(k);
     }
   }
   const pages = new Map();
   for (const [n, ks] of names) pages.set(n, new Set([...ks].filter((k) => movable.has(k))));
+  let { texts, rest } = reviewTexts(go);
+  // The page for a name the panel refuses (hostrefused.go) is written by the daemon, which looks its
+  // sentences up in review.js too (panelWords). The panel itself never shows them.
+  rest = rest.replace(/^\thostRefused\w+\s*= ("(?:[^"\\]|\\.)*")$/gm, (_, q) => { texts.add(JSON.parse(q)); return ''; });
+  const named = (k) => core.has(k) || quotedIn(eagerText, k) || [...names.values()].some((ks) => ks.has(k));
+  pages.set('review', new Set([...texts].filter((k) => all.has(k) && !named(k) && !serverTextIn(rest, k))));
   return { pages, kept };
 }
 

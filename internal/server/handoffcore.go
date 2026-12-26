@@ -103,7 +103,7 @@ func (k *handoffRouteKeeper) tick(ctx context.Context, plan *pbr.Plan, artifact 
 	if err != nil {
 		return
 	}
-	if err := adapter.runProgram(ctx, artifact, line); err == nil {
+	if err := adapter.runProgram(ctx, artifact, pbr.CheckRepliesByMark(pbr.HandoffIfaceDefault)+line); err == nil {
 		k.ifindex = string(idx)
 	}
 }

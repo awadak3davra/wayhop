@@ -262,3 +262,29 @@ func coresingbox_eq(a, b []string) bool {
 	}
 	return true
 }
+
+func TestLogLinesNameTheHostOnly(t *testing.T) {
+	s := New("sing-box", "config.json")
+	for _, l := range []string{
+		`FATAL[0000] start service: initial rule-set: names: Get "https://lists.example/topsecret/names.srs?token=topsecret": dial tcp 192.0.2.1:443: i/o timeout`,
+		`ERROR dns: exchange failed for example.com. IN A: Post "https://192.0.2.53/profile-topsecret": EOF`,
+		`ERROR https://user:topsecret@files.example: refused`,
+		`INFO inbound/tun[tun-in]: inbound connection to 192.0.2.9:443`,
+		`INFO see https://sing-box.example/ for help`,
+	} {
+		fmt.Fprintln(s.log, l)
+	}
+	got := strings.Join(s.LogLines(), "\n")
+	if strings.Contains(got, "topsecret") {
+		t.Errorf("a line carries the address's secret:\n%s", got)
+	}
+	for _, want := range []string{`names: Get "https://lists.example/…": dial tcp 192.0.2.1:443: i/o timeout`, `Post "https://192.0.2.53/…": EOF`,
+		"https://files.example", "connection to 192.0.2.9:443", "see https://sing-box.example/ for help"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("no %q in:\n%s", want, got)
+		}
+	}
+	if f := ClassifyStartFailure(s.LogLines()[:1]); f.Kind != "rule-set" {
+		t.Errorf("the failure is no longer recognised: %+v", f)
+	}
+}

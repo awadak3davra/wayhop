@@ -216,6 +216,19 @@ func TestEvaluate_SingboxPresentButNotRunnableIsUnknown(t *testing.T) {
 	}
 }
 
+// A core that certainly cannot start here is a fault to repair, not a question to ask again in a minute.
+func TestEvaluate_CoreThatCannotStartIsBlockedWithItsCause(t *testing.T) {
+	rt := readyRuntime()
+	rt.SingboxRunnable, rt.SingboxStartError = false, "it was built for another processor"
+	c := Evaluate(openwrtCapsFull(true), rt).Get(CapEngineSingbox)
+	if c.State != CapBlockedByDependency || c.Reason != ReasonBinaryNotRunnable {
+		t.Errorf("state %q reason %q", c.State, c.Reason)
+	}
+	if c.Detail != CoreDoesNotStart+": it was built for another processor" || c.Remedy == "" {
+		t.Errorf("detail %q remedy %q", c.Detail, c.Remedy)
+	}
+}
+
 // Missing core entirely is an install problem, and the remedy must use the host's real package
 // manager — opkg wording on an apk box is a wrong instruction.
 func TestEvaluate_InstallRemedyUsesDetectedPackageManager(t *testing.T) {
@@ -223,6 +236,11 @@ func TestEvaluate_InstallRemedyUsesDetectedPackageManager(t *testing.T) {
 	caps.Native = map[string]bool{}
 	caps.Installable["wireguard"] = "kmod-wireguard"
 	rt := readyRuntime()
+	// With a core that can run it the package is no condition: the core carries WireGuard itself.
+	if c := Evaluate(caps, rt).Get(CapProtocolPrefix + "wireguard"); !c.State.Usable() {
+		t.Fatalf("with sing-box: %+v", c)
+	}
+	rt.SingboxVersion = "sing-box version 1.14.4\n\nTags: with_quic,with_utls\n" // built without it
 	set := Evaluate(caps, rt)
 
 	c := set.Get(CapProtocolPrefix + "wireguard")

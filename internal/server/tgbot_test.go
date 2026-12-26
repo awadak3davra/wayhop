@@ -687,7 +687,7 @@ func TestTelegramMaintenanceOnADemo(t *testing.T) {
 	if err != nil || p.Rev == "" {
 		t.Fatalf("preview %+v %v", p, err)
 	}
-	if err := b.ApplyTest(ctx, "not-the-reviewed-rev"); err == nil || !strings.Contains(err.Error(), "changed since you reviewed it") {
+	if err := b.ApplyTest(ctx, "not-the-reviewed-rev", nil); !errors.Is(err, tgbot.ErrReviewChanged) {
 		t.Fatalf("a stale revision was applied: %v", err)
 	}
 }

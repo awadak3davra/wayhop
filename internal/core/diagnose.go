@@ -51,8 +51,14 @@ func ClassifyStartFailure(lines []string) StartFailure {
 				Kind:    "rule-set",
 				Detail:  "the core aborted while initializing routing rule-sets — a cached rule-set is corrupt or could not be downloaded",
 				Items:   items,
-				Remedy:  "clear the sing-box cache file (cache_file) to force a clean re-download of these rule-sets, and verify the router can reach their source URLs",
+				Remedy:  "check that the router can reach their source URLs, then clear the sing-box cache file (cache_file) to force a clean re-download; while a source does not answer, the cache holds the last good copies of the other lists",
 				RawLine: ln,
+			}
+			// Nothing in the cache is wrong when the file could not be fetched: with the source blocked,
+			// clearing it only threw away the copies the core still had.
+			if !strings.Contains(ln, "invalid sing-box rule-set file") && !strings.Contains(ln, "unsupported version") {
+				f.Detail = "the core aborted while initializing routing rule-sets — a rule-set could not be downloaded, and there is no saved copy of it"
+				f.Remedy = "choose another exit in the list's \"Download via\", or switch the list off until its source answers; do not clear the sing-box cache file, it holds the last good copies of the other lists"
 			}
 			// `sing-box check` does NOT validate remote rule-sets (they load only at runtime), which is
 			// why a config that validated cleanly still dies here — worth saying out loud.

@@ -10,6 +10,9 @@ import (
 // left (removeStaleCoreTemps).
 const coreCheckStagePrefix = ".wayhop-core-check-"
 
+// endpointCheckPattern names the config a connection's own check writes to the temporary directory.
+const endpointCheckPattern = "wayhop-check-*.json"
+
 // stageExactCoreConfig writes the candidate beside the router config so `sing-box check` validates it
 // under the same mount, permissions, and filesystem semantics as activation. The returned cleanup is
 // always safe to call after a successful return.

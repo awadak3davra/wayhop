@@ -11,6 +11,8 @@ import (
 	"io"
 	"log"
 	"os/exec"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -167,6 +169,9 @@ func exactKeeneticSemanticFailure(output string) bool {
 	if json.Unmarshal([]byte(trimmed), &decoded) == nil && exactKeeneticJSONError(decoded) {
 		return true
 	}
+	if ndmErrorCodeRe.MatchString(trimmed) {
+		return true
+	}
 	lower := strings.ToLower(trimmed)
 	for _, marker := range []string{
 		"no such command", "unknown command", "invalid command", "syntax error",
@@ -178,6 +183,11 @@ func exactKeeneticSemanticFailure(output string) bool {
 	}
 	return false
 }
+
+// ndmErrorCodeRe is how NDM words a refusal whatever part of it refused: "<Subsystem> error[<code>]:",
+// or "<Subsystem>: system failed [0x...]" when a system call of its own failed. Known only by
+// "Command::Base", a refused `system configuration save`, which nothing reads back, was a success.
+var ndmErrorCodeRe = regexp.MustCompile(`(?i)::\S+ error\[\d+\]|: system failed \[0x`)
 
 func exactKeeneticJSONError(value any) bool {
 	switch typed := value.(type) {
@@ -217,6 +227,13 @@ func runExactKeeneticCommand(ctx context.Context, stdin, name string, args ...st
 // runExactKeeneticNDMCBinary runs an already-validated ndmc command line. The binary is a parameter
 // only so a test can stand in for /bin/ndmc.
 func runExactKeeneticNDMCBinary(ctx context.Context, bin string, args []string) (string, error) {
+	if command := args[len(args)-1]; exactKeeneticKeyLine.MatchString(command) {
+		if text, _, err := keeneticRCICommand(ctx, command); err == nil {
+			return text, nil
+		}
+		// No RCI, or no usable answer from it: ndmc, as for every other line. Should NDM have run the
+		// line already, the same key set twice is the same key.
+	}
 	runCtx, cancel := context.WithTimeout(ctx, exactKeeneticNDMCTimeout)
 	defer cancel()
 	output := newApplyHostCommandOutput(exactKeeneticNDMCOutputLimit, cancel)
@@ -237,14 +254,18 @@ func runExactKeeneticNDMCBinary(ctx context.Context, bin string, args []string) 
 		return "", context.Canceled
 	case errors.Is(ctx.Err(), context.DeadlineExceeded), errors.Is(runCtx.Err(), context.DeadlineExceeded):
 		return "", errExactKeeneticNDMCTimeout
-	case err != nil:
-		if code, ok := exactKeeneticNDMCStartFailure(output.stdoutString() + "\n" + stderrHead.String()); ok {
-			return "", &exactKeeneticNDMCStartError{code: code}
-		}
-		return "", errExactKeeneticNDMCExit
-	default:
-		return output.stdoutString(), nil
 	}
+	// Whatever the exit code: ndmc's own failure to start is looked for in place of NDM's answer.
+	if out := output.stdoutString(); err != nil || ndmcAnsweredNothing(out) {
+		if code, ok := exactKeeneticNDMCStartFailure(out + "\n" + stderrHead.String()); ok {
+			// ndmc never reached NDM, so the command was not executed: the router's local RCI takes it.
+			return exactKeeneticViaRCI(ctx, args[len(args)-1], code)
+		}
+	}
+	if err != nil {
+		return "", errExactKeeneticNDMCExit
+	}
+	return output.stdoutString(), nil
 }
 
 // exactKeeneticNativeAdapter consumes only the authenticated NDM plan selected by the strict
@@ -296,12 +317,26 @@ func strictNativePrepare(ctx context.Context) bool {
 	return strict
 }
 
+// exactNativeRetiringKey carries the interface removals of the transaction prepare belongs to.
+type exactNativeRetiringKey struct{}
+
+// withRetiringNative tells prepare which interfaces this transaction's commit removes, for the one case
+// where a new interface cannot be created beside the old one: both have the same address.
+func withRetiringNative(ctx context.Context, teardown []string) context.Context {
+	return context.WithValue(ctx, exactNativeRetiringKey{}, teardown)
+}
+
+func retiringNative(ctx context.Context) []string {
+	teardown, _ := ctx.Value(exactNativeRetiringKey{}).([]string)
+	return teardown
+}
+
 // readKeeneticInterfaces reads `show interface` the way the running config is read.
 func readKeeneticInterfaces(ctx context.Context) (string, error) {
 	if ctx == nil {
 		return "", errExecutionCaptureUnavailable
 	}
-	output, err := runHostCommandBounded(ctx, keeneticRunningConfigTimeout, keeneticRunningConfigLimit,
+	output, err := runNDMCRead(ctx, keeneticRunningConfigTimeout, keeneticRunningConfigLimit,
 		applyHostCommandWaitDelay, exactKeeneticNDMCPath, "-c", "show interface")
 	if err != nil || strings.TrimSpace(output) == "" {
 		return "", errExecutionCaptureUnavailable
@@ -477,14 +512,32 @@ func (adapter *exactKeeneticNativeAdapter) prepare(ctx context.Context, target n
 	// interface ...") only when the block's `ip address` line arrives, after the interface exists, so the
 	// Apply would fail with a bare "command failed" and roll back. Found here it costs nothing and says
 	// which interface holds the address. It is never removed on the operator's behalf: it may be what a
-	// replaced tunnel left behind, or something the operator runs.
+	// replaced tunnel left behind, or something the operator runs. The exception is an interface this
+	// transaction removes anyway: a changed connection gets a new slot, and unless its address changed too
+	// its own old slot holds it. Every such edit was refused, and a rollback of one would fail the same way.
+	var makeRoom []string
 	for _, block := range plan.Interfaces {
-		if preexisting[block[0]] || !strict {
+		if preexisting[block[0]] {
 			continue
 		}
 		if holder, address := exactKeeneticAddressHolder(baseline, block); holder != "" {
+			if removal := "no interface " + holder; slices.Contains(retiringNative(ctx), removal) {
+				if !slices.Contains(makeRoom, removal) {
+					makeRoom = append(makeRoom, removal)
+				}
+				continue
+			}
+			if !strict {
+				continue
+			}
 			return &applyStepUntouchedError{err: fmt.Errorf("%w: %s needs the address %s, which %s on the router already holds, so nothing was changed; delete %s in KeeneticOS (or remove the tunnel that uses it) and Apply again",
 				errExactKeeneticApply, strings.TrimPrefix(block[0], "interface "), address, holder, holder)}
+		}
+	}
+	if len(makeRoom) != 0 {
+		log.Printf("apply: native: %s before its replacement is created: both have the same address", strings.Join(makeRoom, ", "))
+		if _, err := adapter.runner.ParseBatch(ctx, makeRoom); err != nil {
+			return exactKeeneticOwn(err)
 		}
 	}
 	attempted := &keenetic.Plan{}
@@ -819,8 +872,14 @@ func (adapter *exactKeeneticNativeAdapter) commit(
 	}
 	// A route the operator already had (AdoptedRoutes) is in force and is not re-sent: NDM would merge
 	// it into theirs and land WayHop's comment on the operator's line. The read-back below still
-	// requires it.
-	if routes := keenetic.OwnedRoutes(target.Keenetic); len(routes) != 0 {
+	// requires it, so one the operator has deleted since is written here: without it every start would
+	// fail and take the VPN down until the next Apply.
+	owned := target.Keenetic
+	if len(owned.AdoptedRoutes) != 0 {
+		before, err := adapter.readConfig(ctx)
+		owned = reclaimKeeneticRoutes(owned, before, err)
+	}
+	if routes := keenetic.OwnedRoutes(owned); len(routes) != 0 {
 		if _, err := adapter.runner.ParseBatch(ctx, routes); err != nil {
 			cleanup()
 			return exactKeeneticOwn(err)
@@ -863,7 +922,7 @@ func (adapter *exactKeeneticNativeAdapter) abort(ctx context.Context, target nat
 	// refused one does not keep the rest in place, and every refusal is reported.
 	if adapter.readConfig != nil {
 		if running, err := adapter.readConfig(ctx); err == nil && strings.TrimSpace(running) != "" {
-			plan = exactKeeneticStillPresent(plan, running)
+			plan = exactKeeneticStillPresent(reclaimKeeneticRoutes(plan, running, nil), running)
 		}
 	}
 	return adapter.cleanupEach(ctx, plan, true)

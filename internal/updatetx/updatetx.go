@@ -24,7 +24,6 @@ import (
 	"time"
 
 	"wayhop/internal/atomicfile"
-	"wayhop/internal/localtz"
 )
 
 //go:embed verify.sh
@@ -138,6 +137,16 @@ type Result struct {
 	At     int64  `json:"at"`
 }
 
+// Write records r as the last judgement. verify.sh and the installers write their own; this is for an
+// update that ended before there was anything to judge.
+func (r Result) Write(etc string) error {
+	b, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	return writeAtomic(filepath.Join(etc, ResultFile), append(b, '\n'), 0o600)
+}
+
 // ReadResult reads the last judgement; ok is false when there is none (or it is unreadable).
 func ReadResult(etc string) (Result, bool) {
 	b, err := os.ReadFile(filepath.Join(etc, ResultFile))
@@ -149,31 +158,6 @@ func ReadResult(etc string) (Result, bool) {
 		return Result{}, false
 	}
 	return r, true
-}
-
-// Note is the sentence the panel and the bot show for a result worth showing: a rollback or a
-// failure, recent enough to still be news (a week). "" for a success or an old result.
-//
-// The time is written in now's zone, with that zone named: a caller passes now in the router's zone
-// (localtz.Location). Go's own time.Local is UTC on Keenetic and OpenWrt, so a rollback the router's
-// clock put at 22:20 in UTC+3 was reported as 19:20, beside bot times that were right.
-func (r Result) Note(now time.Time) string {
-	if r.At == 0 || now.Sub(time.Unix(r.At, 0)) > 7*24*time.Hour {
-		return ""
-	}
-	to := r.To
-	if to == "" {
-		to = "the new build"
-	}
-	at := time.Unix(r.At, 0).In(now.Location())
-	when := at.Format("2006-01-02 15:04") + " (" + localtz.Label(at) + ")"
-	switch r.Result {
-	case "rolled_back":
-		return fmt.Sprintf("The update to %s was rolled back at %s: %s.", to, when, r.Reason)
-	case "failed":
-		return fmt.Sprintf("The update to %s failed at %s: %s.", to, when, r.Reason)
-	}
-	return ""
 }
 
 // InstallScript writes the supervisor into etc and returns its path. Rewritten only when it differs,
@@ -203,6 +187,14 @@ func LogTail(n int) []string {
 	if err != nil {
 		return nil
 	}
+	return logTail(b, n)
+}
+
+// urlUserinfo is the user and password a private package source may carry in its address.
+var urlUserinfo = regexp.MustCompile(`://[^/\s@]+@`)
+
+func logTail(b []byte, n int) []string {
+	b = urlUserinfo.ReplaceAll(b, []byte("://"))
 	lines := strings.Split(strings.TrimRight(string(b), "\n"), "\n")
 	if len(lines) > n {
 		lines = lines[len(lines)-n:]

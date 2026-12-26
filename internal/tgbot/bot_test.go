@@ -140,10 +140,18 @@ func (f *fakeBackend) ApplyPreview(context.Context) (ApplyPreview, error) {
 	return f.preview, nil
 }
 
-func (f *fakeBackend) ApplyTest(ctx context.Context, rev string) error {
+// Say is a dictionary with one sentence in it.
+func (f *fakeBackend) Say(lang, s string) string {
+	if lang == "ru" && s == "Connection cannot authenticate" {
+		return "Подключение не может войти"
+	}
+	return s
+}
+
+func (f *fakeBackend) ApplyTest(ctx context.Context, rev string, acks []string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.applied = append(f.applied, rev)
+	f.applied = append(f.applied, strings.Join(append([]string{rev}, acks...), " "))
 	f.applyCtxErr = ctx.Err()
 	return f.applyErr
 }

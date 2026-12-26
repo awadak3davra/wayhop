@@ -129,7 +129,7 @@ ipk_entry amneziawg-go "$V_GO24" 5242880 1572864 "kmod-tun" | ipk_index "$FEEDP/
 ipk_entry amneziawg-go "$V_GO24" 5242880 1572864 "kmod-tun" | ipk_index "$FEEDP/ipk/mipsel_24kc"
 { ipk_entry amneziawg-go "$V_GO24" 5242880 1572864 ""
   ipk_entry amneziawg-tools "$V_TOOLS24" 70000 30000 ""
-} | ipk_index "$FEEDP/entware/mipselsf-k3.4"
+} | ipk_index "$FEEDP/entware/mipsel-3.4"
 cp "$KEYS/wayhop.pub" "$FEEDP/wayhop.pub"
 FEED="file://$FEEDP"
 
@@ -150,7 +150,7 @@ owrt() { # release target/subtarget pkgarch apk|opkg kernel-pkg-version kernel-r
   echo "$4" > "$S/kind"; echo "$3" > "$S/arch"
   if [ "$4" = apk ]; then
     mkdir -p "$ROOT/etc/apk/keys" "$ROOT/etc/apk/repositories.d"
-    echo "$3" > "$ROOT/etc/apk/arch"
+    echo "$3" > "$ROOT/etc/apk/arch"; printf 'busybox\nlibc\n' > "$ROOT/etc/apk/world"
     echo "-----BEGIN PUBLIC KEY-----OPENWRT-----END PUBLIC KEY-----" > "$ROOT/etc/apk/keys/openwrt-25.12.pem"
     printf 'https://downloads.openwrt.org/releases/%s/targets/%s/packages/packages.adb\n' "$1" "$2" > "$ROOT/etc/apk/repositories.d/distfeeds.list"
     printf '# add your custom package feeds here\n#\n# http://www.example.com/path/to/files/packages.adb\n' > "$ROOT/etc/apk/repositories.d/customfeeds.list"
@@ -167,7 +167,7 @@ owrt() { # release target/subtarget pkgarch apk|opkg kernel-pkg-version kernel-r
 entware() { # pkgarch memKiB keenetic(0|1)
   mkdir -p "$ROOT/opt/bin" "$ROOT/opt/etc/opkg" "$ROOT/opt/sbin"
   : > "$ROOT/opt/bin/opkg"
-  printf 'src/gz entware http://bin.entware.net/%s\ndest root /\nlists_dir ext /opt/var/opkg-lists\narch all 100\narch %s 150\n' "$1" "$1" > "$ROOT/opt/etc/opkg.conf"
+  printf 'src/gz entware http://bin.entware.net/%s\ndest root /\nlists_dir ext /opt/var/opkg-lists\narch all 100\narch mipsel-3x 150\narch %s 160\n' "$1" "$1" > "$ROOT/opt/etc/opkg.conf"
   printf 'Linux version 4.9-ndm-5 (developers@ndmsystems.com) #0 SMP\n' > "$ROOT/proc/version"
   meminfo "$2"
   if [ "$3" = 1 ]; then mkdir -p "$ROOT/bin"; : > "$ROOT/bin/ndmc"; fi
@@ -205,8 +205,8 @@ fx_flash8mb_kmod()       { owrt 24.10.4 ramips/mt7621 mipsel_24kc opkg "$KMT" 6.
                            echo "kmod-amneziawg 6.6.110.3.1.20260906-1" >> "$S/available"; echo 600 > "$S/flash_free"; }
 fx_flash2mb_compressed() { owrt 24.10.4 ramips/mt76x8 mipsel_24kc opkg "$KMT" 6.6.110 65536; avail24; echo 2048 > "$S/flash_free"; echo 20000 > "$S/tmp_free"; }
 fx_flash1mb_nofit()      { owrt 24.10.4 ramips/mt76x8 mipsel_24kc opkg "$KMT" 6.6.110 65536; avail24; echo 1024 > "$S/flash_free"; echo 20000 > "$S/tmp_free"; }
-fx_keenetic_128()        { entware mipselsf-k3.4 131072 1; availEW; echo 900000 > "$S/flash_free"; }
-fx_entware_mem40()       { entware mipselsf-k3.4 40960 0; availEW; }
+fx_keenetic_128()        { entware mipsel-3.4 131072 1; availEW; echo 900000 > "$S/flash_free"; }
+fx_entware_mem40()       { entware mipsel-3.4 40960 0; availEW; }
 fx_mem40_kmod_ok()       { owrt 25.12.0 x86/64 x86_64 apk "$K25" 6.12.71 40960; avail25; }
 fx_current()             { fx_owrt25_kmod; printf 'kmod-amneziawg %s\namneziawg-tools %s\nkmod-udptunnel4 6.12.71-r1\n' "$V_KMOD25" "$V_TOOLS25" >> "$S/installed"; }
 fx_newer_installed()     { fx_owrt24_kmod; printf 'kmod-amneziawg 6.6.110.3.1.20270101-1\namneziawg-tools 3.1.20270101-1\n' >> "$S/installed"; }
@@ -214,6 +214,7 @@ fx_verify_rollback()     { fx_owrt24_kmod; touch "$S/kmod_fail"; }
 fx_verify_rollback_apk() { fx_owrt25_kmod; touch "$S/kmod_fail"; }
 fx_userspace_fail()      { fx_keenetic_128; touch "$S/verify_fail"; }
 fx_install_fail()        { fx_owrt24_kmod; touch "$S/fail_install"; }
+fx_install_fail_apk()    { fx_owrt25_kmod; touch "$S/fail_install"; }
 fx_dry_run()             { fx_owrt24_kmod; }
 fx_dry_run_apk()         { fx_owrt25_kmod; }
 fx_mode_userspace()      { fx_owrt25_kmod; }
@@ -276,6 +277,7 @@ verify_rollback        |                    |1|failed     |kmod     |kmod-amnezi
 verify_rollback_apk    |                    |1|failed     |kmod     |kmod-amneziawg amneziawg-tools
 userspace_fail         |                    |1|failed     |userspace|amneziawg-go amneziawg-tools
 install_fail           |                    |1|failed     |kmod     |kmod-amneziawg amneziawg-tools
+install_fail_apk       |                    |1|failed     |kmod     |kmod-amneziawg amneziawg-tools
 dry_run                |--dry-run           |0|dry-run    |kmod     |kmod-amneziawg amneziawg-tools
 dry_run_apk            |--dry-run           |0|dry-run    |kmod     |kmod-amneziawg amneziawg-tools
 mode_userspace         |--mode userspace    |0|installed  |userspace|amneziawg-go amneziawg-tools
@@ -347,7 +349,7 @@ post_flash1mb_nofit() {
 }
 post_keenetic_128() {
   check "lowmem profile at 128 MiB" test "$(jget profile)" = lowmem
-  check "Entware feed line" file_has /opt/etc/opkg/customfeeds.conf "src/gz wayhop $FEED/entware/mipselsf-k3.4"
+  check "Entware feed line" file_has /opt/etc/opkg/customfeeds.conf "src/gz wayhop $FEED/entware/mipsel-3.4"
   check "no key without check_signature" test ! -e "$ROOT/opt/etc/opkg/keys"
   check "Keenetic is mentioned" grep -q KeeneticOS "$C/err"
   check "state on /opt" test -f "$ROOT/opt/etc/wayhop-awg.state"
@@ -368,6 +370,7 @@ post_verify_rollback() { rolled_back; check "module failure named" sh -c "tail -
 post_verify_rollback_apk() { rolled_back; }
 post_userspace_fail() { rolled_back; check "amneziawg-go failure named" sh -c "tail -n1 '$C/out' | grep -q 'amneziawg-go --version failed'"; }
 post_install_fail() { rolled_back; }
+post_install_fail_apk() { rolled_back; }
 post_dry_run() {
   check "dry run changes no file" cmp -s "$C/before" "$C/after"
   check "dry run makes no package-manager change" test -z "$(mutating_calls)"
@@ -412,6 +415,7 @@ net_current()           { net_is false false; }
 net_dry_run_apk()       { net_is true false; }
 net_verify_rollback()   { net_is false false; }
 net_install_fail()      { net_is false false; }
+net_install_fail_apk()  { net_is false false; }
 net_restart_network()   { net_is false true; check "network restarted once" test "$(grep -c '^network restart$' "$S/log")" = 1; }
 net_restart_net_fails() { net_is true false; check "a failed restart is reported" grep -q 'network restart failed' "$C/err"; }
 net_no_restart_flag()   { net_is true false; check "the network was restarted without --restart-network" sh -c "! grep -q '^network' '$S/log'"; }
@@ -570,7 +574,7 @@ seq_uninstall_shared_feed() { # wayhop itself installed from the feed: its line 
   echo "wayhop 0.5.7-1" >> "$S/installed"
   installer --feed "$FEED" --json --uninstall > "$C/out" 2> "$C/err"; rc=$?
   check "uninstall failed" test "$rc" = 0
-  check "the shared feed line was removed while wayhop is installed" file_has /opt/etc/opkg/customfeeds.conf "src/gz wayhop $FEED/entware/mipselsf-k3.4"
+  check "the shared feed line was removed while wayhop is installed" file_has /opt/etc/opkg/customfeeds.conf "src/gz wayhop $FEED/entware/mipsel-3.4"
   check "the shared key was removed while wayhop is installed" test -f "$ROOT/opt/etc/opkg/keys/4f22205b1687318e"
   check "the kept entries are no longer recorded" grep -q '^line' "$ROOT/opt/etc/wayhop-awg.state"
   if inst_has amneziawg-go; then fail "amneziawg-go still installed"; fi

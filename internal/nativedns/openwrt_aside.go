@@ -69,6 +69,33 @@ func openWrtDnsmasq(dhcp string) (section string, servers []string, noresolv, ok
 	return section, servers, noresolv, ok || main != ""
 }
 
+// RebindDomains reads dnsmasq's rebind protection from a `uci show dhcp` dump: whether it is on, as it is
+// unless switched off, and the domains (rebind_domain) that may answer with private addresses all the same.
+func RebindDomains(dhcp string) (domains []string, on bool) {
+	section, _, _, _ := openWrtDnsmasq(dhcp)
+	on = true
+	for _, ln := range strings.Split(dhcp, "\n") {
+		key, vals := parseUCILine(ln)
+		parts := strings.SplitN(key, ".", 3)
+		if len(parts) < 3 || parts[0] != "dhcp" || (parts[1] != section && parts[1] != "@dnsmasq[0]") || len(vals) == 0 {
+			continue
+		}
+		switch parts[2] {
+		case "rebind_protection":
+			on = uciTrue(vals[0])
+		case "rebind_domain":
+			for _, v := range vals {
+				for _, d := range strings.Split(v, "/") {
+					if d = strings.ToLower(strings.Trim(strings.TrimSpace(d), ".")); d != "" {
+						domains = append(domains, d)
+					}
+				}
+			}
+		}
+	}
+	return domains, on
+}
+
 // forwardsToLoopbackPort reports a dnsmasq server value that sends every name to the loopback
 // resolver on port: "127.0.0.1#5354", "::1#5354". A split-DNS entry ("/domain/...") or a bound one
 // ("...@iface") is the operator's routing, not the forward the remedy asks for, and stays.

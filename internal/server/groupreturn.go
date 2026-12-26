@@ -27,11 +27,12 @@ func (s *Server) handleGroupReturn(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "only a manual group is switched back by hand; the others choose by themselves")
 		return
 	}
-	if len(g.Members) == 0 {
+	members, _ := model.GroupMembersHeld(&p, g) // what the core and the elector have of it
+	if len(members) == 0 {
 		writeErr(w, http.StatusBadRequest, "the group has no members")
 		return
 	}
-	pick := g.Members[0]
+	pick := members[0]
 	if s.config().Demo {
 		writeJSON(w, http.StatusOK, map[string]any{"id": id, "member": pick, "via": "demo"})
 		return

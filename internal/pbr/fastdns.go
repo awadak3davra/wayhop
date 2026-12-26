@@ -351,12 +351,18 @@ func (pl *Plan) dnsGuard(z Zone) string {
 	return fmt.Sprintf("meta mark & %s != { %s } ", hexMark(pl.Mask), strings.Join(higher, ", "))
 }
 
+// lateMarkDNSPriority and lateMarkPriority are where the marks are set again behind sing-box's own chain.
+const lateMarkDNSPriority, lateMarkPriority = "dstnat + 8", "dstnat + 9"
+
+// replyUnmarkPriority is behind every chain that sets a mark (unmarkReplies).
+const replyUnmarkPriority = "dstnat + 10"
+
 // RenderNftDNS renders the DNS table: the dlist sets, copies of the source sets their zones need, and
 //   - wd_mark (prerouting, mangle - 1, before wr_mark): per zone in the plan's precedence order, an
 //     address of a dlist set is marked with the zone's egress (refreshing its timeout); a core zone's addresses get CoreMark (wr_corepin returns for it) and their own
 //     refresh;
-//   - wd_mark_late (dstnat + 3, ICMP/UDP only): the same marks again after sing-box's absolute
-//     re-mark at dstnat + 2; wr_mark_late moves to dstnat + 4 behind it;
+//   - wd_mark_late (dstnat + 8, ICMP/UDP only): the same marks again after sing-box's absolute
+//     re-mark (dstnat + 2, + 3 since 1.14); wr_mark_late moves to dstnat + 9 behind it;
 //   - wd_v6only (forward, filter - 2): IPv6 to the names of a zone sent to an IPv4-only tunnel is
 //     refused while nothing routes it elsewhere (Zone.V6Refused).
 //
@@ -438,7 +444,7 @@ func (pl *Plan) RenderNftDNS() string {
 	b.WriteString("\t}\n")
 	if len(late) > 0 {
 		b.WriteString("\tchain wd_mark_late {\n")
-		b.WriteString("\t\ttype filter hook prerouting priority dstnat + 3; policy accept;\n")
+		b.WriteString("\t\ttype filter hook prerouting priority " + lateMarkDNSPriority + "; policy accept;\n")
 		b.WriteString("\t\tmeta l4proto != { icmp, udp, ipv6-icmp } return\n")
 		b.WriteString("\t\tct direction reply return\n")
 		for _, l := range late {

@@ -97,6 +97,12 @@ func parseRuleSpec(f []string) (ipRuleKey, bool) {
 			k.iif = next()
 		case "table", "lookup":
 			k.action = "lookup " + canonicalTable(next())
+		case "suppress_prefixlength":
+			// Not in the key, as the dump's is not read either. The carve-out's rules (0) stay unjudged:
+			// KeeneticOS leaves them out where its ip refuses the word (unpinScript).
+			if n := next(); n == "" || n == "0" {
+				return k, false
+			}
 		case "blackhole":
 			k.action = "blackhole"
 		case "type":

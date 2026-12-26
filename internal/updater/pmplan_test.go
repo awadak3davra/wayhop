@@ -214,7 +214,7 @@ func TestPlanPM_Remove_And_Upgrade_Argv(t *testing.T) {
 	// is not: apk answers it with a cheerful "OK: 76.6 MiB in 189 packages" and an unchanged
 	// installed version.
 	up := u.PlanPM(context.Background(), e, PlanUpgrade, "")
-	if !up.Runnable() || !sameArgv(up.Argv, []string{"apk", "upgrade", "sing-box"}) {
+	if !up.Runnable() || !sameArgv(up.Argv, []string{"apk", "upgrade", "--force-missing-repositories", "sing-box"}) {
 		t.Fatalf("upgrade plan = %+v", up)
 	}
 	if len(up.Steps) != 1 || !sameArgv(up.Steps[0], up.Argv) {

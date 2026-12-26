@@ -37,6 +37,9 @@ func keeneticFastEnforceRefusal(io pbr.IpsetOptions) error {
 		"Review and Apply again; if it persists, set fast_dns_enforce to false in config.json.")
 }
 
+// keeneticResolverUnknown is keeneticFastResolverProblem's answer when the listing names no process.
+const keeneticResolverUnknown = "the LAN DNS listener could not be identified as Entware dnsmasq"
+
 func keeneticFastResolverProblem(usable error, answering nativedns.Answering) string {
 	if usable != nil {
 		return "Entware dnsmasq is not usable: " + usable.Error()
@@ -45,7 +48,7 @@ func keeneticFastResolverProblem(usable error, answering nativedns.Answering) st
 		return ""
 	}
 	if answering.Process == "" {
-		return "the LAN DNS listener could not be identified as Entware dnsmasq"
+		return keeneticResolverUnknown
 	}
 	return fmt.Sprintf("%s owns LAN DNS, not Entware dnsmasq", answering.Process)
 }

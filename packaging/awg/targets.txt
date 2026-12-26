@@ -28,4 +28,18 @@
 25.12.5 rockchip/armv8
 25.12.5 malta/le smoke
 25.12.5 armsr/armv8
+25.12.6 mediatek/filogic
+25.12.7 ramips/mt7621
+25.12.7 ramips/mt76x8
+25.12.7 mediatek/filogic
+25.12.7 mediatek/mt7622
+25.12.7 ath79/generic
+25.12.7 ipq40xx/generic
+25.12.7 qualcommax/ipq807x
+25.12.7 mvebu/cortexa9
+25.12.7 bcm27xx/bcm2711
+25.12.7 x86/64
+25.12.7 rockchip/armv8
+25.12.7 malta/le
+25.12.7 armsr/armv8
 25.12.2 mediatek/filogic smoke

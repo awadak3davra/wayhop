@@ -230,7 +230,7 @@ func TestSelfStatusReportsARollback(t *testing.T) {
 	}
 	out := map[string]any{}
 	s.selfUpdateReport(out)
-	if n, _ := out["last_update_note"].(string); !strings.Contains(n, "rolled back") || !strings.Contains(n, "crashes on start") {
+	if n, _ := out["last_update_note"].(string); !strings.Contains(n, "rolled back") || !strings.Contains(n, "does not start") {
 		t.Errorf("last_update_note = %q", n)
 	}
 }

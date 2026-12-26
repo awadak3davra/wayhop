@@ -38,7 +38,7 @@ func TestKillSwitchScopedRuleIsRefused(t *testing.T) {
 	} {
 		prof := scopedProf()
 		prof.Rules = []model.Rule{r}
-		got := findingsBySetting(keeneticKillSwitchPreflight(config.Config{}, prof, true))
+		got := findingsBySetting(keeneticKillSwitchPreflight(config.Config{}, prof, true, nil))
 		f, ok := got[findingBackstopScoped+":rule_tv"]
 		if !ok || f.Severity != platform.SeverityBlocked || !strings.Contains(f.Reason, "rule") {
 			t.Fatalf("rule %+v: findings %v", r, got)
@@ -46,7 +46,7 @@ func TestKillSwitchScopedRuleIsRefused(t *testing.T) {
 		if _, ok := got[findingKillSwitchNeedsOpt]; !ok {
 			t.Fatalf("no /opt finding for a scoped rule: %v", got)
 		}
-		for _, ef := range evaluatePlanFindings(platform.CapabilitySet{}, keeneticKillSwitchPreflight(config.Config{}, prof, true)) {
+		for _, ef := range evaluatePlanFindings(platform.CapabilitySet{}, keeneticKillSwitchPreflight(config.Config{}, prof, true, nil)) {
 			if ef.ID == findingBackstopScoped && (ef.Blocks != platform.BlocksApply || ef.Item != "rule_tv") {
 				t.Fatalf("evaluated: %+v", ef)
 			}
@@ -55,7 +55,7 @@ func TestKillSwitchScopedRuleIsRefused(t *testing.T) {
 	// A destination-only rule into the same group is backstopped like a list: not refused.
 	prof := scopedProf()
 	prof.Rules = []model.Rule{{ID: "dst", Outbound: "grp", IPCIDR: []string{"198.51.100.0/24"}}}
-	for s := range findingsBySetting(keeneticKillSwitchPreflight(config.Config{}, prof, true)) {
+	for s := range findingsBySetting(keeneticKillSwitchPreflight(config.Config{}, prof, true, nil)) {
 		if strings.HasPrefix(s, findingBackstopScoped) {
 			t.Fatalf("a destination-only rule refused: %s", s)
 		}
@@ -71,7 +71,7 @@ func TestKillSwitchScopedZoneMapsToItsOwnList(t *testing.T) {
 		{ID: "x_dns", Enabled: true, Outbound: "grp", Manual: []string{"198.18.1.0/24"}, ScopeMode: "only", ScopeGroups: []string{"g"}},
 	}
 	var scoped []string
-	for _, f := range keeneticKillSwitchPreflight(config.Config{}, prof, true) {
+	for _, f := range keeneticKillSwitchPreflight(config.Config{}, prof, true, nil) {
 		if strings.HasPrefix(f.Setting, findingBackstopScoped+":") {
 			scoped = append(scoped, f.Setting)
 		}
@@ -89,7 +89,7 @@ func TestScopedBlockListNamesItsCause(t *testing.T) {
 	prof.RoutingLists = []model.RoutingList{{ID: "kids", Enabled: true, Outbound: "nl", Candidates: []string{"nl", "de"},
 		Manual: []string{"198.18.0.0/24"}, ScopeMode: "only", ScopeGroups: []string{"g"},
 		Fastest: &model.FastestPolicy{Enabled: true, OnAllDown: model.OnAllDownBlock}}}
-	f, ok := findingsBySetting(keeneticKillSwitchPreflight(config.Config{}, prof, true))[findingBackstopScoped+":kids"]
+	f, ok := findingsBySetting(keeneticKillSwitchPreflight(config.Config{}, prof, true, nil))[findingBackstopScoped+":kids"]
 	if !ok || f.Severity != platform.SeverityBlocked {
 		t.Fatalf("not refused: %+v", f)
 	}
@@ -98,7 +98,7 @@ func TestScopedBlockListNamesItsCause(t *testing.T) {
 	}
 	prof.Groups[0].KillSwitch = true
 	prof.RoutingLists[0].Outbound, prof.RoutingLists[0].Candidates, prof.RoutingLists[0].Fastest = "grp", nil, nil
-	f = findingsBySetting(keeneticKillSwitchPreflight(config.Config{}, prof, true))[findingBackstopScoped+":kids"]
+	f = findingsBySetting(keeneticKillSwitchPreflight(config.Config{}, prof, true, nil))[findingBackstopScoped+":kids"]
 	if !strings.Contains(f.Reason, "kill switch") || !strings.Contains(f.Remedy, "kill switch off") {
 		t.Fatalf("kill switch cause: %s | %s", f.Reason, f.Remedy)
 	}

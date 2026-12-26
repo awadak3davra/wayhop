@@ -151,7 +151,7 @@ func (pl *Plan) KillSwitchOffPlan() *Plan {
 
 // HasNftGuard reports whether the plan has anything for the guard to hold.
 func (pl *Plan) HasNftGuard() bool {
-	return pl != nil && (len(pl.guardedZones()) > 0 || len(pl.GuardV6) > 0 || len(pl.GuardNameSets) > 0)
+	return pl != nil && (len(pl.guardedZones()) > 0 || len(pl.GuardV6)+len(pl.GuardV6Scoped)+len(pl.GuardCore) > 0 || len(pl.GuardNameSets) > 0)
 }
 
 // zoneMatches returns, for one zone, the match of every line the marking chain renders for it
@@ -523,6 +523,54 @@ func compactCIDRs(in []string) []string {
 	return out
 }
 
+// globalV6 is the public IPv6 space: every provider's prefix, and so the LAN's, is inside it.
+const globalV6 = "2000::/3"
+
+// lanDevices is the devices of the LAN side's routes.
+func lanDevices(house []GuardLocal) []string {
+	devs := make([]string, len(house))
+	for i, l := range house {
+		devs[i] = l.Dev
+	}
+	return guardDevNames(devs)
+}
+
+// guardCoversLAN6 reports whether a drop of the guard's address rules can take a packet to the LAN's own
+// public IPv6 address: a rule that names no destination, or one whose prefix is a provider's whole block or
+// more. A list of single networks does not hold the LAN, and its program does not follow the LAN's devices.
+func (pl *Plan) guardCoversLAN6(hold NamesHold) bool {
+	v6 := append([]string(nil), pl.GuardV6...)
+	for _, z := range pl.GuardV6Scoped {
+		v6 = append(v6, z.V6...)
+	}
+	for _, z := range pl.GuardCore {
+		v6 = append(v6, z.V6...)
+		for _, m := range zoneMatches(z) {
+			if !strings.Contains(m, "daddr ") && !strings.Contains(m, "ip saddr ") {
+				return true
+			}
+		}
+	}
+	for _, g := range pl.guardedZones() {
+		v6 = append(v6, g.zone.V6...)
+		if _, r6, ok := hold.remoteFor(g.zone); ok {
+			v6 = append(v6, r6...)
+		}
+		for _, m := range zoneMatches(g.zone) {
+			if !strings.Contains(m, "daddr ") && !strings.Contains(m, "ip saddr ") {
+				return true
+			}
+		}
+	}
+	public := netip.MustParsePrefix(globalV6)
+	for _, c := range v6 {
+		if p, ok := parseZonePrefix(c); ok && p.Bits() <= 32 && p.Overlaps(public) {
+			return true
+		}
+	}
+	return false
+}
+
 // guardDevNames keeps the names that can be written into a program, sorted, each once.
 func guardDevNames(devs []string) []string {
 	var out []string
@@ -634,6 +682,203 @@ const GuardNameSetSize = 8192
 // guardNamesChain is the verdict chain every learned-address set jumps to.
 const guardNamesChain = "ks_names"
 
+// GuardMiss is a zone of Plan.GuardCore, by name, whose devices the core cannot tell, and the addresses
+// it does know some of them by. Above is the part of the zone's destinations that a list or rule standing
+// above it sends through the core for every device: the core needs no name of the device for those.
+type GuardMiss struct {
+	Zone   string   `json:"zone"`
+	Known4 []string `json:"known4,omitempty"`
+	Known6 []string `json:"known6,omitempty"`
+	Above4 []string `json:"above4,omitempty"`
+	Above6 []string `json:"above6,omitempty"`
+}
+
+// guardMissedChain drops, before the core's redirect, what the core would send to the provider: the
+// kill-switched traffic of a device it cannot tell (Plan.GuardMissed). The forward chain is too late:
+// TCP goes into the core in prerouting, and with the core up the rest reaches it by its TUN.
+const guardMissedChain = "ks_missed"
+
+// guardMissed renders guardMissedChain. It runs right after the plane's marks: an address the plane
+// marked goes to a direct or tunnel list above, and stays with it.
+func (pl *Plan) guardMissed() string {
+	if len(pl.GuardMissed) == 0 {
+		return ""
+	}
+	zone := make(map[string]Zone, len(pl.GuardCore))
+	for _, z := range pl.GuardCore {
+		zone[z.Name] = z
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "\tchain %s {\n\t\ttype filter hook prerouting priority mangle + 1; policy accept;\n", guardMissedChain)
+	fmt.Fprintf(&b, "\t\tct direction reply accept\n\t\tmeta mark & %s != 0 accept\n\t\tfib daddr type local accept\n", hexMark(pl.Mask))
+	fmt.Fprintf(&b, "\t\tip daddr { %s } accept\n\t\tip6 daddr { %s } accept\n", nftElements(planePrivateV4), nftElements(planePrivateV6))
+	for _, m := range pl.GuardMissed {
+		z, ok := zone[m.Zone]
+		pre := z.srcMatchPrefix()
+		if !ok || pre == "" {
+			continue
+		}
+		// In the operator's order: the zones above this one have had their drop already.
+		if len(m.Above4) > 0 {
+			fmt.Fprintf(&b, "\t\t%sip daddr { %s } accept\n", pre, nftElements(m.Above4))
+		}
+		if len(m.Above6) > 0 {
+			fmt.Fprintf(&b, "\t\t%sip6 daddr { %s } accept\n", pre, nftElements(m.Above6))
+		}
+		for _, f := range []struct {
+			ip, set string
+			dst     []string
+			known   []string
+		}{{"ip", "_4", z.V4, m.Known4}, {"ip6", "_6", z.V6, m.Known6}} {
+			if len(f.dst) == 0 {
+				continue
+			}
+			but := ""
+			if len(f.known) > 0 {
+				but = fmt.Sprintf("%s saddr != { %s } ", f.ip, nftElements(f.known))
+			}
+			fmt.Fprintf(&b, "\t\t%s%s%s daddr @%s%s counter drop\n", pre, but, f.ip, z.Name, f.set)
+		}
+		if len(z.V4)+len(z.V6) == 0 { // everything its devices send
+			// A multicast or broadcast packet has nowhere to leak to, and DHCP is one.
+			fmt.Fprintf(&b, "\t\t%smeta pkttype host counter drop\n", pre)
+		}
+	}
+	b.WriteString("\t}\n")
+	return b.String()
+}
+
+// guardKeepChain keeps the TCP of a guarded zone whose devices the core has no matcher for (a MAC address,
+// an incoming interface) out of the core's redirect while the plane is not there to mark it. The core
+// starts before the plane does, at every boot and after every reinstall, and its redirect takes a
+// connection in prerouting: the forward chain never saw it, the core did not know the device, and the
+// kill-switched connection left by the core's default route. Kept out, it is judged in the forward
+// chain, as the zone's UDP is.
+const guardKeepChain = "ks_keep"
+
+// guardKeep renders guardKeepChain for matches, "" for none. What the plane marked is the plane's
+// (Plan.keepScoped, wr_corepin).
+func (pl *Plan) guardKeep(matches []string) string {
+	if len(matches) == 0 || pl.CoreTun == "" {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "\tchain %s {\n\t\ttype nat hook prerouting priority dstnat - 1; policy accept;\n", guardKeepChain)
+	fmt.Fprintf(&b, "\t\tmeta l4proto != tcp return\n\t\ttcp dport 53 return\n\t\tmeta mark & %s != 0 return\n\t\tfib daddr type local return\n", hexMark(pl.Mask))
+	for _, m := range matches {
+		fmt.Fprintf(&b, "\t\t%s meta nfproto ipv4 dnat ip to ip daddr\n\t\t%s meta nfproto ipv6 dnat ip6 to ip6 daddr\n", m, m)
+	}
+	b.WriteString("\t}\n")
+	return b.String()
+}
+
+// guardPortsChain gives the UDP of the lists only the core carries client ports of its own.
+//
+// The core keeps one UDP session per client address and port, and the session's first packet picks the
+// exit for every address the port is used for after that. An app that asked an ordinary address first (a
+// STUN server, a DHT node) and then a kill-switched one from the same socket had both sent by the
+// provider: the core sends it itself, so the forward chain sees nothing. With its port changed on the way
+// into the TUN the kill-switched traffic is a session of its own, which the core routes by its own rules.
+// The client's address stays, for the rules that name a device.
+const guardPortsChain = "ks_ports"
+
+// guardNewPortChain gives a packet guardPortsChain matched its port.
+const guardNewPortChain = "ks_newport"
+
+// guardPorts and guardPortsHigh are the ranges those ports are taken from: below the ones systems give to
+// outgoing sockets (32768 and up on Linux and Android, 49152 and up elsewhere), so an ordinary session of
+// the same device is seldom on one of them. Two ranges, because the kernel leaves a port that is already
+// inside the range it is given: an app that listens on 20000 kept it, and with it the core's session of
+// its ordinary traffic. A port of the lower range goes to the higher one, every other to the lower.
+const guardPorts, guardPortsHigh = "10000-19999", "20000-29999"
+
+// guardPortsBoth and guardPortsOrdinary keep the two ranges for that traffic alone: an ordinary packet from
+// a port inside them gets one outside, or an app that listens on 12000 would share the core's session with
+// the packet that is given 12000.
+const guardPortsBoth, guardPortsOrdinary = "10000-29999", "30000-32767"
+
+// guardPortsAway is guardPortsOrdinary for a port that is inside it.
+const guardPortsAway = "32768-60999"
+
+// guardOwnPorts renders guardPortsChain, "" without a TUN or an address only the core carries.
+//
+// A rule that names a source port is matched by the core by that port, so the packets it is about keep it: given
+// another, the core did not know them and sent them by its default exit, kill-switched ones too. The
+// ordinary traffic of such a port is what moves.
+func (pl *Plan) guardOwnPorts() string {
+	missed := make(map[string]bool, len(pl.GuardMissed))
+	for _, m := range pl.GuardMissed {
+		missed[m.Zone] = true // devices by MAC address: the core gets them by their address, a zone of its own
+	}
+	var rules []string
+	var near, far []int // the ports of rules held by address: outside guardPortsOrdinary and inside it
+	for _, z := range pl.GuardCore {
+		if missed[z.Name] {
+			continue
+		}
+		verdict := " jump " + guardNewPortChain
+		if len(z.SrcPort) > 0 {
+			verdict = " accept"
+		}
+		for _, m := range zoneMatches(z) {
+			rules = append(rules, m+verdict)
+		}
+		if len(z.SrcPort) > 0 && len(z.V4)+len(z.V6) > 0 {
+			for _, p := range z.SrcPort {
+				if p >= 30000 && p <= 32767 {
+					far = append(far, p)
+				} else {
+					near = append(near, p)
+				}
+			}
+		}
+	}
+	if len(rules)+len(pl.GuardNameSets) == 0 || pl.CoreTun == "" {
+		return ""
+	}
+	for _, n := range pl.GuardNameSets {
+		if len(n.SrcPort) > 0 {
+			port := "udp sport " + nftIntSet(n.SrcPort)
+			rules = append(rules, port+" ip daddr @"+n.Set+"_4 accept", port+" ip6 daddr @"+n.Set+"_6 accept")
+		}
+	}
+	for _, n := range pl.GuardNameSets {
+		rules = append(rules, "ip daddr @"+n.Set+"_4 jump "+guardNewPortChain, "ip6 daddr @"+n.Set+"_6 jump "+guardNewPortChain)
+	}
+	// After every kill-switched address: from a port an open rule names, one still gets a port of its own.
+	if len(pl.GuardKeepPorts) > 0 {
+		rules = append(rules, fmt.Sprintf("udp sport %s accept", nftIntSet(pl.GuardKeepPorts)))
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "\tchain %s {\n", guardNewPortChain)
+	for _, f := range [][2]string{{"ipv4", "ip"}, {"ipv6", "ip6"}} {
+		fmt.Fprintf(&b, "\t\tmeta nfproto %s udp sport %s snat %s to %s saddr : %s\n", f[0], guardPorts, f[1], f[1], guardPortsHigh)
+		fmt.Fprintf(&b, "\t\tmeta nfproto %s meta l4proto udp snat %s to %s saddr : %s\n", f[0], f[1], f[1], guardPorts)
+	}
+	fmt.Fprintf(&b, "\t}\n\tchain %s {\n\t\ttype nat hook postrouting priority srcnat - 1; policy accept;\n", guardPortsChain)
+	fmt.Fprintf(&b, "\t\toifname != %q return\n\t\tmeta l4proto != udp return\n", pl.CoreTun)
+	for _, r := range rules {
+		b.WriteString("\t\t" + r + "\n")
+	}
+	for _, f := range [][2]string{{"ipv4", "ip"}, {"ipv6", "ip6"}} {
+		move := func(from, to string) {
+			fmt.Fprintf(&b, "\t\tmeta nfproto %s udp sport %s snat %s to %s saddr : %s\n", f[0], from, f[1], f[1], to)
+		}
+		if len(near) > 0 {
+			move(nftIntSet(near), guardPortsOrdinary)
+		}
+		if len(far) > 0 {
+			move(nftIntSet(far), guardPortsAway)
+		}
+		move(guardPortsBoth, guardPortsOrdinary)
+	}
+	b.WriteString("\t}\n")
+	return b.String()
+}
+
+// guardCoreChain is the verdict chain of the addresses only the core carries (Plan.GuardCore).
+const guardCoreChain = "ks_core"
+
 // RenderNftGuard renders the guard for this plan with no names hold. "" when there is nothing to guard.
 func (pl *Plan) RenderNftGuard() string { return pl.RenderNftGuardWith(NamesHold{}) }
 
@@ -658,7 +903,7 @@ func (pl *Plan) RenderNftGuard() string { return pl.RenderNftGuardWith(NamesHold
 //  2. The block lists and the kill-switched address zones, strongest first. A kill-switched zone's
 //     packet is accepted when it leaves by one of the list's tunnels, or came in by one (its reply to
 //     a host with a public address); otherwise dropped.
-//  3. IPv6 the plane cannot carry (Plan.GuardV6).
+//  3. IPv6 the plane cannot carry (Plan.GuardV6, GuardV6Scoped).
 //  4. The learned addresses of kill-switched names (Plan.GuardNameSets): one pair of
 //     sets with timeouts per list or rule, filled by the daemon. Such an address may leave by the
 //     core's TUN or by a tunnel, never by the provider, core running or not, in every routing mode.
@@ -686,7 +931,7 @@ func (pl *Plan) RenderNftGuardWith(hold NamesHold) string {
 	}
 	zones := pl.guardedZones()
 	held := hold.Seconds != 0 && len(hold.Pass) > 0
-	if len(zones) == 0 && len(pl.GuardV6) == 0 && len(pl.GuardNameSets) == 0 && !held {
+	if !pl.HasNftGuard() && !held {
 		return ""
 	}
 	var b strings.Builder
@@ -719,6 +964,26 @@ func (pl *Plan) RenderNftGuardWith(hold NamesHold) string {
 	if len(pl.GuardV6) > 0 {
 		fmt.Fprintf(&b, "\tset wh_uncarried6 { type ipv6_addr; flags interval; elements = { %s } }\n", nftElements(pl.GuardV6))
 	}
+	for _, z := range pl.GuardV6Scoped {
+		fmt.Fprintf(&b, "\tset %s_6 { type ipv6_addr; flags interval; elements = { %s } }\n", z.Name, nftElements(z.V6))
+		if len(z.SrcV6) > 0 {
+			fmt.Fprintf(&b, "\tset %s_s6 { type ipv6_addr; flags interval; elements = { %s } }\n", z.Name, nftElements(z.SrcV6))
+		}
+	}
+	for _, z := range pl.GuardCore {
+		for _, set := range []struct {
+			suffix, typ string
+			elems       []string
+		}{
+			{"_4", "ipv4_addr", z.V4}, {"_6", "ipv6_addr", z.V6},
+			{"_s4", "ipv4_addr", z.SrcV4}, {"_s6", "ipv6_addr", z.SrcV6},
+		} {
+			if len(set.elems) > 0 {
+				fmt.Fprintf(&b, "\tset %s%s { type %s; flags interval; elements = { %s } }\n",
+					z.Name, set.suffix, set.typ, nftElements(set.elems))
+			}
+		}
+	}
 	for _, n := range pl.GuardNameSets {
 		fmt.Fprintf(&b, "\tset %s_4 { type ipv4_addr; flags timeout; size %d; }\n", n.Set, GuardNameSetSize)
 		fmt.Fprintf(&b, "\tset %s_6 { type ipv6_addr; flags timeout; size %d; }\n", n.Set, GuardNameSetSize)
@@ -740,7 +1005,7 @@ func (pl *Plan) RenderNftGuardWith(hold NamesHold) string {
 	for _, r := range sourceAccepts(hold.Source, hold.Provider) {
 		fmt.Fprintf(&sourced, "\t\t%s\n", r)
 	}
-	var rules []string
+	var rules, keep []string
 	n := 0
 	for _, g := range zones {
 		matches := zoneMatches(g.zone)
@@ -766,6 +1031,9 @@ func (pl *Plan) RenderNftGuardWith(hold NamesHold) string {
 		for _, m := range matches {
 			rules = append(rules, m+" "+verdict)
 		}
+		if len(g.zone.SrcMAC)+len(g.zone.SrcIface) > 0 {
+			keep = append(keep, matches...)
+		}
 	}
 	pass := sortedUnique(append(append([]string(nil), hold.Pass...), pl.MasqIfaces...))
 	if len(pl.GuardNameSets) > 0 {
@@ -776,6 +1044,26 @@ func (pl *Plan) RenderNftGuardWith(hold NamesHold) string {
 		b.WriteString(sourced.String())
 		b.WriteString("\t\tcounter drop\n\t}\n")
 	}
+	if len(pl.GuardCore) > 0 {
+		// The addresses of the lists only the core carries: by its TUN or a tunnel. An answer to a
+		// connection opened from outside is not the list's traffic, and an address a direct list or rule
+		// takes is the operator's own exception (its mark; the core never saw it either).
+		fmt.Fprintf(&b, "\tchain %s {\n", guardCoreChain)
+		by := append([]string(nil), pass...)
+		if pl.CoreTun != "" {
+			by = append(by, pl.CoreTun)
+		}
+		if by = sortedUnique(by); len(by) > 0 {
+			fmt.Fprintf(&b, "\t\toifname %s accept\n\t\tiifname %s accept\n", nftStrSet(by), nftStrSet(by))
+		}
+		b.WriteString("\t\tct direction reply accept\n")
+		b.WriteString(sourced.String())
+		b.WriteString(pl.guardDirectMarks("\t\t"))
+		b.WriteString("\t\tcounter drop\n\t}\n")
+	}
+	b.WriteString(pl.guardMissed())
+	b.WriteString(pl.guardKeep(keep))
+	b.WriteString(pl.guardOwnPorts())
 	j := pl.judgedPrivate()
 	if len(rules) == 0 {
 		j = judged{}
@@ -796,6 +1084,13 @@ func (pl *Plan) RenderNftGuardWith(hold NamesHold) string {
 	house, other, unsure := pl.localBySide(hold.Local, hold.Pass)
 	for _, r := range localRules(house, append(j.v4(), j.v6()...), held && hold.V6, "") {
 		fmt.Fprintf(&b, "\t\t%s\n", r)
+	}
+	if devs := lanDevices(house); len(devs) > 0 && pl.guardCoversLAN6(hold) {
+		// The LAN's IPv6 addresses are public ones, so a list that covers all of IPv6 covers them too, and
+		// the answer to a device the list leaves out was dropped as the list's traffic. Private addresses
+		// pass below for the same reason. By the device alone: the provider changes the prefix, and nothing
+		// that leaves on the LAN side goes to the provider.
+		fmt.Fprintf(&b, "\t\toifname %s ip6 daddr %s accept\n", nftStrSet(devs), globalV6)
 	}
 	if !hold.LocalPartial {
 		// A device whose side is not known (no firewall zone holds it, or its zone holds the uplink
@@ -846,6 +1141,16 @@ func (pl *Plan) RenderNftGuardWith(hold NamesHold) string {
 	}
 	if len(pl.GuardV6) > 0 {
 		b.WriteString("\t\tip6 daddr @wh_uncarried6 counter drop\n")
+	}
+	for _, z := range pl.GuardV6Scoped {
+		for _, m := range zoneMatches(z) {
+			fmt.Fprintf(&b, "\t\t%s counter drop\n", m)
+		}
+	}
+	for _, z := range pl.GuardCore {
+		for _, m := range zoneMatches(z) {
+			fmt.Fprintf(&b, "\t\t%s jump %s\n", m, guardCoreChain)
+		}
 	}
 	for _, n := range pl.GuardNameSets {
 		fmt.Fprintf(&b, "\t\tip daddr @%s_4 jump %s\n", n.Set, guardNamesChain)
@@ -905,6 +1210,12 @@ func (pl *Plan) GuardedElements() int {
 		return 0
 	}
 	n := len(pl.GuardV6)
+	for _, z := range pl.GuardV6Scoped {
+		n += len(z.V6) + len(z.SrcV6)
+	}
+	for _, z := range pl.GuardCore {
+		n += len(z.V4) + len(z.V6) + len(z.SrcV4) + len(z.SrcV6)
+	}
 	for _, g := range pl.guardedZones() {
 		n += len(g.zone.V4) + len(g.zone.V6) + len(g.zone.SrcV4) + len(g.zone.SrcV6)
 	}
@@ -1037,6 +1348,33 @@ func RenderGuardLearn(set string, addrs map[string]int) string {
 		fmt.Fprintf(&b, "add element inet %s %s { %s timeout %ds }\n", GuardTable, name, a, ttl)
 	}
 	return b.String()
+}
+
+// guardDirectMarks is the core chain's exception for what the plane marks for the provider, a rule a line,
+// each after prefix.
+func (pl *Plan) guardDirectMarks(prefix string) string {
+	var b strings.Builder
+	for _, e := range pl.Egresses {
+		if e.Kind == EgressWAN && e.Mark != 0 {
+			fmt.Fprintf(&b, "%smeta mark & %s == %s accept\n", prefix, hexMark(pl.Mask), hexMark(e.Mark))
+		}
+	}
+	return b.String()
+}
+
+// GuardBeforePlane splits a guard rendered for pl for its load ahead of pl's own plane: first is the guard
+// without the core chain's exception for the provider's mark, and late adds that exception. Until pl's
+// rules are in, the marks are the replaced plane's, and that one may have marked for the provider an
+// address the new guard holds: a direct list around a kill-switched one (yieldDirectToCore; every plane up
+// to 0.6.6 marked the whole range). late is "" when there is nothing to split.
+func (pl *Plan) GuardBeforePlane(guard string) (first, late string) {
+	marks := pl.guardDirectMarks("\t\t")
+	head, tail, ok := strings.Cut(guard, "\tchain "+guardCoreChain+" {\n")
+	if marks == "" || !ok || !strings.Contains(tail, marks) {
+		return guard, ""
+	}
+	return head + "\tchain " + guardCoreChain + " {\n" + strings.Replace(tail, marks, "", 1),
+		pl.guardDirectMarks("insert rule inet " + GuardTable + " " + guardCoreChain + " ")
 }
 
 // GuardProofSet names the marker a loaded guard carries: postcheck asks for it by name, so a guard

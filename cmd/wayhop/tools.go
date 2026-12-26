@@ -23,6 +23,7 @@ func runTool(args []string) error {
 	case "backstop-fill":
 		// Run by the kill switch hook once per boot, before the daemon is up (server/killswitchfill.go):
 		// 0 = complete, 3 = partial (the broad hold stays), other = failed.
+		leaveDaemonName()
 		os.Exit(server.BackstopFill(args[1:], os.Stderr))
 		return nil
 

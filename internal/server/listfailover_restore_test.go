@@ -273,12 +273,12 @@ func TestRestoreRefusesIPv6OnADeviceWithoutIt(t *testing.T) {
 
 func TestLinkCarriesIPv6(t *testing.T) {
 	dir := t.TempDir()
-	defer func(old string) { ipv6ConfDir = old }(ipv6ConfDir)
-	ipv6ConfDir = dir
+	defer func(conf, addrs, flags string) { ipv6ConfDir, ipv6AddrFile, tunFlagsDir = conf, addrs, flags }(ipv6ConfDir, ipv6AddrFile, tunFlagsDir)
+	ipv6ConfDir, ipv6AddrFile, tunFlagsDir = dir, filepath.Join(dir, "if_inet6"), filepath.Join(dir, "net")
 	if !linkCarriesIPv6("awg1") {
 		t.Error("with no IPv6 config at all the device must be assumed to carry it")
 	}
-	for name, val := range map[string]string{"all": "0\n", "nwg1": "0\n", "off0": "1\n"} {
+	for name, val := range map[string]string{"all": "0\n", "nwg1": "0\n", "off0": "1\n", "nwg4": "0\n", "tun4": "0\n"} {
 		if err := os.MkdirAll(filepath.Join(dir, name), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -286,9 +286,49 @@ func TestLinkCarriesIPv6(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for name, want := range map[string]bool{"nwg1": true, "off0": false, "awg1": false, "../all": true} {
+	if !linkCarriesIPv6("nwg4") {
+		t.Error("addresses that cannot be read must say nothing")
+	}
+	addrs := "fd" + strings.Repeat("0", 29) + "2 11 40 00 80     nwg1\n" +
+		"fe800000000000000000000000000001 12 40 20 80     nwg4\n" +
+		"fe800000000000000000000000000001 13 40 20 80     tun4\n"
+	if err := os.WriteFile(ipv6AddrFile, []byte(addrs), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(tunFlagsDir, "tun4", "tun_flags"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// nwg4 has a link-local address only: its provider gave it no IPv6. tun4 is a program's device.
+	for name, want := range map[string]bool{"nwg1": true, "off0": false, "awg1": false, "../all": true, "nwg4": false, "tun4": true} {
 		if got := linkCarriesIPv6(name); got != want {
 			t.Errorf("linkCarriesIPv6(%q) = %v, want %v", name, got, want)
 		}
+	}
+}
+
+// A group's table whose tunnel went away and came back holds no route, and the check address answers
+// through no member: the member the plan pinned is put back in both families, once.
+func TestGroupTableIsSeededAgainWhenNobodyAnswers(t *testing.T) {
+	tables := &fakeTables{up: map[string]bool{"wr_u": true, "wr_g1": true}, probes: map[failover.ProbeKey]failover.ProbeResult{}}
+	s := restoreServer(t, restorePlan(true), tables)
+	profile := restoreProfile()
+	for id, dev := range map[string]string{"m1": "wr_g0", "m2": "wr_g1"} {
+		profile.Endpoints = append(profile.Endpoints, model.Endpoint{ID: id, Enabled: true, Engine: model.EngineExternal,
+			Params: map[string]any{"interface": dev}})
+		tables.probes[failover.ProbeKey{Iface: dev, Target: groupProbeTarget(profile.Groups[0])}] = failover.ProbeResult{Ran: true, Attempts: 3}
+	}
+	s.applyState.rec.Committed.Desired.Profile = profile
+	s.listFailoverTick(context.Background())
+	want := []string{"v4 wr_g1 1002", "v6 wr_g1 1002", "v4 wr_u 1001", "v6 wr_u 1001"}
+	if !reflect.DeepEqual(tables.writes, want) {
+		t.Fatalf("writes %v, want %v", tables.writes, want)
+	}
+	// The next pass reads the routes back and has nothing to do.
+	tables.writes = nil
+	tables.show = map[bool]string{false: "default dev wr_u table 1001\ndefault dev wr_g1 table 1002\n",
+		true: "default dev wr_u table 1001 metric 1024\ndefault dev wr_g1 table 1002 metric 1024\n"}
+	s.listFailoverTick(context.Background())
+	if len(tables.writes) != 0 {
+		t.Errorf("routes that are there were written: %v", tables.writes)
 	}
 }

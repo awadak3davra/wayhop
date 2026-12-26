@@ -154,6 +154,8 @@ func TestUpsertEndpointRefusesECHThatCannotWork(t *testing.T) {
 		"ECH on Reality": func() model.Endpoint {
 			x := echServerEndpoint("r", &model.ECH{Enabled: true, Config: testECHConfig})
 			x.TLS.Type = "reality"
+			// A valid key, so the refusal under test is ECH's and not realityKeyProblem's.
+			x.TLS.PublicKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 			return x
 		}(),
 		"DNS with an IP": func() model.Endpoint {
