@@ -190,6 +190,10 @@ try {
     const btn = document.querySelector('#view [data-settings-save]');
     if (!btn) return { edited: true, savedClicked: false, hiddenAtSave };
     btn.click();
+    await new Promise(r => setTimeout(r, 1000));
+    // The demo runs with --listen beside its config's port, which a save asks about: keep the port.
+    const keep = document.querySelector('.modal-backdrop [data-confirm-cancel]');
+    if (keep) keep.click();
     await new Promise(r => setTimeout(r, 2500));
     return { edited: true, savedClicked: true, hiddenAtSave };
   })()`);

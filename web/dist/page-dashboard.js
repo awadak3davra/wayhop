@@ -142,13 +142,13 @@ function exitLists(id) {
 }
 // listLink opens a routing list on the Routing page; without an id, the page itself.
 function listLink(id, label, title) {
-  return el("a", { class: "conn-link", href: "#routing", title: title || t("Open this list on the Routing page"),
+  return el("a", { class: "conn-link", href: "#routing", "data-open": id || "", title: title || t("Open this list on the Routing page"),
     onclick: ev => { if (id) { ev.preventDefault(); dashOpenItem(id, true); } } }, label);
 }
 // exitLink opens a connection or a group by its tag; text without one ("direct", a KeeneticOS policy).
 function exitLink(tag, label) {
   if (!findEndpoint(tag) && !findGroup(tag)) return label;
-  return el("a", { class: "conn-link", href: findEndpoint(tag) ? "#connections" : "#failover", title: t("Open its details"),
+  return el("a", { class: "conn-link", href: findEndpoint(tag) ? "#connections" : "#failover", "data-open": tag, title: t("Open its details"),
     onclick: ev => { ev.preventDefault(); dashOpenItem(tag); } }, label);
 }
 // exitNodes is a live connection's exit in words, each part a link: "Auto → Reality DE" for a group and
@@ -552,7 +552,7 @@ function routingStripCard() {
     const off = !rl.enabled;
     strip.appendChild(el("div", { class: "rl-chip" + (off ? " rl-chip-off" : ""), "data-dashrl": rl.id },
       el("span", { class: "rl-ico", style: "color:var(--ink-2)" }, off ? "○" : "…"),
-      el("a", { class: "rl-chip-name", href: "#routing", onclick: ev => { ev.preventDefault(); dashOpenItem(rl.id, true); } }, rl.name || rl.id),
+      el("a", { class: "rl-chip-name", href: "#routing", "data-open": rl.id, onclick: ev => { ev.preventDefault(); dashOpenItem(rl.id, true); } }, rl.name || rl.id),
       el("span", { class: "rl-chip-via" }, "→ ", rl.outbound === "block" ? t("block") : exitLink(rl.outbound, exitLabel(rl.outbound))),
       el("span", { class: "rl-note" })));
   });

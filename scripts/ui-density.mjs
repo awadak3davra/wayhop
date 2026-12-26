@@ -134,7 +134,10 @@ try {
       // "controls" must mean everything a user can operate, not just form elements. Counting only
       // the latter reported the Dashboard as having ZERO controls while it carries two link-buttons
       // and a role=button card header — a column whose name promised more than it measured.
-      return { h: v.scrollHeight, nodes: v.querySelectorAll('*').length,
+      // The "Set up WayHop" card is there only until the first Apply, so it is not part of the page's height.
+      const setup = v.querySelector('.setup-steps'), card = setup && setup.closest('.card');
+      const extra = card ? card.offsetHeight + parseFloat(getComputedStyle(card).marginBottom || 0) : 0;
+      return { h: v.scrollHeight - Math.round(extra), nodes: v.querySelectorAll('*').length,
              cards: v.querySelectorAll('.card').length,
                controls: v.querySelectorAll(
                  'button, input, select, textarea, [role="button"], a[href]').length };

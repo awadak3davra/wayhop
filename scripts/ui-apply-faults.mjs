@@ -148,7 +148,7 @@ const OBSERVE = `(() => {
     // #apply-error is hyphenated and is toggled via display, so presence alone proves nothing —
     // the box exists in the markup at all times. offsetParent is null while it is display:none.
     errorShown: !!err && err.offsetParent !== null && err.textContent.trim().length > 0,
-    errorText: err ? err.textContent.replace(/\\s+/g, ' ').trim().slice(0, 240) : null,
+    errorText: err ? err.textContent.replace(/\\s+/g, ' ').trim().slice(0, 600) : null,
     errorButtons: err ? [...err.querySelectorAll('button')].map(b => b.textContent.trim()) : [],
     errorHasPre: !!(err && err.querySelector('pre')),
     bannerText: banner && !banner.hidden ? banner.textContent.replace(/\\s+/g, ' ').trim().slice(0, 200) : null,

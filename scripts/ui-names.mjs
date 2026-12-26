@@ -89,12 +89,15 @@ try {
     await ev(`location.hash = '#${p}'`);
     await sleep(1800);
     const names = await ev(`(() => {
-      const out = [];
+      const out = [], opens = new Set();
       // Not just <button>. The Dashboard's only interactive elements are two link-buttons and a
       // card header carrying role=button — none of which this gate saw, so the one page where the
       // distinction matters was the one page it never checked.
       document.querySelectorAll('#view button, #view [role="button"], #view a[href]').forEach(b => {
         const n = (b.getAttribute('aria-label') || b.textContent || '').replace(/\\s+/g, ' ').trim();
+        // Two links with one name and one destination (a list in its exit's tile and in the lists' card)
+        // are one link twice; data-open names what a link opens, as several share an href.
+        if (n && b.dataset.open) { if (opens.has(n + '|' + b.dataset.open)) return; opens.add(n + '|' + b.dataset.open); }
         if (n) out.push(n);
       });
       return out;

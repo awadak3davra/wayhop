@@ -59,18 +59,18 @@ guest() {
   check() { _d="$1"; shift; if "$@"; then pass "$_d"; else fail "$_d"; fi; }
   case "$CASE:$FLAV" in apkcopy:entware|vinit:openwrt) echo "  SKIPPED [$TAG $CASE] not this flavour's"; return 0 ;; esac
   # The cleanup case stages four binaries plus 4 MiB of leftovers at once, so these sizes follow the
-  # binary: 0.6.0's amd64 build is 22.9 MB (0.5.12: 20.8), which no longer fit in 96m / 72m. The
+  # binary: 0.6.7's amd64 build is 32.0 MB (0.6.0: 22.9), which no longer fit in 112m / 128m. The
   # cases measure what is free and fill to it, so a larger mount changes no expectation.
   if [ "$FLAV" = entware ]; then
     S=/opt/sbin; E=/opt/etc/wayhop; INIT=/opt/etc/init.d/S99wayhop
-    if ! { mkdir -p /opt && mount -t tmpfs -o size=128m,mode=0755 tmpfs /opt && mkdir -p /opt/sbin /opt/bin /opt/etc/init.d /opt/var; }; then
+    if ! { mkdir -p /opt && mount -t tmpfs -o size=160m,mode=0755 tmpfs /opt && mkdir -p /opt/sbin /opt/bin /opt/etc/init.d /opt/var; }; then
       echo "  FAIL  [$TAG $CASE] could not mount the small /opt (the container needs --privileged)"; return 1
     fi
     printf '#!/bin/sh\necho "sing-box version 1.12.17"\n' > /opt/sbin/sing-box && chmod 0755 /opt/sbin/sing-box
   else
     S=/usr/sbin; E=/etc/wayhop; INIT=/etc/init.d/wayhop
     mkdir -p /mnt/ov
-    if ! { mount -t tmpfs -o size=112m tmpfs /mnt/ov && mkdir -p /mnt/ov/u /mnt/ov/w &&
+    if ! { mount -t tmpfs -o size=144m tmpfs /mnt/ov && mkdir -p /mnt/ov/u /mnt/ov/w &&
            mount -t overlay overlay -o lowerdir=/usr,upperdir=/mnt/ov/u,workdir=/mnt/ov/w /usr; }; then
       echo "  FAIL  [$TAG $CASE] could not build the small overlay (the container needs --privileged)"; return 1
     fi

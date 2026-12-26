@@ -1078,7 +1078,7 @@ try {
     return { asked: window.__pmAsked || '',
              cmd: code ? code.textContent.trim() : '',
              checksText,
-             run: box ? [...box.querySelectorAll('button')].some(b => (b.textContent || '').trim() === 'Run it') : false };
+             run: box ? [...box.querySelectorAll('button')].some(b => /^Install sing-box$/.test((b.textContent || '').trim())) : false };
   })()`);
   await clearFault();
   require('the Install action reached the plan endpoint', askedInstall.ok,
@@ -1477,7 +1477,7 @@ try {
   record('Keenetic without the add-on exposes native Mixed only and names TUN as compatibility',
     keeneticGate.autoDisabled && keeneticGate.fastDisabled && keeneticGate.hybridDisabled &&
       !keeneticGate.tunEnabled && keeneticGate.mixedEnabled &&
-      /sing-box compatibility/i.test(keeneticGate.tunLabel) && /sends your lists to their tunnels itself/i.test(keeneticGate.mixedLabel),
+      /sing-box compatibility/i.test(keeneticGate.tunLabel) && /only lists of addresses, for all devices/i.test(keeneticGate.mixedLabel),
     JSON.stringify(keeneticGate));
   record('unsupported saved routing and offload values remain visible without becoming dirty',
     keeneticGate.routingValue === 'fast' && keeneticGate.offloadValue === 'hw' &&
@@ -1508,6 +1508,9 @@ try {
     if (save) save.click();
     return !!demo && !!save;
   })()`);
+  // The demo runs with --listen beside its config's port, which a save asks about: keep the port.
+  await waitUntil(c, `!!document.querySelector('.modal-backdrop [data-confirm-cancel]') || (window.__settingsWrites || []).length === 1`);
+  await c.eval(`document.querySelector('.modal-backdrop [data-confirm-cancel]')?.click()`);
   const wroteSettings = await waitUntil(c, `(window.__settingsWrites || []).length === 1`);
   const preservedWrite = await c.eval(`(() => {
     const x = (window.__settingsWrites || [])[0] || {};
@@ -1531,7 +1534,7 @@ try {
   await c.eval(`(() => {
     const add = [...document.querySelectorAll('#view button')].find(n => /Add connection/.test(n.textContent || ''));
     if (add) add.click();
-    const manual = [...document.querySelectorAll('[role=tab]')].find(n => /Manual/.test(n.textContent || ''));
+    const manual = document.querySelector('#addconn-tab-manual');
     if (manual) manual.click();
     return !!add && !!manual;
   })()`);
@@ -1559,8 +1562,9 @@ try {
 
   // Existing unsupported values are not erased. They remain visible and selected in edit mode, but
   // disabled, with an explicit reason instead of a form that silently changes their protocol.
-  await c.eval(`(() => {
+  await c.eval(`(async () => {
     document.querySelectorAll('.modal, .modal-backdrop').forEach(n => n.remove());
+    await loadChunk('page-connections'); // the edit form lives there
     openEditEndpoint({ id:'old-olc', name:'old olc', engine:'olcrtc', protocol:'olcrtc',
       server:'meet.example', port:443, enabled:false, params:{provider:'jitsi',room:'room'} });
     return true;
@@ -1583,7 +1587,7 @@ try {
   await c.eval(`(() => {
     document.querySelectorAll('.modal, .modal-backdrop').forEach(n => n.remove());
     openAddConnection();
-    const manual=[...document.querySelectorAll('[role=tab]')].find(n=>/Manual/.test(n.textContent||''));
+    const manual=document.querySelector('#addconn-tab-manual');
     if(manual) manual.click(); return !!manual;
   })()`);
   const addonReady = await waitUntil(c, `document.querySelector('#f-proto')?.dataset.capabilityReady === 'true'`);

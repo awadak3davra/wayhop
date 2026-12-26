@@ -547,6 +547,8 @@ a.rl-chip-name:hover { text-decoration:underline; }
    it. Same treatment for both halves, and min-width:0 so the flex chip may actually shrink. */
 .rl-chip .rl-chip-via { color:var(--ink-2); white-space:nowrap; overflow:hidden;
   text-overflow:ellipsis; max-width:170px; min-width:0; }
+.rl-chip-via:has(.conn-link) { display:flex; gap:4px; }
+.rl-chip-via .conn-link { min-width:0; overflow:hidden; text-overflow:ellipsis; }
 .rl-chip .rl-note { color:var(--err); font-size:var(--fs-small); }
 .rl-chip .rl-note:empty { display:none; }
 .rl-chip-off { opacity:.55; }
@@ -761,7 +763,7 @@ input[type=checkbox], input[type=radio] { accent-color:var(--accent); }
 .setup-steps .fr-step { align-items:center; }
 .setup-steps .fr-step-body { flex:1 1 220px; }
 .setup-steps .fr-step.done { opacity:.7; }
-.setup-steps .fr-step.done .fr-num { background:var(--ok); }
+.setup-steps .fr-step.done .fr-num { background:var(--ok); color:var(--card); }
 @media (max-width:560px) { .setup-steps .fr-step { flex-wrap:wrap; } .setup-steps .fr-step > .btn, .setup-steps .why-off-wrap { margin-left:36px; } }
 .row-between { display:flex; align-items:center; justify-content:space-between; }
 /* Section header — echoes a panel block-header: prominent title + muted

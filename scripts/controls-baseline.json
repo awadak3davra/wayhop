@@ -21,6 +21,7 @@
   "Run all checks": "Run the full check",
   "Host allow-list": "Addresses the panel opens by",
   "Save settings": "Save",
+  "Download backup": "Download settings",
   "+ Add your first server": "+ Add server",
   "Auto-update WayHop": "Components: WayHop updates itself"
  },

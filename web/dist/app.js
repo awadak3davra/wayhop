@@ -36,7 +36,7 @@ function briefly(n, text, at) {
   const cut = at || (text.length > 110 || text.includes("。")) && sentenceEnd(text);
   if (!cut) return;
   const id = "more-" + ++briefs, rest = text.slice(cut).trim();
-  const b = el("button", { type: "button", class: "info-i", "aria-label": t("Details"), "aria-describedby": id, "aria-expanded": "false" }, "i");
+  const b = el("button", { type: "button", class: "info-i", "aria-label": t("Details") + ": " + text.slice(0, cut), "aria-describedby": id, "aria-expanded": "false" }, "i");
   b.addEventListener("pointerenter", (e) => { if (e.pointerType === "mouse") infoShow(b, rest, false); });
   b.addEventListener("pointerleave", () => { if (infoAt && !infoAt.pinned) infoHide(); });
   b.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); if (infoAt && infoAt.b === b && infoAt.pinned) infoHide(); else infoShow(b, rest, true); });

@@ -480,17 +480,18 @@ try {
     await new Promise(r => setTimeout(r, 300));
     const dirtySeen = typeof hasUnsavedPageEdits === 'function' ? hasUnsavedPageEdits('#settings') : null;
 
-    const realConfirm = window.confirm;
-    window.confirm = () => false;              // "no, keep my edits"
-    location.hash = '#dashboard';
-    await new Promise(r => setTimeout(r, 900));
-    const blockedAt = location.hash;
-
-    window.confirm = () => true;               // "yes, leave without saving"
-    location.hash = '#dashboard';
-    await new Promise(r => setTimeout(r, 900));
-    const allowedAt = location.hash;
-    window.confirm = realConfirm;
+    // The panel asks with its own dialog: "Keep editing", then "Close without saving".
+    const leave = async (answer) => {
+      location.hash = '#dashboard';
+      await new Promise(r => setTimeout(r, 900));
+      const b = document.querySelector('.modal-backdrop [data-confirm-' + answer + ']');
+      if (!b) return 'no question asked, at ' + location.hash;
+      b.click();
+      await new Promise(r => setTimeout(r, 900));
+      return location.hash;
+    };
+    const blockedAt = await leave('cancel');
+    const allowedAt = await leave('ok');
     return { dirtySeen, blockedAt, allowedAt };
   })()`);
 

@@ -39,7 +39,7 @@ if (!URL_ARG) { console.error('usage: node scripts/ui-narrow.mjs <url> [cdp-port
 // above the largest so the uncollapsed layout is covered too. The list is checked against the
 // stylesheet by the assertion below, so adding a breakpoint without extending this is caught rather
 // than silently reducing coverage.
-const WIDTHS = String(process.env.WR_NARROW_W || '375,479,559,639,679,719,759,819,859,899,979,1040')
+const WIDTHS = String(process.env.WR_NARROW_W || '375,479,559,639,679,719,759,819,859,899,939,979,1040')
   .split(',').map((x) => Number(x.trim())).filter((x) => x > 0);
 const WIDTH = WIDTHS[0];   // the burger check is about the phone case specifically
 const HEIGHT = Number(process.env.WR_NARROW_H || 812);
