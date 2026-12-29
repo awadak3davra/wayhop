@@ -261,6 +261,23 @@ func BuildPlanFor(intended AWGInterface, protos RouterProtos, zoneName, uciNetwo
 	return p, nil
 }
 
+// Remade is the plan to run where the interface p changes is gone from the router: the same tunnel in the
+// same zone, built as new. Its own commands take off what the old section carried and leave the zone alone,
+// which listed the interface then. The uninstaller removes WayHop's tunnels and keeps its record, so after
+// an install over kept settings that record is all there is to put them back from. ok is false where p runs
+// as it stands: it creates the interface itself, or the interface is there.
+func (p Plan) Remade(uciNetwork, uciFirewall string) (plan Plan, ok bool, err error) {
+	if _, there := ParseUCIShow(uciNetwork)[p.Iface]; there || p.Expected.Name == "" {
+		return p, false, nil
+	}
+	plan, err = BuildPlanFor(p.Intended, RouterProtos{string(p.Proto): true}, p.Zone, uciNetwork, uciFirewall)
+	if err != nil {
+		return p, false, err
+	}
+	plan.RequestedProto, plan.Fallback = p.RequestedProto, p.Fallback
+	return plan, true, nil
+}
+
 // PreflightAgainst is the check run immediately before writing, against a FRESH `uci show network`.
 // It returns the differences between what the plan expected to find and what is actually there. A
 // non-empty result means the plan is stale and must not be applied.

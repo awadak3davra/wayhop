@@ -8,7 +8,9 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -96,9 +98,52 @@ func coreCheckRefusal(err error) *applyError {
 			Message: outputTail(err.Error(), 2048),
 			Remedy:  "Free some space on the router, then apply again; the running configuration was not touched."}
 	}
+	if errors.Is(err, syscall.EROFS) {
+		return &applyError{Status: http.StatusInsufficientStorage, Code: applyCodeNoSpace, Stage: "check",
+			Message: outputTail(err.Error(), 2048),
+			Remedy:  "The router's storage is read-only: restart the router, then apply again; the running configuration was not touched."}
+	}
+	if errors.Is(err, errCoreNotFound) {
+		// Nothing was checked, so no rule is wrong.
+		return &applyError{Status: http.StatusBadRequest, Code: applyCodeInvalidConfig, Stage: "check",
+			Message: "sing-box is not installed", Detail: outputTail(err.Error(), 2048),
+			Remedy: "Install sing-box on the Components page."}
+	}
 	return &applyError{Status: http.StatusBadRequest, Code: applyCodeInvalidConfig, Stage: "check",
 		Message: "sing-box rejected the generated config", Detail: outputTail(err.Error(), 2048),
 		Remedy: "Fix the connection or rule named in the output; the running configuration was not touched."}
+}
+
+// coreRefusedAt is how the core says which connection it cannot use: by its place in the config
+// ("initialize outbound[2]: …", "outbounds[2].transport: …").
+var coreRefusedAt = regexp.MustCompile(`\b(outbound|endpoint)s?\[(\d+)\]`)
+
+// coreRefusedName is the name of the connection a failed check is about, "" when it is about none.
+func coreRefusedName(output string, conf []byte, p *model.Profile) string {
+	at := coreRefusedAt.FindStringSubmatch(output)
+	if at == nil {
+		return ""
+	}
+	type tagged []struct {
+		Tag string `json:"tag"`
+	}
+	var c struct{ Outbounds, Endpoints tagged }
+	if json.Unmarshal(conf, &c) != nil {
+		return ""
+	}
+	in := c.Outbounds
+	if at[1] == "endpoint" {
+		in = c.Endpoints
+	}
+	i, err := strconv.Atoi(at[2])
+	if err != nil || i >= len(in) {
+		return ""
+	}
+	e := p.EndpointByID(in[i].Tag)
+	if e == nil {
+		return ""
+	}
+	return nameOrID(e.Name, e.ID)
 }
 
 // applyError is a refusal or failure with everything the operator needs to act on it.
@@ -222,6 +267,9 @@ func (s *Server) runApply(ctx context.Context, req applyRequest) (*applyResult, 
 	defer func() {
 		s.applyInProgress.Store(false)
 		s.setStage("")
+		if s.monitor != nil {
+			s.monitor.CheckNow() // new connections carry traffic only once one of them is known to work
+		}
 	}()
 
 	// Routing switched off: an Apply would put WayHop's routing back without anyone deciding to.
@@ -369,7 +417,12 @@ func (s *Server) runApply(ctx context.Context, req applyRequest) (*applyResult, 
 	if m.Core.Action == ExecutionEnsurePresent && ops.checkCore != nil {
 		s.setStage("check")
 		if err := ops.checkCore(ctx, m.Core); err != nil {
-			return nil, coreCheckRefusal(err)
+			refusal := coreCheckRefusal(err)
+			if name := coreRefusedName(err.Error(), m.Core.Config, &desired.Profile); name != "" && refusal.Code == applyCodeInvalidConfig {
+				refusal.Message = fmt.Sprintf("sing-box cannot use the connection %q", name)
+				refusal.Remedy = "Switch that connection off or correct its settings, then apply again; the running configuration was not touched."
+			}
+			return nil, refusal
 		}
 	}
 
@@ -715,7 +768,16 @@ func (s *Server) rollbackTo(ctx context.Context, ops applyExecOps, base *applied
 	rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 	defer cancel()
 	if base == nil || !base.Materialization.known() {
+		hold := s.lostRecordHold(ops, failed)
+		if hold != nil {
+			ops.kernelTeardown = hold.teardown
+		}
 		err = teardownMaterialization(rbCtx, ops, failed)
+		if hold != nil {
+			if holdErr := hold.install(rbCtx); holdErr != nil {
+				err = errors.Join(err, fmt.Errorf("keep the kill-switched lists blocked: %w", holdErr))
+			}
+		}
 		s.markKernelPlane(kernelPlaneUnknown)
 		if err == nil {
 			s.saveRolledBackNative(rbCtx, ops, nil, failed.nativeTarget())
@@ -835,7 +897,7 @@ func (s *Server) rollbackMaterialization(ctx context.Context, ops applyExecOps, 
 		if err != nil {
 			log.Printf("apply: rollback: native reconcile from the failed target: %v — aborting it and re-applying the baseline additively", err)
 			if ops.abortNative != nil {
-				if err := ops.abortNative(ctx, *failedNative); err != nil {
+				if err := ops.abortNative(ctx, *openWrtOnlyIn(failedNative, baseNative)); err != nil {
 					log.Printf("apply: rollback: native abort of the failed target: %v", err)
 					abortErr = &nativeLeftoverError{err}
 				}
@@ -863,6 +925,24 @@ func (s *Server) rollbackMaterialization(ctx context.Context, ops applyExecOps, 
 		}, AWGKernel: cloneAWGKernelCapture(base.Native.AWGKernel)}
 	}
 	return &target, abortErr
+}
+
+// openWrtOnlyIn is failed without the OpenWrt tunnels and device bindings base has too: those the baseline
+// re-applied next keeps, and a tunnel taken down before it would only come back if its plan had created it.
+// KeeneticOS's plans are returned as they are: its abort and additive re-apply put a shared tunnel back.
+func openWrtOnlyIn(failed, base *nativeplan.Plan) *nativeplan.Plan {
+	if failed.Platform != platform.OpenWrt {
+		return failed
+	}
+	kept := map[string]bool{}
+	for _, d := range base.Decisions {
+		kept[d.Interface] = d.Interface != ""
+	}
+	out := *failed
+	out.Decisions = slices.DeleteFunc(slices.Clone(failed.Decisions), func(d nativeplan.EndpointDecision) bool { return kept[d.Interface] })
+	out.OpenWrt = slices.DeleteFunc(slices.Clone(failed.OpenWrt), func(p netvpn.Plan) bool { return kept[p.Iface] })
+	out.OpenWrtBindings = slices.DeleteFunc(slices.Clone(failed.OpenWrtBindings), func(b netvpn.DeviceBinding) bool { return kept[b.Device] })
+	return &out
 }
 
 // withBaselineOwnership is failed with the baseline's own tunnels it no longer has. The reconcile takes

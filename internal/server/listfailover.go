@@ -16,6 +16,7 @@ import (
 	"wayhop/internal/failover"
 	"wayhop/internal/model"
 	"wayhop/internal/pbr"
+	"wayhop/internal/rtwatch"
 )
 
 // listfailover.go makes a failover group mean something for ROUTING LISTS on the kernel plane.
@@ -53,26 +54,128 @@ const (
 func (s *Server) listFailoverLoop(ctx context.Context) {
 	ticker := time.NewTicker(listFailoverInterval)
 	defer ticker.Stop()
+	moved := make(chan struct{}, 1)
+	if !s.config().Demo {
+		go s.exitDeviceLoop(ctx, moved)
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+		case <-moved:
 		}
 		s.listFailoverTick(ctx)
 	}
 }
 
+// exitDeviceLoop does not wait for that tick when a tunnel's device goes up, goes down or disappears: the
+// kernel says so (linksTurned). The device took the table's route along, so its lists have no way out, or
+// the provider's, until the route is put back or another member takes its place. In a loop of its own: a
+// tick may be measuring for seconds, longest when the router's DNS went down with the tunnel. moved asks
+// for a tick afterwards, which measures and elects.
+func (s *Server) exitDeviceLoop(ctx context.Context, moved chan<- struct{}) {
+	turned := linksTurned(ctx, s.isExitDevice)
+	heard, passes := turned, 0
+	renew := time.NewTicker(listFailoverInterval)
+	defer renew.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-renew.C:
+			heard, passes = turned, 0
+			continue
+		case dev := <-heard:
+			s.awaitLinks(ctx, dev, turned)
+		}
+		for try := 0; try < 10 && !s.listFailoverPass(ctx, false) && ctx.Err() == nil; try++ {
+			time.Sleep(linkSettle) // the tick is writing
+		}
+		select {
+		case moved <- struct{}{}:
+		default:
+		}
+		if passes++; passes == exitDevicePasses {
+			heard = nil // a device that keeps flapping: the rest is the tick's
+		}
+	}
+}
+
+// exitDevicePasses is how many passes devices may ask for between two ticks.
+const exitDevicePasses = 3
+
+var (
+	// linksTurned is where the loop hears of devices; a test puts its own in place.
+	linksTurned = rtwatch.LinksTurned
+	// linkSettle is how long after the last word of a device a pass looks.
+	linkSettle = 300 * time.Millisecond
+	// linkReturn is how long a device that went down has to come back before a pass looks for another. A
+	// tunnel that is being restarted is away for a second, and a manual group moved off it stays moved.
+	linkReturn = 2 * time.Second
+)
+
+// awaitLinks waits until dev, and the devices turned names meanwhile, are up and settled, for at most
+// linkReturn.
+func (s *Server) awaitLinks(ctx context.Context, dev string, turned <-chan string) {
+	up, devs := s.tableIO().up, map[string]bool{dev: true}
+	for deadline := time.Now().Add(linkReturn); ; {
+		select {
+		case <-ctx.Done():
+			return
+		case more := <-turned:
+			devs[more] = true
+			continue
+		case <-time.After(linkSettle):
+		}
+		back := true
+		for d := range devs {
+			back = back && up(d)
+		}
+		// A word that came while the devices were looked at is about what was just seen: left in the
+		// queue, it asked for a second pass over the same news.
+		if back && len(turned) == 0 || !time.Now().Before(deadline) {
+			return
+		}
+	}
+}
+
+// isExitDevice reports whether the applied plan routes, or can route, a list's traffic into dev.
+func (s *Server) isExitDevice(dev string) bool {
+	plan, profile := s.supervisedKernelPlan()
+	if plan == nil {
+		return false
+	}
+	for _, e := range plan.Egresses {
+		if e.Kind == pbr.EgressInterface && e.Iface == dev {
+			return true
+		}
+	}
+	for _, d := range kernelIfaceByEndpoint(profile, s.appliedKernelDevices()) {
+		if d == dev {
+			return true
+		}
+	}
+	return false
+}
+
 // listFailoverTick is one pass. Silent when nothing needs to move, which is the normal case.
-func (s *Server) listFailoverTick(ctx context.Context) {
+func (s *Server) listFailoverTick(ctx context.Context) { s.listFailoverPass(ctx, true) }
+
+// listFailoverPass measures and elects, and puts back the routes that went with their device. Without
+// elect it only does the latter, by what is known already: measuring takes seconds, and more of them when
+// the router's DNS went down with the tunnel.
+//
+// It reports false when it had to stand aside: an Apply holds the routing, or the tables could not be read.
+func (s *Server) listFailoverPass(ctx context.Context, elect bool) bool {
 	// The demo runs nothing on the host.
 	if s == nil || s.store == nil || s.monitor == nil || s.config().Demo {
-		return
+		return true
 	}
 	// Routing switched off: the tables this loop points are consulted by nothing, and a default
 	// written into one now would be waiting there, chosen by nobody, when routing comes back.
 	if s.routingIsOff() {
-		return
+		return true
 	}
 	// The one precondition that is really about this loop: it writes with iproute2, so iproute2 has to
 	// be there.
@@ -88,20 +191,24 @@ func (s *Server) listFailoverTick(ctx context.Context) {
 	// kind EgressInterface. A group the core carries produces no such egress, so there is nothing
 	// here to fight the core over.
 	if s.routeTables == nil && !iprouteAvailable() {
-		return
+		return true
 	}
 	// The whole pass stands aside while an Apply runs and holds applyMu like the reconcile loop: Apply
 	// renumbers the tables, and a pass that read the plan before it and wrote after it would put a
 	// member's route into a table the new plan gave another egress, or a route back into a table
 	// Apply is retiring, where it would outlive the plan.
 	if s.applyInProgress.Load() {
-		return
+		return false
 	}
 	// The probes run BEFORE the lock: a cycle of handshakes through every candidate can take seconds,
 	// and holding applyMu for them would turn an Apply from the panel into "another Apply is still
 	// running". They read the plan only to know what to measure; the election below re-reads it under
 	// the lock, and a unit the probes did not cover falls back to the monitor's verdict.
-	probes, fresh := s.probeKernelUnits(ctx)
+	var probes map[failover.ProbeKey]failover.ProbeResult
+	var fresh map[string]bool
+	if elect {
+		probes, fresh = s.probeKernelUnits(ctx)
+	}
 	// A list cycle that measured but never reached the election (an Apply held the lock, the tables
 	// could not be read) is asked again for the next tick, so "probe now" and dead-after still count
 	// cycles that were decided, not cycles that were only measured.
@@ -112,7 +219,7 @@ func (s *Server) listFailoverTick(ctx context.Context) {
 		}
 	}()
 	if s.applyInProgress.Load() || !s.applyMu.TryLock() {
-		return
+		return false
 	}
 	// After the lock is given back: it asks the core, which may take its time (listdns.go).
 	var follow func()
@@ -131,7 +238,7 @@ func (s *Server) listFailoverTick(ctx context.Context) {
 	// Re-read under the lock: the routing switch holds applyMu while it turns routing off, so a pass
 	// that passed the check above just before it may only now get the lock.
 	if s.routingIsOff() {
-		return
+		return true
 	}
 	// The tables the router holds are numbered by the APPLIED plan, not the saved profile. Recompiling
 	// the saved profile here elected by the wrong numbers whenever an edit was pending: an unapplied
@@ -140,7 +247,7 @@ func (s *Server) listFailoverTick(ctx context.Context) {
 	// its list fell through to the provider when the member died.
 	plan, profile := s.supervisedKernelPlan()
 	if plan == nil {
-		return
+		return true
 	}
 	io := s.tableIO()
 	// One read per family serves both halves below, and a table that could not be read is not an
@@ -150,7 +257,7 @@ func (s *Server) listFailoverTick(ctx context.Context) {
 	// cannot be read is left alone.
 	live4, ok := s.liveTableDefaults(ctx, false)
 	if !ok {
-		return
+		return false
 	}
 	live := map[bool]map[int]string{false: live4}
 	follow = func() { s.followListExits(outer, plan, profile, live[false]) }
@@ -171,9 +278,11 @@ func (s *Server) listFailoverTick(ctx context.Context) {
 	// OpenWrt. legacyListFailover stays only for a record that names no kernel plan of either kind,
 	// which supervisedKernelPlan above already refused.
 	if !s.kernelElectionPlatform() {
-		s.legacyListFailover(ctx, plan, profile, io, live)
+		if elect {
+			s.legacyListFailover(ctx, plan, profile, io, live)
+		}
 		s.restoreLostTableRoutes(ctx, plan, profile, live)
-		return
+		return true
 	}
 	ifaceOf := kernelIfaceByEndpoint(profile, s.appliedKernelDevices())
 	units := kernelUnitsFrom(plan, profile, ifaceOf)
@@ -187,7 +296,10 @@ func (s *Server) listFailoverTick(ctx context.Context) {
 	s.attachThroughput(units) // the last successful samples, for the units that elect by them
 	routes := &kernelTableRoutes{s: s, ctx: ctx, io: io, live: live}
 	elector := s.kernelElector()
-	evs := elector.Tick(units, s.fastestMerge(probes, groupKeys), s.monitor, routes, now)
+	var evs []failover.UnitEvent
+	if elect {
+		evs = elector.Tick(units, s.fastestMerge(probes, groupKeys), s.monitor, routes, now)
+	}
 	decided = true
 	s.onFastestEvents(units, evs, plan, profile)
 	if len(fresh) > 0 {
@@ -203,28 +315,29 @@ func (s *Server) listFailoverTick(ctx context.Context) {
 		}
 		u := unitByTable(units, ev)
 		log.Printf("list failover: %s (table %d) %s -> %s: %s (%s)", u.Name, u.Key.Table, orNone(ev.FromIface), ev.ToIface, ev.Reason, ev.Detail)
-		// The event names exits, as every other switch does: a chat that read "nwg3 -> nwg5" could not
-		// tell which connection that was. A device no member owns keeps its name.
-		from, to := orNone(ev.FromIface), ev.ToIface
-		if profile.GroupByID(u.Group) != nil {
-			exits := model.Group{Members: u.Candidates} // the unit's own candidates: nested members too
-			if m := memberOnLink(exits, ifaceOf, ev.FromIface); m != "" {
-				from = m
-			}
-			if m := memberOnLink(exits, ifaceOf, ev.ToIface); m != "" {
-				to = m
-			}
-		}
-		s.monitor.RecordSwitch(u.Group, u.Name, from, to)
+		s.recordUnitSwitch(u, profile, ifaceOf, ev.FromIface, ev.ToIface)
 	}
 	// A table whose device went away and came back is empty, and nobody was electable: seeded as an Apply
 	// seeds it (failover.TableElector.Reseed). The large lists' routes went with the device too.
 	if back := elector.Reseed(units, routes, io.up); len(back) > 0 {
 		for _, u := range back {
-			log.Printf("list failover: %s (table %d) held no route (its tunnel's device went away or down); %s put back", u.Name, u.Key.Table, routes.live[false][u.Key.Table])
+			now := routes.live[false][u.Key.Table]
+			log.Printf("list failover: %s (table %d) held no route (its tunnel's device went away or down); %s put back", u.Name, u.Key.Table, now)
+			// Another member than before is a switch like an elected one, and nothing else would tell of it.
+			if was := s.unitHeld[u.Key.Owner]; u.List == nil && was != "" && was != now {
+				s.recordUnitSwitch(u, profile, ifaceOf, was, now)
+			}
 		}
 		if err := s.syncRoutedTables(ctx, plan); err != nil {
 			log.Printf("fast path: %v", err)
+		}
+	}
+	for _, u := range units {
+		if dev := routes.live[false][u.Key.Table]; dev != "" {
+			if s.unitHeld == nil {
+				s.unitHeld = map[string]string{}
+			}
+			s.unitHeld[u.Key.Owner] = dev
 		}
 	}
 	// Both families follow one election. Moving only v4 left marked v6 on the dead member: into the
@@ -232,6 +345,24 @@ func (s *Server) listFailoverTick(ctx context.Context) {
 	// the WAN after the member came back, because nothing re-seeded a group's v6 table.
 	routes.syncV6(units)
 	s.restoreLostTableRoutes(ctx, plan, profile, live)
+	return true
+}
+
+// recordUnitSwitch logs that a group's table moved from one device to another. The event names exits, as
+// every other switch does: a chat that read "nwg3 -> nwg5" could not tell which connection that was. A
+// device no member owns keeps its name.
+func (s *Server) recordUnitSwitch(u failover.TableUnit, profile *model.Profile, ifaceOf map[string]string, fromIface, toIface string) {
+	from, to := orNone(fromIface), toIface
+	if profile.GroupByID(u.Group) != nil {
+		exits := model.Group{Members: u.Candidates} // the unit's own candidates: nested members too
+		if m := memberOnLink(exits, ifaceOf, fromIface); m != "" {
+			from = m
+		}
+		if m := memberOnLink(exits, ifaceOf, toIface); m != "" {
+			to = m
+		}
+	}
+	s.monitor.RecordSwitch(u.Group, u.Name, from, to)
 }
 
 // supervisedKernelPlan is the kernel plan the router holds, with the profile it was compiled from:
@@ -542,11 +673,18 @@ func (s *Server) kernelElectableMembers() map[string][]string {
 		return nil
 	}
 	profile := s.store.Profile()
-	plan, _, err := pbr.Compile(&profile, s.pbrCompileOptions(s.config()))
+	opts := s.pbrCompileOptions(s.config())
+	opts.Devices = s.openwrtWireGuardDevices(s.config(), &profile)
+	plan, _, err := pbr.Compile(&profile, opts)
 	if err != nil || plan == nil {
 		return nil
 	}
 	ifaceOf := kernelIfaceByEndpoint(&profile, s.appliedKernelDevices())
+	for id, device := range opts.Devices { // a connection saved and not applied yet
+		if ifaceOf[id] == "" {
+			ifaceOf[id] = device
+		}
+	}
 	out := map[string][]string{}
 	for _, egress := range plan.Egresses {
 		if egress.Kind != pbr.EgressInterface || egress.Table == 0 || egress.Core { // the core chooses there
@@ -696,6 +834,37 @@ func kernelGroupMembers(p *model.Profile, g *model.Group) []string {
 	return flatGroupMembers(p.Groups, g)
 }
 
+// openedGroup is g with those members, for the elector.
+func openedGroup(p *model.Profile, g *model.Group) model.Group {
+	flat := *g
+	flat.Members = kernelGroupMembers(p, g)
+	return flat
+}
+
+// reachedMembers is kernelGroupMembers without the "direct" a kill switch holds (model.GroupMembersHeld),
+// for what WayHop sends itself: a download, a question to a resolver.
+func reachedMembers(p *model.Profile, g *model.Group) (out []string) {
+	seen := map[string]bool{}
+	var walk func(*model.Group)
+	walk = func(g *model.Group) {
+		seen[g.ID] = true
+		members, _ := model.GroupMembersHeld(p, g)
+		for _, id := range members {
+			if seen[id] {
+				continue
+			}
+			if sub := p.GroupByID(id); sub != nil {
+				walk(sub)
+				continue
+			}
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	walk(g)
+	return out
+}
+
 // flatGroupMembers is kernelGroupMembers over the groups alone: a member is opened when it names one.
 func flatGroupMembers(groups []model.Group, g *model.Group) []string {
 	byID := make(map[string]*model.Group, len(groups))
@@ -742,8 +911,7 @@ func listFailoverTables(plan *pbr.Plan, profile *model.Profile, ifaceOf map[stri
 		if group == nil {
 			continue // an endpoint egress has one interface and nothing to elect between
 		}
-		flat := *group
-		flat.Members = kernelGroupMembers(profile, group)
+		flat := openedGroup(profile, group)
 		for _, id := range flat.Members {
 			if ifaceOf[id] != "" {
 				out = append(out, listFailoverTable{Group: flat, Table: egress.Table, Iface: egress.Iface})

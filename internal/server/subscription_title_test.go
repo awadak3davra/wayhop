@@ -1,8 +1,11 @@
 package server
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"testing"
 )
 
@@ -70,5 +73,33 @@ func TestSubscriptionTitle_RawHeader(t *testing.T) {
 	h.Set("Profile-Title", "Tokyo Edge")
 	if got := subscriptionTitle(h); got != "Tokyo Edge" {
 		t.Errorf("raw Profile-Title = %q, want %q", got, "Tokyo Edge")
+	}
+}
+
+// The subscription is stored by the address inside an app's link, so the refresh and a later import of
+// the plain address both find it.
+func TestSubscriptionFromAnAppLink(t *testing.T) {
+	far := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/s" && r.URL.Query().Get("token") == "1" {
+			_, _ = w.Write([]byte("trojan://pw@h.example:443#Berlin\n"))
+		}
+	}))
+	defer far.Close()
+	s := cfgFileServer(t)
+	s.allowInternalFetch = true
+	addr := far.URL + "/s?token=1"
+	for _, link := range []string{"happ://add/" + addr + "#x", "sing-box://import-remote-profile?url=" + url.QueryEscape(addr), " " + addr + " "} {
+		b, _ := json.Marshal(map[string]any{"url": link, "sub": "new"})
+		w := opshandlers_post(s.handleSubscription, "/api/subscription", string(b))
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "Berlin") {
+			t.Fatalf("%q: %d %s", link, w.Code, w.Body)
+		}
+		if c := s.config(); c.Subscription.URL != addr || len(c.MoreSubscriptions) != 0 {
+			t.Errorf("%q: stored %q and %d more", link, c.Subscription.URL, len(c.MoreSubscriptions))
+		}
+	}
+	w := opshandlers_post(s.handleSubscription, "/api/subscription", `{"url":"happ://crypt4/AAAA","sub":"new"}`)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "encrypted for one app") {
+		t.Errorf("%d %s", w.Code, w.Body)
 	}
 }

@@ -143,3 +143,35 @@ func TestReseedRefused(t *testing.T) {
 		t.Errorf("nil elector reseeded %+v", got)
 	}
 }
+
+// A tunnel can go down in the seconds between an Apply and the first Tick after it. A group's table is
+// filled then too; a list may be one that keeps its table empty, which only a Tick finds out.
+func TestReseedBeforeTheFirstTick(t *testing.T) {
+	group := TableUnit{Key: UnitKey{Table: 152, Owner: "grp"}, Policy: PolicyOrdered, Candidates: []string{"a", "b"},
+		Iface: map[string]string{"a": "nwg1", "b": "nwg3"}}
+	list := group
+	list.Key, list.List = UnitKey{Table: 160, Owner: "list"}, &ListPolicy{OnAllDown: "block"}
+	routes := &fakeTables{held: map[int]string{152: "", 160: ""}}
+	e := NewTableElector()
+	onlyB := func(iface string) bool { return iface == "nwg3" }
+	if got := e.Reseed([]TableUnit{group, list}, routes, onlyB); len(got) != 1 || routes.held[152] != "nwg3" || routes.held[160] != "" {
+		t.Errorf("seeded %d units, tables %v", len(got), routes.held)
+	}
+	if got := e.States(); len(got) != 0 {
+		t.Errorf("a state was made up for a unit no Tick has seen: %+v", got)
+	}
+}
+
+// A tunnel whose device is down is not a choice, whatever its last measurement or the monitor says: on
+// the measurement's word a group moved into it.
+func TestDownLinkIsNeverElected(t *testing.T) {
+	u := TableUnit{Key: UnitKey{Table: 152, Owner: "grp"}, Policy: PolicyOrdered, Candidates: []string{"a", "b"},
+		Iface: map[string]string{"a": "nwg1", "b": "nwg3"}, Targets: []string{"t"}, LinkDown: map[string]bool{"a": true}}
+	health, ms := HealthFor(u, map[ProbeKey]ProbeResult{
+		{Iface: "nwg1", Target: "t"}: {Ran: true, Attempts: 1, Successes: 1, MedianMs: 10},
+		{Iface: "nwg3", Target: "t"}: {Ran: true, Attempts: 1, Successes: 1, MedianMs: 90},
+	}, nil, 1)
+	if health[0].Alive || ms["a"].Alive || !health[1].Alive {
+		t.Errorf("health %+v, measurements %+v", health, ms)
+	}
+}

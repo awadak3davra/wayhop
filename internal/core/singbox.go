@@ -33,7 +33,9 @@ type SingBox struct {
 	closed    bool          // Shutdown was called — the supervisor is done for this process's lifetime; no new spawn
 	startedAt time.Time
 	exitErr   error
-	log       *ringLog
+	// cacheBroken: the last run ended over a damaged cache.db (brokencache.go).
+	cacheBroken bool
+	log         *ringLog
 	// preStart runs before every spawn (Start, Reload, the watchdog's restart): it puts in place the
 	// files the config reads besides itself (the routing lists' local rule-sets). nil does nothing.
 	preStart func() error
@@ -478,13 +480,17 @@ func (s *SingBox) startLocked() error {
 			return fmt.Errorf("prepare sing-box start: %w", err)
 		}
 	}
+	if s.cacheBroken {
+		s.dropCacheLocked()
+	}
 	sweepLeakedLoopTables(filepath.Base(s.bin))
 	before := s.beginRecordLocked()
 	cmd := exec.Command(Located(s.bin), "run", "-c", s.config)
 	dieWithDaemon(cmd) // Linux: the core does not outlive a daemon that dies uncleanly
 	// One writer value for both streams: os/exec then shares a single pipe and a
 	// single copier goroutine for stdout and stderr, so the strip state stays linear.
-	mw := &ansiStripWriter{w: io.MultiWriter(s.log, &courtesyWriter{w: os.Stdout})}
+	cache := &cacheWatch{}
+	mw := &ansiStripWriter{w: io.MultiWriter(s.log, cache, &courtesyWriter{w: os.Stdout})}
 	cmd.Stdout = mw
 	cmd.Stderr = mw
 	if err := cmd.Start(); err != nil {
@@ -500,6 +506,7 @@ func (s *SingBox) startLocked() error {
 		err := cmd.Wait()
 		s.mu.Lock()
 		s.exitErr = err
+		s.cacheBroken = s.cacheBroken || err != nil && cache.seen.Load()
 		s.mu.Unlock()
 		close(done)
 	}()

@@ -23,8 +23,8 @@ import (
 // ("server" | "client"), static_key, key_direction, cipher, data_ciphers ([]string),
 // data_ciphers_fallback, auth, server_name, server_name_type, remote_cert_tls, tls_version_min,
 // mtu, compression, compression_lzo, allow_compression, route_no_pull, auth_user_pass, and for a
-// static-key profile address / peer_address (from ifconfig). Username and
-// password are never in a profile; the connection form collects them.
+// static-key profile address / peer_address (from ifconfig). username and password are written when the
+// profile carries them inline (<auth-user-pass>, OpenVPN 2.7); most do not, and the form collects them.
 
 // ovpnInline are the inline blocks a profile may carry and the param each lands in.
 var ovpnInline = map[string]string{
@@ -82,7 +82,8 @@ func ovpnNetwork(proto string) string {
 }
 
 // What a .ovpn profile can express (sourceFields): the params parseOpenVPN writes, and the inline
-// blocks (ovpnInline). The sign-in (username, password) is never in a profile; the form keeps it.
+// blocks (ovpnInline). The sign-in (username, password) is not listed: a profile with none in it says
+// nothing about the one typed in the form, which stays.
 var openvpnFields = sourceFields{params: append([]string{"network", "servers", "remote_random", "mode", "address",
 	"peer_address", "key_direction", "cipher", "data_ciphers", "data_ciphers_fallback", "auth", "auth_user_pass",
 	"compression", "compression_lzo", "allow_compression", "control_wrap", "control_direction", "mtu",
@@ -104,13 +105,37 @@ func parseOpenVPN(text string) (*model.Endpoint, error) {
 	var remotes []ovpnRemote
 	network, port := "udp", 1194
 	wrap, keyDirection, inlineTag := "", "", ""
+	// A <connection> block is one server with a proto and port of its own; outer* are the profile's.
+	inConn, outerNetwork, outerPort := -1, "", 0
+	settle := func(from int) {
+		for i := from; i < len(remotes); i++ {
+			if remotes[i].port == 0 {
+				remotes[i].port = port
+			}
+			if remotes[i].network == "" {
+				remotes[i].network = network
+			}
+		}
+	}
 	var block strings.Builder
 	for n, raw := range strings.Split(text, "\n") {
 		line := strings.TrimSpace(raw)
 		if inlineTag != "" {
 			if strings.EqualFold(line, "</"+inlineTag+">") {
-				p[ovpnInline[inlineTag]] = strings.TrimSpace(block.String()) + "\n"
+				if inlineTag != "auth-user-pass" {
+					p[ovpnInline[inlineTag]] = strings.TrimSpace(block.String()) + "\n"
+				}
 				switch inlineTag {
+				case "auth-user-pass": // the user name, and on the next line the password unless it is asked for
+					user, password, _ := strings.Cut(strings.TrimSpace(block.String()), "\n")
+					password, _, _ = strings.Cut(password, "\n")
+					p["auth_user_pass"] = true
+					if user != "" {
+						p["username"] = user
+					}
+					if password != "" {
+						p["password"] = password
+					}
 				case "tls-auth":
 					wrap = "tls_auth"
 				case "tls-crypt":
@@ -134,11 +159,23 @@ func parseOpenVPN(text string) (*model.Endpoint, error) {
 			if tag == "pkcs12" {
 				return nil, errors.New("openvpn: " + ovpnRefused["pkcs12"])
 			}
-			if _, ok := ovpnInline[tag]; !ok {
+			if tag == "connection" {
+				if inConn >= 0 {
+					return nil, fmt.Errorf("openvpn: line %d: <connection> inside another", n+1)
+				}
+				inConn, outerNetwork, outerPort = len(remotes), network, port
+				continue
+			}
+			if _, ok := ovpnInline[tag]; !ok && tag != "auth-user-pass" {
 				return nil, fmt.Errorf("openvpn: line %d: inline <%s> is not supported", n+1, tag)
 			}
 			inlineTag = tag
 			block.Reset()
+			continue
+		}
+		if inConn >= 0 && strings.EqualFold(line, "</connection>") {
+			settle(inConn)
+			inConn, network, port = -1, outerNetwork, outerPort
 			continue
 		}
 		f := strings.Fields(line)
@@ -254,20 +291,16 @@ func parseOpenVPN(text string) (*model.Endpoint, error) {
 			p["auth_user_pass"] = true
 		}
 	}
+	if inConn >= 0 && inlineTag == "" {
+		inlineTag = "connection"
+	}
 	if inlineTag != "" {
 		return nil, fmt.Errorf("openvpn: <%s> is never closed", inlineTag)
 	}
 	if len(remotes) == 0 {
 		return nil, errors.New("openvpn: the profile has no remote")
 	}
-	for i := range remotes {
-		if remotes[i].port == 0 {
-			remotes[i].port = port
-		}
-		if remotes[i].network == "" {
-			remotes[i].network = network
-		}
-	}
+	settle(0)
 	if p["mode"] == "static_key" {
 		if _, ok := p["static_key"]; !ok {
 			return nil, errors.New("openvpn: a static-key profile needs its key inline (<secret>)")

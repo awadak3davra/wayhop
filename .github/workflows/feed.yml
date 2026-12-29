@@ -126,7 +126,8 @@ jobs:
               echo "::error::refusing to publish a feed built with no traceable identity: ${info}"; exit 1 ;;
           esac
           ld="-s -w $info"
-          build() { GOARCH="$2" GOMIPS="${3:-}" GOARM="${4:-}" go build -trimpath \
+          GOOS= GOARCH= go run ./web/pack  # the panel, compressed, for -tags packed_ui
+          build() { GOARCH="$2" GOMIPS="${3:-}" GOARM="${4:-}" go build -trimpath -tags packed_ui \
             -ldflags "$ld" -o "bins/wayhop-$1" ./cmd/wayhop; }
           build mipsle mipsle softfloat
           build mips   mips   softfloat

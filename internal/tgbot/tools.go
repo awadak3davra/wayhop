@@ -115,9 +115,13 @@ func (v view) Trace(tr Trace, s Status) (string, *Keyboard) {
 		}
 	}
 	kb := &Keyboard{Rows: [][]InlineButton{
+		{btn(v.t("b.doctor"), cbDoctor+v.ref(tr.Target))},
 		{btn(v.t("b.again"), cbRouteAg+v.ref(tr.Target)), btn(v.t("b.route.other"), cbRoute)},
 		{btn(v.t("b.status"), cbStatus)},
 	}}
+	if v.config {
+		kb.Rows = append(kb.Rows[:1:1], append([][]InlineButton{{btn(v.t("b.via"), cbPage+"via:s:"+v.ref(tr.Target))}}, kb.Rows[1:]...)...)
+	}
 	return strings.TrimRight(b.String(), "\n"), kb
 }
 
@@ -339,10 +343,14 @@ func (v view) Lookup(l LookupResult) string {
 
 // More is the tools menu under the status. Owners also get the way into Maintenance.
 func (v view) More() (string, *Keyboard) {
-	rows := [][]InlineButton{
-		{btn(v.t("b.route"), cbRoute), btn(v.t("b.devices"), cbDevices)},
-		{btn(v.t("b.diag"), cbDiag), btn(v.t("b.summary"), cbSummary)},
+	var rows [][]InlineButton
+	if v.config {
+		rows = append(rows, []InlineButton{btn(v.t("b.settings"), cbPage+"menu"), btn(v.t("b.addconn"), cbPage+"add")})
 	}
+	rows = append(rows,
+		[]InlineButton{btn(v.t("b.route"), cbRoute), btn(v.t("b.devices"), cbDevices)},
+		[]InlineButton{btn(v.t("b.diag"), cbDiag), btn(v.t("b.summary"), cbSummary)},
+	)
 	own := []InlineButton{btn(v.t("b.alerts"), cbAlertsMenu)}
 	if v.role == roleOwner {
 		own = append(own, btn(v.t("b.speed"), cbAsk+actSpeed))

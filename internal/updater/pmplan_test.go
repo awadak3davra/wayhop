@@ -225,6 +225,25 @@ func TestPlanPM_Remove_And_Upgrade_Argv(t *testing.T) {
 	}
 }
 
+// A core added from a downloaded .apk, or put back to an older build from the panel, is kept there by apk:
+// "apk upgrade" then changes nothing, exits 0, and the page called that done.
+func TestPlanPM_UpgradeOfAKeptPackage(t *testing.T) {
+	const up = "apk upgrade --force-missing-repositories sing-box"
+	u, e, r, _ := apkBox(t, map[string]string{"apk add sing-box": "OK: 76.6 MiB in 189 packages", up: "(1/1) Upgrading sing-box"})
+	u.pm.Kept = func(pkg string) bool { return pkg == "sing-box" }
+	p := u.PlanPM(context.Background(), e, PlanUpgrade, "")
+	if !p.Runnable() || p.DeletesInstalled() || joinSteps(p.Steps) != "apk add sing-box && "+up || !sameArgv(p.Argv, p.Steps[0]) {
+		t.Fatalf("plan = %+v", p)
+	}
+	if p.Effect != "" {
+		t.Errorf("the first command's own effect stands for the plan's: %q", p.Effect)
+	}
+	out, _, err := u.ExecutePM(context.Background(), e, PlanUpgrade, "", p)
+	if err != nil || !strings.Contains(out, "Upgrading sing-box") || !r.ran("add") || !r.ran("upgrade") {
+		t.Fatalf("%v, %q, ran %v", err, out, r.seen)
+	}
+}
+
 // A plan is shown to a human and then run. Between those two moments the box can change — another
 // process installs something, the ownership answer moves. Executing the command the operator read
 // rather than the one that is now correct is the failure this guards.

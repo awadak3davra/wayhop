@@ -73,6 +73,7 @@ func TestProbeOne_HoldsADownResultDuringALocalFault(t *testing.T) {
 	f.up.Store(true)
 	m := NewMonitor(f.client(t), health_newStore(t, manyDeadProfile(0, 3)), nil, false)
 	m.timeoutMS = 100
+	askAll(m)
 	ctx := context.Background()
 	m.tick(ctx)
 	f.up.Store(false)

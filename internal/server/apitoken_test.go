@@ -273,7 +273,7 @@ func TestReadTokenSeesNoSecret(t *testing.T) {
 	// The same secrets in what leaves the panel without it: the file for a report, the bot's messages
 	// (built from these answers), and the log written meanwhile.
 	bot, ctx := tgBackend{s}, context.Background()
-	for what, v := range map[string]any{"the support bundle": s.buildSupportBundle(), "the bot's status": bot.Status(ctx),
+	for what, v := range map[string]any{"the support bundle": s.buildSupportBundle(ctx, nil), "the bot's status": bot.Status(ctx),
 		"the bot's alerts": bot.Pulse(ctx), "the bot's events": bot.Events(50), "the bot's checks": bot.Diagnose(ctx), "the log": logged.String()} {
 		text, err := json.Marshal(v)
 		if err != nil {

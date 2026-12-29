@@ -49,13 +49,22 @@ func looksLikeClash(text string) bool {
 		return false
 	}
 	for _, ln := range strings.Split(text, "\n") {
-		// Top-level key: flush-left, no leading indentation. Accepts `proxies:`
-		// and the trailing-content forms `proxies: []` / `proxies:  # comment`.
-		if indentOf(ln) == 0 && strings.HasPrefix(strings.TrimRight(ln, " \t\r"), "proxies:") {
+		if _, ok := proxiesKey(ln); ok {
 			return true
 		}
 	}
 	return false
+}
+
+// proxiesKey reports whether a line is the top-level `proxies:` key, flush left and quoted or not, and
+// returns what stands after it: nothing, a list (`proxies: []`) or a comment.
+func proxiesKey(ln string) (rest string, ok bool) {
+	for _, key := range []string{"proxies:", `"proxies":`, "'proxies':"} {
+		if rest, ok = strings.CutPrefix(ln, key); ok {
+			return strings.TrimSpace(rest), true
+		}
+	}
+	return "", false
 }
 
 // isURLScheme reports whether s is a valid RFC-3986 URI scheme
@@ -225,33 +234,31 @@ const clashBadEntry = "\x00bad"
 // (a non-indented, non-blank line after the block began).
 func extractProxies(text string) ([]proxyMap, error) {
 	lines := strings.Split(text, "\n")
-	// Find the proxies: key and its indentation.
+	// Find the proxies: key.
 	start := -1
-	keyIndent := 0
 	for i, ln := range lines {
-		t := strings.TrimSpace(ln)
-		if t == "" || strings.HasPrefix(t, "#") {
+		rest, ok := proxiesKey(ln)
+		if !ok {
 			continue
 		}
-		ind := indentOf(ln)
-		if ind == 0 && (t == "proxies:" || strings.HasPrefix(t, "proxies:")) {
-			// Inline-on-the-key form: `proxies: [{...}, {...}]`.
-			rest := strings.TrimSpace(strings.TrimPrefix(t, "proxies:"))
-			if strings.HasPrefix(rest, "[") {
-				return parseInlineSeq(rest)
+		// Inline-on-the-key form: `proxies: [{...}, {...}]`, on one line or on several.
+		if strings.HasPrefix(rest, "[") {
+			seq, _, ok := foldYAML(stripInlineComment(rest), lines[i+1:])
+			if !ok {
+				seq = stripInlineComment(rest) // one entry that never closes is told of alone
 			}
-			start = i + 1
-			keyIndent = ind
-			break
+			return parseInlineSeq(seq)
 		}
+		start = i + 1
+		break
 	}
 	if start < 0 {
 		return nil, fmt.Errorf("no top-level proxies: key")
 	}
 
 	var out []proxyMap
-	// cur holds the raw (untrimmed) lines of the current block-style proxy so the
-	// block parser can use indentation to resolve nested *-opts mappings.
+	// cur holds the raw (untrimmed) lines of the current proxy: the block parser needs the indentation to
+	// resolve nested *-opts mappings, and a flow mapping may go on over several lines.
 	var cur []string
 	size := 0 // of cur
 	flush := func() error {
@@ -263,14 +270,11 @@ func extractProxies(text string) ([]proxyMap, error) {
 			out = append(out, proxyMap{clashBadEntry: errEntryTooLong.Error()})
 			return nil
 		}
-		pm, err := parseBlockProxy(cur)
-		cur = nil
-		if err != nil {
-			return err
+		pm, err := parseEntry(cur)
+		if cur = nil; err != nil {
+			pm = proxyMap{clashBadEntry: err.Error()}
 		}
-		if pm != nil {
-			out = append(out, pm)
-		}
+		out = append(out, pm)
 		return nil
 	}
 
@@ -287,15 +291,20 @@ func extractProxies(text string) ([]proxyMap, error) {
 	for _, ln := range lines[start:] {
 		t := strings.TrimSpace(ln)
 		if t == "" || strings.HasPrefix(t, "#") {
+			// Kept for the entry around it: inside a quoted value it is a part of the text. Not counted
+			// as the entry's length, which a long comment after it is not.
+			if len(cur) > 0 {
+				cur = append(cur, ln)
+			}
 			continue
 		}
-		ind := indentOf(ln)
+		dash := strings.IndexByte(ln, '-')
 		// A non-indented line after the block began ends the proxies section
-		// (the next top-level key, e.g. `proxy-groups:` / `rules:`).
-		if ind <= keyIndent {
+		// (the next top-level key, e.g. `proxy-groups:` / `rules:`). The entries themselves may
+		// stand flush left, under the key: PyYAML and go-yaml v2 write every list so.
+		if indentOf(ln) == 0 && !isSeqItem(t) {
 			break
 		}
-		dash := strings.IndexByte(ln, '-')
 		// A new proxy entry: a seq item whose dash sits at the proxy-list column
 		// (or the first seq item, which establishes that column).
 		if isSeqItem(t) && (proxyDash < 0 || dash == proxyDash) {
@@ -309,26 +318,14 @@ func extractProxies(text string) ([]proxyMap, error) {
 			if len(out) >= maxEntries {
 				return nil, errTooManyEntries
 			}
-			item := strings.TrimSpace(ln[dash+1:])
-			// Strip a trailing inline comment (e.g. `- {...}  # node name`) so the
-			// flow-mapping `}`-suffix check and the block field below see clean
-			// text. stripInlineComment respects quotes/braces, so a `#` inside the
-			// mapping survives.
-			item = strings.TrimSpace(stripInlineComment(item))
-			if strings.HasPrefix(item, "{") {
-				// Flow-style on the dash line.
-				pm, err := parseFlowEntry(item)
-				if err != nil {
-					pm = proxyMap{clashBadEntry: err.Error()}
-				}
-				out = append(out, pm)
+			item := ln[dash+1:]
+			if v, _, _ := yamlValue(item); strings.HasPrefix(v, "{") {
+				cur, size = []string{v}, len(v) // flow style on the dash line
 				continue
 			}
-			// Block-style: keep the first field with an indentation that places it
-			// just after the dash. We synthesize a column so the block parser sees
-			// the dash-line field at the shallowest level, and deeper fields nest
-			// under it. The dash column + 2 ("- " width) is the field's real column.
-			cur, size = []string{strings.Repeat(" ", dash+2) + item}, dash+len(item)
+			// Block style: the first field keeps its own column, with a space for the dash. A
+			// writer that indents by 4 leaves three spaces after it, and its fields line up there.
+			cur, size = []string{strings.Repeat(" ", dash+1) + item}, dash+len(item)
 			continue
 		}
 		// Continuation field of the current block proxy — keep raw indentation.
@@ -385,9 +382,27 @@ func parseBlockProxy(lines []string) (proxyMap, error) {
 		indent int
 		prefix string
 	}
-	for _, raw := range lines {
-		ind := indentOf(raw)
-		ln := strings.TrimSpace(raw)
+	unclosed := false // a value whose quote or bracket never closes is read as it stands, and looked for once
+	for i := 0; i < len(lines); i++ {
+		ind := indentOf(lines[i])
+		ln := strings.TrimSpace(lines[i])
+		// whole is a value with the lines after this one that belong to it.
+		whole := func(val string) string {
+			v, _, _ := yamlValue(val)
+			used := 0
+			switch {
+			case v == "" || v[0] == '|' || v[0] == '>':
+			case strings.IndexByte("\"'{[", v[0]) < 0:
+				val, used = foldPlain(val, lines[i+1:], ind)
+			case !unclosed:
+				text, n, ok := foldYAML(v, lines[i+1:])
+				if unclosed = !ok; ok && n > 0 {
+					val, used = text, n
+				}
+			}
+			i += used
+			return val
+		}
 		if ln == "" || strings.HasPrefix(ln, "#") {
 			continue
 		}
@@ -405,7 +420,11 @@ func parseBlockProxy(lines []string) (proxyMap, error) {
 		// append it to the opener's key as a CSV scalar so splitCSV reads it like
 		// the inline `alpn: [h3, h2]` form. (alpn is the only list field we map.)
 		if seq && len(stack) > 0 {
-			item := unquote(strings.TrimSpace(ln[strings.IndexByte(ln, '-')+1:]))
+			item, _, alias := yamlValue(whole(strings.TrimSpace(stripInlineComment(ln[1:]))))
+			if alias {
+				return nil, errClashAlias
+			}
+			item = unquote(item)
 			k := stack[len(stack)-1].prefix
 			if pm[k] == "" {
 				pm[k] = item
@@ -428,7 +447,7 @@ func parseBlockProxy(lines []string) (proxyMap, error) {
 		if prefix != "" {
 			dotted = prefix + "." + key
 		}
-		if val == "" {
+		if v, _, _ := yamlValue(val); v == "" {
 			// Mapping opener — push a frame for its children.
 			stack = append(stack, struct {
 				indent int
@@ -436,9 +455,10 @@ func parseBlockProxy(lines []string) (proxyMap, error) {
 			}{indent: ind, prefix: dotted})
 			continue
 		}
-		if strings.HasPrefix(val, "{") {
+		val = whole(val)
+		if v, _, _ := yamlValue(val); strings.HasPrefix(v, "{") {
 			// Inline nested mapping, e.g. headers: {Host: a}. Fold its fields.
-			sub, err := parseFlowMapping(val)
+			sub, err := parseFlowMapping(v)
 			if err != nil {
 				return nil, fmt.Errorf("nested %q: %w", key, err)
 			}
@@ -447,9 +467,25 @@ func parseBlockProxy(lines []string) (proxyMap, error) {
 			}
 			continue
 		}
-		pm[dotted] = unquote(val)
+		if err := pm.setYAML(dotted, val); err != nil {
+			return nil, err
+		}
 	}
 	return pm, nil
+}
+
+// parseEntry reads one entry of the list from its lines: a flow mapping, which may go on over several, or
+// a block one.
+func parseEntry(lines []string) (proxyMap, error) {
+	if !strings.HasPrefix(lines[0], "{") {
+		return parseBlockProxy(lines)
+	}
+	// Alone on its line, only its comment goes (`- {...}  # node name`): a `#` inside it stays.
+	text, _, ok := foldYAML(stripInlineComment(lines[0]), lines[1:])
+	if !ok {
+		text = lines[0] // for its error
+	}
+	return parseFlowEntry(text)
 }
 
 // parseFlowEntry is parseFlowMapping for a whole proxy, which has a length it cannot pass.
@@ -508,16 +544,17 @@ func foldFlowMapping(s, prefix string, pm proxyMap, depth int) error {
 		if prefix != "" {
 			dotted = prefix + "." + key
 		}
-		val = strings.TrimSpace(val)
-		switch {
-		case strings.HasPrefix(val, "{"):
-			if err := foldFlowMapping(val, dotted, pm, depth+1); err != nil {
+		switch v, _, _ := yamlValue(val); {
+		case strings.HasPrefix(v, "{"):
+			if err := foldFlowMapping(v, dotted, pm, depth+1); err != nil {
 				return err
 			}
-		case val == "":
+		case v == "":
 			// empty mapping value; ignore
 		default:
-			pm[dotted] = unquote(val)
+			if err := pm.setYAML(dotted, val); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -537,9 +574,11 @@ func proxyToEndpoint(p proxyMap) (*model.Endpoint, error) {
 		return nil, fmt.Errorf("missing server")
 	}
 	port := atoiDefault(p["port"], 0)
-	// Bound the port at the import boundary (mirrors model/validate.go's 1-65535). The store persist
-	// path does NOT re-validate, so an out-of-range port (70000, -1) would otherwise be accepted here,
-	// durably persisted, and then FATAL every future Apply until the endpoint is manually removed.
+	if typ == "hysteria2" || typ == "hy2" {
+		port = hopPort(port, util.FirstNonEmpty(p["ports"], p["mport"]))
+	}
+	// Bound the port at the import boundary (mirrors model/validate.go's 1-65535): the store refuses
+	// one out of range (70000, -1) together with every other entry of the same import.
 	if port < 1 || port > 65535 {
 		return nil, fmt.Errorf("port %d out of range (must be 1-65535)", port)
 	}
@@ -1024,42 +1063,20 @@ func isSeqItem(t string) bool {
 // braces/brackets/quotes so a colon inside a flow value or quoted string doesn't
 // split early). The key is unquoted/trimmed; the value is returned trimmed but
 // NOT unquoted (callers decide, since a flow value must keep its braces).
+//
+// A colon separates them only when a space or the end of the line follows it (YAML's rule), so
+// "http://x" inside a bare value does not split; after a quoted key it does without one, as JSON is
+// written. A trailing inline comment (`port: 8388 # the port`) is not part of the value.
 func splitYAMLKV(s string) (key, val string, ok bool) {
-	depth := 0
-	var quote byte
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if quote != 0 {
-			if c == quote {
-				quote = 0
-			}
-			continue
+	var y yamlScan
+	for i := 0; i < len(s); {
+		quoted := y.ended
+		n, plain := y.next(s, i)
+		if plain && s[i] == ':' && y.depth == 0 && (quoted || i+1 >= len(s) || s[i+1] == ' ' || s[i+1] == '\t') {
+			val := strings.TrimSpace(stripInlineComment(strings.TrimSpace(s[i+1:])))
+			return unquote(strings.TrimSpace(s[:i])), val, true
 		}
-		switch c {
-		case '"', '\'':
-			quote = c
-		case '{', '[':
-			depth++
-		case '}', ']':
-			if depth > 0 {
-				depth--
-			}
-		case ':':
-			if depth == 0 {
-				// A colon is a key/value separator only when followed by a
-				// space or end-of-line (YAML rule) — so "http://x" inside a
-				// bare value doesn't split. Since we cut on the FIRST such
-				// colon and keys never contain "://", this is safe.
-				if i+1 >= len(s) || s[i+1] == ' ' || s[i+1] == '\t' {
-					// Strip a trailing inline comment from the value (e.g.
-					// `port: 8388 # the port`) before returning; the key can't
-					// carry one. stripInlineComment respects quotes/braces so a
-					// `#` inside a flow value or a quoted string survives.
-					val := strings.TrimSpace(stripInlineComment(strings.TrimSpace(s[i+1:])))
-					return unquote(strings.TrimSpace(s[:i])), val, true
-				}
-			}
-		}
+		i += n
 	}
 	return "", "", false
 }
@@ -1074,7 +1091,7 @@ func clashList(v string) []string {
 	}
 	var out []string
 	for _, part := range splitTopLevel(v, ',') {
-		part = strings.Trim(strings.TrimSpace(part), `"'`)
+		part = unquote(part)
 		if part != "" {
 			out = append(out, part)
 		}
@@ -1088,30 +1105,13 @@ func clashList(v string) []string {
 // of an unquoted value, e.g. a fragment or a password) or one inside quotes /
 // braces is preserved. The quote/depth bookkeeping mirrors splitTopLevel.
 func stripInlineComment(s string) string {
-	depth := 0
-	var quote byte
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if quote != 0 {
-			if c == quote {
-				quote = 0
-			}
-			continue
+	var y yamlScan
+	for i := 0; i < len(s); {
+		if s[i] == '#' && y.closed() && i > 0 && (s[i-1] == ' ' || s[i-1] == '\t') {
+			return strings.TrimRight(s[:i], " \t")
 		}
-		switch c {
-		case '"', '\'':
-			quote = c
-		case '{', '[':
-			depth++
-		case '}', ']':
-			if depth > 0 {
-				depth--
-			}
-		case '#':
-			if depth == 0 && i > 0 && (s[i-1] == ' ' || s[i-1] == '\t') {
-				return strings.TrimRight(s[:i], " \t")
-			}
-		}
+		n, _ := y.next(s, i)
+		i += n
 	}
 	return s
 }
@@ -1128,45 +1128,27 @@ func joinListElems(v string) string {
 	return v
 }
 
-// splitTopLevel splits s on sep, but only at brace/bracket depth 0 and outside
-// quotes — so a nested flow mapping `{a: {b: c}, d: e}` splits into two pairs.
+// splitTopLevel splits the inside of a flow mapping or sequence on sep, but only at bracket depth 0 and
+// outside quotes — so a nested flow mapping `{a: {b: c}, d: e}` splits into two pairs.
 func splitTopLevel(s string, sep byte) []string { return splitTopLevelMax(s, sep, 0) }
 
 // splitTopLevelMax is splitTopLevel that stops at max parts and returns the rest as one more (0 = all).
 func splitTopLevelMax(s string, sep byte, max int) []string {
 	var out []string
-	depth := 0
-	var quote byte
+	y := yamlScan{flow: true}
 	start := 0
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if quote != 0 {
-			if c == quote {
-				quote = 0
-			}
-			continue
-		}
-		switch c {
-		case '"', '\'':
-			quote = c
-		case '{', '[':
-			depth++
-		case '}', ']':
-			if depth > 0 {
-				depth--
-			}
-		case sep:
-			if depth == 0 {
-				out = append(out, s[start:i])
-				start = i + 1
-				if max > 0 && len(out) >= max {
-					return append(out, s[start:])
-				}
+	for i := 0; i < len(s); {
+		n, plain := y.next(s, i)
+		if plain && s[i] == sep && y.depth == 0 {
+			out = append(out, s[start:i])
+			start = i + 1
+			if max > 0 && len(out) >= max {
+				return append(out, s[start:])
 			}
 		}
+		i += n
 	}
-	out = append(out, s[start:])
-	return out
+	return append(out, s[start:])
 }
 
 // unquote strips a single matching pair of surrounding single/double quotes, trims whitespace, and
@@ -1189,9 +1171,8 @@ func unquote(s string) string {
 	return s
 }
 
-// yamlUnescapeDouble decodes the escape sequences a YAML double-quoted scalar carries — at minimum
-// the set the exporter's yamlScalar emits (\\ \" \n \t) plus the other common ones (\r \0 \/). An
-// unknown escape is kept verbatim (backslash + char) rather than dropped, so no data is lost.
+// yamlUnescapeDouble decodes the escape sequences of a YAML double-quoted scalar (yamlEscape). An unknown
+// one is kept verbatim (backslash + char) rather than dropped, so no data is lost.
 func yamlUnescapeDouble(s string) string {
 	if !strings.Contains(s, "\\") {
 		return s
@@ -1204,25 +1185,12 @@ func yamlUnescapeDouble(s string) string {
 			continue
 		}
 		i++
-		switch s[i] {
-		case 'n':
-			b.WriteByte('\n')
-		case 't':
-			b.WriteByte('\t')
-		case 'r':
-			b.WriteByte('\r')
-		case '0':
-			b.WriteByte(0)
-		case '"':
-			b.WriteByte('"')
-		case '\\':
-			b.WriteByte('\\')
-		case '/':
-			b.WriteByte('/')
-		default:
-			b.WriteByte('\\')
-			b.WriteByte(s[i])
+		text, n := yamlEscape(s, i)
+		if n == 0 {
+			text, n = s[i-1:i+1], 1
 		}
+		b.WriteString(text)
+		i += n - 1
 	}
 	return b.String()
 }

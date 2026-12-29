@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -60,6 +61,9 @@ type Capabilities struct {
 	// means probed and nothing found. Native writers fail closed on both: nil is a retryable unknown;
 	// empty is proof the requested handler is absent. Additive.
 	NetifdProtos map[string]bool `json:"netifd_protos,omitempty"`
+	// NetifdUnread are the WireGuard and AmneziaWG handlers that are on the router and that the running
+	// netifd does not know: it reads them only when the network service starts.
+	NetifdUnread []string `json:"netifd_unread,omitempty"`
 	// FirmwareRelease is the firmware's release as the router prints it: KeeneticOS's `release:` line
 	// of `show version`, long (`4.01.C.7.0-0`) or short (`4.1.7`). On KeeneticOS it decides what the
 	// router's own AmneziaWG can carry (KeeneticReleaseAWG): the WireGuard component is older than
@@ -123,9 +127,16 @@ func decideOpenWrt(in hostInputs) Capabilities {
 	lsmod := strings.ToLower(in.lsmod)
 	protos := protoSet(in.netifdProtos)
 	// netifd reads the handlers only when it starts. With wireguard-tools installed after that, an
-	// interface written as proto=wireguard stayed down until the next reboot, while the amneziawg handler
-	// netifd does have carries plain WireGuard (native.*.wireguard falls back to it).
-	if in.netifdLoaded["amneziawg"] && !in.netifdLoaded["wireguard"] {
+	// interface written as proto=wireguard stayed down until the next reboot, so it is not one netifd has;
+	// an amneziawg handler that netifd does have carries plain WireGuard (native.*.wireguard falls back to
+	// it). An unread amneziawg stays, and the Apply review warns of it (server/awgnetifd.go).
+	var unread []string
+	for _, p := range []string{"amneziawg", "wireguard"} {
+		if len(in.netifdLoaded) != 0 && protos[p] && !in.netifdLoaded[p] {
+			unread = append(unread, p)
+		}
+	}
+	if slices.Contains(unread, "wireguard") {
 		delete(protos, "wireguard")
 	}
 
@@ -135,6 +146,7 @@ func decideOpenWrt(in hostInputs) Capabilities {
 		// NetifdProtos is the unwidened truth, which is what a writer must gate on. nil when the
 		// directory could not be read — see the field comment for why that distinction matters.
 		NetifdProtos:    protos,
+		NetifdUnread:    unread,
 		Native:          map[string]bool{},
 		Installable:     map[string]string{},
 		SingboxRequired: append([]string(nil), singboxRequired...),

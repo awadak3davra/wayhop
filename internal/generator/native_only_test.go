@@ -170,11 +170,11 @@ func TestProfileNativeOnly(t *testing.T) {
 			want: false,
 		},
 
-		// Empty / no-enabled-endpoints → NOT native-only (nothing to route).
+		// Empty / no enabled endpoints: none that needs the core.
 		{
 			name: "empty-profile",
 			p:    &model.Profile{},
-			want: false,
+			want: true,
 		},
 		{
 			name: "all-disabled",
@@ -182,7 +182,7 @@ func TestProfileNativeOnly(t *testing.T) {
 				ep("x1", model.EngineExternal, "", false),
 				ep("a1", model.EngineAmneziaWG, model.ProtoAmneziaWG, false),
 			}},
-			want: false,
+			want: true,
 		},
 
 		// Disabled sing-box endpoints are IGNORED: a profile that is native-only among its
@@ -534,6 +534,18 @@ func TestDatapathNativeOnly(t *testing.T) {
 			name: "empty-profile",
 			p:    &model.Profile{},
 			mode: "fast",
+			want: true,
+		},
+		{
+			name: "empty-profile-hybrid",
+			p:    &model.Profile{},
+			mode: "hybrid",
+			want: false,
+		},
+		{
+			name: "empty-profile-default-to-a-tunnel",
+			p:    &model.Profile{Rules: []model.Rule{{ID: "d", Default: true, Outbound: "gone"}}},
+			mode: "fast",
 			want: false,
 		},
 		{
@@ -542,7 +554,7 @@ func TestDatapathNativeOnly(t *testing.T) {
 				ep("x1", model.EngineExternal, "", false),
 			}},
 			mode: "fast",
-			want: false,
+			want: true,
 		},
 		// With ServeClients enabled, sing-box must run to listen on the client DNS port.
 		{

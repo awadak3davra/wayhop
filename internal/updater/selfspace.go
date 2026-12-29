@@ -167,24 +167,20 @@ func selfRefusal(dir string, p selfPlan, oldBytes uint64) error {
 	return fmt.Errorf("%s — free space, or update over SSH", msg)
 }
 
+var hardLink = os.Link // a variable for tests: a file system without hard links
+
 // linkRollback makes exePath.bak the current binary: a hard link where the file system has them (no
 // space: when the new binary is renamed over exePath, the old inode lives on under the .bak name),
 // else a complete copy. Through a temp name either way, so a failure can neither leave a half-written
-// .bak posing as a rollback nor destroy the previous one. The compressed copy it supersedes goes.
+// .bak posing as a rollback nor destroy the previous one. The compressed copy it supersedes goes: so the
+// copy is on the device first, or a power cut right after could leave an empty .bak and no other way back.
 func linkRollback(exePath string) (linked bool, err error) {
 	bakTmp := exePath + ".bak.tmp"
 	_ = os.Remove(bakTmp)
-	if lerr := os.Link(exePath, bakTmp); lerr == nil {
+	if lerr := hardLink(exePath, bakTmp); lerr == nil {
 		linked = true
-	} else {
-		cur, rerr := os.ReadFile(exePath)
-		if rerr != nil {
-			return false, fmt.Errorf("read current binary for rollback backup: %w", rerr)
-		}
-		if werr := os.WriteFile(bakTmp, cur, 0o755); werr != nil {
-			_ = os.Remove(bakTmp)
-			return false, fmt.Errorf("write rollback backup: %w", werr)
-		}
+	} else if cerr := copyVerified(exePath, bakTmp); cerr != nil {
+		return false, fmt.Errorf("write rollback backup: %w", cerr)
 	}
 	if rerr := os.Rename(bakTmp, exePath+".bak"); rerr != nil {
 		_ = os.Remove(bakTmp)

@@ -100,6 +100,48 @@ func TestCompWindow(t *testing.T) {
 	}
 }
 
+// A router whose line was down when the daily check came heard of no update for a day.
+func TestAFailedDailyCheckIsAskedAgainSooner(t *testing.T) {
+	h := newCompHarness(t)
+	asked, down := 0, true
+	h.s.compAuto.check = func(_ context.Context, id string) (compState, error) {
+		if id == "sing-box" {
+			asked++
+		}
+		if down {
+			return compState{}, errors.New("no route")
+		}
+		return compState{Current: "1", Latest: "2", Available: true}, nil
+	}
+	start := h.now
+	at := func(after time.Duration, want int) {
+		t.Helper()
+		h.now = start.Add(after)
+		h.s.compStep(context.Background())
+		if asked != want {
+			t.Fatalf("%v after the start: asked %d times, want %d", after, asked, want)
+		}
+	}
+	at(0, 1)
+	at(59*time.Minute, 1)
+	at(time.Hour, 2)
+	at(2*time.Hour, 2) // the wait doubles
+	at(3*time.Hour, 3)
+	at(7*time.Hour, 4)
+	at(15*time.Hour, 5)
+	at(31*time.Hour, 6)
+	at(54*time.Hour, 6) // and stays at a day
+	at(55*time.Hour, 7)
+	at(78*time.Hour, 7)
+	down = false
+	at(79*time.Hour, 8)
+	if st := h.s.compGet("sing-box"); !st.Available || st.CheckErr != "" || st.Fails != 0 {
+		t.Fatalf("after a good check: %+v", st)
+	}
+	at(80*time.Hour, 8) // a good one stands for a day
+	at(103*time.Hour, 9)
+}
+
 // An install waits outside the window and runs inside it.
 func TestCompStepInstallsOnlyInWindow(t *testing.T) {
 	h := newCompHarness(t)

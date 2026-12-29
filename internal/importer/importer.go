@@ -123,6 +123,16 @@ func Parse(raw string) (*model.Endpoint, error) {
 		return nil, errMASQUE
 	}
 
+	if scheme != "" {
+		inner, err := AppLink(raw)
+		if err != nil {
+			return nil, err
+		}
+		if inner != raw {
+			return Parse(inner)
+		}
+	}
+
 	// wireguard:// private keys are base64 and routinely carry a raw '/' (which url.Parse would
 	// treat as the start of the path, dropping the userinfo + the real host), and an IPv6
 	// endpoint may arrive with percent-encoded brackets (%5B…%5D) that url.Parse can't parse.
@@ -181,8 +191,8 @@ func finalize(e *model.Endpoint, err error) (*model.Endpoint, error) {
 	}
 	// Bound the port at the parse boundary for every share-link protocol in ONE place (mirrors the
 	// clash and singbox-config importers). url.Parse only checks a port is digits, not its range, and
-	// the store persist path does not re-validate, so an out-of-range port (70000/88888) would be
-	// durably persisted and then FATAL every Apply. EngineExternal endpoints (interface-based, no dial
+	// the store refuses an out-of-range port (70000/88888) together with every other entry of the same
+	// import. EngineExternal endpoints (interface-based, no dial
 	// port) are exempt here exactly as model.Validate exempts them.
 	//
 	// A Hysteria2 link in realm mode names a rendezvous instead of a server (parseHysteria2Realm), so
@@ -912,7 +922,7 @@ func parseReserved(s string) []int {
 	}
 	out := make([]int, 0, 3)
 	for _, p := range parts {
-		n, err := strconv.Atoi(strings.TrimSpace(p))
+		n, err := strconv.Atoi(unquote(p))
 		if err != nil || n < 0 || n > 255 {
 			return nil
 		}

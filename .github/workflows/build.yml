@@ -93,7 +93,8 @@ jobs:
           version="0.0.0-dev+$(git rev-parse --short HEAD)"
           stage="wayhop-${{ matrix.name }}-pkg"
           mkdir -p "$stage"
-          go build -trimpath \
+          GOOS= GOARCH= GOMIPS= GOARM= go run ./web/pack  # the panel, compressed, for -tags packed_ui
+          go build -trimpath -tags packed_ui \
             -ldflags "-s -w $(sh scripts/buildinfo.sh "${version}")" \
             -o "$stage/wayhop-${{ matrix.name }}" ./cmd/wayhop
           # Entware /opt tarball
@@ -174,11 +175,12 @@ jobs:
               echo "::error::refusing to release a build with no traceable identity: ${ld}"; exit 1 ;;
           esac
           mkdir -p dist
+          GOOS= GOARCH= go run ./web/pack  # the panel, compressed, for -tags packed_ui
           build_one() {  # name goarch [gomips] [goarm]
             local name="$1" stage owstage
             stage="wayhop-${name}-pkg"; owstage="wayhop-${name}-openwrt-pkg"
             mkdir -p "$stage" "$owstage"
-            GOARCH="$2" GOMIPS="${3:-}" GOARM="${4:-}" go build -trimpath \
+            GOARCH="$2" GOMIPS="${3:-}" GOARM="${4:-}" go build -trimpath -tags packed_ui \
               -ldflags "-s -w $(sh scripts/buildinfo.sh "${version}")" \
               -o "$stage/wayhop-${name}" ./cmd/wayhop
             cp packaging/install.sh packaging/uninstall.sh packaging/S99wayhop packaging/identity-match.sh packaging/retire-iptv.sh packaging/harden-state.sh "$stage/"

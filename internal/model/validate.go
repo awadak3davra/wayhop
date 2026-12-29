@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"unicode"
@@ -605,7 +606,7 @@ func MalformedManualPrefix(entries []string) string {
 		if e == "" || strings.HasPrefix(e, "#") || !strings.Contains(e, "/") {
 			continue
 		}
-		if _, _, err := net.ParseCIDR(e); err != nil {
+		if !isPrefix(e) {
 			return entry
 		}
 	}
@@ -684,6 +685,9 @@ func endpointLoadProblem(e *Endpoint) string {
 	}
 	// An XHTTP setting sing-box-extended refuses at decode stops its whole shared config.
 	if p := XHTTPProblem(e.Transport); p != "" {
+		return p
+	}
+	if p := transportProblem(e); p != "" {
 		return p
 	}
 	// TLS settings the protocol params do not cover: an ECH config sing-box would load and then fail
@@ -816,6 +820,9 @@ func invalidProtoParam(e *Endpoint) string {
 		if m := get("method"); m != "" && !knownSSMethods[m] {
 			return fmt.Sprintf("unsupported method %q (sing-box rejects it, failing the whole config)", m)
 		}
+		if _, err := SSPluginOpts(get("plugin"), get("plugin_opts")); err != nil {
+			return "the settings of the Shadowsocks plugin cannot be used: " + err.Error()
+		}
 		// SS-2022 (2022-blake3-*) needs a base64 PSK of an exact byte length:
 		// aes-128 -> 16, aes-256 / chacha20 -> 32. sing-box rejects a wrong one.
 		// A multi-user server (sing-box `users`, the panels built on it) hands each client
@@ -922,8 +929,15 @@ func hasNonBlank(ss []string) bool {
 	return false
 }
 
+// isPrefix reports a prefix as sing-box reads one: net.ParseCIDR takes "10.0.0.0/08" too, and the core
+// refused its whole config over it.
+func isPrefix(s string) bool {
+	_, err := netip.ParsePrefix(s)
+	return err == nil
+}
+
 // firstInvalidCIDR returns the first non-blank entry that sing-box would reject
-// as an ip_cidr matcher — i.e. one that is neither a CIDR (net.ParseCIDR) nor a
+// as an ip_cidr matcher — i.e. one that is neither a CIDR (isPrefix) nor a
 // bare IP (net.ParseIP; sing-box accepts a bare address and treats it as /32 or
 // /128). Returns "" when every entry is valid. Blank entries are skipped (they
 // are handled by ruleHasNoMatcher and dropped by the generator's matcher build).
@@ -933,7 +947,7 @@ func firstInvalidCIDR(cidrs []string) string {
 		if s == "" {
 			continue
 		}
-		if _, _, err := net.ParseCIDR(s); err == nil {
+		if isPrefix(s) {
 			continue
 		}
 		if net.ParseIP(s) != nil {

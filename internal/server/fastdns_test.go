@@ -68,9 +68,6 @@ func TestFastDNSFindingsBlock(t *testing.T) {
 	if _, ok := got["fast_path.kill_switch"]; ok {
 		t.Error("kill switch finding without a kill switch")
 	}
-	if _, ok := got["fast_path.caveats"]; !ok {
-		t.Error("caveats not shown")
-	}
 
 	// A kill switch anywhere with names in fast mode: refused.
 	prof.Groups[0].KillSwitch = true
@@ -218,6 +215,31 @@ func TestFastDNSOverfullAtRuntime(t *testing.T) {
 	row := s.fastDNSCheck(context.Background())
 	if row.Status != "warn" || !strings.Contains(row.Detail, "shared.example") {
 		t.Errorf("Diagnostics: %+v", row)
+	}
+}
+
+// Fast mode's own redirect answers the LAN's DNS with the DNS page's switch off; Diagnostics said that
+// nothing does.
+func TestFastModeShutsTheDNSDoorItself(t *testing.T) {
+	s, _ := sharehandlers_server(t)
+	prof := model.Profile{RoutingLists: []model.RoutingList{{ID: "g", Name: "G", Enabled: true, Outbound: "direct", Manual: []string{"own.example"}}}}
+	if err := s.store.Replace(prof); err != nil {
+		t.Fatal(err)
+	}
+	gap := func(enforce bool) string {
+		plan := &pbr.Plan{Table: "wayhop_pbr", FastDNS: true, DNSEnforce: enforce, LANIfaces: []string{"br-lan"},
+			Zones: []pbr.Zone{{Name: "list_g", Domains: []string{"own.example"}}}}
+		s.applyState.rec = applyStateRecord{Committed: &appliedRevision{Rev: "r1", At: 1, Desired: &appliedDesired{Config: s.config(), Profile: prof},
+			Materialization: executionMaterializationV1{Kernel: executionKernelArtifactV1{Action: ExecutionEnsurePresent, Plan: plan, Renderer: kernelRendererID()}}}}
+		s.applyState.loaded = true
+		st, _, _ := s.interceptGapRow()
+		return st
+	}
+	if st := gap(true); st != "" {
+		t.Errorf("with the redirect: %q", st)
+	}
+	if st := gap(false); st != "warn" {
+		t.Errorf("without it: %q", st)
 	}
 }
 

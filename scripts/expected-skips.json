@@ -89,6 +89,14 @@
       "why": "WR_SINGBOX not set — set it to a sing-box binary for a real `check`",
       "when": "env:WR_SINGBOX"
     },
+    "TestFakeIPRouterItselfSingBoxRuntime": {
+      "why": "WR_SINGBOX not set",
+      "when": "env:WR_SINGBOX"
+    },
+    "TestServerGuardSingBoxRuntime": {
+      "why": "WR_SINGBOX not set",
+      "when": "env:WR_SINGBOX"
+    },
     "TestListDNSSingBoxRuntime": {
       "why": "WR_SINGBOX not set",
       "when": "env:WR_SINGBOX"
@@ -112,6 +120,14 @@
     "TestServerSetupPinSingBoxRuntime": {
       "why": "WR_SINGBOX not set — set it to a sing-box binary to run the core",
       "when": "env:WR_SINGBOX"
+    },
+    "TestServerInboundsKeepClientsFromTheServerItself": {
+      "why": "openssl not on PATH — the installer's pin snippet cannot run here",
+      "when": "tool:openssl"
+    },
+    "TestServerTunnelCarriesItsFirewallRules": {
+      "why": "openssl not on PATH — the installer's pin snippet cannot run here",
+      "when": "tool:openssl"
     },
     "TestTLSPinSnippetMatchesGo": {
       "why": "openssl not on PATH — the installer's pin snippet cannot run here",

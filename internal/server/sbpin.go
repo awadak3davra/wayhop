@@ -28,7 +28,7 @@ func (s *Server) singBoxPin(ctx context.Context, version string) *initserver.Sin
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	rel, err := s.updater.ReleaseDirect(ctx, *e, want)
+	rel, err := s.updater.ReleaseDirect(updater.ForServer(ctx), *e, want)
 	if err != nil {
 		return nil
 	}

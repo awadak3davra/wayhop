@@ -76,7 +76,7 @@ function downloadPathRow(storage) {
     const paths = storage.download_paths || [], iface = storage.download_iface;
     const own = paths.find(p => !p.group && p.iface === iface);
     const picked = paths.find(p => p.id === sel.value);
-    const name = own && own.name !== iface ? own.name + " (" + iface + ")" : iface;
+    const name = !own || own.name === iface ? iface : own.name.includes("(" + iface + ")") ? own.name : own.name + " (" + iface + ")";
     return picked && picked.group ? t("{0}, now {1}", picked.name, name) : name;
   };
   const say = () => {
@@ -99,7 +99,8 @@ function downloadPathRow(storage) {
       const cfg = await api.get("/api/config");
       cfg.updater = Object.assign({}, cfg.updater, { download_via: sel.value });
       await api.put("/api/config", cfg, { "If-Match": cfg.rev }); // refused if anything saved the settings in between (QA-152)
-      const fresh = await api.get("/api/updater/storage");
+      const fresh = await api.get("/api/updater/storage").catch(() => null);
+      if (!fresh) { route(); return; } // saved; the page, asked for again, says what it cannot read
       storage.download_via = fresh.download_via || "";
       storage.download_iface = fresh.download_iface || "";
       say();
@@ -187,13 +188,15 @@ function installTargetCard() {
             t("There is room on {0} ({1}, {2} free). Point the “{3}” setting at a directory there — the panel installs engines beside it.",
               room[0].path, room[0].filesystem || "?", fmtBytes(room[0].free_bytes), s.engine_setting || "sing-box binary")));
         } else {
-          warn.appendChild(el("span", {}, t("Attach a USB disk and move the package tree onto it before installing anything here.")));
+          warn.appendChild(el("span", {}, s.no_usb ? t("This router has no USB for a disk: free some space before installing anything here.")
+            : t("Attach a USB disk and move the package tree onto it before installing anything here.")));
         }
         line.appendChild(warn);
       }
     }
     if (s.note) line.appendChild(el("div", { class: "hint upd-target-note" }, t(s.note)));
-    line.appendChild(downloadPathRow(s));
+    // A build from the distribution's own feed downloads no component: the package manager does.
+    if (!((state.health || {}).build || {}).channel) line.appendChild(downloadPathRow(s));
     const bits = [];
     if (s.manager && s.manager !== "none") bits.push(t("package manager: {0}", s.manager));
     else bits.push(t("no package manager — components install as downloaded binaries"));
@@ -340,12 +343,14 @@ function updVerdict() {
     return { level: "muted", word: t("{0} not checked yet", unchecked),
       sub: (comparable - unchecked - undec > 0
         ? t("{0} checked and current", comparable - unchecked - undec)
-        : t("run the sweep to find out")) + asideText };
+        : t("press “Check updates” to find out")) + asideText };
   }
   if (undec) {
     return { level: "warn", word: t("{0} cannot be compared", undec),
       sub: t("their releases carry a rolling tag, not a version") + asideText };
   }
+  const other = rows.find(r => r.state === "other");
+  if (other) return { level: "warn", word: t("WayHop is not at its package's version"), sub: other.runs + asideText };
   if (ahead) {
     return { level: "muted", word: t("{0} newer than the package catalog", ahead),
       sub: t("no downgrade will be offered") + asideText };
@@ -373,17 +378,21 @@ function paintUpdVerdict() {
 }
 
 
+// updFetchLists has the package manager fetch its package lists. begun is called when it starts to.
+async function updFetchLists(begun) {
+  const plan = await api.get("/api/updater/pm/refresh/plan");
+  if (plan.blocked || !(plan.argv || []).length) throw new Error(plan.blocked || t("Package refresh is unavailable."));
+  begun();
+  return api.post("/api/updater/pm/refresh/apply", { argv: plan.argv });
+}
+
 async function updRefreshPackageLists(btn, pmKind) {
   const original = btn.textContent;
   btn.setAttribute("disabled", "true");
   btn.textContent = t("Preparing…");
   try {
-    const plan = await api.get("/api/updater/pm/refresh/plan");
-    if (plan.blocked || !(plan.argv || []).length) throw new Error(plan.blocked || t("Package refresh is unavailable."));
-    const command = plan.argv.join(" ");
     // No confirm (C3B-C2, RULES R2): refreshing the package lists installs and changes nothing.
-    btn.textContent = t("Refreshing…");
-    const result = await api.post("/api/updater/pm/refresh/apply", { argv: plan.argv });
+    const result = await updFetchLists(() => { btn.textContent = t("Refreshing…"); });
     if (result.partial) {
       toast(// The key is ONE literal on purpose: check-i18n harvests the first string after tn(, so a key
       // built by concatenation is harvested truncated — it demanded the singular half as its own key
@@ -392,7 +401,7 @@ async function updRefreshPackageLists(btn, pmKind) {
     } else {
       toast(t("{0} package lists refreshed", pmKind), "ok");
     }
-    route();
+    if (btn.isConnected) route(); // not over a page the reader has gone to meanwhile
   } catch (err) {
     toast(err.message, "err");
   } finally {
@@ -406,23 +415,38 @@ async function updRefreshPackageLists(btn, pmKind) {
 // updSweep checks every component at once. Concurrency is what makes one button worth having: eight
 // sequential GitHub round-trips on a router is most of a minute.
 async function updSweep(btn) {
-  const label = btn ? btn.textContent : "";
-  if (btn) { btn.setAttribute("disabled", "true"); btn.textContent = t("Checking…"); }
+  const label = btn.textContent;
+  const busy = words => { btn.setAttribute("disabled", "true"); btn.textContent = words; };
+  busy(t("Checking…"));
+  // What a package owns is compared with the package lists, and those are fetched by nobody else: an
+  // OpenWrt router has none after a boot, and old ones called an outdated package current.
+  let stale = "";
+  if ([...updRows.values(), ...updAdvRows.values()].some(r => r.managed)) {
+    try { await updFetchLists(() => busy(t("Refreshing…"))); }
+    catch (e) { stale = e.message; }
+    if (!btn.isConnected) return;
+    if (!stale) {
+      await route();
+      btn = document.querySelector("#view .side .btn:last-child") || btn;
+    }
+    busy(t("Checking…"));
+  }
   // Both collections: the button says all, so it checks all. The verdict still reads updRows only.
   const jobs = [...updRows.values(), ...updAdvRows.values()].filter(r => r.check);
   let done = 0;
   await Promise.all(jobs.map(async r => {
     try { await r.check(true); } catch (_) { /* the row records its own error state */ }
     done++;
-    if (btn) btn.textContent = t("Checking… {0}/{1}", done, jobs.length);
+    btn.textContent = t("Checking… {0}/{1}", done, jobs.length);
   }));
   paintUpdVerdict();
-  if (btn) { btn.removeAttribute("disabled"); btn.textContent = label || t("Check updates"); }
+  btn.removeAttribute("disabled"); btn.textContent = label;
   // The check says what it found (C3B-C1): it used to end with no visible result at all.
   const all = [...updRows.values(), ...updAdvRows.values()];
   const errs = all.filter(r => r.state === "error").length;
   const behind = all.filter(r => r.state === "behind").length;
-  if (!jobs.length) toast(t("Nothing to check: no component here has an update source."), "info");
+  if (stale) toast(stale, "err");
+  else if (!jobs.length) toast(t("Nothing to check: no component here has an update source."), "info");
   else if (errs) toast(tn("Checked: {0} component could not be checked. Its row says why.|Checked: {0} components could not be checked. Their rows say why.", errs), "err");
   else if (behind) toast(tn("Checked: {0} update available.|Checked: {0} updates available.", behind), "info");
   else toast(t("Checked: everything is current."), "ok");
@@ -464,13 +488,19 @@ function updSelfErrorDetails(s) {
   return det;
 }
 
+// updWords puts the daemon's sentences ({tpl, args}, internal/updatetx/words.go) into the reader's
+// language, the uses of sing-box named in one of them too.
+function updWords(words) {
+  return (words || []).map(w => t(w.tpl, ...(w.args || []).map(a => a.split(/, (?![^(]*\))/).map(usedByText).join(", ")))).join(" ");
+}
+
 // updLastUpdate says how the last update of WayHop ended while that is news, a rollback or a failure:
 // the daemon's sentences (UPDATER_RESULT_TEXTS) in the reader's language, and under them what the update
 // supervisor and the package manager wrote.
 function updLastUpdate(s) {
   const raw = [(s.last_update || {}).reason, ...(s.last_update_log || [])].filter(Boolean);
   return el("div", { class: "upd-target-warn" },
-    el("span", {}, (s.last_update_words || []).map(w => t(w.tpl, ...(w.args || []))).join(" ") || s.last_update_note),
+    el("span", {}, updWords(s.last_update_words) || s.last_update_note),
     raw.length ? el("details", { class: "upd-err-det" }, el("summary", {}, t("What happened")),
       el("div", { class: "upd-err-body" }, ...raw.map(line => el("div", { class: "upd-err-why" }, line)))) : null);
 }
@@ -501,6 +531,7 @@ function updStatePill(state, note) {
     case "undecidable": return statusPill("warn", t("cannot compare versions"), { "data-version-undecided": "1" });
     case "channel_missing": return statusPill("warn", t("no update channel"));
     case "ahead": return statusPill("info", t("newer than catalog"));
+    case "other": return statusPill("warn", t("another version runs"));
     // A pill is a chip for one word of state, and this one used to be handed whatever the check
     // failed with — on a real router `Get "https://mirror.ghproxy.com/https://api.gi…"`, six lines
     // tall inside a 225px chip, kept readable only by a `title`. A title is a hover affordance, which
@@ -626,8 +657,14 @@ function selfUpdateRow() {
         p.latest.textContent = pkg.latest_version || "—";
         rec.state = ({
           behind: "behind", current: "current", ahead: "ahead",
-          catalog_error: "error", channel_missing: "channel_missing",
+          catalog_error: "error", no_lists: "unchecked", channel_missing: "channel_missing",
         })[pkg.state] || "undecidable";
+        // The catalog is compared with the package. What runs is another build after an update that was undone.
+        rec.runs = "";
+        if (s.runs_another && (rec.state === "current" || rec.state === "ahead")) {
+          rec.state = "other";
+          rec.runs = t("Version {0} runs, package {1} is installed.", s.current, pkg.installed_version);
+        }
         p.state.innerHTML = "";
         p.state.appendChild(updStatePill(rec.state,
           rec.state === "behind" ? t("update → {0}", pkg.latest_version || "?") : ""));
@@ -637,10 +674,14 @@ function selfUpdateRow() {
         p.vbox.appendChild(el("div", { class: "hint upd-pkg-note" },
           t("Installed as {0} package {1}{2}.", s.package_manager || "system", pkg.package || "wayhop",
             pkg.installed_version ? " · " + pkg.installed_version : "")));
-        if (pkg.state === "catalog_error") {
+        if (rec.state === "other") {
+          p.vbox.appendChild(el("div", { class: "upd-remedy" },
+            el("strong", {}, rec.runs),
+            el("span", {}, t("The last update was undone, or the program was replaced by hand. A newer version will be offered here as usual."))));
+        } else if (pkg.state === "catalog_error" || pkg.state === "no_lists") {
           p.vbox.appendChild(el("div", { class: "upd-remedy" },
             el("strong", {}, t("Package lists are unavailable.")),
-            el("span", {}, t("Use “Refresh package lists” above, then check again."))));
+            el("span", {}, t("Press “Check updates” above: it fetches them too."))));
         } else if (pkg.state === "channel_missing") {
           p.vbox.appendChild(el("div", { class: "upd-remedy" },
             el("strong", {}, t("No configured repository offers WayHop.")),
@@ -650,11 +691,12 @@ function selfUpdateRow() {
             t("The installed package is newer than the package catalog. No downgrade is offered.")));
         } else if (pkg.state === "behind") {
           // The daemon hands the package manager to a supervisor outside the service, which also
-          // judges the build it installs (internal/updatetx).
-          p.acts.appendChild(el("button", { class: "btn btn-sm btn-primary", onclick: ev => selfUpdate(ev.target) }, "Update now"));
+          // judges the build it installs (internal/updatetx). A build from the distribution's own feed
+          // has no supervisor: it names the command instead.
+          if (!s.feed_only) p.acts.appendChild(el("button", { class: "btn btn-sm btn-primary", onclick: ev => selfUpdate(ev.target) }, "Update now"));
           p.vbox.appendChild(el("div", { class: "upd-remedy" },
             el("strong", {}, t("A package update is available.")),
-            el("span", {}, t("{1} runs {0} outside the service and puts the previous build back if the new one does not answer.",
+            el("span", {}, s.feed_only ? t("Update it over SSH with: {0}", s.upgrade_command) : t("{1} runs {0} outside the service and puts the previous build back if the new one does not answer.",
               (s.package_manager === "apk" ? "apk" : "opkg") + " upgrade wayhop", t("Update now")))));
         }
         if (s.last_update_note) p.vbox.appendChild(updLastUpdate(s));
@@ -679,7 +721,7 @@ function selfUpdateRow() {
         p.acts.innerHTML = "";
         p.vbox.innerHTML = "";
         p.vbox.appendChild(el("div", { class: "hint" },
-          t("This build has no update channel: {0}. Nothing is wrong with the router — WayHop is updated by reinstalling it.", s.no_channel_reason || t("the release list is not published"))));
+          t("This build has no update channel: {0}. Nothing is wrong with the router — WayHop is updated by reinstalling it.", updWords(s.no_channel_words) || t("the release list is not published"))));
         return;
       }
       const undecidable = !s.error && s.version_comparable === false;
@@ -688,10 +730,7 @@ function selfUpdateRow() {
       rec.state = s.error ? "error" : undecidable ? "undecidable"
         : s.update_available ? "behind" : "current";
       p.state.innerHTML = "";
-      // The pill gets a LABEL, never the exception: error_summary is the daemon's own short reading
-      // ("name not resolved", "refused by the server"), and it falls back to a generic phrase rather
-      // than to the raw message.
-      const errLabel = s.error ? (s.error_summary ? t(s.error_summary) : t("Check failed")) : "";
+      const errLabel = s.error ? t("Check failed") : "";
       const errPill = updStatePill(rec.state,
         rec.state === "behind" ? t("update → {0}", s.latest || "?") : errLabel);
       if (s.error) errPill.setAttribute("aria-describedby", UPD_SELF_ERR_ID);
@@ -714,10 +753,12 @@ function selfUpdateRow() {
       }
       // Cleared first, above, so a repeated "Check all" replaces this panel instead of stacking a
       // second copy of it under the row.
-      if (s.error) p.vbox.appendChild(updSelfErrorDetails(s));
+      // The daemon's own reading of the failure comes first, then each source with what it answered.
+      if (s.error_summary) p.vbox.appendChild(el("div", { class: "upd-target-warn" }, t(s.error_summary)));
       // Why a check was refused at once, in the daemon's words (internal/server/updater.go refusedHint):
       // the sentence that turns "cannot connect" into "sing-box is gone and still carries your lists".
-      if (s.error_hint) p.vbox.appendChild(el("div", { class: "upd-target-warn" }, s.error_hint));
+      if (s.error_hint) p.vbox.appendChild(el("div", { class: "upd-target-warn" }, updWords(s.error_hint_words) || s.error_hint));
+      if (s.error) p.vbox.appendChild(updSelfErrorDetails(s));
       if (s.last_update_note) p.vbox.appendChild(updLastUpdate(s));
       if (undecidable) {
         p.vbox.appendChild(el("div", { class: "hint" },
@@ -785,9 +826,16 @@ function selfUpdateRow() {
 // that quietly picks the two-command path instead is not much better than one that fails — the
 // operator is the one whose routing stops between those commands — so the figures that forced the
 // choice are shown with the commands rather than behind them.
-function pmSpaceNote(sp, nsteps) {
+// A version for the row of the program itself: "sing-box 1.12.17" beside the name "sing-box" was cut to
+// "sing-box 1.12…". A fork keeps its name, that is the point of its label.
+function updBareVersion(id, said) {
+  said = String(said || "");
+  return said.startsWith(id + " ") ? said.slice(id.length + 1) : said;
+}
+
+function pmSpaceNote(sp) {
   const line = t("{0} needed, {1} free in {2}.", fmtBytes(sp.need_bytes), fmtBytes(sp.avail_bytes), sp.dir || "?");
-  if (nsteps < 2) return el("div", { class: "hint" }, line);
+  if (sp.strategy !== "replace") return el("div", { class: "hint" }, line);
   return el("div", { class: "upd-target-warn" },
     el("strong", {}, t("Not enough room for both builds.")),
     el("span", {}, line + " " +
@@ -795,7 +843,7 @@ function pmSpaceNote(sp, nsteps) {
         sp.target_version || "the new build")));
 }
 
-function pmDelegation(e, pmKind, mode) {
+function pmDelegation(e, pmKind, mode, needed) {
   const box = el("div", { class: "pm-deleg" });
   const status = el("div", { class: "hint" });
   const preview = el("div", { class: "pm-cmd" });
@@ -830,7 +878,9 @@ function pmDelegation(e, pmKind, mode) {
     detail.appendChild(d);
   };
 
-  // Ask what would happen. Runs nothing on the router.
+  // Ask what would happen. Runs nothing on the router, but for the package lists: OpenWrt loses them with
+  // every boot, and without them no package is known (refresh_first). They are fetched once.
+  let fetched = false;
   const plan = async (action, version) => {
     clear();
     status.textContent = t("Checking what would run…");
@@ -841,6 +891,12 @@ function pmDelegation(e, pmKind, mode) {
     } catch (err) {
       status.replaceChildren(errNode(err.message));
       return null;
+    }
+    if (p.blocked && p.refresh_first && !fetched) {
+      try { await updFetchLists(() => { status.textContent = t("Refreshing…"); }); }
+      catch (err) { status.replaceChildren(errNode(err.message)); return null; }
+      fetched = true;
+      return plan(action, version);
     }
     showChecks(p.checks);
     if (p.blocked) {
@@ -857,7 +913,7 @@ function pmDelegation(e, pmKind, mode) {
     preview.appendChild(el("div", { class: "hint" },
       steps.length > 1 ? t("This will run, in order:") : t("This will run:")));
     for (const st of steps) preview.appendChild(el("code", { class: "pm-argv" }, (st || []).join(" ")));
-    if (p.space && p.space.measured) preview.appendChild(pmSpaceNote(p.space, steps.length));
+    if (p.space && p.space.measured) preview.appendChild(pmSpaceNote(p.space));
     // The command is not the effect. Measured on the test router: `apk del sing-box` reads as one
     // package and removes two, taking kmod-inet-diag with it. A preview that shows only the command
     // asks for consent to something the operator cannot see.
@@ -903,7 +959,7 @@ function pmDelegation(e, pmKind, mode) {
         // the package changed and the page said nothing at all. The failure path below was toasted for
         // this exact reason; the path that runs every time was not.
         {
-          const cmd = (p.argv || []).join(" ");
+          const cmd = (steps[steps.length - 1] || []).join(" "); // what came last did it
           const last = r && r.output
             ? String(r.output).trim().split(/\r?\n/).filter(Boolean).pop() || ""
             : "";
@@ -933,6 +989,7 @@ function pmDelegation(e, pmKind, mode) {
         if (r && r.verify_error) toast(r.verify_error, "err");
         // Same half-finished job on the package-manager path: opkg/apk wrote the files, the applied
         // plan still does not know about them.
+        if (r && r.switched_on) await updSwitchedOn(r.switched_on);
         if (mode === "install") { updJustInstalled = e.id; updJustConverged = !!r.converged; updJustDemo = !!r.demo; }
         route();
       } catch (err) {
@@ -970,11 +1027,12 @@ function pmDelegation(e, pmKind, mode) {
     acts.appendChild(pending);
     box.ready = api.get(url("plan") + "?action=install").then(p => {
       pending.remove();
-      if (p && p.blocked) {
+      if (p && p.blocked && !p.refresh_first) {
         // The reason, in place of the control — with the same evidence the click used to reveal.
         // showChecks owns `detail`, so the sentence goes above it in `preview`, exactly as the
         // post-click refusal already renders it.
-        preview.appendChild(el("div", { class: "hint upd-err" }, t("Not possible here:") + " " + p.blocked));
+        // Red only for an engine something needs: the others are fine where they are, not installed.
+        preview.appendChild(el("div", { class: "hint" + (needed ? " upd-err" : "") }, t("Not possible here:") + " " + p.blocked));
         showChecks(p.checks);
         return;
       }
@@ -1065,6 +1123,11 @@ function pmDelegation(e, pmKind, mode) {
 // reports the outcome, and "the daemon started it for you" and "nothing runs it yet" are different
 // outcomes that used to share one sentence.
 let updJustInstalled = null;
+// updSwitchedOn tells which connections, saved switched off for want of it, the daemon switched on with it.
+async function updSwitchedOn(on) {
+  toast(t("Switched on: {0}.", on.slice(0, 3).join(", ") + (on.length > 3 ? " +" + (on.length - 3) : "")), "ok");
+  try { await reread(); } catch (_) { /* the page still shows them off: the next one reads them */ }
+}
 let updJustConverged = false;
 // Whether the package manager that "installed" it was the demo one, which changes nothing on purpose.
 let updJustDemo = false;
@@ -1627,6 +1690,8 @@ function engineRow(e, pmKind, advanced) {
   const unknownOwner = !!e.ownership_unknown;
   const managed = !!e.native_managed;
   const noMutate = managed || unknownOwner;
+  // A WayHop from the distribution's own feed installs programs only with the package manager.
+  const noRelease = noMutate || !!e.feed_only;
   p.name.appendChild(el("span", { class: "upd-n" }, e.name));
   // Who depends on it, when something does (C3B-C1): "optional" under a banner that says three
   // connections need it was the row contradicting the page.
@@ -1639,7 +1704,7 @@ function engineRow(e, pmKind, advanced) {
   p.name.appendChild(el("span", { class: "upd-r", title: roleText || null }, roleText));
   // A fork build is named as one: "sing-box-extended 2.7.3 (sing-box 1.14.3)", never as the upstream
   // 1.14.3 it is based on, which is how upstream 1.14.5 came to be offered as its "update" (issue #1).
-  p.inst.textContent = installed.present ? (installed.label || installed.version || t("installed")) : "—";
+  p.inst.textContent = installed.present ? (updBareVersion(e.id, installed.label || installed.version) || t("installed")) : "—";
   if (installed.present && installed.variant) {
     p.vbox.appendChild(el("div", { class: "hint" },
       t("Fork detected: {0}. Updates come from its own releases; installing upstream sing-box over it asks first.", installed.label || installed.raw_version || "?")));
@@ -1656,7 +1721,7 @@ function engineRow(e, pmKind, advanced) {
   // true, and it reads as a gap. The daemon knew both halves and nothing put them side by side.
   const byKernel = !!e.carried_by_kernel && !installed.present;
   const managedState = ({ behind: "behind", current: "current", ahead: "ahead",
-    catalog_error: "error", channel_missing: "channel_missing" })[pkg.state] || "undecidable";
+    catalog_error: "error", no_lists: "unchecked", channel_missing: "channel_missing" })[pkg.state] || "undecidable";
   const rec = { id: e.id, failed: e.last_error || "", managed, optional: e.id === "sing-box" || e.role === "service" || !!(e.awg && !e.awg.needed),
     state: managed ? managedState : unknownOwner ? "undecidable" : installed.present ? "unchecked"
       : byKernel ? "kernel" : "absent" };
@@ -1710,12 +1775,16 @@ function engineRow(e, pmKind, advanced) {
   const usedBy = e.used_by || [];
   // Who needs it stands under its name; a second line only where the banner does not say it is missing.
   // An absent one is news only where routing is on and something in use waits for it (coreMissed).
-  const wanted = usedBy.length > 0 && !installed.present && (e.id !== "sing-box" || coreMissed());
-  if (e.role === "core" && (wanted || !usedBy.length)) p.vbox.appendChild(usageNote(usedBy, installed.present));
+  // So is one that a connection waits for: saved switched off, it goes on by itself with the install.
+  const waiting = e.id !== "sing-box" || installed.present || coreMissed() ? []
+    : ((state.profile || {}).endpoints || []).filter(x => x.held && foGroupNeedsCore({ members: [x.id] }, 1)).map(x => x.name || x.id);
+  const needs = waiting.length ? waiting : usedBy;
+  const wanted = needs.length > 0 && !installed.present && (e.id !== "sing-box" || waiting.length > 0 || coreMissed());
+  if (e.role === "core" && (wanted || !usedBy.length)) p.vbox.appendChild(usageNote(needs, installed.present));
   // A core that is absent while the profile needs it is the page's first warning (updVerdict): it
   // is why connections and encrypted DNS do not work, which outranks any version check.
   if (e.role === "core" && wanted && !byKernel) {
-    rec.neededBy = usedBy;
+    rec.neededBy = needs;
     rec.name = e.name;
     rec.install = async (btn) => {
       if (rec.revealInstall) rec.revealInstall();
@@ -1752,9 +1821,9 @@ function engineRow(e, pmKind, advanced) {
     // The offer is only worth making when something would use it. A router that needs nothing gets
     // the "what it would unlock" list on demand instead of as a standing suggestion — the section is
     // not supposed to talk a working router into installing a core it has no use for.
-    if (wanted) {
+    if (wanted || e.feed_only) {
       p.vbox.appendChild(unlockNote());
-      p.vbox.appendChild(installCostNote(e));
+      if (!e.feed_only) p.vbox.appendChild(installCostNote(e));
     } else {
       p.vbox.appendChild(collapsedOffer(e));
     }
@@ -1767,10 +1836,10 @@ function engineRow(e, pmKind, advanced) {
     p.vbox.appendChild(el("div", { class: "hint upd-pkg-note" },
       t("Installed as {0} package {1}{2}.", pmKind || "system", pkg.package || e.native_owner || e.id,
         pkg.installed_version ? " · " + pkg.installed_version : "")));
-    if (pkg.state === "catalog_error") {
+    if (pkg.state === "catalog_error" || pkg.state === "no_lists") {
       p.vbox.appendChild(el("div", { class: "upd-remedy" },
         el("strong", {}, t("Package lists are unavailable.")),
-        el("span", {}, t("Use “Refresh package lists” above, then check again."))));
+        el("span", {}, t("Press “Check updates” above: it fetches them too."))));
     } else if (pkg.state === "channel_missing") {
       p.vbox.appendChild(el("div", { class: "upd-remedy" },
         el("strong", {}, t("No configured repository offers this package.")),
@@ -1816,7 +1885,7 @@ function engineRow(e, pmKind, advanced) {
     //
     // Not for a router service (the Telegram bridge): no feed packages it, so the box only ever
     // answered "Not possible here", in red under the release Install below that does work.
-    const box = pmDelegation(e, pmKind, "install");
+    const box = pmDelegation(e, pmKind, "install", !!rec.neededBy);
     if (rec.neededBy) {
       // One install button for a core the profile needs (C3B-C1): the page's banner. The row says so
       // and keeps its command preview folded away until that button opens it here.
@@ -1838,7 +1907,7 @@ function engineRow(e, pmKind, advanced) {
     // Package-owned rows were already checked against apk/opkg while the engine list was built.
     // GitHub tags are not an update source for a package-owned file and must not overwrite this
     // truthful state with an unrelated network result.
-    if (managed) return;
+    if (managed || e.feed_only) return;
     // Nothing installed, nothing to update: "Check all" used to grow a version picker with its own
     // "Install selected" on an absent engine, a second install path beside the row's one Install
     // (UI review cycle 2, B-C1).
@@ -1853,7 +1922,7 @@ function engineRow(e, pmKind, advanced) {
       // exactly the wording the row was rewritten to stop showing. The kernel does not stop carrying
       // the protocol because somebody pressed Check all.
       rec.state = byKernel ? "kernel" : st.state;
-      p.inst.textContent = v.installed_label || v.installed || "—";
+      p.inst.textContent = updBareVersion(e.id, v.installed_label || v.installed) || "—";
       p.latest.textContent = st.latest || "—";
       p.state.innerHTML = "";
       p.state.appendChild(updStatePill(rec.state, rec.state === "kernel" ? "" : (st.note || "")));
@@ -1938,11 +2007,11 @@ function engineRow(e, pmKind, advanced) {
   // asset checked against GitHub's digest and the release's SHA256SUMS). Without it the only way was
   // Check updates, then a version picker, on the row its Settings card sends the operator to. Not
   // primary: nothing is broken without it.
-  if (!noMutate && e.role === "service" && !installed.present) {
+  if (!noRelease && e.role === "service" && !installed.present) {
     p.acts.appendChild(el("button", { class: "btn btn-sm", "aria-label": t("Install {0}", e.name),
       onclick: ev => installLatest(e, ev.currentTarget) }, t("Install")));
   }
-  if (!noMutate && e.awg && (e.awg.needed || e.awg.optional) && !installed.present && !(e.awg.feed_modes || []).length) {
+  if (!noRelease && e.awg && (e.awg.needed || e.awg.optional) && !installed.present && !(e.awg.feed_modes || []).length) {
     // Primary only when a connection needs it: an optional component is offered, not urged.
     p.acts.appendChild(el("button", { class: e.awg.needed ? "btn btn-sm btn-primary" : "btn btn-sm", "aria-label": t("Install {0}", e.name),
       onclick: ev => installLatest(e, ev.currentTarget) }, t("Install")));
@@ -1958,12 +2027,12 @@ function engineRow(e, pmKind, advanced) {
   // An absent engine that no path above offers (no package manager here, or a companion package the
   // feed does not carry): one Install of the newest release, which used to be reachable only through
   // "Check updates" and its version picker.
-  if (!noMutate && !installed.present && !byKernel && !e.awg && e.role !== "service" && !(pmKind && !e.companion)) {
+  if (!noRelease && !installed.present && !byKernel && !e.awg && e.role !== "service" && !(pmKind && !e.companion)) {
     p.acts.appendChild(el("button", { class: "btn btn-sm", "aria-label": t("Install {0}", e.name),
       onclick: ev => installLatest(e, ev.currentTarget) }, t("Install")));
   }
   // Checking for updates is about the installed build; an absent engine has none.
-  if (!noMutate && installed.present) {
+  if (!noRelease && installed.present) {
     p.acts.appendChild(el("button", { class: "btn btn-sm", "aria-label": t("Check updates for {0}", t(e.name)),
       onclick: async () => { await rec.check(true); paintUpdVerdict(); } }, t("Check updates")));
   }
@@ -1971,7 +2040,12 @@ function engineRow(e, pmKind, advanced) {
     p.acts.appendChild(el("button", { class: "btn btn-sm btn-danger", "aria-label": t("Remove {0}", t(e.name)),
       onclick: ev => removeEngine(e, ev.currentTarget) }, t("Remove")));
   }
-  if (UPD_AUTO_IDS.includes(e.id) && !advanced) {
+  if (e.feed_only && !managed && !unknownOwner && (installed.present || e.awg || e.role === "service")) {
+    p.vbox.appendChild(el("div", { class: "hint" }, e.awg && !installed.present
+      ? t("For AmneziaWG install the packages {0} with {1}. This WayHop comes from the router's package feed.", "kmod-amneziawg, amneziawg-tools", pmKind || "apk")
+      : t("This WayHop comes from the router's package feed and does not download {0} itself.", e.name)));
+  }
+  if (UPD_AUTO_IDS.includes(e.id) && !advanced && (managed || !e.feed_only)) {
     p.vbox.appendChild(compAutoBlock(e.id, e.id === "sing-box" && !noMutate && installed.present
       ? async () => { await rec.check(true); paintUpdVerdict(); const pick = p.vbox.querySelector(".upd-pick select"); if (pick) pick.focus(); }
       : null, { installed: !!installed.present }));
@@ -1999,7 +2073,7 @@ function updReconnect() {
 }
 
 async function selfUpdate(btn) {
-  if (!await modalConfirm(t("Download the latest WayHop release, replace the running binary, and restart the service? The panel will briefly drop, then return."),
+  if (!await modalConfirm(t("Install the new version of WayHop and restart it? The panel goes away for a moment and comes back."),
     { danger: true, title: t("Update and restart WayHop?"), okLabel: t("Update and restart WayHop") })) return;
   btn.setAttribute("disabled", "true"); btn.textContent = t("Updating…");
   const row = btn.closest(".upd-item"), note = el("div", { class: "hint" }, t(UPD_UNDER_WAY)), at = row && row.querySelector(".upd-detail");
@@ -2086,7 +2160,9 @@ function compAutoStatus(c, d, opts) {
   const when = updWhen(c.outcome_at);
   // The outcome is news while it is about the newest release seen; an older one gives way to it.
   const current = c.outcome && (!c.available || c.outcome_version === c.latest);
-  if (current && c.outcome === "installed") {
+  // Installed since then some other way: the old install by itself is not what this row runs.
+  const bare = v => String(v || "").replace(/^v/, "").split(/[ -]/)[0];
+  if (current && c.outcome === "installed" && (!c.current || bare(c.current) === bare(ver))) {
     return el("div", { class: "hint upd-comp-st" }, t("Installed {0} by itself ({1}).", ver, when));
   }
   if (current && c.outcome === "rolled_back") {
@@ -2186,6 +2262,7 @@ async function installVersion(e, version, btn) {
     updJustInstalled = e.id;
     updJustConverged = !!r.converged;
     updJustDemo = !!r.demo;
+    if (r.switched_on) await updSwitchedOn(r.switched_on);
     if (!r.reload_error && typeof afterFix === "function") afterFix("install");
     route();
   } catch (err) {
@@ -2261,6 +2338,22 @@ const UPDATER_NETIFD_TEXTS = [
   L("{0}; it adds or changes netifd's AmneziaWG handler, which netifd reads only when the network service restarts"),
   L("{0}; the network service was restarted, so netifd now uses the new AmneziaWG handler"),
   L("{0}; the network service must restart before AmneziaWG 3.x settings reach netifd's new handler: restart it now from this row (every link on the router drops for a few seconds), or it happens at the next reboot"),
+];
+// Why the look for a new WayHop failed (internal/updater/attempts.go Summary, internal/server/updater.go).
+const UPDATER_CHECK_TEXTS = [
+  L("No update source is configured."),
+  L("The router could not look up the update server's name. Check its internet connection and DNS, then try again."),
+  L("The update server did not answer in time. Check the router's internet connection, then try again."),
+  L("The router could not connect to the update server. Check its internet connection, then try again."),
+  L("No secure connection to the update server could be made. Check the router's date and time, then try again."),
+  L("The update server answered with an error. Try again later."),
+  L("The update server's answer could not be used. Try again later."),
+  L("GitHub refused the connection at once, which a slow or blocked internet does not do: something on this router or its network rejected it."),
+  L("The routing here still needs sing-box, and sing-box is not running, so the traffic handed to it goes nowhere. Install sing-box, or change the routing mode, then Apply."),
+  L("Still needs sing-box: {0}. It is not running, so the traffic handed to it goes nowhere. Install sing-box, or switch off what needs it, then Apply."),
+  L("A routing list that sends GitHub through a connection that is down does exactly this: check Routing, or set “Download components through” to the router's ordinary path."),
+  L("it was built for the router's package feed, and no installed package owns it"),
+  L("the release list at {0} answers 404, as a private repository or one without published releases does"),
 ];
 // How an update of WayHop ended (internal/updatetx/words.go). The bot reads them here too.
 const UPDATER_RESULT_TEXTS = [

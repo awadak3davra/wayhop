@@ -31,7 +31,7 @@ func (s *Server) handleHealthEndpoints(w http.ResponseWriter, r *http.Request) {
 // the panel of a router whose subscription had run out said "Checking…" for good, with its lists green.
 func sayUnanswered(v *health.View) {
 	if v.NoAnswer && v.State == string(health.Unknown) {
-		v.State, v.Handshake = string(health.Down), "failed"
+		v.State = string(health.Down) // its server was not asked: the handshake stays unknown
 	}
 }
 
@@ -109,11 +109,13 @@ func (s *Server) handleFailoverState(w http.ResponseWriter, r *http.Request) {
 		"kernel_members": s.kernelElectableMembers(),
 		// Which connections answer the checks and carry no data (datacheck.go).
 		"no_data": s.noDataMembers(),
+		// Where the traffic of an exit that does not work goes meanwhile (tunnelstart.go).
+		"past": s.exitsPast(units),
 	})
 }
 
 // selfSwitchingGroups names the groups this daemon moves on health changes: those whose routing-list
-// tables it owns and re-points, and the in-order groups whose core selector it drives (coreorder.go).
+// tables it owns and re-points, and the groups whose core selector it drives (coreorder.go).
 // Empty where neither owner runs — it is the answer for THIS platform, not a
 // claim about what the feature could do elsewhere.
 //
@@ -123,9 +125,9 @@ func (s *Server) handleFailoverState(w http.ResponseWriter, r *http.Request) {
 // not switch by itself while the loop stood ready to re-point it when a member came back.
 func (s *Server) selfSwitchingGroups() []string {
 	out := s.kernelSwitchingGroups()
-	// The core's in-order groups switch by themselves too, moved by the core-side elector
-	// (coreorder.go): until it, a fallback group on the core was a urltest and switched by sing-box's
-	// own measure, fastest first.
+	// The core's groups switch by themselves too, moved by the core-side elector (coreorder.go): until
+	// it they were urltests and switched by sing-box's own measure, which asked every member of a
+	// large subscription at every round and left a dead one only at the next.
 	for _, g := range s.coreSwitchingGroups() {
 		dup := false
 		for _, k := range out {

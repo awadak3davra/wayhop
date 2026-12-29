@@ -315,6 +315,66 @@ func TestReconcileKernelPlane_RidesOutAFirmwareRebuild(t *testing.T) {
 	}
 }
 
+// `/etc/init.d/network restart` takes every `ip rule` off an OpenWrt router. The lists' traffic went out
+// through the provider until the next 30 s tick; the loop now hears of it.
+func TestReconcileLoop_ActsWhenRulesAreTakenAway(t *testing.T) {
+	oldRemoved, oldPasses := rulesRemoved, ruleLossPasses
+	t.Cleanup(func() { rulesRemoved, ruleLossPasses = oldRemoved, oldPasses })
+	ruleLossPasses = []time.Duration{0, 0, 0}
+	run := func(t *testing.T, on platform.Platform, signals int, broken func(check int) bool) []string {
+		t.Helper()
+		s, fake := applytest_server(t)
+		s.platformOf = func() platform.Platform { return on }
+		s.recordApplied(true, &appliedRevision{Rev: "committed", At: 1, Materialization: applyboot_kernelMaterialization()})
+		ops := fake.ops()
+		inner, checks := ops.kernelPostcheck, 0
+		ops.kernelPostcheck = func(c context.Context, a executionKernelArtifactV1) error {
+			_ = inner(c, a)
+			checks++
+			if broken(checks) {
+				return errors.New("no rule for the mark")
+			}
+			return nil
+		}
+		s.execOps = &ops
+		removed := make(chan struct{}, 1)
+		rulesRemoved = func(context.Context) <-chan struct{} { return removed }
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { defer close(done); s.reconcileLoop(ctx) }()
+		for range signals {
+			select {
+			case removed <- struct{}{}:
+			case <-time.After(100 * time.Millisecond):
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		cancel()
+		<-done
+		return fake.snapshot()
+	}
+	never := func(int) bool { return false }
+
+	got := run(t, platform.OpenWrt, 1, func(check int) bool { return check <= 2 })
+	if want := "kernelPostcheck,kernelPostcheck,kernel:ensure_present,kernelPostcheck,kernelPostcheck,kernelPostcheck"; strings.Join(got, ",") != want {
+		t.Errorf("after the rules went: %v, want %v", got, want)
+	}
+	// What was not ready for the first pass is put back by a later one.
+	got = run(t, platform.OpenWrt, 1, func(check int) bool { return check == 2 || check == 3 })
+	if want := "kernelPostcheck,kernelPostcheck,kernelPostcheck,kernel:ensure_present,kernelPostcheck,kernelPostcheck"; strings.Join(got, ",") != want {
+		t.Errorf("lost after the first pass: %v, want %v", got, want)
+	}
+	if got = run(t, platform.OpenWrt, 5, never); len(got) != len(ruleLossPasses) {
+		t.Errorf("rules taken away again and again: %d looks before the next tick, want one round of %d", len(got), len(ruleLossPasses))
+	}
+	if got = run(t, platform.Unknown, 1, never); len(got) != len(ruleLossPasses) {
+		t.Errorf("a plain Linux router: %v, want a round there too", got)
+	}
+	if got = run(t, platform.Keenetic, 2, never); len(got) != 0 {
+		t.Errorf("KeeneticOS works on the rules all the time and has its hook: %v, want no look before the tick", got)
+	}
+}
+
 // The settle never outlives the tick: a cancelled loop returns without reinstalling.
 func TestReconcileKernelPlane_SettleHonoursCancel(t *testing.T) {
 	old := applyReconcileSettle

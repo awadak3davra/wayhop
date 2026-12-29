@@ -9,7 +9,8 @@
 //
 // It implements the methods internal/tgbot calls: getMe, getUpdates (long poll), sendMessage,
 // editMessageText, answerCallbackQuery, deleteMessage, setMyCommands, deleteMyCommands, deleteWebhook,
-// sendDocument.
+// sendDocument, getFile and the download of what it names.
+// The paperclip on the page sends a file, and a picture as a photo (POST /sim/file).
 // POST /sim/upgrade {"chat": -700} turns the group into a supergroup the way Telegram does, and
 // POST /sim/block {"chat": 800} makes a chat refuse the bot as if the person had blocked it.
 // Loopback only: it is a development tool, not a relay.
@@ -41,6 +42,7 @@ let chatCommands = {};       // chat id -> its own menu, which outranks the ones
 let descriptions = {};       // language -> what an empty chat shows before /start
 const log = [];              // method calls, for the page's footer
 const upgradedTo = new Map(); // group id -> the supergroup it became (POST /sim/upgrade)
+const files = new Map();     // file id -> {name, data}, what the chats sent
 const blocked = new Set(process.env.SIM_BLOCK_GUEST ? [800] : []); // chats that blocked the bot (POST /sim/block)
 
 for (const c of CHATS) messages.set(c.id, []);
@@ -178,8 +180,19 @@ async function botAPI(req, res, method) {
     case "deleteMessage": {
       const list = messages.get(Number(p.chat_id)) || [];
       const i = list.findIndex((x) => x.message_id === Number(p.message_id));
-      if (i >= 0) list.splice(i, 1);
+      if (i < 0) return fail(res, 400, "Bad Request: message to delete not found");
+      // A bot deletes what others wrote in a private chat alone, and only for 48 hours.
+      if ((list[i].from === "user" && chatOf(Number(p.chat_id)).type !== "private") || now() - list[i].date > 48 * 3600) {
+        return fail(res, 400, "Bad Request: message can't be deleted");
+      }
+      list.splice(i, 1);
       return reply(res, true);
+    }
+    case "getFile": {
+      const f = files.get(p.file_id);
+      if (!f) return fail(res, 400, "Bad Request: wrong file_id or the file is temporarily unavailable");
+      if (f.data.length > 20 << 20) return fail(res, 400, "Bad Request: file is too big");
+      return reply(res, { file_id: p.file_id, file_unique_id: p.file_id, file_size: f.data.length, file_path: "documents/" + p.file_id });
     }
     case "answerCallbackQuery":
       if (p.text) toasts.push({ t: Date.now(), text: p.text, alert: !!p.show_alert });
@@ -206,6 +219,18 @@ async function simAPI(req, res, path) {
     const m = { message_id: msgSeq++, from: "user", date: now(), text: String(p.text || "") };
     messages.get(chat).push(m);
     pushUpdate({ message: { message_id: m.message_id, date: m.date, text: m.text, chat: chatObj(chat), from: userFor(chat) } });
+    return reply(res, true);
+  }
+  // /sim/file {"chat": 500, "name": "nl.conf", "data": base64, "photo": false, "caption": ""}
+  if (path === "/sim/file") {
+    const id = "file_" + msgSeq, data = Buffer.from(String(p.data || ""), "base64");
+    files.set(id, { name: String(p.name || "file"), data });
+    const m = { message_id: msgSeq++, from: "user", date: now(), text: String(p.caption || ""),
+      document: { filename: (p.photo ? "🖼 " : "") + String(p.name || "file"), size: data.length } };
+    messages.get(chat).push(m);
+    const what = p.photo ? { photo: [{ file_id: id, file_unique_id: id, width: 800, height: 800, file_size: data.length }] }
+      : { document: { file_id: id, file_unique_id: id, file_name: String(p.name || "file"), mime_type: "application/octet-stream", file_size: data.length } };
+    pushUpdate({ message: { message_id: m.message_id, date: m.date, caption: m.text || undefined, chat: chatObj(chat), from: userFor(chat), ...what } });
     return reply(res, true);
   }
   if (path === "/sim/press") {
@@ -252,6 +277,11 @@ const server = http.createServer(async (req, res) => {
       if (!/^[0-9]{3,20}:[A-Za-z0-9_-]{20,100}$/.test(bm[1])) return fail(res, 401, "Unauthorized");
       return await botAPI(req, res, bm[2]);
     }
+    const fm = /^\/file\/bot[^/]+\/documents\/(\w+)$/.exec(url.pathname);
+    if (fm && files.has(fm[1])) {
+      res.writeHead(200, { "content-type": "application/octet-stream" });
+      return res.end(files.get(fm[1]).data);
+    }
     if (url.pathname.startsWith("/sim/")) return await simAPI(req, res, url.pathname);
     if (url.pathname === "/") {
       res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
@@ -289,6 +319,7 @@ header b{flex:1}header select{background:var(--btn);color:var(--text);border:1px
 .kb{display:grid;gap:6px;margin-top:8px}.kb .row{display:flex;gap:6px}
 .kb button{flex:1;background:var(--btn);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:8px 6px;font:inherit;font-size:13px;cursor:pointer}
 .kb button:hover{background:var(--btnh)}
+.kb .danger{border-color:#c0392b;color:#e5695b}.kb .success{border-color:#2e8b57;color:#3fb27a}.kb .primary{border-color:var(--accent);color:var(--accent)}
 form{display:flex;gap:8px;padding:12px 16px;border-top:1px solid var(--line);background:var(--panel)}
 form input{flex:1;background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:12px;padding:10px 12px;font:inherit}
 form button{background:var(--accent);color:#fff;border:0;border-radius:12px;padding:0 18px;font:inherit;cursor:pointer}
@@ -302,7 +333,7 @@ form button{background:var(--accent);color:#fff;border:0;border-radius:12px;padd
 <aside><h1>Bot chat simulator<small>local Bot API stand-in</small></h1><div id="chats"></div><div class="foot" id="calls"></div></aside>
 <main><header><b id="title"></b><label>client language <select id="lang"><option value="ru">ru</option><option value="uk">uk</option><option value="en">en</option></select></label></header>
 <div id="log"></div><div class="cmds" id="cmds"></div>
-<form id="f"><input id="in" autocomplete="off" placeholder="Message or /command"><button>Send</button></form></main>
+<form id="f"><input id="in" autocomplete="off" placeholder="Message or /command"><input id="file" type="file" hidden><button type="button" id="clip" title="Send a file" aria-label="Send a file">📎</button><button>Send</button></form></main>
 <div id="toast"></div>
 <script>
 let cur = 500, state = null, lastToast = Date.now(), lastRender = "";
@@ -328,8 +359,8 @@ function render(){
     const quote = q ? '<div class="quote">↪ '+esc((q.html||q.text||"").replace(/<[^>]+>/g,"").split("\n")[0])+'</div>' : "";
     const kb = m.markup && m.markup.inline_keyboard ? '<div class="kb">'+m.markup.inline_keyboard.map(r => '<div class="row">'+r.map(b =>
       b.url ? '<button onclick="window.open(\''+b.url+'\')">'+esc(b.text)+' ↗</button>' :
-      '<button data-msg="'+m.message_id+'" data-cb="'+esc(b.callback_data||"")+'">'+esc(b.text)+'</button>').join("")+'</div>').join("")+'</div>' : "";
-    const body = m.from === "user" ? esc(m.text) : safe(m.html || "") + (m.document ? '<div>📎 '+esc(m.document.filename)+' ('+m.document.size+' B)</div>' : "");
+      '<button class="'+esc(b.style||"")+'" data-msg="'+m.message_id+'" data-cb="'+esc(b.callback_data||"")+'">'+esc(b.text)+'</button>').join("")+'</div>').join("")+'</div>' : "";
+    const body = (m.from === "user" ? esc(m.text) : safe(m.html || "")) + (m.document ? '<div>📎 '+esc(m.document.filename)+' ('+m.document.size+' B)</div>' : "");
     const meta = '<div class="meta">'+new Date(m.date*1000).toLocaleTimeString()+(m.edited?' · edited':'')+'</div>';
     return '<div class="msg'+(m.from==="user"?' mine':'')+(m.silent?' silent':'')+'">'+quote+body+kb+meta+'</div>';
   }).join("") : '<div class="empty">'+(esc((s.descriptions||{})[c.language_code] || (s.descriptions||{})[""] || "No messages yet. Pair this chat: make a code in the panel (Settings → Telegram) and send it here.")).replace(/\n/g, "<br>")+'</div>';
@@ -346,6 +377,13 @@ document.addEventListener("click", (e) => {
   const cm = e.target.closest("button[data-cmd]"); if (cm) { post("/sim/send", {chat: cur, text: cm.dataset.cmd}); }
 });
 $("f").addEventListener("submit", (e) => { e.preventDefault(); const v = $("in").value.trim(); if (!v) return; $("in").value = ""; post("/sim/send", {chat: cur, text: v}); });
+$("clip").addEventListener("click", () => $("file").click());
+$("file").addEventListener("change", () => {
+  const f = $("file").files[0]; if (!f) return;
+  const r = new FileReader();
+  r.onload = () => { $("file").value = ""; post("/sim/file", {chat: cur, name: f.name, photo: f.type.startsWith("image/"), data: r.result.split(",")[1] || ""}); };
+  r.readAsDataURL(f);
+});
 $("lang").addEventListener("change", () => post("/sim/lang", {chat: cur, lang: $("lang").value}));
 refresh(); setInterval(refresh, 1000);
 </script></body></html>`;

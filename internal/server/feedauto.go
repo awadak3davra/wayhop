@@ -24,6 +24,7 @@ import (
 	"wayhop/internal/model"
 	"wayhop/internal/nativeplan"
 	"wayhop/internal/netdiag"
+	"wayhop/internal/netvpn"
 	"wayhop/internal/pbr"
 )
 
@@ -223,7 +224,7 @@ func (s *Server) feedLeftOverWAN(rl model.RoutingList) bool {
 		return false
 	}
 	iface, err := s.feedIface(via)
-	return err == nil && iface == ""
+	return err == nil && iface == "" && (s.feedEndsInDirect(via) || !s.viaLends(via))
 }
 
 // feedContentKey identifies a list's downloaded content, so a decision is remembered for that content
@@ -627,8 +628,9 @@ func feedOnlyDelta(prev, next *executionMaterializationV1) string {
 		y, errB := json.Marshal(b)
 		return errA == nil && errB == nil && bytes.Equal(x, y)
 	}
-	if prev.Core.Action != next.Core.Action || !bytes.Equal(prev.Core.Config, next.Core.Config) ||
-		prev.Core.BinaryPath != next.Core.BinaryPath || prev.Core.ConfigPath != next.Core.ConfigPath {
+	// A core that is not to run has a config on record too, which nothing reads.
+	if prev.Core.Action != next.Core.Action || prev.Core.Action == ExecutionEnsurePresent && (!bytes.Equal(prev.Core.Config, next.Core.Config) ||
+		prev.Core.BinaryPath != next.Core.BinaryPath || prev.Core.ConfigPath != next.Core.ConfigPath) {
 		if prev.Core.Action == ExecutionEnsurePresent && next.Core.Action == ExecutionEnsurePresent &&
 			len(prev.Core.RuleSets) == 0 && len(next.Core.RuleSets) != 0 {
 			return feedHoldMigrate
@@ -673,6 +675,30 @@ func feedRuleSetsDiffer(prev, next *executionMaterializationV1) bool {
 	return false
 }
 
+// openWrtInstalls is what p's OpenWrt tunnels are once written, without the router they were planned on:
+// the tunnel that was there before, the zone's index, the way there (create or update). The Apply that made
+// or changed a tunnel recorded all of that, and the next plan finds the tunnel it wrote.
+func openWrtInstalls(p nativeplan.Plan) ([]nativeplan.EndpointDecision, []netvpn.Plan, []netvpn.DeviceBinding) {
+	decisions, tunnels, bindings := slices.Clone(p.Decisions), slices.Clone(p.OpenWrt), slices.Clone(p.OpenWrtBindings)
+	for i := range decisions {
+		if d := &decisions[i]; d.Path == nativeplan.PathNativeCreate || d.Path == nativeplan.PathNativeUpdate {
+			d.Path, d.Capability = nativeplan.PathNativeUpdate, ""
+		}
+	}
+	for i, t := range tunnels {
+		// The options written are the same whatever was there; the deletes and the firewall lines are not.
+		writes := slices.DeleteFunc(slices.Clone(t.Commands), func(c string) bool {
+			return !strings.HasPrefix(c, "uci set network.") && !strings.HasPrefix(c, "uci add_list network.")
+		})
+		tunnels[i] = netvpn.Plan{Iface: t.Iface, Commands: writes, Intended: t.Intended, Zone: t.Zone,
+			Proto: t.Proto, RequestedProto: t.RequestedProto, Fallback: t.Fallback}
+	}
+	for i, b := range bindings {
+		bindings[i] = netvpn.DeviceBinding{Device: b.Device, Zone: b.Zone}
+	}
+	return decisions, tunnels, bindings
+}
+
 // nativeTargetDiff names the top-level fields in which two native plans differ, leaving out what is
 // evidence of the capture rather than something installed: on KeeneticOS the running-config hash
 // changes with any NDM edit (a failover re-point, a change made in the router's own UI) and the
@@ -691,6 +717,7 @@ func nativeTargetDiff(a, b *nativeplan.Plan) []string {
 			k.RunningConfigRev, k.GlobalPriorityWas, k.GlobalPriorityOwn, k.Warnings, k.KeptInterfaces = "", nil, nil, nil, nil
 			c.Keenetic = &k
 		}
+		c.Decisions, c.OpenWrt, c.OpenWrtBindings = openWrtInstalls(c)
 		raw, err := json.Marshal(c)
 		if err != nil {
 			return map[string]json.RawMessage{"(unreadable)": nil}
@@ -743,6 +770,12 @@ func (s *Server) feedPrepare(ctx context.Context, ids []string) (*feedSwap, stri
 	if hold != "" {
 		return nil, hold, nil
 	}
+	return s.prepareSwap(ctx, base, profile)
+}
+
+// prepareSwap builds the revision that puts profile in the place of base's, and checks it can go in as
+// a kernel swap. Its results are feedPrepare's. Caller holds applyMu.
+func (s *Server) prepareSwap(ctx context.Context, base *appliedRevision, profile model.Profile) (*feedSwap, string, error) {
 	snap, err := newDesiredSnapshot(base.Desired.Config, profile, 0)
 	if err != nil {
 		return nil, "", err
@@ -1036,7 +1069,15 @@ func (s *Server) feedApplyJudged(ctx context.Context, ids []string, judged map[s
 		}
 		return res
 	}
-	if next.Kernel.Action == ExecutionEnsurePresent {
+	s.commitSwap(swap)
+	s.noteFeedOutcomes(ids, feedOutcomeApplied, "", manual, before, swapped)
+	res.Applied = append(res.Applied, ids...)
+	return res
+}
+
+// commitSwap records an installed swap as the revision in service.
+func (s *Server) commitSwap(swap *feedSwap) {
+	if swap.rev.Materialization.Kernel.Action == ExecutionEnsurePresent {
 		s.markKernelPlane(kernelPlanePresent)
 	}
 	prevRev := ""
@@ -1045,9 +1086,6 @@ func (s *Server) feedApplyJudged(ctx context.Context, ids []string, judged map[s
 	}
 	s.recordApplied(true, swap.rev)
 	s.pendingRebase(prevRev, swap.rev.Rev) // the user's own edits still wait as long as before
-	s.noteFeedOutcomes(ids, feedOutcomeApplied, "", manual, before, swapped)
-	res.Applied = append(res.Applied, ids...)
-	return res
 }
 
 // feedSwapBack puts the previous set back over a swap that failed or lost connectivity. When that

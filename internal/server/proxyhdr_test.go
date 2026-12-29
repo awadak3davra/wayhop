@@ -70,6 +70,9 @@ func TestProxyHeaderReading(t *testing.T) {
 			t.Errorf("%s: forwardedClient = %q, want %q", c.name, got, c.forwarded)
 		}
 	}
+	if !requestHTTPS(req("127.0.0.1:5000", map[string]string{"X-Forwarded-Proto": " HTTPS , http"})) {
+		t.Error("the first value counts, however it is written")
+	}
 	tlsReq := req("192.0.2.10:5000", nil)
 	tlsReq.TLS = &tls.ConnectionState{}
 	if !requestHTTPS(tlsReq) {
@@ -205,6 +208,31 @@ func TestRouterProxyCannotSwitchItselfOff(t *testing.T) {
 		s.handlePutConfig(w, r)
 		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "local network") {
 			t.Fatalf("switch-off through the proxy (revision %q) = %d %s", c.rev, w.Code, w.Body.String())
+		}
+	}
+}
+
+// Every cookie: out of reach of scripts and other sites, and marked for HTTPS only where the page is. One
+// that takes another away over HTTPS too, or the browser would let anyone on the way plant it again.
+func TestEveryCookieIsKeptFromScriptsAndOtherSites(t *testing.T) {
+	for _, https := range []bool{false, true} {
+		r := httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil)
+		if https {
+			r.TLS = &tls.ConnectionState{}
+		}
+		for name, write := range map[string]func(http.ResponseWriter){
+			"session gone":  func(w http.ResponseWriter) { clearSessionCookie(w, r) },
+			"browser gone":  func(w http.ResponseWriter) { setRememberCookie(w, r, "") },
+			"browser known": func(w http.ResponseWriter) { setRememberCookie(w, r, "x") },
+			"plain gone":    func(w http.ResponseWriter) { clearPlainCookie(w, r, authSessionCookie, "/") },
+		} {
+			w := httptest.NewRecorder()
+			write(w)
+			c := w.Result().Cookies()
+			if len(c) != 1 || !c[0].HttpOnly || c[0].SameSite != http.SameSiteStrictMode || c[0].Secure != https ||
+				(c[0].MaxAge < 0) != (name != "browser known") {
+				t.Errorf("%s, https %v: %+v", name, https, c)
+			}
 		}
 	}
 }

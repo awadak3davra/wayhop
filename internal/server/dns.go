@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/netip"
 	"os"
@@ -43,7 +44,7 @@ func (s *Server) handleGetDNS(w http.ResponseWriter, r *http.Request) {
 	// current primary route), regardless of what is configured — this is what the panel's "Apply
 	// secure defaults" button loads so it can re-seed even a profile that already has DNS.
 	if r.URL.Query().Get("template") == "1" {
-		writeJSON(w, http.StatusOK, map[string]any{"dns": secureDNSTemplate(&p), "configured": p.DNS != nil, "template": true, "rev": rev, "tun": tun})
+		writeJSON(w, http.StatusOK, map[string]any{"dns": s.secureDNS(&p), "configured": p.DNS != nil, "template": true, "rev": rev, "tun": tun})
 		return
 	}
 	if p.DNS != nil {
@@ -51,7 +52,7 @@ func (s *Server) handleGetDNS(w http.ResponseWriter, r *http.Request) {
 			"lists": s.listDNSViews(r.Context(), &p), "list_exits": s.dnsListExits(r.Context(), &p)})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"dns": secureDNSTemplate(&p), "configured": false, "rev": rev, "tun": tun, "ipv6": ipv6,
+	writeJSON(w, http.StatusOK, map[string]any{"dns": s.secureDNS(&p), "configured": false, "rev": rev, "tun": tun, "ipv6": ipv6,
 		"list_exits": s.dnsListExits(r.Context(), &p)})
 }
 
@@ -125,6 +126,10 @@ func (s *Server) handleSetDNS(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, msg)
 		return
 	}
+	if msg := dnsServerAddrProblem(cand.DNS, dns); msg != "" {
+		writeErr(w, http.StatusBadRequest, msg)
+		return
+	}
 	if msg := dnsReservedTagProblem(cand.DNS, dns); msg != "" {
 		writeErr(w, http.StatusBadRequest, msg)
 		return
@@ -178,6 +183,34 @@ func dnsReservedTagProblem(stored, next *model.DNSSettings) string {
 	return ""
 }
 
+// dnsServerAddrProblem writes each resolver's address as it is asked (model.DNSServerAddr) and refuses a
+// new one that is neither an address nor a name: "1.1.1" or "999.1.1.1" passed for a host name and never answered.
+func dnsServerAddrProblem(stored, next *model.DNSSettings) string {
+	if next == nil {
+		return ""
+	}
+	had := map[string]model.DNSServer{}
+	if stored != nil {
+		for _, sv := range stored.Servers {
+			had[sv.Tag] = sv
+		}
+	}
+	isName := func(s string) bool { return s == "" || net.ParseIP(s) != nil || model.PlausibleName(s, false) }
+	for i := range next.Servers {
+		sv := &next.Servers[i]
+		was, known := had[sv.Tag]
+		typed, sni := sv.Server, sv.SNI
+		sv.Server, sv.SNI = model.DNSServerAddr(typed), model.DNSServerAddr(sni)
+		if !isName(sv.Server) && !(known && was.Server == typed) {
+			return fmt.Sprintf("dns server %q: server %q is not an IP address or a host name", sv.Tag, typed)
+		}
+		if !isName(sv.SNI) && !(known && was.SNI == sni) {
+			return fmt.Sprintf("dns server %q: certificate name (sni) %q is not a host name", sv.Tag, sni)
+		}
+	}
+	return ""
+}
+
 // dnsServerPathProblem refuses a DoH path that is not a URL path ("dns query", "dns-query"): it was
 // stored, and the resolver then asked a URL its server cannot answer. Only a path the stored server of
 // the same tag does not already hold is examined, so a plane saved before this check stays editable.
@@ -214,6 +247,27 @@ func blocksEveryName(r *model.DNSRule) bool {
 			norm, _ := model.DNSQueryType(q)
 			return norm == "A" || norm == "1"
 		})
+}
+
+// typedSuffixes reads a new entry as a routing list does (model.TypedEntries): a link copied from the browser
+// stands for its site, several names on a line are entries of their own. What does not come out as names is
+// left as typed, for dnsRuleEntryProblem to name it.
+func typedSuffixes(old, next []string) []string {
+	var out []string
+	for _, e := range next {
+		read := []string{e}
+		if !slices.Contains(old, e) && !model.PlausibleName(strings.TrimSpace(e), true) {
+			if names := model.TypedEntries(e); !slices.ContainsFunc(names, func(n string) bool { return !model.PlausibleName(n, true) }) {
+				read = names
+			}
+		}
+		for _, n := range read {
+			if len(read) == 1 && n == e || !slices.Contains(out, n) && !slices.Contains(next, n) {
+				out = append(out, n)
+			}
+		}
+	}
+	return out
 }
 
 // dnsRuleEntryProblem refuses, in a rule of next, a query type that is no record type and a domain or
@@ -258,6 +312,7 @@ func dnsRuleEntryProblem(stored, next *model.DNSSettings) string {
 			}
 			r.QueryType[j] = norm
 		}
+		r.DomainSuffix = typedSuffixes(prev.DomainSuffix, r.DomainSuffix)
 		for _, f := range []struct {
 			entries, old []string
 			suffix       bool
@@ -319,7 +374,10 @@ func (s *Server) serveClientsFact(ctx context.Context, probe func(context.Contex
 
 // dnsPortHolder names the program that stops a loopback listener binding this port: one holding it on
 // loopback or on every address, over TCP or UDP. "" when nothing does, or when netstat cannot say.
-func dnsPortHolder(run nativedns.Runner, port int) string {
+func dnsPortHolder(run nativedns.Runner, port int) string { return portHolder(run, port, true) }
+
+// portHolder is dnsPortHolder for any port; without udp only a TCP listener counts.
+func portHolder(run nativedns.Runner, port int, udp bool) string {
 	if run == nil || port <= 0 {
 		return ""
 	}
@@ -334,7 +392,7 @@ func dnsPortHolder(run nativedns.Runner, port int) string {
 			continue
 		}
 		proto := strings.ToLower(f[0])
-		if !strings.HasPrefix(proto, "udp") && !strings.HasPrefix(proto, "tcp") {
+		if !(udp && strings.HasPrefix(proto, "udp")) && !strings.HasPrefix(proto, "tcp") {
 			continue
 		}
 		if !strings.HasSuffix(f[3], suffix) {
@@ -376,10 +434,33 @@ func (s *Server) dnsPortFindings(cfg config.Config, prof model.Profile) []PlanFi
 	}}
 }
 
+// corePortFindings is dnsPortFindings for the core's other two ports. The defaults, 7890 and 9090, are
+// those of every Clash client, and one the router already runs holds them.
+func (s *Server) corePortFindings(cfg config.Config) (out []PlanFinding) {
+	run := s.dnsRunner()
+	if cfg.Demo || run == nil {
+		return nil
+	}
+	listening, err := run("netstat", "-lnutp") // once for both: on a small router it is slow
+	once := func(string, ...string) (string, error) { return listening, err }
+	for _, p := range []struct {
+		name string
+		port int
+	}{{"mixed", cfg.Ports.Mixed}, {"clash", cfg.Ports.Clash}} {
+		if holder := portHolder(once, p.port, false); holder != "" {
+			out = append(out, PlanFinding{
+				ID: "core.port_busy." + p.name, Setting: "ports." + p.name, Item: holder + " :" + strconv.Itoa(p.port),
+				Severity: platform.SeverityBlocked, Reason: platform.ReasonSavedValueIncompat, Blocks: platform.BlocksApply,
+			})
+		}
+	}
+	return out
+}
+
 // dnsPlaneFindings names DNS switches this router will not carry, which an Apply would otherwise report
 // as applied ("Applied & saved") while nothing changes for a device: interception is a redirect WayHop renders only into the KeeneticOS kernel plane
-// (hybrid and fast, see interceptEnforced), and on OpenWrt WayHop does not touch dnsmasq, so its resolver
-// listens on loopback where no device asks.
+// (hybrid and fast, see interceptEnforced), and on OpenWrt WayHop's resolver listens on loopback, where no
+// device asks until dnsmasq is pointed there, by WayHop (dns.forward_router) or by hand.
 func (s *Server) dnsPlaneFindings(cfg config.Config, prof model.Profile) []PlanFinding {
 	if cfg.Demo {
 		return nil
@@ -403,12 +484,21 @@ func (s *Server) dnsPlaneFindings(cfg config.Config, prof model.Profile) []PlanF
 			Item: "Intercept clients' DNS", Requested: "on", Effective: "not installed",
 			Severity: platform.SeverityDegraded, Reason: platform.ReasonBackendNotWired, Blocks: platform.BlocksNothing})
 	}
-	if port := servedDNSPort(cfg, prof); port > 0 && plat == platform.OpenWrt && !dnsmasqForwardsTo(s.dnsRunner(), port) {
+	run := s.dnsRunner()
+	if port := routerDNSPort(plat, cfg, prof); port > 0 {
+		run = withRouterDNS(run, port) // as this Apply leaves it
+		if why := fastDNSResolverProblem(context.Background()); why != "" {
+			out = append(out, PlanFinding{ID: "dns.forward_router.no_dnsmasq", Setting: "dns.forward_router",
+				Item: "127.0.0.1#" + strconv.Itoa(port), Requested: "on", Effective: why,
+				Severity: platform.SeverityDegraded, Reason: platform.ReasonBackendNotWired, Blocks: platform.BlocksNothing})
+		}
+	}
+	if port := servedDNSPort(cfg, prof); port > 0 && plat == platform.OpenWrt && !dnsmasqForwardsTo(run, port) {
 		out = append(out, PlanFinding{ID: "dns.serve_clients.not_wired", Setting: "dns.serve_clients",
 			Item: "127.0.0.1#" + strconv.Itoa(port), Requested: "on", Effective: "not used by dnsmasq",
 			Severity: platform.SeverityDegraded, Reason: platform.ReasonBackendNotWired, Blocks: platform.BlocksNothing})
 	} else if port > 0 && plat == platform.OpenWrt {
-		if others := dnsmasqAlsoAsks(s.dnsRunner(), port); len(others) > 0 {
+		if others := dnsmasqAlsoAsks(run, port); len(others) > 0 {
 			out = append(out, PlanFinding{ID: "dns.serve_clients.other_upstreams", Setting: "dns.serve_clients",
 				Item: strings.Join(shortList(others, 3), ", "), Requested: "WayHop alone", Effective: "other servers are asked too",
 				Severity: platform.SeverityPrivacy, Reason: platform.ReasonModeConflict, Blocks: platform.BlocksNothing})
@@ -538,7 +628,7 @@ func (s *Server) handleGetDNSNative(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"available": false, "serve_clients": serveClients})
 		return
 	}
-	run := s.dnsRunner()
+	run := s.dnsReadRunner()
 	nd, err := nativedns.Adopt(run, platform)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"available": false, "platform": platform, "error": err.Error(), "serve_clients": serveClients})
@@ -572,6 +662,10 @@ func (s *Server) handleGetDNSNative(w http.ResponseWriter, r *http.Request) {
 		// can name its address like any other upstream.
 		resp["wayhop_resolver"] = s.nativeResolverStatus()
 		resp["fakeip"] = s.fakeIPStatus()
+	} else {
+		view := s.routerDNSStatus()
+		view.WithoutTunnel = askedWithoutTunnel(&prof)
+		resp["router_forward"] = view
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -692,6 +786,30 @@ func secureDNSTemplate(p *model.Profile) *model.DNSSettings {
 	}
 }
 
+// secureDNS is secureDNSTemplate for this router. On an OpenWrt router that needs no core the plane has one
+// user, the home's devices: without them the encrypted servers were chosen, applied and asked by nobody.
+// So there the devices are answered from it and dnsmasq is pointed at it, in the routing mode the first
+// Review settles while none was chosen.
+func (s *Server) secureDNS(p *model.Profile) *model.DNSSettings {
+	tpl := secureDNSTemplate(p)
+	cfg := s.config()
+	if cfg.Demo || s.detectedPlatform() != platform.OpenWrt {
+		return tpl
+	}
+	if cfg.RoutingMode == "" {
+		if _, mode, core := s.modeHint(cfg); mode != "" && !core {
+			cfg.RoutingMode = mode
+		}
+	}
+	served, prof := *tpl, *p
+	served.ServeClients, served.ForwardRouter = true, true
+	prof.DNS = &served
+	if s.datapathRequiresCore(cfg, prof) {
+		return tpl
+	}
+	return &served
+}
+
 // dnsDetour picks the outbound the secure-default DoH rides. The DNS religion needs it WAN-TERMINAL —
 // a failover group whose members include `direct` — so DNS rides the tunnel while a VPN tier is up
 // (ISP blind) and gracefully falls to direct-DoH over the raw WAN when EVERY tunnel is down, instead of
@@ -704,7 +822,7 @@ func dnsDetour(p *model.Profile) string {
 		return primary
 	}
 	for i := range p.Groups {
-		if groupHasDirect(&p.Groups[i]) {
+		if groupHasDirect(p, &p.Groups[i]) {
 			return p.Groups[i].ID
 		}
 	}
@@ -715,19 +833,16 @@ func dnsDetour(p *model.Profile) string {
 func groupWANTerminal(p *model.Profile, id string) bool {
 	for i := range p.Groups {
 		if p.Groups[i].ID == id {
-			return groupHasDirect(&p.Groups[i])
+			return groupHasDirect(p, &p.Groups[i])
 		}
 	}
 	return false
 }
 
-func groupHasDirect(g *model.Group) bool {
-	for _, m := range g.Members {
-		if m == model.OutboundDirect {
-			return true
-		}
-	}
-	return false
+// groupHasDirect: the group, or one inside it, holds the provider as a way out. Not under a kill switch.
+func groupHasDirect(p *model.Profile, g *model.Group) bool {
+	_, provider := feedWays(p, g)
+	return provider
 }
 
 // primaryDetour picks the outbound DNS should ride: the default route's outbound (usually the main

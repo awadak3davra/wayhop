@@ -120,3 +120,78 @@ func TestParseOpenVPN_ShareLinkWithOpenVPNWordsStaysAShareLink(t *testing.T) {
 		t.Fatalf("got %+v, %v; want the trojan link", e, err)
 	}
 }
+
+// A profile with the login inside, and one that lists its servers as <connection> blocks: both were
+// refused as "inline <...> is not supported".
+func TestParseOpenVPN_LoginAndConnectionsInside(t *testing.T) {
+	head := "client\ndev tun\nproto udp\nport 1195\n<ca>\n" + ovpnTestCA + "\n</ca>\n"
+	for _, c := range []struct{ name, login, user, password string }{
+		{"both", "<auth-user-pass>\nkim\npass word#1\n</auth-user-pass>\n", "kim", "pass word#1"},
+		{"a third line", "<auth-user-pass>\nkim\npw\nleft over\n</auth-user-pass>\n", "kim", "pw"},
+		{"the password is asked for", "<auth-user-pass>\nkim\n</auth-user-pass>\n", "kim", ""},
+		{"with the directive too", "auth-user-pass [inline]\r\n<Auth-User-Pass>\r\nkim\r\npw\r\n</Auth-User-Pass>\r\n", "kim", "pw"},
+		{"empty", "<auth-user-pass>\n</auth-user-pass>\n", "", ""},
+	} {
+		e, err := Parse(head + "remote vpn.example.com\n" + c.login)
+		if err != nil {
+			t.Errorf("%s: %v", c.name, err)
+			continue
+		}
+		user, _ := e.Params["username"].(string)
+		password, _ := e.Params["password"].(string)
+		if user != c.user || password != c.password || e.Params["auth_user_pass"] != true {
+			t.Errorf("%s: login %q %q, asks %v", c.name, user, password, e.Params["auth_user_pass"])
+		}
+		for k, v := range map[string]string{"username": c.user, "password": c.password} {
+			if _, ok := e.Params[k]; ok != (v != "") {
+				t.Errorf("%s: an empty %s was stored", c.name, k)
+			}
+		}
+	}
+
+	e, err := Parse(head + "<connection>\nremote a.example\nproto tcp\nport 443\n</connection>\nremote b.example\n" +
+		"<connection>\nremote c.example 1300\n</connection>\nremote d.example 1400 tcp\nauth-user-pass\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []any{
+		map[string]any{"server": "a.example", "port": 443, "network": "tcp"},
+		map[string]any{"server": "b.example", "port": 1195, "network": "udp"},
+		map[string]any{"server": "c.example", "port": 1300, "network": "udp"},
+		map[string]any{"server": "d.example", "port": 1400, "network": "tcp"},
+	}
+	if !reflect.DeepEqual(e.Params["servers"], want) || e.Server != "a.example" || e.Port != 443 || e.Params["network"] != "tcp" {
+		t.Errorf("servers = %v, first %s:%d", e.Params["servers"], e.Server, e.Port)
+	}
+	for text, reason := range map[string]string{
+		"<connection>\nremote a.example\n":                  "<connection> is never closed",
+		"<connection>\nremote a.example\n<connection>\n":    "<connection> inside another",
+		"remote a.example\n<auth-user-pass>\nkim\n":         "<auth-user-pass> is never closed",
+		"<connection>\nproto tcp\n</connection>\n#remote x": "",
+	} {
+		if _, err := parseOpenVPN(head + text); err == nil || !strings.Contains(err.Error(), reason) {
+			t.Errorf("%q: err = %v, want %q", text, err, reason)
+		}
+	}
+}
+
+// Importing the provider's file again keeps the login typed in the form, unless the file has one itself.
+func TestReimportOpenVPNKeepsTheTypedLogin(t *testing.T) {
+	file := "client\ndev tun\nremote vpn.example.com 1194\nauth-user-pass\n<ca>\n" + ovpnTestCA + "\n</ca>\n"
+	have, err := Parse(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	have.Params["username"], have.Params["password"] = "typed", "typed-pw"
+	for text, want := range map[string]string{file: "typed typed-pw",
+		file + "<auth-user-pass>\nfresh\nfresh-pw\n</auth-user-pass>\n": "fresh fresh-pw"} {
+		link, err := Parse(text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		merged := Reimport(*have, *link)
+		if got := merged.Params["username"].(string) + " " + merged.Params["password"].(string); got != want {
+			t.Errorf("login after the import = %q, want %q", got, want)
+		}
+	}
+}

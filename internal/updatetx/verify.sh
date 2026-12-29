@@ -195,7 +195,11 @@ case "$MODE" in
     case "${2:-}" in
       # One unreachable package source is no reason to stop: both managers then report the refresh as
       # failed although WayHop's own list came, and apk upgrades nothing at all without the option.
-      apk) PMU="apk update"; PMC="apk upgrade --force-missing-repositories wayhop" ;;
+      apk) PMU="apk update"; PMC="apk upgrade --force-missing-repositories wayhop"
+        # A package added from a downloaded file is kept at that very file (apk writes "wayhop><hash" into its
+        # world file) and nothing upgrades it. Asked for by its name it follows the feed again. A version
+        # somebody named (wayhop=...) is their own choice and stays.
+        if grep -q '^wayhop><' /etc/apk/world 2>/dev/null; then PMC="apk add wayhop && $PMC"; fi ;;
       opkg) _o="$(command -v opkg 2>/dev/null || echo /opt/bin/opkg)"; PMU="$_o update"; PMC="$_o upgrade wayhop" ;;
       *) log "unknown package manager '${2:-}'"; rm -f "$M"; exit 2 ;;
     esac

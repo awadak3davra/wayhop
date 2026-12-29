@@ -121,7 +121,11 @@ func RenderUCI(nd NativeDNS) []string {
 				servers = append(servers, serverRef(r)) // e.g. a private VPS-DoT-over-tunnel upstream
 			}
 		case KindLocal:
-			// dnsmasq IS the device resolver — nothing to add.
+			// Without a port dnsmasq IS the device resolver, nothing to add; with one it is a forward to
+			// another program on this router.
+			if r.Port > 0 {
+				servers = append(servers, serverRef(r))
+			}
 		}
 	}
 	// Remove only what this plane manages: what it adopted from each list, and what it is about to

@@ -41,6 +41,9 @@ harden_dir "$DATA_ROOT"
 for _file in \
   "$STATE_ROOT/config.json" \
   "$STATE_ROOT/config.json.bak" \
+  "$STATE_ROOT/config.json.good" \
+  "$STATE_ROOT/config.json.damaged" \
+  "$STATE_ROOT/profile.json.damaged" \
   "$STATE_ROOT/profile.json" \
   "$STATE_ROOT/profile.json.bak" \
   "$STATE_ROOT/singbox.json" \

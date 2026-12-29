@@ -8,6 +8,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"wayhop/internal/model"
 )
 
 // A full disk stops an Apply before anything is changed, and the refusal says so. It used to read
@@ -51,5 +53,34 @@ func TestCoreConfigSpaceError(t *testing.T) {
 	}
 	if err := coreConfigSpaceError("/etc/wayhop", size, func(string) (uint64, bool) { return 0, false }); err != nil {
 		t.Errorf("unknown free space must not block: %v", err)
+	}
+}
+
+// "initialize outbound[2]" was all the page said about which of thirty connections is the wrong one.
+func TestACoreRefusalNamesTheConnection(t *testing.T) {
+	conf := []byte(`{"inbounds":[{"tag":"in"}],"outbounds":[{"tag":"direct"},{"tag":"a"},{"tag":"b"},{"tag":"grp"}],"endpoints":[{"tag":"wg"}]}`)
+	p := &model.Profile{Endpoints: []model.Endpoint{{ID: "a", Name: "Paris"}, {ID: "b"}, {ID: "wg", Name: "Home"}}}
+	for out, want := range map[string]string{
+		"\x1b[31mFATAL\x1b[0m[0000] initialize outbound[1]: read certificate: open /x: no such file":  "Paris",
+		"FATAL[0000] decode config at /tmp/c.json: outbounds[2].transport: unknown transport type: x": "b",
+		"FATAL[0000] initialize endpoint[0]: illegal base64 data":                                     "Home",
+		"FATAL[0000] initialize outbound[3]: missing tags":                                            "", // a group
+		"FATAL[0000] initialize outbound[9]: x":                                                       "",
+		"FATAL[0000] initialize DNS server[1]: x":                                                     "",
+	} {
+		if got := coreRefusedName(out, conf, p); got != want {
+			t.Errorf("%s: %q, want %q", out, got, want)
+		}
+	}
+}
+
+// A disk that turned read-only was "sing-box rejected the generated config: fix the connection or rule
+// named in the output".
+func TestReadOnlyDiskIsNotARejectedConfig(t *testing.T) {
+	err := fmt.Errorf("stage config for check: %w", &os.PathError{Op: "open", Path: "/etc/wayhop/x", Err: syscall.EROFS})
+	got := coreCheckRefusal(err)
+	if got.Status != http.StatusInsufficientStorage || got.Code != applyCodeNoSpace || got.Stage != "check" ||
+		!strings.Contains(got.Message, "read-only file system") || !strings.Contains(got.Remedy, "restart the router") {
+		t.Fatalf("refusal = %+v", got)
 	}
 }

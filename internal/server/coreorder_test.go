@@ -7,11 +7,15 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"wayhop/internal/clash"
 	"wayhop/internal/config"
+	"wayhop/internal/failover"
 	"wayhop/internal/model"
 	"wayhop/internal/store"
 )
@@ -128,6 +132,51 @@ func TestCoreOrderTickLeavesAnUnappliedUrltestCoreAlone(t *testing.T) {
 	if len(fake.selects) != 0 || len(s.selfSwitchingGroups()) != 0 {
 		t.Fatalf("selects %v self %v", fake.selects, s.selfSwitchingGroups())
 	}
+}
+
+// A "fastest" group the core holds as a selector is moved like an order, by its own rule and tolerance;
+// a manual one never.
+func TestCoreOrderTickMovesAFastestGroup(t *testing.T) {
+	s, fake := coreOrderServer(t)
+	fake.proxies["fast"] = clash.Proxy{Name: "fast", Type: "Selector", Now: "spare", All: []string{"spare", "nl"}}
+	s.coreOrderTick(context.Background())
+	if !slices.Contains(fake.selects, "fast=nl") {
+		t.Fatalf("selects %v, want fast=nl", fake.selects)
+	}
+	if got := s.selfSwitchingGroups(); !slices.Equal(got, []string{"fast", "ord"}) {
+		t.Fatalf("self-switching groups %v", got)
+	}
+	groups := coreOrderGroups([]*model.Profile{{Groups: []model.Group{
+		{ID: "f", Type: model.GroupURLTest, Members: []string{"a"}, Test: &model.Health{Tolerance: 120, FailCycles: 5}},
+		{ID: "o", Type: model.GroupFallback, Members: []string{"a"}, Test: &model.Health{Tolerance: 120, FailbackMin: 2}},
+		{ID: "m", Type: model.GroupSelector, Members: []string{"a"}},
+	}}}, map[string]clash.Proxy{"f": {Type: "Selector", All: []string{"a"}}, "o": {Type: "Selector", All: []string{"a"}}, "m": {Type: "Selector", All: []string{"a"}}})
+	want := []failover.CoreGroup{
+		{ID: "f", Policy: failover.PolicyLatency, Members: []string{"a"}, Cfg: failover.Config{ToleranceMs: 120, FailCycles: 5}},
+		{ID: "o", Members: []string{"a"}, Cfg: failover.Config{FailbackHoldMS: 120_000}},
+	}
+	if !reflect.DeepEqual(groups, want) {
+		t.Fatalf("groups %+v, want %+v", groups, want)
+	}
+}
+
+// The loop decides as soon as the monitor has finished a round, not on its next turn.
+func TestCoreOrderLoopFollowsTheMonitor(t *testing.T) {
+	s, fake := coreOrderServer(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { s.coreOrderLoop(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+	for i := 0; i < 200; i++ { // a round of the monitor ends; again until the loop has named itself
+		rctx, stop := context.WithCancel(context.Background())
+		stop()
+		s.monitor.Run(rctx)
+		time.Sleep(10 * time.Millisecond)
+		if len(s.coreOrderElector().Owned()) > 0 {
+			return
+		}
+	}
+	t.Fatalf("no decision within two seconds of rounds; selects %v", fake.selects)
 }
 
 func TestCoreOrderTickDemoDoesNothing(t *testing.T) {

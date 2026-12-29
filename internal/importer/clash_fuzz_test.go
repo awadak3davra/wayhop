@@ -35,11 +35,7 @@ func FuzzParseClash(f *testing.F) {
 		_ = looksLikeClash(data)
 		eps, errs := ParseClash(data)
 		_ = errs
-		for i := range eps {
-			_ = eps[i].ID
-			_ = eps[i].Engine
-			_ = eps[i].Protocol
-		}
+		fuzzimporter_storable(t, eps...)
 		// The real entry point dispatches through here; it must also be panic-free.
 		_, _ = ParseSubscription(data)
 	})

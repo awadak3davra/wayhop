@@ -148,7 +148,7 @@ func TestBotApplyAcknowledgesOnlyWhatItShowed(t *testing.T) {
 		t.Fatalf("preview %+v %v", before, err)
 	}
 	missing = true // the engine went between the question and its answer
-	if err := b.ApplyTest(context.Background(), before.Rev, before.Acks); !errors.Is(err, tgbot.ErrReviewChanged) {
+	if err := b.ApplyTest(context.Background(), asOwner(s), before.Rev, before.Acks); !errors.Is(err, tgbot.ErrReviewChanged) {
 		t.Fatalf("an Apply past a finding nobody was shown: %v", err)
 	}
 	if s.isAcked("endpoint.engine.amneziawg") || len(fake.snapshot()) != 0 {
@@ -158,7 +158,7 @@ func TestBotApplyAcknowledgesOnlyWhatItShowed(t *testing.T) {
 	if err != nil || len(now.Acks) != 1 || len(now.Confirms) != 1 {
 		t.Fatalf("preview %+v %v", now, err)
 	}
-	if err := b.ApplyTest(context.Background(), now.Rev, now.Acks); err != nil {
+	if err := b.ApplyTest(context.Background(), asOwner(s), now.Rev, now.Acks); err != nil {
 		t.Fatalf("an Apply with everything shown: %v", err)
 	}
 }

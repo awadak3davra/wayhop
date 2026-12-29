@@ -130,6 +130,12 @@ func TestValidateDNS_Errors(t *testing.T) {
 	}
 }
 
+func TestValidateDNSTakesAnIPv6AddressInBracketsWithoutABootstrap(t *testing.T) {
+	if err := dnsBase(&DNSSettings{Enabled: true, Servers: []DNSServer{{Tag: "a", Type: "https", Server: " [2001:db8::7] ", Enabled: true}}}).Validate(); err != nil {
+		t.Error(err)
+	}
+}
+
 // TestValidateDNS_RejectsReferenceToDisabledServer guards against silently dropped references. The generator DROPS a
 // disabled server and, silently, any `final` or enabled rule that named it — so an enabled reference
 // to a disabled resolver has to be refused at save, not discovered as broken resolution. A disabled

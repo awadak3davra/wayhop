@@ -103,7 +103,7 @@ func TestBuildScriptAmneziaWGUsesB64MarkerOnly(t *testing.T) {
 // handshake, leaving a "provisioned" but dead tunnel.
 func TestBuildScriptAmneziaWGOpensFirewallPort(t *testing.T) {
 	s := BuildScript([]string{ProtoAmneziaWG}, "")
-	if !strings.Contains(s, "INPUT -p udp --dport 51820 -j ACCEPT") {
+	if !strings.Contains(s, "$(wr_wg_hooks 10.13.13.0/24 51820)") || !strings.Contains(s, "iptables -I INPUT -p udp --dport $2 -j ACCEPT") {
 		t.Errorf("AmneziaWG fragment must open its UDP :51820 INPUT port (best-effort), like the sibling UDP protocols:\n%s", s)
 	}
 }
@@ -277,6 +277,9 @@ func TestExtractConfigsAlwaysNonNil(t *testing.T) {
 // without leaking the password even when one is supplied.
 func TestOneLinerPasswordBranchShape(t *testing.T) {
 	line := OneLiner(Creds{Host: "srv", Port: 2200, User: "ada", Password: "hunter2"})
+	if !strings.Contains(line, "ada@srv 'sudo sh -s' <") || strings.Contains(OneLiner(Creds{Host: "srv", User: "root"}), "sudo") {
+		t.Errorf("only a user other than root needs sudo: %s", line)
+	}
 	for _, want := range []string{"-p 2200", "ada@srv", "wayhop-install.sh", "sshpass"} {
 		if !strings.Contains(line, want) {
 			t.Errorf("password one-liner missing %q: %q", want, line)

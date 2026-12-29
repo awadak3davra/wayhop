@@ -24,6 +24,9 @@ func (runner *exactOpenWrtRunner) Run(_ context.Context, _ string, name string, 
 		cmd = args[len(args)-1]
 	}
 	runner.calls = append(runner.calls, cmd)
+	if !validExactOpenWrtCommand(cmd) {
+		return "", errExactOpenWrtPlan // the router's own runner never starts it
+	}
 	switch {
 	case cmd == "uci changes", cmd == "uci changes network", cmd == "uci changes firewall":
 		return "", nil
@@ -70,7 +73,7 @@ func (runner *exactOpenWrtRunner) firewallNow() string {
 
 func TestExactOpenWrtCommandEnvelopeRejectsShellEscape(t *testing.T) {
 	valid := []string{
-		"uci changes", "uci show network", "uci commit network",
+		"uci changes", "uci changes network", "uci changes firewall", "uci show network", "uci commit network",
 		"/etc/init.d/network reload", "/etc/init.d/firewall reload",
 		"ifdown wr_1a2b3c4d",
 		"uci set network.wg0.description='safe; still quoted'",

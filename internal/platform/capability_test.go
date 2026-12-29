@@ -143,6 +143,37 @@ func TestEvaluate_KeeneticWithoutCompatibilityAddonIsMixedOnly(t *testing.T) {
 	}
 }
 
+// On OpenWrt mixed is the core's own proxy port and nothing else. A router without sing-box offered it
+// as proven usable, and tun's remedy sent the operator there.
+func TestEvaluate_OpenWrtWithoutCoreOffersOnlyFast(t *testing.T) {
+	caps := openwrtCapsFull(true)
+	caps.SingboxPresent = false
+	noNft := readyRuntime()
+	noNft.KernelPBRWired = false
+	for _, id := range []string{CapRoutingModeFast, CapRoutingModeHybrid} {
+		if r := Evaluate(openwrtCapsFull(true), noNft).Get(id).Remedy; !contains(r, "nftables") || contains(r, "mixed") {
+			t.Errorf("without nftables %s advises %q", id, r)
+		}
+	}
+	for _, pbr := range []bool{true, false} {
+		rt := readyRuntime()
+		rt.SingboxRunnable, rt.SingboxVersion, rt.KernelPBRWired = false, "", pbr
+		set := Evaluate(caps, rt)
+		if got := set.Usable(CapRoutingModeFast); got != pbr {
+			t.Errorf("kernel plane %v: fast usable = %v", pbr, got)
+		}
+		for _, id := range []string{CapRoutingModeMixed, CapRoutingModeTun} {
+			c := set.Get(id)
+			if c.State.Usable() || c.Reason != ReasonMissingBinary || c.Blocks != BlocksApply {
+				t.Errorf("kernel plane %v: %s = %+v, want refused for the missing core", pbr, id, c)
+			}
+			if contains(c.Remedy, "Mixed") || contains(c.Remedy, "Fast") != pbr || !contains(c.Remedy, "sing-box") {
+				t.Errorf("kernel plane %v: %s advises %q", pbr, id, c.Remedy)
+			}
+		}
+	}
+}
+
 // Firmware PPE is not WayHop's nftables flow offload. Offering sw/hw would imply a control WayHop
 // does not have — but it must only block the OPTIMISATION, never the whole Apply.
 func TestEvaluate_PPEOffloadIsNotWayHopDrivable(t *testing.T) {

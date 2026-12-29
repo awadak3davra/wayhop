@@ -130,7 +130,7 @@ func TestPackageStatusDistinguishesMissingCatalogAndMissingChannel(t *testing.T)
 		// question Candidates now asks. The installed build appears there when — and only when — a
 		// repository still offers it, carrying the [installed] tag as well; a build the feed has
 		// dropped simply is not listed.
-		{"indexes missing", "WARNING: opening from cache https://feed.invalid/packages.adb: No such file or directory\n", PackageStateCatalogError},
+		{"indexes missing", "WARNING: opening from cache https://feed.invalid/packages.adb: No such file or directory\n", PackageStateNoLists},
 		{"installed build no longer in any repository", "", PackageStateChannelMissing},
 		{"same build in repository", "sing-box-1.12.17-r1 aarch64 {sing-box} [installed]\n", PackageStateCurrent},
 		{"installed newer than repository", "sing-box-1.12.16-r0 aarch64 {sing-box}\n", PackageStateAhead},

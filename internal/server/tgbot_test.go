@@ -443,10 +443,10 @@ func TestTelegramPulseAndDecisionsOnABareDemo(t *testing.T) {
 	if !p.Mem.Known || p.FailSafe.Pending || p.FailSafe.Live || p.Core.Supervised {
 		t.Fatalf("pulse %+v", p)
 	}
-	if err := (tgBackend{s}).ConfirmApply(context.Background(), ""); err == nil || !strings.Contains(err.Error(), "no unsaved configuration to keep") {
+	if err := (tgBackend{s}).ConfirmApply(context.Background(), asOwner(s), ""); err == nil || !strings.Contains(err.Error(), "no unsaved configuration to keep") {
 		t.Fatalf("keep without a window: %v", err)
 	}
-	if err := (tgBackend{s}).RollbackApply(context.Background(), ""); err == nil || !strings.Contains(err.Error(), "no unsaved configuration to roll back") {
+	if err := (tgBackend{s}).RollbackApply(context.Background(), asOwner(s), ""); err == nil || !strings.Contains(err.Error(), "no unsaved configuration to roll back") {
 		t.Fatalf("roll back without a window: %v", err)
 	}
 }
@@ -669,16 +669,16 @@ func TestTelegramMaintenanceOnADemo(t *testing.T) {
 	s.servers = ss
 	b := tgBackend{s}
 	ctx := context.Background()
-	if err := b.RestartDaemon(ctx); err != tgbot.ErrUnavailable {
+	if err := b.RestartDaemon(ctx, asOwner(s)); err != tgbot.ErrUnavailable {
 		t.Fatalf("restart in the demo: %v", err)
 	}
-	if r, err := b.RefreshLists(ctx); err != nil || r.Lists != 0 || r.Changed != 0 {
+	if r, err := b.RefreshLists(ctx, asOwner(s)); err != nil || r.Lists != 0 || r.Changed != 0 {
 		t.Fatalf("lists with no sources: %+v %v", r, err)
 	}
-	if _, err := b.RefreshSubscription(ctx); err == nil || err.Error() != "no subscription is imported" {
+	if _, err := b.RefreshSubscription(ctx, asOwner(s)); err == nil || err.Error() != "no subscription is imported" {
 		t.Fatalf("subscription: %v", err)
 	}
-	name, data, err := b.Backup(ctx)
+	name, data, err := b.Backup(ctx, asOwner(s))
 	if err != nil || !strings.HasPrefix(name, "wayhop-backup-") || !strings.HasSuffix(name, ".json") ||
 		!strings.Contains(string(data), `"wayhop_backup"`) {
 		t.Fatalf("backup %q %v", name, err)
@@ -687,7 +687,7 @@ func TestTelegramMaintenanceOnADemo(t *testing.T) {
 	if err != nil || p.Rev == "" {
 		t.Fatalf("preview %+v %v", p, err)
 	}
-	if err := b.ApplyTest(ctx, "not-the-reviewed-rev", nil); !errors.Is(err, tgbot.ErrReviewChanged) {
+	if err := b.ApplyTest(ctx, asOwner(s), "not-the-reviewed-rev", nil); !errors.Is(err, tgbot.ErrReviewChanged) {
 		t.Fatalf("a stale revision was applied: %v", err)
 	}
 }
@@ -914,6 +914,14 @@ func TestTraceWordsTheBotTranslates(t *testing.T) {
 	if got := matchDomainIP("youtube.com", ips, []string{"youtube.com"}, nil, nil); got != "domain youtube.com" {
 		t.Errorf("domain: %q", got)
 	}
+	for name, sfx := range map[string]string{"mysite.example": "site.example", "site.example": ".site.example"} {
+		if got := matchDomainIP(name, ips, nil, []string{sfx}, nil); got != "" {
+			t.Errorf("%s under %s = %q, the core does not match it", name, sfx, got)
+		}
+	}
+	if d, _ := splitInline([]string{".youtube.com"}); len(d) != 1 || matchDomainIP("youtube.com", ips, nil, d, nil) == "" || matchDomainIP("m.youtube.com", ips, nil, []string{".youtube.com"}, nil) == "" {
+		t.Errorf("a list's .youtube.com read as %q", d)
+	}
 	if got := matchDomainIP("www.youtube.com", ips, nil, []string{"youtube.com"}, nil); got != "domain_suffix youtube.com" {
 		t.Errorf("suffix: %q", got)
 	}
@@ -1042,5 +1050,25 @@ func TestTelegramQuietHoursSameStartAndEndRefused(t *testing.T) {
 	}
 	if w := tgDo(t, s, http.MethodPut, "/api/telegram", `{"quiet_from":"03:00","quiet_to":"03:00","alerts_off":["system"]}`); w.Code != http.StatusOK {
 		t.Fatalf("an unchanged stored pair blocked an unrelated save: %d %s", w.Code, w.Body)
+	}
+}
+
+// The token is found in what people paste, and a Bot API address ends where its path does.
+func TestTelegramSettingsTakeWhatIsPasted(t *testing.T) {
+	tok := "123456789:" + strings.Repeat("A", 35)
+	for _, v := range []string{tok, "bot" + tok, "Use this token to access the HTTP API:\n" + tok + "\nKeep it safe", `"` + tok + `"`, tok + "/getMe"} {
+		if got := (telegramSettingsBody{Token: v}).over(config.Telegram{}).Token; got != tok {
+			t.Errorf("%q: %q", v, got)
+		}
+	}
+	for _, v := range []string{"", config.RedactedMark, "nonsense"} {
+		if got := (telegramSettingsBody{Token: v}).over(config.Telegram{}).Token; got != v {
+			t.Errorf("%q: %q", v, got)
+		}
+	}
+	for v, want := range map[string]string{"https://h.example?x=1": "https://h.example", "https://h.example/p#a": "https://h.example/p", "https://u:p@h.example": "https://u:p@h.example", "": ""} {
+		if got := (telegramSettingsBody{APIBase: &v}).over(config.Telegram{}).APIBase; got != want {
+			t.Errorf("%q: %q", v, got)
+		}
 	}
 }

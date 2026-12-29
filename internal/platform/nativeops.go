@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"slices"
 	"strings"
 
 	"wayhop/internal/awg"
@@ -203,7 +204,7 @@ func addOpenWrtNativeOperation(
 	}
 	handler := caps.NetifdProtos[protocol]
 	evidence := "/lib/netifd/proto/" + protocol + ".sh"
-	if protocol == "wireguard" && !handler && caps.NetifdProtos["amneziawg"] {
+	if protocol == "wireguard" && !handler && caps.NetifdProtos["amneziawg"] && !slices.Contains(caps.NetifdUnread, "amneziawg") {
 		// The AmneziaWG netifd handler is a WireGuard superset when no obfuscation is configured.
 		handler = true
 		evidence = "/lib/netifd/proto/amneziawg.sh (plain WireGuard compatibility)"
@@ -211,6 +212,12 @@ func addOpenWrtNativeOperation(
 	if handler {
 		add(newCap(id, yes, yes, yes, ReasonNone, "", evidence,
 			"", BlocksNothing))
+		return
+	}
+	if slices.Contains(caps.NetifdUnread, protocol) {
+		add(newCap(id, yes, yes, no, ReasonServiceNotRestarted,
+			"the packages for "+protocol+" were installed after the router's network service started, and it reads them only when it starts",
+			evidence+" not read by netifd", "Restart the network service, or reboot the router.", BlocksFeature))
 		return
 	}
 	add(newCap(id, yes, yes, no, ReasonMissingService,

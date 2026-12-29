@@ -46,7 +46,11 @@ func keeneticRouteCases(t *testing.T, s *Server) {
 			if v.MixedMisses != c.want || v.ProxyOnly != (c.want && mode != "hybrid") || (v.SuggestMode == "hybrid") != v.ProxyOnly || v.SuggestCore {
 				t.Errorf("%s, mode %q: %+v, want misses %v", c.name, mode, v, c.want)
 			}
-			if got := len(s.keeneticModeReview(s.config(), &p)) > 0; got != v.ProxyOnly {
+			review := s.keeneticModeReview(s.config(), &p)
+			if len(review) > 0 && (review[0].Fix == nil || review[0].Fix.Action != fixRoutingMode || review[0].Fix.ID != "hybrid") {
+				t.Errorf("%s, mode %q: the way out is no button: %+v", c.name, mode, review[0])
+			}
+			if got := len(review) > 0; got != v.ProxyOnly {
 				t.Errorf("%s, mode %q: Review says %v, the page %v", c.name, mode, got, v.ProxyOnly)
 			}
 		}

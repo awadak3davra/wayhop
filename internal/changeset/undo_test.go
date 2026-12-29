@@ -203,3 +203,17 @@ func routingIDs(rs []model.RoutingList) []string {
 	}
 	return out
 }
+
+// The switch that connects the router's DNS has a row of its own, and is taken back by it.
+func TestRoutersDNSRow(t *testing.T) {
+	base := model.Profile{DNS: &model.DNSSettings{Enabled: true, ServeClients: true}}
+	des := model.Profile{DNS: &model.DNSSettings{Enabled: true, ServeClients: true, ForwardRouter: true}}
+	cs := Diff("", "", base, des, config.Config{}, config.Config{})
+	if cs.Count() != 1 || cs.Changes[0].Field != "Router's DNS" {
+		t.Fatalf("rows = %+v", cs.Changes)
+	}
+	got, _, err := Undo(base, des, config.Config{}, config.Config{}, reqFor(cs.Changes[0]))
+	if err != nil || got.DNS == nil || got.DNS.ForwardRouter || !got.DNS.ServeClients {
+		t.Fatalf("undone to %+v, %v", got.DNS, err)
+	}
+}

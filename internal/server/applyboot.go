@@ -12,6 +12,7 @@ import (
 	"wayhop/internal/model"
 	"wayhop/internal/pbr"
 	"wayhop/internal/platform"
+	"wayhop/internal/rtwatch"
 )
 
 // Boot and supervision: converge to the committed record, keep the health monitor's native
@@ -94,6 +95,7 @@ func (s *Server) StartApply(ctx context.Context, startupConfigPath string) {
 		}
 	}
 	s.discardLiveOnBoot(s.bootLive != nil)
+	s.keepStateCopyAtStart()
 	if base := s.appliedBaseline(); base != nil && base.Materialization.Core.Action == ExecutionEnsurePresent {
 		// The rule-set files the applied core reads, for any start before converge writes them.
 		s.noteCoreRuleSets(base.Materialization.Core.RuleSets)
@@ -102,8 +104,12 @@ func (s *Server) StartApply(ctx context.Context, startupConfigPath string) {
 		s.monitor.SetNativeInterfaceResolver(s.currentNativeInterfaceBindings)
 		s.monitor.SetKernelGroupResolver(s.selfSwitchingGroups)
 		s.monitor.SetNameNotFound(s.tunnelNameMissing)
+		s.monitor.SetRunsWithoutCore(s.runsWithoutCore)
+		s.monitor.SetHandshakes(s.tunnelHandshake)
+		s.monitor.SetTunnelOff(s.tunnelOff)
 	}
 	s.removeStaleCoreTemps()
+	s.closeDataFiles()
 	s.settlePanelFiles()
 	s.noteCoreLeftoverRecord()
 	s.reapStrayCore()
@@ -117,6 +123,7 @@ func (s *Server) StartApply(ctx context.Context, startupConfigPath string) {
 		s.killSwitchMirrorTick(bootCtx)
 		cancel()
 		go s.killSwitchMirrorLoop(ctx)
+		s.settleDNSSwap(ctx)
 		s.convergeOnBoot(ctx)
 		// After boot converge had its turn: the guard's first judgement must not race it.
 		go s.coreGuardLoop(ctx)
@@ -129,6 +136,8 @@ func (s *Server) StartApply(ctx context.Context, startupConfigPath string) {
 	// serialized behind the 30-second reconcile pass, which is where a dead tunnel would otherwise
 	// wait out its first minute. See listfailover.go for why nothing else does this today.
 	go s.listFailoverLoop(ctx)
+	// Connections saved switched off for want of something this router has by now (heldon.go).
+	go s.heldLoop(ctx)
 	// The core's "in order" groups: selectors the daemon moves in order (coreorder.go).
 	go s.coreOrderLoop(ctx)
 	// The router's own firewall over the core's capture, after each fw4 reload (corefirewall.go).
@@ -144,6 +153,9 @@ func (s *Server) StartApply(ctx context.Context, startupConfigPath string) {
 	// The kill switch's hold while routing is switched off, kept current (routingoffkeep.go). Idle
 	// while routing is on.
 	go s.offKeepLoop(ctx)
+	// The addresses of the devices in device groups, as DHCP gives them out (devicefollow.go). Idle
+	// without a device group.
+	go s.deviceFollowLoop(ctx)
 	// Throughput measurements: the panel's queue, and the opt-in schedule (off by default).
 	go s.throughputLoop(ctx)
 }
@@ -203,7 +215,9 @@ func (s *Server) convergeOnBoot(ctx context.Context) {
 	// Routing switched off: boot must not put back what the operator removed. It re-asserts the off
 	// state instead (a daemon that died half way through the switch finishes it here).
 	if s.routingIsOff() {
-		s.enforceRoutingOffOnBoot(ctx)
+		if !s.resumeAfterUninstall(ctx) {
+			s.enforceRoutingOffOnBoot(ctx)
+		}
 		return
 	}
 	if s.bootLive != nil {
@@ -285,10 +299,8 @@ func (s *Server) convergeRetryLoop(ctx context.Context, committed *appliedRevisi
 		" — WayHop keeps retrying; until it succeeds the VPN routing may be down.")
 	for attempt := 3; ; attempt++ {
 		wait := applyConvergeBackoff[min(attempt-3, len(applyConvergeBackoff)-1)]
-		select {
-		case <-ctx.Done():
+		if !s.waitConverge(ctx, wait) {
 			return
-		case <-time.After(wait):
 		}
 		converged := false // set under applyMu: a done attempt either converged or stood down
 		done, err := s.convergeOnBootOnceNoting(ctx, committed, &converged)
@@ -486,21 +498,65 @@ func convergeMaterialization(m *executionMaterializationV1) *executionMaterializ
 // reconcileLoop re-runs the kernel-plane postcheck of the applied baseline every 30 s and reinstalls
 // the plane when the router dropped it (an NDM firewall rebuild on Keenetic, a fw4 reload flushing
 // the table on OpenWrt). It runs under applyMu and steps aside while an Apply is in flight.
+//
+// Where the network service drops every `ip rule` at its start (netifd, systemd-networkd), it does not wait
+// for the tick: the kernel says so, and the passes of ruleLossPasses follow. On KeeneticOS NDM works on the
+// rules all the time and its hook brings WayHop's back, so the tick alone looks there.
 func (s *Server) reconcileLoop(ctx context.Context) {
 	ticker := time.NewTicker(applyReconcileInterval)
 	defer ticker.Stop()
+	var removed <-chan struct{}
+	if s.detectedPlatform() != platform.Keenetic && !s.config().Demo {
+		removed = rulesRemoved(ctx)
+	}
+	wake := removed
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-wake:
+			s.reconcileRuleLoss(ctx)
+			// What these passes took away themselves was announced as well. One round between two ticks:
+			// something that takes the rules away again and again must not keep a small router busy.
+			select {
+			case <-removed:
+			default:
+			}
+			wake = nil
 		case <-ticker.C:
+			wake = removed
+			s.reconcileKernelPlane(ctx)
 		}
-		s.reconcileKernelPlane(ctx)
+	}
+}
+
+// rulesRemoved is where the loop hears of removed rules; a test puts its own in place.
+var rulesRemoved = rtwatch.RulesRemoved
+
+// ruleLossPasses are the waits before each look after rules were taken away: the first once the burst is
+// over, the others for what a network service still coming up takes away or was not ready for.
+var ruleLossPasses = []time.Duration{time.Second, 3 * time.Second, 6 * time.Second}
+
+// reconcileRuleLoss is the round after rules were taken away. Nothing else brings them back here, so a pass
+// does not wait to see whether something does.
+func (s *Server) reconcileRuleLoss(ctx context.Context) {
+	for _, wait := range ruleLossPasses {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+		s.reconcilePlane(ctx, 0)
 	}
 }
 
 // reconcileKernelPlane is one tick of the reconcile loop.
 func (s *Server) reconcileKernelPlane(ctx context.Context) {
+	s.reconcilePlane(ctx, applyReconcileSettle)
+}
+
+// reconcilePlane looks at the plane and puts back what is missing for longer than settle.
+func (s *Server) reconcilePlane(ctx context.Context, settle time.Duration) {
 	if s.applyInProgress.Load() || s.config().Demo || s.routingIsOff() {
 		return
 	}
@@ -519,8 +575,9 @@ func (s *Server) reconcileKernelPlane(ctx context.Context) {
 	if base == nil || !base.Materialization.known() {
 		return
 	}
+	s.raiseTunnels(ctx, base.Materialization.nativeTarget())
 	// Last, with the plane back in place, and before applyMu is let go.
-	defer s.reconcileCoreRules(ctx, base.Materialization.Core)
+	defer s.reconcileCoreRules(ctx, base.Materialization.Core, settle)
 	if base.Materialization.Kernel.Action != ExecutionEnsurePresent {
 		return
 	}
@@ -540,7 +597,7 @@ func (s *Server) reconcileKernelPlane(ctx context.Context) {
 	select {
 	case <-tickCtx.Done():
 		return
-	case <-time.After(applyReconcileSettle):
+	case <-time.After(settle):
 	}
 	if err := ops.kernelPostcheck(tickCtx, kernel); err == nil {
 		s.markKernelPlane(kernelPlanePresent) // a firmware rebuild in progress; its hook restored the plane
@@ -585,7 +642,7 @@ func (s *Server) currentNativeInterfaceBindings() (map[string]string, bool) {
 	if plan == nil {
 		return nil, false
 	}
-	devices, err := keeneticKernelDevices(plan)
+	devices, err := nativeKernelDevices(plan)
 	if err != nil {
 		return nil, false
 	}

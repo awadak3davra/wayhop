@@ -94,12 +94,12 @@ func TestOpenWrtTunnelsNeedNoRouterPackages(t *testing.T) {
 		t.Errorf("component %+v", st)
 	}
 
-	// Without a core nothing here runs a WireGuard one, and the refusal reads as sentences.
+	// With no zone named nothing but the core runs a WireGuard one, and the refusal says what to install.
 	bare := platform.Evaluate(platform.Capabilities{Platform: string(platform.OpenWrt), Native: map[string]bool{},
 		NetifdProtos: map[string]bool{"dhcp": true}, Installable: map[string]string{}}, platform.RuntimeFacts{})
 	bare.ProbedAt = time.Now()
 	s = qa133Server(t, platform.OpenWrt, bare, true, true)
-	if code, msg := s.gateEndpoint(context.Background(), wireGuardOnCore()); code != http.StatusUnprocessableEntity || !strings.Contains(msg, "safely. Install") {
+	if code, msg := s.gateEndpoint(context.Background(), wireGuardOnCore()); code != http.StatusUnprocessableEntity || !strings.Contains(msg, "not installed. Install sing-box on the Components page.") {
 		t.Errorf("no core: %d %s", code, msg)
 	}
 }

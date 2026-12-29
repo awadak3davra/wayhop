@@ -31,9 +31,11 @@ type view struct {
 	lang  string
 	now   time.Time
 	ref   func(id string) string
-	role  string                       // the chat's role: owners get the buttons that change things
-	muted time.Time                    // the chat's alerts are muted until then (zero: not muted)
-	say   func(sentence string) string // the panel's translation of one of the router's sentences (Backend.Say)
+	role  string    // the chat's role: owners get the buttons that change things
+	muted time.Time // the chat's alerts are muted until then (zero: not muted)
+	// config: this chat may change the configuration, so it gets the buttons for it.
+	config bool
+	say    func(sentence string) string // the panel's translation of one of the router's sentences (Backend.Say)
 }
 
 // daemon is one of the router's own sentences in the chat's language: the bot's own words for it, else
@@ -220,12 +222,16 @@ func (v view) Status(s Status) (string, *Keyboard) {
 		}
 		b.WriteString(line + "\n")
 	}
+	here := v.t("st.pending.panel")
+	if v.config { // the button is below
+		here = ""
+	}
 	switch {
 	case !s.Changes.Known:
 	case s.Changes.Pending && s.Changes.Count > 0:
-		b.WriteString(v.t("st.pending", s.Changes.Count) + "\n")
+		b.WriteString(v.t("st.pending", s.Changes.Count) + here + "\n")
 	case s.Changes.Pending:
-		b.WriteString(v.t("st.pending.some") + "\n")
+		b.WriteString(v.t("st.pending.some") + here + "\n")
 	default:
 		b.WriteString(v.t("st.pending.none") + "\n")
 	}
@@ -245,6 +251,16 @@ func (v view) Status(s Status) (string, *Keyboard) {
 		{btn(v.t("b.refresh"), cbStatus), btn(v.t("b.exits"), cbExits)},
 		{btn(v.t("b.events"), cbEvents+"0"), btn(v.t("b.more"), cbMore)},
 	}}
+	if v.config {
+		row := []InlineButton{btn(v.t("b.settings"), cbPage+"menu")}
+		switch {
+		case s.Changes.Known && s.Changes.Never:
+			row = []InlineButton{btn(v.t("b.setup"), cbPage+"setup")}
+		case s.Changes.Pending && !s.FailSafe.Armed:
+			row = append(row, btn(v.t("b.testchanges"), cbAsk+actApply))
+		}
+		kb.Rows = append(kb.Rows, row)
+	}
 	switch {
 	case v.role != roleOwner:
 	case s.FailSafe.RollbackOutstanding:
@@ -445,7 +461,9 @@ func (v view) Exit(e Exit, note string) (string, *Keyboard) {
 	}
 	b.WriteString("\n\n")
 	b.WriteString(v.t("ex.state", v.stateWord(e.State)))
-	if e.State == StateAlive && e.UptimeS > 0 {
+	if e.State == StateAlive && e.SinceStartS > 0 { // how long it was up before that is not known
+		b.WriteString(" · " + v.t("ex.since_start", Duration(v.lang, time.Duration(e.SinceStartS)*time.Second)))
+	} else if e.State == StateAlive && e.UptimeS > 0 {
 		b.WriteString(" · " + v.t("ex.up_for", Duration(v.lang, time.Duration(e.UptimeS)*time.Second)))
 	}
 	b.WriteString("\n")
@@ -588,6 +606,9 @@ func (v view) Help(role string) (string, *Keyboard) {
 		s += v.t("help.owner")
 	}
 	s += v.t("help.tail") + v.t("help.more")
+	if v.config {
+		s += v.t("help.config")
+	}
 	if role == roleViewer {
 		s += v.t("help.viewer")
 	}

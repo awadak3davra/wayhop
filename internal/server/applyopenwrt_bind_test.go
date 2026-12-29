@@ -83,6 +83,9 @@ func (f *firewallSim) show() string {
 func (f *firewallSim) Run(_ context.Context, _ string, _ string, args ...string) (string, error) {
 	cmd := args[len(args)-1]
 	f.calls = append(f.calls, cmd)
+	if !validExactOpenWrtCommand(cmd) {
+		return "", errExactOpenWrtPlan
+	}
 	switch {
 	case cmd == "uci changes firewall":
 		return strings.Join(f.staged, "\n"), nil

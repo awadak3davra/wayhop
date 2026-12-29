@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"regexp"
@@ -73,6 +74,7 @@ const (
 	ReasonMissingKernelModule   ReasonCode = "MISSING_KERNEL_MODULE"
 	ReasonMissingFirmwareComp   ReasonCode = "MISSING_FIRMWARE_COMPONENT"
 	ReasonMissingService        ReasonCode = "MISSING_SERVICE"
+	ReasonServiceNotRestarted   ReasonCode = "SERVICE_NOT_RESTARTED" // installed, and the service that reads it has not
 	ReasonPermissionDenied      ReasonCode = "PERMISSION_DENIED"
 	ReasonProbeFailed           ReasonCode = "PROBE_FAILED"
 	ReasonModeConflict          ReasonCode = "MODE_CONFLICT"
@@ -335,17 +337,31 @@ func Evaluate(caps Capabilities, rt RuntimeFacts) CapabilitySet {
 
 	// ---- routing modes -----------------------------------------------------------------------
 	// tun and mixed never need the policy-rule plane; hybrid and fast do, and they fail DIFFERENTLY.
+	// Off KeeneticOS mixed is nothing but the core's proxy port, so without the core it is as unusable as
+	// tun. It was offered all the same: on an OpenWrt router running core-free in fast mode Settings let
+	// the operator pick it, and only the review refused.
 	// On Keenetic, Mixed is the 0.5.5 native-control mode: the exact NDM plan owns supported
 	// router-native interfaces/routes and adds sing-box only when a selected protocol needs it. TUN is
 	// deliberately still offered, but named as the compatibility path rather than presented as native.
+	withoutCore := "Install or repair sing-box."
+	switch {
+	case keenetic:
+		withoutCore = "Install or repair sing-box, or choose Mixed."
+	case pbr:
+		withoutCore = "Install or repair sing-box, or choose Fast if this profile is fully kernel-native."
+	}
 	if keenetic {
 		add(newCap(CapRoutingModeMixed, yes, yes, yes, ReasonNone,
 			"Keenetic native mode: supported router-native tunnels and routes stay under KeeneticOS control; sing-box is added only for connection protocols the router cannot carry",
 			// No release number in the sentence a user reads: it described the mode, not the build, and
 			// went stale the moment the next version shipped. The history stays in the comment above.
 			"platform=keenetic; exact NDM native lifecycle available", "", BlocksNothing))
-	} else {
+	} else if core.State.Usable() {
 		add(newCap(CapRoutingModeMixed, yes, yes, yes, ReasonNone, "", "", "", BlocksNothing))
+	} else {
+		add(newCap(CapRoutingModeMixed, core.HostSupport, core.WayHopSupport, core.RuntimeState, core.Reason,
+			"Mixed only offers a proxy on the router, and that proxy is sing-box, which is not usable on this router",
+			core.Evidence, withoutCore, BlocksApply))
 	}
 	if core.State.Usable() {
 		detail, evidence, remedy := "", "", ""
@@ -358,7 +374,7 @@ func Evaluate(caps Capabilities, rt RuntimeFacts) CapabilitySet {
 	} else {
 		add(newCap(CapRoutingModeTun, core.HostSupport, core.WayHopSupport, core.RuntimeState, core.Reason,
 			"TUN routing requires the sing-box compatibility add-on, which is not usable on this router",
-			core.Evidence, "Install or repair sing-box, or choose Mixed.", BlocksApply))
+			core.Evidence, withoutCore, BlocksApply))
 	}
 
 	if pbr {
@@ -369,7 +385,7 @@ func Evaluate(caps Capabilities, rt RuntimeFacts) CapabilitySet {
 		add(newCap(CapRoutingModeFast, p.HostSupport, p.WayHopSupport, p.RuntimeState, p.Reason,
 			"\"fast\" steers traffic ONLY through the kernel plane and has no capture-all TUN, so "+
 				"without that plane no traffic would be routed through WayHop at all",
-			p.Evidence, "Use \"tun\" (or \"mixed\") on this router.", BlocksApply))
+			p.Evidence, cmp.Or(p.Remedy, "Use \"tun\" on this router."), BlocksApply))
 	}
 	if !pbr {
 		p := items[CapPBRKernel]
@@ -377,7 +393,7 @@ func Evaluate(caps Capabilities, rt RuntimeFacts) CapabilitySet {
 		add(newCap(CapRoutingModeHybrid, p.HostSupport, p.WayHopSupport, p.RuntimeState, p.Reason,
 			"\"hybrid\" cannot install its IP/CIDR carve-outs without the kernel plane; general "+
 				"traffic still transits the TUN, so it behaves like \"tun\" here",
-			p.Evidence, "Use \"tun\" to make that explicit.", BlocksApply))
+			p.Evidence, cmp.Or(p.Remedy, "Use \"tun\" to make that explicit."), BlocksApply))
 	} else if !core.State.Usable() {
 		add(newCap(CapRoutingModeHybrid, core.HostSupport, core.WayHopSupport, core.RuntimeState, core.Reason,
 			"Hybrid routing requires its capture-all sing-box TUN, but the compatibility add-on is not usable",

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -693,6 +694,7 @@ func cloneHostCapabilities(c platform.Capabilities) platform.Capabilities {
 	c.InstallCmds = cloneHostStringMap(c.InstallCmds)
 	c.Legacy = cloneHostStringMap(c.Legacy)
 	c.NetifdProtos = cloneHostBoolMap(c.NetifdProtos)
+	c.NetifdUnread = slices.Clone(c.NetifdUnread)
 	return c
 }
 

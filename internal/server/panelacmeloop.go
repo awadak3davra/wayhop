@@ -70,14 +70,24 @@ type panelACME struct {
 	// publish points a's public address records at ips, or clears them for none (PublishLAN, the name
 	// service); a variable for tests.
 	publish func(ctx context.Context, a config.PanelACME, ips []net.IP) error
-	// published is the domain=address last published by this process; pendingClear is a setting that
-	// published an address and was switched off or renamed (handlePutPanelTLS): its record is cleared.
-	published    string
-	pendingClear *config.PanelACME
+	// published is the domain=address last published by this process.
+	published string
+	// uncleared is the names whose record is still to be cleared (paneluncleared.go), read from the disk
+	// once (unclearedRead); unclearedMu guards both and the file.
+	unclearedMu   sync.Mutex
+	uncleared     []panelUncleared
+	unclearedRead bool
 	// ndm is the record in KeeneticOS's own resolver (panelndmhost.go), kept where keenetic says so.
 	ndm      *panelNDMHost
 	keenetic func() bool
 	now      func() time.Time
+	// The router's clock beside a steady one at the last round, and when a clock that was set last dropped a
+	// wait (panelclock.go). steady is a variable for tests.
+	steady       func() time.Duration
+	markWall     time.Time
+	markSteady   time.Duration
+	clockRetried bool
+	clockRetry   time.Duration
 	// renewalInfo asks the authority for a certificate's renewal window (ARI); a variable for tests,
 	// nil asks nothing. ari is what it answered for the certificate in service.
 	renewalInfo func(ctx context.Context, leaf *x509.Certificate) (panelacme.RenewalWindow, error)
@@ -113,11 +123,12 @@ func realRenewalInfo(ctx context.Context, leaf *x509.Certificate) (panelacme.Ren
 
 // resetBackoff lets the next tick try at once: the operator just changed the setting (a corrected
 // token must not wait out a day of backoff earned by the old one, and what was wrong with the old one
-// is not news any more).
-func (p *panelACME) resetBackoff() {
+// is not news any more). changed: the setting orders otherwise than before, so an order under way is
+// stopped; one for the same name and token goes on.
+func (p *panelACME) resetBackoff(changed bool) {
 	p.mu.Lock()
 	p.failures, p.nextAttempt, p.lastError = 0, time.Time{}, ""
-	if p.stop != nil {
+	if changed && p.stop != nil {
 		p.stop()
 	}
 	p.mu.Unlock()
@@ -167,12 +178,23 @@ func (s *Server) panelOwnLocalNames(cfg *config.Config) []string {
 	return nil
 }
 
-// KickPanelACME asks the loop to look again now; force renews whatever the schedule says.
+// KickPanelACME asks the loop to look again now; force renews whatever the schedule says, and takes the
+// place of a plain wake-up still waiting in the queue.
 func (s *Server) KickPanelACME(force bool) {
 	p := s.panelACMEState()
-	select {
-	case p.kick <- force:
-	default:
+	for {
+		select {
+		case p.kick <- force:
+			return
+		default:
+		}
+		if !force {
+			return
+		}
+		select {
+		case <-p.kick:
+		default:
+		}
 	}
 }
 
@@ -182,6 +204,7 @@ func (s *Server) PanelACMELoop(ctx context.Context) {
 	force := false
 	for {
 		at := panelAddrsNow()
+		p.markClock()
 		s.panelACMETick(ctx, force)
 		var ok bool
 		if force, ok = p.waitRound(ctx, at, panelAddrCheck); !ok {
@@ -190,8 +213,8 @@ func (s *Server) PanelACMELoop(ctx context.Context) {
 	}
 }
 
-// waitRound waits for the next round: a kick (its force), the hour, or LAN addresses other than at,
-// the last round's. Without the last the panel's name led to the router's old address for up to an
+// waitRound waits for the next round: a kick (its force), the hour, a clock that was set, or LAN addresses
+// other than at, the last round's. Without the last the panel's name led to the router's old address for up to an
 // hour after a change of the LAN's, and nowhere when WayHop started before the LAN was up. A change
 // counts when two looks in a row see it, so a bridge that blinks costs KeeneticOS no saved
 // configuration. ok is false when ctx ends.
@@ -210,6 +233,9 @@ func (p *panelACME) waitRound(ctx context.Context, at string, every time.Duratio
 		case <-hour.C:
 			return false, true
 		case <-look.C:
+			if p.clockWasSet() {
+				return false, true
+			}
 			now := panelAddrsNow()
 			if now != at && now == last {
 				return false, true
@@ -236,6 +262,7 @@ func (s *Server) panelTLSDir() string {
 
 // panelACMETick does one round: DNS record, certificate in service, renewal when due.
 func (s *Server) panelACMETick(ctx context.Context, force bool) {
+	defer s.keepPanelPair()
 	p := s.panelACMEState()
 	cfg := s.config()
 	var a *config.PanelACME
@@ -243,7 +270,7 @@ func (s *Server) panelACMETick(ctx context.Context, force bool) {
 		cp := *cfg.PanelTLS.ACME
 		a = &cp
 	}
-	s.clearPanelAddress(ctx)
+	s.clearPanelAddresses(ctx)
 	onKeenetic := p.keenetic != nil && p.keenetic()
 	if a == nil {
 		unread := s.loadPanelFiles() != nil // the reason is in the log since the start, and in Settings
@@ -296,6 +323,8 @@ func (s *Server) panelACMETick(ctx context.Context, force bool) {
 	}
 	now := p.clock()
 	s.panelCTCheck(ctx, *a, dir, now)
+	// Asked for again before the certificate it asked for came: this one is the answer.
+	force = force && !panelTooNewToRenew(s.currentPanelCert().Leaf(), panelCertName(*a), now)
 	if !force && !s.panelRenewalNow(ctx, s.currentPanelCert().Leaf(), panelCertName(*a), now) {
 		return
 	}
@@ -306,7 +335,7 @@ func (s *Server) panelACMETick(ctx context.Context, force bool) {
 		return
 	}
 	if a.Token == config.RedactedMark || a.Token == "" {
-		s.panelACMEFailed(errors.New("the DNS provider token is not stored here (a backup restored without secrets): enter it in Settings"))
+		s.panelACMEFailed(errors.New("the DNS provider token is not stored here (a backup restored without secrets): enter it in Settings"), force)
 		return
 	}
 	early := !force && !panelRenewalDue(s.currentPanelCert().Leaf(), panelCertName(*a), now)
@@ -314,14 +343,16 @@ func (s *Server) panelACMETick(ctx context.Context, force bool) {
 	p.setWorking(true, stop)
 	err := s.renewPanelCert(attempt, *a, dir, certPath, keyPath)
 	p.setWorking(false, nil)
+	stopped := attempt.Err() != nil
 	stop()
 	if err != nil {
-		if cur := s.config().PanelTLS; ctx.Err() == nil && (cur == nil || cur.ACME == nil || !samePanelACME(*cur.ACME, *a)) {
-			// The setting changed meanwhile, and the change woke the loop: the new one is tried in the next
-			// round, at once. Counted as a failure, the old one held a corrected token back for an hour.
+		if cur := s.config().PanelTLS; stopped || cur == nil || cur.ACME == nil || !samePanelACME(*cur.ACME, *a) {
+			// The setting changed meanwhile (or was switched off and on), and the change woke the loop: the
+			// new one is tried in the next round, at once. Counted as a failure, the old one held a corrected
+			// token back for an hour. Or WayHop is stopping.
 			return
 		}
-		s.panelACMEFailed(err)
+		s.panelACMEFailed(err, force)
 		return
 	}
 	// A certificate minutes old that is due again means this router's clock runs far ahead. Ordering at
@@ -363,10 +394,15 @@ func (p *panelACME) setWorking(on bool, stop context.CancelFunc) {
 // panelClockAhead is said when a new certificate already looks due for renewal.
 const panelClockAhead = "the certificate is new but already looks due for renewal: this router's clock is probably ahead, check its date"
 
-func (s *Server) panelACMEFailed(err error) {
+// panelACMEFailed plans the next try after err. A try asked for by hand takes the place of the last one: it
+// does not make the pause longer, or five clicks during an outage put WayHop's own next try a day off.
+func (s *Server) panelACMEFailed(err error, byHand bool) {
 	p := s.panelACMEState()
 	now := p.clock()
 	p.mu.Lock()
+	if byHand && p.failures > 0 {
+		p.failures--
+	}
 	wait := panelACMEFirstTry << min(p.failures, 5)
 	if wait > panelACMEMaxWait {
 		wait = panelACMEMaxWait
@@ -383,6 +419,12 @@ func panelRenewalDue(leaf *x509.Certificate, domain string, now time.Time) bool 
 		return true
 	}
 	return now.After(panelFixedRenewal(leaf))
+}
+
+// panelTooNewToRenew reports whether leaf serves domain, is not due and is only days old: Let's Encrypt
+// issues five a week for one set of names, and a click must not spend them.
+func panelTooNewToRenew(leaf *x509.Certificate, domain string, now time.Time) bool {
+	return leaf != nil && !panelRenewalDue(leaf, domain, now) && now.Sub(leaf.NotBefore) < panelManualRenewMinAge
 }
 
 // panelFixedRenewal is when a third of leaf's lifetime is left.
@@ -644,36 +686,6 @@ func (s *Server) publishPanelAddressIfChanged(ctx context.Context, a config.Pane
 	p.mu.Unlock()
 }
 
-// clearPanelAddress clears the record a setting switched off or renamed had published.
-func (s *Server) clearPanelAddress(ctx context.Context) {
-	p := s.panelACMEState()
-	p.mu.Lock()
-	old := p.pendingClear
-	p.mu.Unlock()
-	if old == nil {
-		return
-	}
-	// The setting that published may hold a token since replaced (made anew at duckdns.org because the
-	// old one leaked): with it every try is refused, and the router's address stayed in public DNS.
-	a := *old
-	if t := s.config().PanelTLS; t != nil && t.ACME != nil && t.ACME.Provider == a.Provider && t.ACME.Domain == a.Domain &&
-		t.ACME.Token != "" && t.ACME.Token != config.RedactedMark {
-		a.Token = t.ACME.Token
-	}
-	if err := p.publish(ctx, a, nil); err != nil {
-		log.Printf("panel HTTPS: the public address record of %s was not cleared: %v", old.Domain, err)
-		return // tried again next tick
-	}
-	p.mu.Lock()
-	if p.pendingClear == old {
-		p.pendingClear = nil
-	}
-	if strings.HasPrefix(p.published, old.Domain+"=") {
-		p.published = ""
-	}
-	p.mu.Unlock()
-}
-
 // loadOrMakeKey reads an ECDSA key, or makes and stores one. The ACME account key is kept across
 // renewals and reinstalls: Let's Encrypt limits how many accounts one address may create. A damaged
 // one (empty after a power cut) is replaced: the account holds nothing, and without a key renewal ends.
@@ -753,12 +765,15 @@ func (s *Server) settlePanelFiles() {
 				log.Printf("panel HTTPS: finished a certificate replacement that was interrupted (%s)", pair[0])
 			}
 		}
-		for _, p := range []string{key + panelStaged, cert + panelStaged} {
-			if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+		for _, p := range []string{key, cert, key + panelGood, cert + panelGood} {
+			if err := os.Remove(p + panelStaged); err != nil && !errors.Is(err, os.ErrNotExist) {
 				log.Printf("panel HTTPS: %v", err)
 			}
 		}
 	}
+	s.restorePanelPair()
+	s.dropPanelLeftCopy()
+	s.tightenPanelFiles(dir)
 	atomicfile.RemoveStaleMatching(dir, "*.[0-9]*.tmp") // atomicfile's names only
 }
 
@@ -768,6 +783,8 @@ type panelACMEStatus struct {
 	Working     bool      `json:"working,omitempty"`
 	LastAttempt time.Time `json:"last_attempt,omitzero"`
 	LastError   string    `json:"last_error,omitempty"`
+	// NextAttempt is the try after a failure; absent when the certificate in service is not due by then
+	// (a renewal by hand failed): the next one is RenewAfter's.
 	NextAttempt time.Time `json:"next_attempt,omitzero"`
 	// RenewAfter is when the certificate in service is renewed: a third of its life before expiry,
 	// or the moment picked in the authority's window when that is earlier.
@@ -784,6 +801,9 @@ func (s *Server) panelACMEStatus() panelACMEStatus {
 		st.RenewAfter = panelFixedRenewal(leaf)
 		if leaf.SerialNumber != nil && p.ari.serial == leaf.SerialNumber.String() && !p.ari.at.IsZero() && p.ari.at.Before(st.RenewAfter) {
 			st.RenewAfter = p.ari.at
+		}
+		if st.RenewAfter.After(st.NextAttempt) {
+			st.NextAttempt = time.Time{}
 		}
 	}
 	return st

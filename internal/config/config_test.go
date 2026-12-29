@@ -102,6 +102,23 @@ func TestLoadEmptyOrGarbage(t *testing.T) {
 	}
 }
 
+// The defaults name the paths of the system config.json is on. OpenWrt got Entware's: after a reset of the
+// settings, or a config.json lost to a power cut, it looked for sing-box in /opt and no Apply went through.
+func TestDefaultAtNamesTheSystemsOwnPaths(t *testing.T) {
+	c := DefaultAt("/etc/wayhop/config.json")
+	if c.DataDir != "/var/lib/wayhop" || c.SingBox != (SingBox{Bin: "/usr/bin/sing-box", Config: "/etc/wayhop/singbox.json"}) {
+		t.Errorf("OpenWrt: %q %+v", c.DataDir, c.SingBox)
+	}
+	for _, path := range []string{"/opt/etc/wayhop/config.json", filepath.Join(t.TempDir(), "config.json"), "config.json", ""} {
+		if c := DefaultAt(path); c.DataDir != Default().DataDir || c.SingBox != Default().SingBox {
+			t.Errorf("%q: %q %+v, want the defaults", path, c.DataDir, c.SingBox)
+		}
+	}
+	if err := c.Validate(); err != nil {
+		t.Error(err)
+	}
+}
+
 func TestConfigValidate(t *testing.T) {
 	// Default() must always validate — it is the reset/import baseline.
 	if err := Default().Validate(); err != nil {

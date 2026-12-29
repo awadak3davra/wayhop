@@ -725,6 +725,8 @@ func revertDNSField(d *model.DNSSettings, b model.DNSSettings, field string) boo
 		d.LeakProof = b.LeakProof
 	case "Answer clients":
 		d.ServeClients = b.ServeClients
+	case "Router's DNS":
+		d.ForwardRouter = b.ForwardRouter
 	case "FakeIP":
 		d.FakeIP = b.FakeIP
 		// The independent cache is FakeIP's implied change (the panel turns it on with FakeIP), so it

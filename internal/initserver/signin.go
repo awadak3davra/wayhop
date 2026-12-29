@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"wayhop/internal/atomicfile"
 )
 
 // The sign-in to a server runs in this process: no ssh or sshpass on the router, no key in a file, and
@@ -30,6 +32,8 @@ type Creds struct {
 	User     string
 	Password string
 	Key      string
+	// SudoPassword is what sudo asks a user signed in with a key; without it Password is tried.
+	SudoPassword string
 	// KnownHostsFile keeps the host keys already confirmed, in OpenSSH's own format.
 	KnownHostsFile string
 	// HostKey is the fingerprint the operator has just confirmed for this server ("SHA256:…"). It is
@@ -76,6 +80,10 @@ var (
 	ErrKeyLocked = errors.New("the private key is protected with a passphrase")
 	// ErrKeyUnreadable: what was pasted is not a private key.
 	ErrKeyUnreadable = errors.New("the private key could not be read")
+	// ErrNotRoot: the sign-in got in, as a user who cannot act as root there.
+	ErrNotRoot = errors.New("the user may not act as root on the server")
+	// ErrCut: the server was reached and signed in to, and went away before the script ended.
+	ErrCut = errors.New("the connection to the server broke off")
 
 	errOnlyAsked = errors.New("only asked")
 )
@@ -124,6 +132,9 @@ func (c Creds) knownHostsName() string {
 
 // knownHostsMu serialises changes to the file: two servers can be set up at once.
 var knownHostsMu sync.Mutex
+
+// writeKnownHosts is a variable for tests: no test can cut the power.
+var writeKnownHosts = atomicfile.Write
 
 // knownHostKeys are the keys on file for the server. A line that cannot be read is skipped.
 func (c Creds) knownHostKeys() []ssh.PublicKey {
@@ -188,16 +199,9 @@ func (c Creds) rememberHostKey(key ssh.PublicKey) error {
 	if err := os.MkdirAll(filepath.Dir(c.KnownHostsFile), 0o700); err != nil {
 		return err
 	}
-	tmp := c.KnownHostsFile + ".tmp"
-	if err := os.WriteFile(tmp, out.Bytes(), 0o600); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, c.KnownHostsFile); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
+	// Synced before it takes its name: a power cut could else leave the file empty, and every server a
+	// stranger again.
+	return writeKnownHosts(c.KnownHostsFile, out.Bytes(), 0o600)
 }
 
 // checkHostKey lets in a key on file, or the one the operator has just confirmed.
@@ -331,6 +335,60 @@ func AuthMethods(ctx context.Context, c Creds) (methods []string, ok bool) {
 // is nothing to sign in with: the caller then falls back to manual instructions. A sign-in that did not
 // get in returns one of the errors above, with its words as the output.
 func Provision(ctx context.Context, c Creds, script string) (output string, ran bool, err error) {
+	return c.run(ctx, "sh -s", script)
+}
+
+// asRoot runs a script as root for a user who may use sudo, which is what many hosting providers give
+// instead of root. Its input is a line with the user's password (empty for a key) and then the script.
+// The password goes to sudo alone: the script is not run on what is left of that input, and a sudo that
+// asks for none never gets it. The script is handed over as an argument, since some sudo builds read their
+// input ahead. All of it is one word in single quotes, whatever shell the user has.
+const asRoot = `sh -c 'IFS= read -r p; [ "$(id -u)" != 0 ] || exec sh -s; ! sudo -n true </dev/null >/dev/null 2>&1 || exec sudo -n sh -s; s=$(cat); [ -n "$p" ] && printf "%s\n" "$p" | sudo -S true >/dev/null 2>&1 || { echo WR_NOT_ROOT; exit 77; }; printf "%s\n" "$p" | sudo -S sh -c "exec </dev/null 2>&1; $s" 2>/dev/null'`
+
+// notRoot is all asRoot prints when the user cannot become root.
+const notRoot = "WR_NOT_ROOT"
+
+// ProvisionRoot is Provision for a script that changes the server: it needs root.
+func ProvisionRoot(ctx context.Context, c Creds, script string) (output string, ran bool, err error) {
+	if c.User == "root" {
+		return Provision(ctx, c, script)
+	}
+	pw := c.SudoPassword
+	if pw == "" {
+		pw = c.Password
+	}
+	if strings.ContainsAny(pw, "\r\n\x00") {
+		pw = ""
+	}
+	output, ran, err = c.run(ctx, asRoot, pw+"\n"+script)
+	if err != nil && strings.TrimSpace(output) == notRoot {
+		return ErrNotRoot.Error(), true, ErrNotRoot
+	}
+	return output, ran, err
+}
+
+// keepAliveEvery is how often a server at work is asked whether it is still there.
+var keepAliveEvery = 20 * time.Second
+
+// keepAlive asks the server over and over until done. A set-up can be silent for minutes while packages are
+// built: a router on the way forgets such a connection, and a server that went away was waited for to the end.
+func keepAlive(cl *ssh.Client, done <-chan struct{}) {
+	for {
+		select {
+		case <-done:
+			return
+		case <-time.After(keepAliveEvery):
+		}
+		gone := time.AfterFunc(3*keepAliveEvery, func() { _ = cl.Close() })
+		_, _, err := cl.SendRequest("keepalive@openssh.com", true, nil)
+		gone.Stop()
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (c Creds) run(ctx context.Context, command, stdin string) (output string, ran bool, err error) {
 	if c.Key == "" && c.Password == "" {
 		return "", false, nil
 	}
@@ -351,10 +409,17 @@ func Provision(ctx context.Context, c Creds, script string) (output string, ran 
 	}
 	// Bounded: what a server prints is its own choice, and this is a router's memory.
 	cw := &capWriter{max: provisionOutputCap}
-	run.Stdin, run.Stdout, run.Stderr = strings.NewReader(script), cw, cw
-	err = run.Run("sh -s")
-	if err != nil && ctx.Err() != nil {
+	run.Stdin, run.Stdout, run.Stderr = strings.NewReader(stdin), cw, cw
+	done := make(chan struct{})
+	defer close(done)
+	go keepAlive(cl, done)
+	err = run.Run(command)
+	var noExit *ssh.ExitMissingError
+	switch {
+	case err != nil && ctx.Err() != nil:
 		err = ctx.Err()
+	case errors.As(err, &noExit):
+		err = ErrCut
 	}
 	return cw.String(), true, err
 }

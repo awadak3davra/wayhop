@@ -1,6 +1,8 @@
 package generator
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 
 	"wayhop/internal/model"
@@ -78,6 +80,31 @@ func TestTunGatewayMTUAddr(t *testing.T) {
 	}
 	if a, _ := over["address"].([]string); len(a) != 2 || a[0] != "10.255.0.1/30" || a[1] != "fdfe:dcba:9876::1/126" {
 		t.Errorf("override tun address = %v, want [10.255.0.1/30 fdfe:dcba:9876::1/126]", over["address"])
+	}
+}
+
+// The kernel refuses an IPv6 address on an interface under 1280 bytes, and the core then exits at start.
+func TestTunWithAnIPv6AddressIsNeverUnder1280(t *testing.T) {
+	for _, c := range []struct {
+		hybrid    bool
+		mtu, want int
+	}{{false, 576, 1280}, {false, 1279, 1280}, {false, 1400, 1400}, {true, 576, 576}} {
+		if in := gen_tunInbound(gen_must(t, &model.Profile{}, Options{MixedPort: 7890, TunEnabled: true, Hybrid: c.hybrid, TunMTU: c.mtu})); in["mtu"] != c.want {
+			t.Errorf("hybrid %v, mtu %d: %v, want %d", c.hybrid, c.mtu, in["mtu"], c.want)
+		}
+	}
+}
+
+// A connection named for list downloads and deleted since stopped the core: "detour not found".
+func TestADeletedDownloadExitIsNotNamed(t *testing.T) {
+	p := &model.Profile{Endpoints: []model.Endpoint{{ID: "v", Name: "v", Engine: model.EngineSingBox, Protocol: "trojan", Enabled: true, Server: "203.0.113.9", Port: 443, Params: map[string]any{"password": "x"}}},
+		Groups:       []model.Group{{ID: "g", Name: "g", Type: model.GroupURLTest, Members: []string{"v"}}},
+		RoutingLists: []model.RoutingList{{ID: "l", Name: "l", Enabled: true, Outbound: "v", Source: "https://lists.example/a.srs"}}}
+	for in, want := range map[string]string{"gone": "direct", "": "direct", "direct": "direct", "v": "v", "g": "g"} {
+		b, _ := json.Marshal(gen_must(t, p, Options{MixedPort: 7890, RuleSetDetour: in}).Config)
+		if !strings.Contains(string(b), `"download_detour":"`+want+`"`) {
+			t.Errorf("%q: want a download through %s in %s", in, want, b)
+		}
 	}
 }
 

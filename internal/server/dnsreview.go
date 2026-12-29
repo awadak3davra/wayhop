@@ -29,9 +29,18 @@ import (
 
 // dnsReviewFindings are the findings of this file for one desired snapshot.
 func (s *Server) dnsReviewFindings(cfg config.Config, prof *model.Profile, coreRuns bool) []PlanFinding {
-	// Without a core there are no DNS rules: every question goes to one server (nativeResolverUpstreams).
-	if !coreRuns || cfg.Demo || prof.DNS == nil || !prof.DNS.Enabled {
+	if cfg.Demo || prof.DNS == nil || !prof.DNS.Enabled {
 		return nil
+	}
+	// Without a core there are no DNS rules: every question goes to one server (nativeResolverUpstreams).
+	// And with the home's devices not answered from it, nobody asks that server anything.
+	if !coreRuns {
+		if plat := s.detectedPlatform(); prof.DNS.ServeClients || (plat != platform.OpenWrt && plat != platform.Keenetic) {
+			return nil
+		}
+		return []PlanFinding{{ID: "dns.nobody_asks", Setting: "dns.serve_clients", Item: "Answer clients",
+			Requested: "off", Effective: "the resolvers are not used", Severity: platform.SeverityDegraded,
+			Reason: platform.ReasonBackendNotWired, Blocks: platform.BlocksNothing}}
 	}
 	out := s.dnsListFindings(cfg, prof)
 	out = append(out, s.localLoopFindings(cfg, prof)...)
@@ -165,24 +174,28 @@ func (s *Server) readListShape(rl model.RoutingList, now time.Time, names bool) 
 	return done
 }
 
-func (s *Server) fetchListShape(ctx context.Context, rl model.RoutingList) (bool, error) {
-	via := s.feedVia(rl)
-	if _, err := s.feedIface(via); err != nil {
-		return false, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rl.Source, nil)
-	if err != nil {
-		return false, err
-	}
-	resp, err := s.listFetchClient(via).Do(req)
-	if err != nil {
-		return false, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return false, fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	body := io.LimitReader(resp.Body, dnsListMaxBytes)
+func (s *Server) fetchListShape(ctx context.Context, rl model.RoutingList) (everyone bool, err error) {
+	err = s.fetchVia(ctx, s.feedVia(rl), rl.Source, nil, func(ctx context.Context, client *http.Client) error {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rl.Source, nil)
+		if err != nil {
+			return err
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("HTTP %d", resp.StatusCode)
+		}
+		everyone, err = listShapeOf(rl, io.LimitReader(resp.Body, dnsListMaxBytes))
+		return err
+	})
+	return everyone, err
+}
+
+// listShapeOf reports a rule-set whose addresses alone answer for every name.
+func listShapeOf(rl model.RoutingList, body io.Reader) (bool, error) {
 	if fastRemoteFormat(rl) == "source" {
 		return sourceTakesEveryName(body)
 	}
@@ -314,7 +327,7 @@ func (s *Server) dnsListFindings(cfg config.Config, prof *model.Profile) []PlanF
 // routerAsksOnlyWayHop reports a router whose dnsmasq forwards to WayHop's port and to nobody else, and
 // whose own programs, the core's "local" server among them, ask that dnsmasq.
 func (s *Server) routerAsksOnlyWayHop(port int) bool {
-	ups := nativedns.ForwarderUpstreams(s.dnsRunner())
+	ups := nativedns.ForwarderUpstreams(s.dnsReadRunner())
 	for _, u := range ups {
 		host, p, _ := strings.Cut(u, "#")
 		if a, err := netip.ParseAddr(host); err != nil || !a.IsLoopback() || p != strconv.Itoa(port) {
@@ -530,7 +543,11 @@ func (s *Server) upstreamHeldFindings(cfg config.Config, prof *model.Profile) []
 		return nil
 	}
 	var out []PlanFinding
-	for _, u := range nativedns.ForwarderUpstreams(s.dnsRunner()) {
+	run := s.dnsRunner()
+	if port := routerDNSPort(s.detectedPlatform(), cfg, *prof); port > 0 {
+		run = withRouterDNS(run, port)
+	}
+	for _, u := range nativedns.ForwarderUpstreams(run) {
 		if strings.Contains(u, "@") {
 			continue // bound to a link of the operator's choice
 		}

@@ -103,6 +103,9 @@ func (s *Server) uiETag() string {
 // before and kept omitting new assets — first i18n.js, then iptv-i18n.js — so their edits
 // returned a 304 and browsers kept a stale UI. Walking the tree eliminates that recurring omission.
 func computeUIETag(ui fs.FS) string {
+	if p, ok := ui.(packedPanel); ok {
+		return fmt.Sprintf(`W/"wr-%s"`, p.Tag())
+	}
 	h := fnv.New64a()
 	var names []string
 	_ = fs.WalkDir(ui, ".", func(p string, d fs.DirEntry, err error) error {
@@ -530,4 +533,24 @@ func securityHeaders(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// pageHeader is on every read the panel's own page makes (fetchRead in app.js).
+const pageHeader = "X-WayHop-Page"
+
+// ownPageOnly is for a read that makes the router send packets to a host the caller names. On a panel
+// without a password any website open in the house could start one with an <img>: such a request says
+// nothing about where it came from, and the website, naming a host of its own, learns the provider's
+// address from the router's ping or lookup, though the browser itself goes through a VPN. A browser
+// lets no website add this header to such a request. A script is not a browser and is not asked for
+// it, and with a password the session cookie already stays away from other sites' requests.
+func ownPageOnly(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if p, _ := r.Context().Value(authPrincipalContextKey{}).(string); p == authPasswordlessPrincipal &&
+			r.Header.Get(pageHeader) == "" && strings.HasPrefix(r.UserAgent(), "Mozilla/") {
+			writeErr(w, http.StatusForbidden, "this check starts only from the panel's own page: reload the page and try again")
+			return
+		}
+		next(w, r)
+	}
 }

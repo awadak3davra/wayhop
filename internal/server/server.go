@@ -29,12 +29,14 @@ import (
 	"wayhop/internal/pbr"
 	"wayhop/internal/platform"
 	"wayhop/internal/plugin"
+	"wayhop/internal/salvage"
 	"wayhop/internal/serverstore"
 	"wayhop/internal/speedtest"
 	"wayhop/internal/store"
 	"wayhop/internal/tgbot"
 	"wayhop/internal/traffic"
 	"wayhop/internal/updater"
+	"wayhop/internal/version"
 	"wayhop/internal/watchdog"
 )
 
@@ -42,17 +44,21 @@ import (
 type Server struct {
 	// keeneticNamesUnread: dnsmasq did not restart for the last Apply's names (keeneticPolicyReload).
 	keeneticNamesUnread atomic.Bool
-	cfg                 *config.Config
+	// restored is what a start did about lost settings files, until somebody read it (appliedprofile.go).
+	restored atomic.Pointer[[]salvage.Event]
+	cfg      *config.Config
 	// hostCheck is the Host guard's decider (Handler), shared so its snapshot of the router's own
 	// addresses and its rate limit hold for every caller.
 	hostCheck *hostDecider
 	// nativeResolver is WayHop's own DNS forwarder for a plan that runs no proxy core (nativeresolver.go).
 	nativeResolver nativeResolverRuntime
+	// routerDNS is dnsmasq's forward to WayHop's resolver (routerdns.go).
+	routerDNS routerDNSRuntime
 	// routeHints counts direct connections that hang and checks them through an exit (routehints.go).
 	routeHints routeHintState
 	// routes is the route table Handler registered, with each route's access class: GET /api/routes.
 	routes []routeInfo
-	// wanRun replaces the commands Multi-WAN runs (ubus, ip, ping): a test seam. nil = the real ones.
+	// wanRun replaces the commands Multi-WAN and tunnelraise.go run (ubus, ip, ping): a test seam. nil = the real ones.
 	wanRun wanCommand
 	// wanFIB replaces the question "which route does the kernel use for this address": a test seam.
 	wanFIB func(netip.Addr) (fibRoute, error)
@@ -114,6 +120,8 @@ type Server struct {
 	// feedAuto is what the feed auto-apply knows per routing list (last outcome, schedule, guards) and
 	// its test hooks; see feedauto.go.
 	feedAuto feedAutoBox
+	// follow keeps the addresses of the device groups' devices current; see devicefollow.go.
+	follow deviceFollowBox
 	// engineUpd is the cached "this build generates another configuration" verdict; see engineupdate.go.
 	engineUpd engineUpdateBox
 	// compAuto is the component updater's state (checks, automatic installs, the unapplied-changes
@@ -196,6 +204,9 @@ type Server struct {
 	offKeep offKeepState
 	// panelCert is the panel's HTTPS certificate (paneltls.go), nil without panel_tls; under cfgMu.
 	panelCert *PanelCert
+	// panelOwnMu is held while the pair added in Settings is written, put in service or removed: a removal and
+	// an upload at the same time left a setting whose files were gone.
+	panelOwnMu sync.Mutex
 	// panelNonces back the plain page's move to HTTPS (panelupgrade.go).
 	panelNonces panelNonces
 	// panelACMEv is the panel certificate's renewal loop (panelacmeloop.go), made on first use.
@@ -218,6 +229,18 @@ type Server struct {
 	ksCoreSeen atomic.Int32
 	// coreRules watches the core's own routing rules (corerules.go); under applyMu.
 	coreRules coreRulesWatch
+	// tunnelRaise watches the devices of the tunnels WayHop made on OpenWrt (tunnelraise.go); under applyMu.
+	tunnelRaise tunnelRaise
+	// tunnelZoneRead is the router's firewall zones as last read (tunnelzone.go).
+	tunnelZoneRead tunnelZoneRead
+	nativeWG       nativeWG   // the packages for the router's own WireGuard being installed (nativewg.go)
+	dnsFull        dnsFullJob // dnsmasq-full being put in dnsmasq's place (dnsmasqfull.go)
+	// handshakes are the last answers of the servers of tunnels that are down (handshake.go); readHandshake
+	// replaces the reading itself in tests.
+	handshakes    handshakeReads
+	readHandshake func(ctx context.Context, id, iface string) (health.Handshake, int64)
+	// unitHeld is the device each group's table last held, by the unit's owner; under applyMu.
+	unitHeld map[string]string
 	// coreFW keeps the router's firewall in force over what the core captures (corefirewall.go).
 	coreFW coreFirewall
 	// hok keeps the route into the overlap hand-off TUN (handoffcore.go).
@@ -316,6 +339,8 @@ type Server struct {
 	// install reported about netifd, for when its state cannot be measured. See awgnetifd.go.
 	netifdStaleOf    func() (stale, known bool)
 	networkRestartOf func() error
+	// detectCaps replaces the probe of the host in tests.
+	detectCaps       func() platform.Capabilities
 	awgNetifdPending atomic.Bool
 	// awgUserspaceRunningOf is nil in production (the plugin manager's amneziawg-go procs); tests say
 	// which AmneziaWG connections run on amneziawg-go now.
@@ -421,6 +446,7 @@ type Server struct {
 
 	// tg is the Telegram bot manager, built on first use (see tgbot.go).
 	tgOnce     sync.Once
+	tgConf     chatConfig // what the chats' changes keep (tgconfig.go)
 	tg         *tgbot.Manager
 	tgBootOnce sync.Once
 	tgBoot     tgbot.BootInfo
@@ -460,6 +486,7 @@ type Server struct {
 // New builds a Server.
 func New(cfg *config.Config, hub *traffic.Hub, cl *clash.Client, sb *core.SingBox, st *store.Store, mon *health.Monitor, ss *serverstore.Store, ui fs.FS) *Server {
 	up := updater.New(filepath.Dir(cfg.SingBox.Bin), cfg.Updater.Arch, cfg.Updater.Mirrors)
+	up.FeedOnly = version.Channel != ""
 	if cfg.Demo {
 		// The package-manager delegation only renders for an engine opkg or apk OWNS, and the dev host
 		// has neither — so without this the whole feature would appear on no page and every UI gate
@@ -478,6 +505,7 @@ func New(cfg *config.Config, hub *traffic.Hub, cl *clash.Client, sb *core.SingBo
 		servers: ss, jobs: initserver.NewJobManager(), ui: ui, pbrRunner: pbr.ExecRunner{}, updErrs: map[string]string{},
 		startedAt: time.Now(), boundListen: cfg.Listen, keeneticConfigReader: readKeeneticRunningConfig}
 	s.noteSingBoxPath()
+	s.loadRestored()
 	s.ksb.ready = ksBackstopReadyStamp // set once, before any goroutine reads it
 	s.ksb.coreUp = s.ownCoreRuns
 	s.auth = newAuthManager(s)
@@ -653,7 +681,8 @@ func (s *Server) Handler() http.Handler {
 	s.route(mux, authRouteProtected, "POST /api/subscription/autorefresh", s.handleSubAutoRefresh)
 	s.route(mux, authRouteProtected, "POST /api/subscription/refresh", s.handleSubRefreshNow)
 	s.route(mux, authRouteProtected, "POST /api/subscription/options", s.handleSubOptions)
-	s.route(mux, authRouteProtected, "POST /api/subscription/target", s.handleSubTarget) // the group new servers join
+	s.route(mux, authRouteProtected, "POST /api/subscription/restore", s.handleRestoreSubscriptions) // the links of a settings file, after a yes
+	s.route(mux, authRouteProtected, "POST /api/subscription/target", s.handleSubTarget)             // the group new servers join
 	s.route(mux, authRouteProtected, "POST /api/subscription/name", s.handleSubRename)
 	s.route(mux, authRouteRead, "GET /api/routehints", s.handleRouteHints)                   // sites that hang directly
 	s.route(mux, authRouteProtected, "POST /api/routehints/check", s.handleRouteHintCheck)   // open one directly and through an exit
@@ -668,8 +697,9 @@ func (s *Server) Handler() http.Handler {
 	s.route(mux, authRouteRead, "GET /api/apply/status", s.handleApplyStatus)
 	s.route(mux, authRouteProtected, "GET /api/apply/plan", s.handleApplyPlan)
 	s.route(mux, authRouteProtected, "POST /api/apply/ack", s.handleApplyAck)
-	s.route(mux, authRouteProtected, "POST /api/apply/previous", s.handleApplyPrevious) // the settings from before the last Apply
-	s.route(mux, authRouteRead, "GET /api/state", s.handleState)                        // saved vs applied vs pending (survives reload)
+	s.route(mux, authRouteProtected, "POST /api/apply/previous", s.handleApplyPrevious)     // the settings from before the last Apply
+	s.route(mux, authRouteRead, "GET /api/state", s.handleState)                            // saved vs applied vs pending (survives reload)
+	s.route(mux, authRouteProtected, "POST /api/state/restored/seen", s.handleRestoredSeen) // settings that came back from a copy: read
 	// Structured "what would Apply change?" review: per-field diff vs the applied baseline, grouped
 	// by subsystem, secrets never included.
 	s.route(mux, authRouteProtected, "GET /api/changeset", s.handleChangeSet)
@@ -700,8 +730,13 @@ func (s *Server) Handler() http.Handler {
 	s.route(mux, authRouteProtected, "POST /api/vpn/adopt", s.handleVPNAdopt)
 	s.route(mux, authRouteProtected, "POST /api/endpoints/{id}/replace-tunnel", s.handleReplaceTunnel)
 	s.route(mux, authRouteProtected, "POST /api/endpoints/{id}/update-from", s.handleUpdateFromFile)
+	s.route(mux, authRouteProtected, "POST /api/endpoints/{id}/start", s.handleStartTunnel)
 	s.route(mux, authRouteProtected, "POST /api/drift/ignore", s.handleDriftIgnore)
 	s.route(mux, authRouteProtected, "GET /api/native/capabilities", s.handleNativeCapabilities)
+	s.route(mux, authRouteProtected, "GET /api/native/zones", s.handleTunnelZones)
+	s.route(mux, authRouteProtected, "POST /api/native/wireguard", s.handleNativeWireGuard)
+	s.route(mux, authRouteProtected, "GET /api/native/dnsmasq", s.handleDnsmasqFullState)
+	s.route(mux, authRouteProtected, "POST /api/native/dnsmasq", s.handleDnsmasqFull)
 	s.route(mux, authRouteRead, "GET /api/interfaces", s.handleInterfaces)
 	s.route(mux, authRouteRead, "GET /api/devices", s.handleDevices)
 	s.route(mux, authRouteProtected, "GET /api/clients/destinations", s.handleClientDestinations)
@@ -711,13 +746,13 @@ func (s *Server) Handler() http.Handler {
 	s.route(mux, authRouteProtected, "GET /api/diagnostics", s.handleDiagnostics)
 	s.route(mux, authRouteProtected, "GET /api/logs", s.handleLogs)
 	s.route(mux, authRouteProtected, "POST /api/diagnostics", s.handleDiagnosticsAnalyze)
-	s.route(mux, authRouteProtected, "GET /api/diagnostics/trace", s.handleTrace)
+	s.route(mux, authRouteProtected, "GET /api/diagnostics/trace", ownPageOnly(s.handleTrace))
 	s.route(mux, authRouteProtected, "GET /api/diagnostics/flash", s.handleFlashWrites) // flash writes per file class since start
 	s.route(mux, authRouteProtected, "GET /api/healthcheck", s.handleHealthCheck)
 	s.route(mux, authRouteProtected, "POST /api/netdiag", s.handleNetDiag)
 	s.route(mux, authRouteProtected, "POST /api/netdiag/all", s.handleNetDiagAll)
 	s.route(mux, authRouteProtected, "POST /api/netdiag/services", s.handleNetDiagServices)
-	s.route(mux, authRouteProtected, "GET /api/netdiag/stream", s.handleNetDiagStream)
+	s.route(mux, authRouteProtected, "GET /api/netdiag/stream", ownPageOnly(s.handleNetDiagStream))
 	s.route(mux, authRouteProtected, "POST /api/probe/tls", s.handleProbeTLS)
 	s.route(mux, authRouteProtected, "GET /api/reality/dests", s.handleRealityDests)
 	s.route(mux, authRouteProtected, "GET /api/kb", s.handleKB)
@@ -759,6 +794,7 @@ func (s *Server) Handler() http.Handler {
 	// asked to be let in. The token is write-only: no route returns it.
 	s.route(mux, authRouteProtected, "GET /api/telegram", s.handleTelegramGet)
 	s.route(mux, authRouteProtected, "PUT /api/telegram", s.handleTelegramPut)
+	s.route(mux, authRouteProtected, "GET /api/telegram/actions", s.handleTelegramActions)
 	s.route(mux, authRouteProtected, "POST /api/telegram/check", s.handleTelegramCheck)
 	// Who the bot obeys is decided signed in: a chat an API token let in would stay after the token is gone.
 	s.route(mux, authRouteSession, "POST /api/telegram/pair", s.handleTelegramPair)

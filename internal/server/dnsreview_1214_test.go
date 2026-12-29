@@ -50,7 +50,7 @@ func TestDNSReview_AutoSwitchCopiesDisabledFinalDetour(t *testing.T) {
 		},
 		Final: "fast_cloudflare",
 	}
-	if _, err := s.store.SetDNSIfGen(prof.DNS, s.store.Gen()); err != nil {
+	if err := s.store.PutBack(prof); err != nil { // as an older version left it: no save takes this now
 		t.Fatal(err)
 	}
 	dnsAutoApplied(s)

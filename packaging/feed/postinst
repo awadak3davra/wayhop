@@ -27,6 +27,11 @@ done
 # Reap only a WayHop-orphaned sing-box (matched by OUR config path), NEVER every sing-box on the box.
 for _p in $(pgrep -f '/etc/wayhop/singbox.json' 2>/dev/null); do kill "$_p" 2>/dev/null || true; done
 
+# A settings file lost to a power cut comes back from WayHop's own copy, the panel's password with it.
+if [ ! -s /etc/wayhop/config.json ] && [ -s /etc/wayhop/config.json.good ]; then
+  cp -p /etc/wayhop/config.json.good /etc/wayhop/config.json && sync
+fi
+
 # Seed a minimal config when absent (mirrors install.sh): wayhop.init deliberately refuses to
 # start without /etc/wayhop/config.json (anti-respawn-loop guard), so a FRESH feed install would
 # otherwise be dead-on-arrival. The package never SHIPS /etc/wayhop (protection-by-omission:

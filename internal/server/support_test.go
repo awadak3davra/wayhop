@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -22,7 +23,7 @@ func TestSupportBundle_RedactsSecrets(t *testing.T) {
 		t.Fatalf("UpsertEndpoint: %v", err)
 	}
 
-	b := s.buildSupportBundle()
+	b := s.buildSupportBundle(context.Background(), nil)
 	data, err := json.Marshal(b)
 	if err != nil {
 		t.Fatalf("marshal: %v", err)

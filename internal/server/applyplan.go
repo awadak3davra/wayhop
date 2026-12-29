@@ -88,7 +88,7 @@ func fillArgs(tpl string, args []string) string {
 // instead of an instruction. Deliberately a closed vocabulary rather than a URL: the panel decides
 // how to present it, and a finding cannot talk the panel into calling an arbitrary endpoint.
 type FindingFix struct {
-	Action string `json:"action"` // "delete_rule"
+	Action string `json:"action"` // "delete_rule", "set_routing_mode" (ID is the mode) or "install_dnsmasq_full" (no ID)
 	ID     string `json:"id"`
 	// Label is what the object is, for a button that has to read as an action on a specific thing.
 	Label string `json:"label,omitempty"`
@@ -243,7 +243,11 @@ func (s *Server) capabilitySet(ctx context.Context, refresh bool) platform.Capab
 		s.caps.set = platform.Evaluate(platform.DemoCapabilities(), rt)
 		return s.caps.set
 	}
-	caps := platform.DetectCapabilities()
+	detect := platform.DetectCapabilities
+	if s.detectCaps != nil {
+		detect = s.detectCaps
+	}
+	caps := detect()
 	// The same observation answers the accelerator for everything else that decides with it:
 	// the offload resolver and the preflight must not keep an older one.
 	s.noteAccel(caps.Accel)
@@ -338,8 +342,10 @@ func withConfiguredCore(caps platform.Capabilities, runnable bool) platform.Capa
 	return caps
 }
 
-// buildPlan assembles the reviewable plan. It reads state and changes nothing on the router.
+// buildPlan assembles the reviewable plan. It reads state and changes nothing on the router; the one setting
+// it may write first is the capture interface's address (tunaddress.go), which the plan then shows.
 func (s *Server) buildPlan(ctx context.Context, refresh bool) (Plan, error) {
+	s.settleTunAddress()
 	desired, err := s.captureDesiredSnapshot()
 	if err != nil {
 		return Plan{}, fmt.Errorf("capture desired state: %w", err)
@@ -505,6 +511,8 @@ func (s *Server) rawFindings(ctx context.Context, desired DesiredSnapshot, capse
 	}
 	raw = append(raw, s.fastestFindings(&prof)...)
 	raw = append(raw, s.openwrtPlaneFindings(ctx, cfg, &prof)...)
+	raw = append(raw, s.tunnelZoneFindings(cfg, &prof)...)
+	raw = append(raw, s.proxyOnlyReview(cfg, &prof)...)
 	raw = append(raw, s.killSwitchUnheldFindings(cfg, &prof)...)
 	raw = append(raw, s.keeneticFastReview(cfg, &prof)...)
 	raw = append(raw, s.keeneticModeReview(cfg, &prof)...)
@@ -519,6 +527,11 @@ func (s *Server) rawFindings(ctx context.Context, desired DesiredSnapshot, capse
 	}
 	if base := s.appliedBaseline(); base != nil && base.Desired != nil {
 		if f, ok := homeLeftOutFinding(base.Desired.Config, cfg, &prof, s.reviewPlatform(cfg)); ok {
+			// Both notes say that devices go direct: this one knows that it is a change, and takes the cure over.
+			if i := slices.IndexFunc(raw, func(p PlanFinding) bool { return p.ID == findingProxyOnly }); i >= 0 {
+				f.Fix = raw[i].Fix
+				raw = slices.Delete(raw, i, i+1)
+			}
 			raw = append(raw, f)
 		}
 	}
@@ -548,6 +561,7 @@ func (s *Server) rawFindings(ctx context.Context, desired DesiredSnapshot, capse
 	if coreRuns {
 		raw = append(raw, movedDeviceFindings(movedDevices(&prof, desiredRoutingMode(cfg), systemLANPairs()))...)
 		raw = append(raw, s.coreFirewallFindings(ctx, desiredRoutingMode(cfg))...)
+		raw = append(raw, s.corePortFindings(cfg)...)
 	}
 	raw = append(raw, s.dnsPortFindings(cfg, prof)...)
 	raw = append(raw, s.dnsPlaneFindings(cfg, prof)...)
@@ -598,11 +612,23 @@ func (s *Server) datapathCoreReasons(cfg config.Config, prof model.Profile) []st
 	return nil
 }
 
-// openwrtFastCoreReasons names what keeps an OpenWrt fast plan on the core, of the two things its owner
-// can change: who answers the DNS plane, and a remote list with no copy on the router yet.
+// openwrtFastCoreReasons names what keeps an OpenWrt fast plan on the core, of the things its owner can
+// change: who runs a WireGuard connection, who answers the DNS plane, and a remote list with no copy on
+// the router yet.
 func (s *Server) openwrtFastCoreReasons(cfg config.Config, prof model.Profile) []string {
 	var out []string
-	if ok, why := openwrtNativeDNSWhy(platform.OpenWrt, cfg, prof, openwrtReviewBindings(&prof)); !ok {
+	devices := s.openwrtWireGuardDevices(cfg, &prof)
+	for _, name := range openwrtCoreWireGuard(&prof, devices) {
+		why := "the router cannot make it itself"
+		switch {
+		case cfg.NativeFirewallZone == "":
+			why = tunnelSetting + ", says so"
+		case s.tunnelZoneGone(cfg.NativeFirewallZone):
+			why = "the firewall zone chosen for the router's own tunnels is not on this router"
+		}
+		out = append(out, "WireGuard connection "+quoteName(name)+" runs in sing-box: "+why)
+	}
+	if ok, why := openwrtNativeDNSWhy(platform.OpenWrt, cfg, prof, openwrtReviewBindings(&prof, devices)); !ok {
 		if why == "" {
 			why = strings.Join(keenetic.DNSPlaneCoreReasons(&prof, keenetic.RoutePlanes{NativeResolver: nativeResolverHere(platform.OpenWrt, cfg)}), "; ")
 		}
@@ -670,12 +696,20 @@ func (s *Server) datapathRequiresCore(cfg config.Config, prof model.Profile) boo
 		return keenetic.PlanRequiresCore(&prof, s.keeneticRoutePlanes(prof))
 	}
 	mode := desiredRoutingMode(cfg)
+	openwrt := s.detectedPlatform() == platform.OpenWrt && !cfg.Demo
+	var devices map[string]string
+	if openwrt {
+		if devices = s.openwrtWireGuardDevices(cfg, &prof); len(openwrtCoreWireGuard(&prof, devices)) > 0 {
+			return true
+		}
+	}
 	if generator.DatapathNativeOnly(&prof, mode) {
 		return false
 	}
-	if s.detectedPlatform() == platform.OpenWrt && !cfg.Demo && mode == "fast" {
-		nativeDNS := openwrtNativeDNS(platform.OpenWrt, cfg, prof, openwrtReviewBindings(&prof))
+	if openwrt && mode == "fast" {
+		nativeDNS := openwrtNativeDNS(platform.OpenWrt, cfg, prof, openwrtReviewBindings(&prof, devices))
 		opts := s.pbrCompileOptions(cfg)
+		opts.Devices = devices
 		held := remoteHeld(&prof, opts.RemoteSets)
 		if generator.FastPlaneCoreFreeHeld(&prof, nativeDNS, held) && !telegramNeedsCore(cfg) {
 			plan, _, err := pbr.Compile(&prof, opts)
@@ -1516,11 +1550,14 @@ func planVerdict(findings []Finding) string {
 // coreRestartsToDatapath corrects what a list or rule change restarts on a router that runs no proxy
 // core: the differ names the core for anything routing, but with the core absent from the applied
 // revision those changes land in the kernel sets and routes. The review said "restarts the proxy core
-// (sing-box)" on a Keenetic that has no sing-box (seen live 05.12).
-func coreRestartsToDatapath(changes []changeset.Change, base *appliedRevision) {
+// (sing-box)" on a Keenetic that has no sing-box (seen live 05.12). coreFree says whether the saved
+// state needs no core either: then nothing here is the core's, a connection is a tunnel of the router's
+// (OpenWrt with a firewall zone chosen), and the review does not name a program that is not installed.
+func coreRestartsToDatapath(changes []changeset.Change, base *appliedRevision, coreFree func() bool) {
 	if base == nil || !base.Materialization.known() || base.Materialization.Core.Action == ExecutionEnsurePresent {
 		return
 	}
+	free, asked := false, false
 	for i := range changes {
 		c := &changes[i]
 		if c.Source == "external" && c.Subsystem == changeset.SubRouting {
@@ -1534,6 +1571,17 @@ func coreRestartsToDatapath(changes []changeset.Change, base *appliedRevision) {
 		}
 		switch c.Subsystem {
 		case changeset.SubRouting, changeset.SubDeviceRules, changeset.SubGroups:
+			c.Restarts = changeset.RestartsDatapath
+			continue
+		}
+		if !asked { // it compiles the plan, so only for a row that needs the answer
+			free, asked = coreFree(), true
+		}
+		switch {
+		case !free: // the Apply starts the core
+		case c.Subsystem == changeset.SubConnections:
+			c.Restarts = changeset.RestartsTunnel
+		default:
 			c.Restarts = changeset.RestartsDatapath
 		}
 	}
@@ -1590,7 +1638,7 @@ func (s *Server) planChanges(desired DesiredSnapshot, base *appliedRevision) pla
 		return out
 	}
 	cs := changeset.Diff(base.Rev, desired.DesiredRev, base.Desired.Profile, desired.Profile, base.Desired.Config, desired.Config)
-	coreRestartsToDatapath(cs.Changes, base)
+	coreRestartsToDatapath(cs.Changes, base, func() bool { return !s.datapathRequiresCore(desired.Config, desired.Profile) })
 	feedRowsReloadInPlace(cs.Changes, base, desired.Profile)
 	changes := cs.Changes
 	if changes == nil {
@@ -1953,22 +2001,50 @@ func findingTemplate(f PlanFinding) (code, title, detail, remedy string) {
 			"Correct or disable the affected object, then review again."
 	case f.ID == "endpoint.peers.first_only":
 		return "TUNNEL_FIRST_SERVER_ONLY", "Only the first server is used", f.Detail, f.Remedy
+	case f.ID == findingProxyOnly && f.Fix != nil:
+		return "PROXY_ONLY", "Devices go direct: this routing mode only offers a proxy on the router",
+			"Phones, TVs and computers would go on opening the sites in your lists directly, past the VPN.",
+			"Switch your lists on for all devices: the button is below."
+	case f.ID == findingProxyOnly:
+		return "PROXY_ONLY", "Devices go direct: this routing mode only offers a proxy on the router",
+			"Phones, TVs and computers would go on opening the sites in your lists directly, past the VPN.",
+			"Install sing-box on Components first. Your lists can then be switched on for all devices from here."
+	case f.ID == "fast_path.dnsmasq_nftset" && f.Fix != nil:
+		return "DNSMASQ_FULL_NEEDED", "The lists' sites need dnsmasq-full",
+			"The router's dnsmasq cannot pass the names in the lists on to the kernel, so those sites would not take their exits. The package dnsmasq-full can.",
+			"Let WayHop install dnsmasq-full: the button is below. Or switch routing mode to hybrid."
+	case f.ID == "fast_path.dnsmasq_nftset":
+		return "DNSMASQ_FULL_NEEDED", "The lists' sites need dnsmasq-full",
+			"The router's dnsmasq cannot pass the names in the lists on to the kernel, so those sites would not take their exits. The package dnsmasq-full can.",
+			"Install dnsmasq-full in place of dnsmasq (docs/INSTALL_OPENWRT.md has the commands), or switch routing mode to hybrid."
 	case f.ID == "dns.port_busy":
 		return "DNS_PORT_BUSY", "The DNS port is taken",
 			"Answering devices needs this port on the router, and another program already holds it, so sing-box would not start.",
 			"Choose another DNS port in Settings, or switch off answering devices on the DNS page."
+	case strings.HasPrefix(f.ID, "core.port_busy."):
+		return "CORE_PORT_BUSY", "Another program holds a port sing-box needs",
+			"The program and the port are shown beside. sing-box would not start. Often it is another VPN client left from before.",
+			"Stop that program, or choose another port in Settings, under Advanced settings."
 	case f.ID == "dns.intercept.not_installed":
 		return "DNS_INTERCEPT_NOT_INSTALLED", "DNS interception is not installed here",
 			"WayHop installs the redirect only on KeeneticOS in hybrid or fast mode. Here a device with its own resolver still bypasses the router.",
 			"Redirect the LAN's port 53 to the router in its firewall, or switch interception off."
 	case f.ID == "dns.serve_clients.not_wired":
 		return "DNS_SERVE_CLIENTS_NOT_WIRED", "Devices do not ask WayHop's resolver",
-			"WayHop answers on the address shown, but it does not change dnsmasq on OpenWrt, so devices keep the router's own upstreams.",
-			"In DHCP and DNS, forward to the address shown and ignore the resolv file, or switch answering devices off."
+			"WayHop answers on the address shown, but the router's dnsmasq does not ask it, so devices keep the router's own upstreams.",
+			"On the DNS page turn on \"Send the router's DNS here\": WayHop then connects dnsmasq itself. Or switch answering devices off."
+	case f.ID == "dns.forward_router.no_dnsmasq":
+		return "DNS_FORWARD_ROUTER_NO_DNSMASQ", "The router's DNS cannot be connected",
+			"WayHop's resolver will be up, but dnsmasq cannot be pointed at it, so devices keep the DNS they have. The reason is shown beside.",
+			"Let dnsmasq answer the home network on port 53, or point the program that does at the address shown, and switch \"Send the router's DNS here\" off."
+	case f.ID == "dns.nobody_asks":
+		return "DNS_NOBODY_ASKS", "Nobody will use these DNS servers",
+			"Without sing-box only the home's devices can use them, and answering devices is off. The router keeps asking the servers it asks now, the provider's as a rule.",
+			"On the DNS page turn on \"Answer clients through these encrypted resolvers\", or switch DNS management off."
 	case f.ID == "dns.serve_clients.other_upstreams":
 		return "DNS_SERVE_CLIENTS_OTHER_UPSTREAMS", "The router also asks other DNS servers",
 			"The router's dnsmasq passes names to WayHop, but to the servers shown as well, and takes whichever answer comes. Such names bypass your DNS rules and encrypted DNS, and those under a kill switch can be looked up by the provider.",
-			"In LuCI under DHCP and DNS, turn on \"Ignore resolv file\" and leave WayHop's address as the only DNS forwarding."
+			"In LuCI under DHCP and DNS, remove the other DNS forwardings. If you typed WayHop's address there yourself, also turn on \"Ignore resolv file\"."
 	case f.ID == "dns.serve_clients.still_forwarded":
 		return "DNS_SERVE_CLIENTS_STILL_FORWARDED", "dnsmasq still forwards to WayHop's resolver",
 			"Answering devices is being switched off, but OpenWrt's dnsmasq forwards to the address shown and ignores its own upstreams, so after this Apply every lookup in the house would fail.",
@@ -2368,7 +2444,7 @@ func findingTemplate(f PlanFinding) (code, title, detail, remedy string) {
 	case strings.HasPrefix(f.Setting, findingKillSwitchNoPlane+":") || f.ID == findingKillSwitchNoPlane:
 		return "KILLSWITCH_NO_PLANE", "The kill switch cannot be enforced in this routing mode",
 			"KeeneticOS sends these lists by an ordinary route here, and nothing holds the traffic when it is gone: while the tunnel is off, or not up yet after a reboot, it would go to the provider.",
-			"In Settings set the routing mode to «All traffic passes through WayHop» (hybrid); it needs ipset and iptables from Entware. Or switch the kill switch off for the group."
+			killSwitchNoPlaneRemedy
 	case f.Setting == findingKillSwitchNeedsOpt || f.ID == findingKillSwitchNeedsOpt:
 		return "KILLSWITCH_NEEDS_OPT", "The kill switch needs the Entware volume",
 			"If /opt does not mount after a reboot there is no kill switch: the router sends the kill-switched traffic and its DNS by the provider.",
@@ -2753,12 +2829,10 @@ func (s *Server) kernelPlaneFindings(cfg *config.Config, prof *model.Profile, nd
 
 	opts := s.pbrCompileOptions(*cfg)
 	opts.NDMPolicies = ndmPolicies
-	if s.detectedPlatform() == platform.Keenetic {
-		// The devices NDM gives its tunnels, as Apply compiles with them: a plain WireGuard endpoint is
-		// kernel-routed through its nwgN, and without the map Review called its list "not routed" (fast)
-		// or "carried by sing-box" (hybrid, where no core runs for it).
-		opts.Devices = s.reviewKeeneticDevices(prof)
-	}
+	// The devices the router gives its tunnels, as Apply compiles with them: a plain WireGuard endpoint is
+	// kernel-routed through its nwgN (wr_* on OpenWrt), and without the map Review called its list "not
+	// routed" (fast) or "carried by sing-box" (hybrid, where no core runs for it).
+	opts.Devices = s.reviewKernelDevices(*cfg, prof)
 	plan, warns, err := pbr.Compile(prof, opts)
 	if err != nil {
 		return nil

@@ -16,18 +16,22 @@ ERR_KINDS.unshift(
 // nothing about what goes into it: this one stays visible.
 function shownLabel(text) { return el("label", { style: "display:block" }, text); }
 
+// A user name as the daemon takes it: letters, digits and . _ - .
+const usernameProblem = v => /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(v) ? "" : t("Letters, digits, dot, dash or underscore, up to 64, starting with a letter or digit.");
+
 // setPasswordForm turns a passwordless panel into a protected one. It posts to the same setup route
 // the first run uses — which is reachable precisely because no password exists yet.
 function setPasswordForm() {
   const frag = document.createDocumentFragment();
-  const user = el("input", { type: "text", autocomplete: "username", maxlength: "64", value: "admin" });
+  const user = el("input", { type: "text", autocomplete: "username", autocapitalize: "none", spellcheck: "false", maxlength: "64", value: "admin" });
   const pass = el("input", { type: "password", autocomplete: "new-password", maxlength: "256" });
   const again = el("input", { type: "password", autocomplete: "new-password", maxlength: "256" });
   const errors = el("div", { class: "settings-errors", role: "alert" });
   const save = el("button", { class: "btn btn-primary btn-sm" }, t("Set a password"));
   save.addEventListener("click", async () => {
     errors.textContent = "";
-    if (pass.value !== again.value) { errors.textContent = t("The passwords do not match."); again.focus(); return; }
+    if (!checkFields([[user, usernameProblem(user.value)], [pass, newPasswordProblem(pass.value)],
+      [again, pass.value !== again.value ? t("The passwords do not match.") : ""]])) return;
     save.disabled = true;
     try {
       await api.post("/api/auth/setup", { username: user.value, password: pass.value });
@@ -87,22 +91,18 @@ function changePasswordForm(principal) {
   const current = el("input", { type: "password", autocomplete: "current-password", maxlength: "256" });
   const next = el("input", { type: "password", autocomplete: "new-password", maxlength: "256" });
   const again = el("input", { type: "password", autocomplete: "new-password", maxlength: "256" });
-  const user = el("input", { type: "text", autocomplete: "username", maxlength: "64", value: principal });
+  const user = el("input", { type: "text", autocomplete: "username", autocapitalize: "none", spellcheck: "false", maxlength: "64", value: principal });
   const errors = el("div", { class: "settings-errors", role: "alert" });
   const save = el("button", { class: "btn btn-primary btn-sm" }, t("Change password"));
-  // The daemon's policy (validNewCredential): 12 characters to 256 bytes, no space at either end, no line breaks;
-  // a username of letters, digits and . _ - . Checked here first so each problem sits under its field
-  // instead of one "does not meet the policy" for the whole form.
-  const bytes = (s) => new TextEncoder().encode(s).length;
+  // The daemon's policy, checked here first so each problem sits under its field instead of one "does not
+  // meet the policy" for the whole form.
   const policy = () => {
     const nv = next.value;
     return [
       [current, !current.value ? t("Enter the current password.") : ""],
-      [next, !nv ? t("Enter a new password.") : [...nv].length < 12 ? t("Use at least 12 characters.")
-        : bytes(nv) > 256 ? t("Use at most 256 characters.") : nv.trim() !== nv ? t("No spaces at the start or end.")
-          : nv === current.value ? t("The new password is the same as the current one.") : ""],
+      [next, newPasswordProblem(nv) || (nv === current.value ? t("The new password is the same as the current one.") : "")],
       [again, again.value !== nv ? t("The passwords do not match.") : ""],
-      [user, !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(user.value) ? t("Letters, digits, dot, dash or underscore, up to 64, starting with a letter or digit.") : ""],
+      [user, usernameProblem(user.value)],
     ];
   };
   // Each field clears its own message once it is fixed, without waiting for the next Save.
@@ -154,23 +154,63 @@ async function panelTLSRestoreAsk(panelTLS, offer) {
   } catch (e) { toast(e.message, "err"); }
 }
 
+// subsRestoreAsk offers the subscription links of a restored settings file (internal/server/subrestore.go):
+// whoever runs a link can change the connections of this router, so they are added only on a yes.
+async function subsRestoreAsk(file, links) {
+  if (!await modalConfirm(t("The file also holds subscription links: {0}. Add them? Only from a file of your own: this router will download servers from there.",
+    links.map(l => l.name ? l.name + " (" + l.source + ")" : l.source).join(", ")),
+    { title: t("Subscription links"), okLabel: t("Add the links") })) return;
+  try {
+    const r = await api.post("/api/subscription/restore", { subscription: file.subscription, more_subscriptions: file.more_subscriptions });
+    toast(t("Subscription links added: {0}.", r.added) + (r.skipped ? " " + t("Not added: {0}.", r.skipped) : ""), r.skipped ? "err" : "ok");
+  } catch (e) { toast(e.message, "err"); }
+}
+
 // panelTLSLeftOut says why a restored backup's panel HTTPS is not offered (offerPanelTLS in panelbackup.go).
 function panelTLSLeftOut(e) {
-  const said = PANEL_OWN_REFUSALS[e.code === "cert_missing" || e.code === "key_missing" ? "cert_bad" : e.code];
   return t("The panel's HTTPS certificate was not restored: {0}", e.code === "kept" ? t("This router keeps its own panel HTTPS setting.")
-    : said ? t(said, e.at ? new Date(e.at).toLocaleDateString(lang()) : "") : errSaid(e.error));
+    : panelOwnSaid(e.code === "cert_missing" || e.code === "key_missing" ? "cert_bad" : e.code, e.at) || errSaid(e.error));
+}
+
+// tunnelZoneSel offers who runs WireGuard and AmneziaWG on OpenWrt (internal/server/tunnelzone.go): WayHop, or
+// the router itself in a firewall zone that fits. Null where there is nothing to choose.
+function tunnelZoneSel(cfg, st) {
+  if (!st || !st.supported) return null;
+  const now = cfg.native_firewall_zone || "", names = st.zones.filter(z => z.fits || z.name === now).map(z => z.name);
+  const sel = el("select", { id: "settings-tunnel-zone", "aria-describedby": "settings-tunnel-zone-hint" },
+    el("option", { value: "" }, t("WayHop: sing-box and its AmneziaWG engine")),
+    ...names.map(z => el("option", { value: z }, t("The router itself, firewall zone {0}", z))));
+  if (now && !names.includes(now)) sel.appendChild(el("option", { value: now }, t("The router itself, firewall zone {0} (not on this router)", now)));
+  sel.value = now;
+  sel.disabled = !now && (!names.length || !st.wireguard && !st.amneziawg);
+  return sel;
+}
+function tunnelZoneHint(st, bringWG) {
+  const need = st.wireguard ? "" : st.wireguard_need, bring = need && el("button", { class: "btn btn-sm", type: "button", style: "margin-top:6px", onclick: async ev => {
+    const b = ev.currentTarget; b.disabled = true;
+    if (await bringWG(st)) route(); else b.disabled = false;
+  } }, need === "install" ? t("Install WireGuard on the router") : t("Restart the network service"));
+  const one = st.wireguard !== st.amneziawg ? ["WireGuard", "AmneziaWG"] : null;
+  if (one && st.amneziawg) one.reverse();
+  return el("div", { id: "settings-tunnel-zone-hint", class: "hint", style: "margin-top:6px" },
+    t("The router's own interfaces need no sing-box and take less memory. WayHop makes them in the router's settings and removes them when you switch back. Takes effect on the next Apply."),
+    need === "restart" ? " " + t("WireGuard is installed, but the router has not read it yet: for that its network service has to restart. Every connection drops for a few seconds.")
+      : !st.wireguard && !st.amneziawg ? " " + t("The router cannot run them yet: it has no packages for WireGuard (kmod-wireguard, wireguard-tools) or AmneziaWG.")
+      : !st.zones.some(z => z.fits) ? " " + t("No firewall zone here fits: it has to be closed from outside, hide the home network (masquerading) and be open to it, as the standard zone wan is.")
+      : one ? " " + t("Only {0} for now: the router has no packages for {1}.", ...one) : "", bring && el("div", {}, bring));
 }
 
 // rememberedFill lists the browsers that sign in without the password (internal/server/authremember.go).
 function rememberedFill(slot) {
-  api.get("/api/auth/remembered").then(st => rememberedDraw(slot, st.browsers || [])).catch(e => slot.replaceChildren(errNode(e.message)));
+  api.get("/api/auth/remembered").then(st => rememberedDraw(slot, st.browsers || [], st.unsaved)).catch(e => slot.replaceChildren(errNode(e.message)));
 }
 
-function rememberedDraw(slot, browsers) {
+function rememberedDraw(slot, browsers, unsaved) {
   const box = el("div", {});
   box.appendChild(el("div", { class: "card-title", style: "margin:16px 0 6px" }, t("Remembered browsers")));
   box.appendChild(el("div", { class: "hint", style: "margin-bottom:8px" },
     t("They open this panel without the password for 30 days after the last visit. Changing the password forgets them all.")));
+  if (unsaved) box.appendChild(errNode(t("The router's storage could not be written. A browser you forgot stays signed out only until WayHop restarts, then it gets in without the password. Repair the storage, then open this page again.")));
   if (!browsers.length) box.appendChild(el("div", { class: "hint" }, t("None. Tick “Remember this browser” when you sign in.")));
   browsers.forEach(b => {
     const name = b.label || t("Unknown browser");
@@ -299,6 +339,16 @@ function panelHTTPSReason(text, domain) {
   return text;
 }
 
+// panelFilesReason words why the certificate files cannot be used (paneltls.go loadPanelPair).
+function panelFilesReason(text) {
+  const gone = /stat (.+): no such file/.exec(text);
+  if (gone) return t("there is no file {0}", gone[1]);
+  if (/does not match/.test(text)) return t("the key belongs to another certificate");
+  if (/key input|parse private key/.test(text)) return t("the key file is damaged");
+  if (/certificate input|x509:/.test(text)) return t("the certificate file is damaged");
+  return text;
+}
+
 // panelHTTPSStatus fills box with what the certificate is and how the last attempt went. While one is
 // under way it asks again every 3 s, and touches only this box: what is typed in the form stays.
 function panelHTTPSStatus(box, v, rounds) {
@@ -316,11 +366,13 @@ function panelHTTPSStatus(box, v, rounds) {
       if (apple.includes("purpose")) out.push(el("div", { class: "upd-target-warn", role: "note" }, t("iPhone, iPad and Mac do not accept it: it is not marked for a web server (extendedKeyUsage = serverAuth).")));
     }
   }
-  const wrong = v.problem === "unreadable" ? t("HTTPS is off, the panel is on plain http: the certificate files cannot be used ({0}).", v.problem_detail || "")
-    : v.problem === "expired" ? t("The certificate has expired: browsers are not sent to https until there is a new one.")
+  const wrong = v.problem === "unreadable" ? t("HTTPS is off, the panel is on plain http: the certificate files cannot be used ({0}).", panelFilesReason(v.problem_detail || ""))
+      + (v.mode === "own" ? " " + t("Add the certificate and its key again below.") : "")
+    : v.problem === "not_reloaded" ? t("The certificate files on the router changed and cannot be used ({0}). The certificate loaded before works until WayHop restarts.", panelFilesReason(v.problem_detail || ""))
+    : v.problem === "expired" ? t("The certificate has expired: browsers are not sent to https until there is a new one.") + routerDateWrong("expired", v.not_after)
     : v.problem === "expiring" ? t("The certificate expires within a day: browsers are not sent to https any more.")
     : v.problem === "not_yet" ? t("By the router's clock the certificate is not valid yet: browsers are not sent to https. Check the router's date.") : "";
-  if (wrong) out.push(el("div", { class: "settings-errors", role: "alert" }, wrong));
+  if (wrong) out.push(el("div", { class: "settings-errors", role: "alert", title: v.problem_detail || null }, wrong));
   if (waiting) out.push(el("div", { class: "hint", role: "status" }, t("Getting the certificate: this takes about a minute.")));
   else {
     if (rn.last_error) out.push(el("div", { class: "settings-errors", role: "alert", title: rn.last_error }, t("Last attempt failed: {0}", panelHTTPSReason(rn.last_error, v.domain))));
@@ -434,6 +486,18 @@ const PANEL_OWN_REFUSALS = {
 const PANEL_OWN_CONFLICTS = ["Switch off the certificate WayHop obtains first.", "Remove your own certificate first."];
 /* /i18n:page-only */
 
+// panelOwnSaid is the sentence for one refusal, "" for a code that has none.
+function panelOwnSaid(code, at) {
+  const said = PANEL_OWN_REFUSALS[code];
+  return said ? t(said, at ? new Date(at).toLocaleDateString(lang()) : "") + routerDateWrong(code, at) : "";
+}
+// routerDateWrong: the daemon judges a certificate's dates by the router's clock, which can be years off after a
+// power cut. Where the clock of the device in hand says otherwise, the date to look at is the router's.
+function routerDateWrong(code, at) {
+  const passed = Date.parse(at) <= Date.now();
+  return at && (code === "not_yet" && passed || code === "expired" && !passed) ? " " + t("By this device's clock it is valid: check the router's date.") : "";
+}
+
 // pemFileText is a picked file as PEM text: Windows saves a certificate in binary (DER, .cer), and ">" in
 // PowerShell writes UTF-16. "" for a .pfx, which its password protects.
 function pemFileText(b) {
@@ -483,9 +547,9 @@ function panelOwnCertForm(slot, v) {
       panelHTTPSDraw(slot, await api.put("/api/panel/tls/cert", { cert: cert.text.value, key: key.text.value }));
     } catch (e) {
       add.disabled = false;
-      const d = e.data || {}, said = PANEL_OWN_REFUSALS[d.code];
+      const d = e.data || {};
       const line = d.field === "key" ? key.err : d.field === "cert" ? cert.err : errors;
-      line.replaceChildren(said ? t(said, d.at ? new Date(d.at).toLocaleDateString(lang()) : "") : errNode(e.message));
+      line.replaceChildren(panelOwnSaid(d.code, d.at) || errNode(e.message));
     }
   });
   const acts = el("div", { class: "acts" }, add);

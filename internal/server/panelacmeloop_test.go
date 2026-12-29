@@ -422,8 +422,23 @@ func TestPanelACMEClearsTheAddressWithTheTokenInForce(t *testing.T) {
 			}
 			s.panelACMETick(context.Background(), false)
 		}
-		if !cleared || p.pendingClear != nil {
+		if !cleared || len(p.uncleared) != 0 {
 			t.Errorf("%s: the published address was not cleared", name)
 		}
+	}
+}
+
+func TestDuckNameIsCompleted(t *testing.T) {
+	for in, want := range map[string]string{"myhome": "myhome.duckdns.org", " https://myhome.duckdns.org/ ": "myhome.duckdns.org", "http://myhome.duckdns.org:8088/#x": "myhome.duckdns.org",
+		"myhome.duckdns.org": "myhome.duckdns.org", "a.myhome.duckdns.org": "a.myhome.duckdns.org", "www.example.org": "www.example.org", "": "", "://": ""} {
+		if got := duckName(in); got != want {
+			t.Errorf("%q: %q, want %q", in, got, want)
+		}
+	}
+	s, _ := acmeTestServer(t)
+	w := httptest.NewRecorder()
+	s.handlePutPanelTLS(w, httptest.NewRequest(http.MethodPut, "/api/panel/tls", strings.NewReader(`{"provider":"duckdns","domain":"https://a.myhome.duckdns.org"}`)))
+	if got := s.config().PanelTLS.ACME.Domain; w.Code != http.StatusOK || got != "a.myhome.duckdns.org" {
+		t.Errorf("%d %q", w.Code, got)
 	}
 }

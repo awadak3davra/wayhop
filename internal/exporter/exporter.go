@@ -525,6 +525,10 @@ func setTLSQuery(q url.Values, t *model.TLS) {
 // Reality uses no pin; with certificate checks on the link checks certificates too.
 func Refusal(e model.Endpoint) string {
 	t := e.TLS
+	if e.Protocol == model.ProtoVMess && t != nil && t.Enabled && t.Type == "reality" {
+		return "a VMess link has no place for Reality's key, so the app that opens it could not connect; " +
+			"VLESS with Reality can be shared"
+	}
 	if t == nil || !t.Enabled || !t.Insecure || t.Type == "reality" {
 		return ""
 	}

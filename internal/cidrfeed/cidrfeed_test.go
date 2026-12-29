@@ -191,3 +191,10 @@ func TestPathMatters(t *testing.T) {
 		}
 	}
 }
+
+func TestParseDomainsReadsNamesAsDNSCarriesThem(t *testing.T) {
+	got, skipped := ParseDomains("Пример.рф\n*.Star.example\n.dot.example.\nxn--e1afmkfd.xn--p1ai\n😀.example\na*.example\n")
+	if want := []string{"xn--e1afmkfd.xn--p1ai", "star.example", "dot.example"}; !reflect.DeepEqual(got, want) || skipped != 2 {
+		t.Errorf("read %q, %d skipped", got, skipped)
+	}
+}

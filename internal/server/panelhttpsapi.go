@@ -46,7 +46,9 @@ type panelTLSView struct {
 	// names one).
 	ServiceAvailable bool `json:"service_available,omitempty"`
 	// Problem is why browsers are not sent to HTTPS though a certificate is set: "unreadable" (its files
-	// cannot be used, ProblemDetail says why), "expired", "expiring" (within a day) or "not_yet".
+	// cannot be used, ProblemDetail says why), "expired", "expiring" (within a day) or "not_yet". Or
+	// "not_reloaded": the files changed and cannot be used, and the certificate loaded before stays
+	// in service until WayHop restarts.
 	Problem       string `json:"problem,omitempty"`
 	ProblemDetail string `json:"problem_detail,omitempty"`
 	// PlainURL is the panel's plain address, for a page that came over HTTPS when no certificate is in
@@ -100,6 +102,9 @@ func (s *Server) handleGetPanelTLS(w http.ResponseWriter, r *http.Request) {
 			if v.Mode == "own" || v.Mode == "files" {
 				lan := panelLANAddrs(systemPanelIfaces())
 				v.Covers, v.AppleRefuses = panelCovers(leaf, lan), panelAppleRefuses(leaf)
+				if why := pc.NotReloaded(); why != "" && !s.panelCopyWaits() {
+					v.Problem, v.ProblemDetail = "not_reloaded", why
+				}
 				for _, ip := range lan {
 					v.LAN = append(v.LAN, ip.String())
 				}
@@ -150,6 +155,22 @@ type panelTLSRequest struct {
 // panelTLSNoProvider refuses a body that names no provider where there is none to keep.
 const panelTLSNoProvider = `say which provider: {"provider": "duckdns", "domain": "…", "token": "…"} switches HTTPS on, {"provider": ""} switches it off`
 
+// duckName completes a DuckDNS name: its site lists "myhome" alone, and a browser's address bar gives
+// "https://myhome.duckdns.org/".
+func duckName(v string) string {
+	v = strings.TrimSpace(v)
+	if _, rest, ok := strings.Cut(v, "://"); ok {
+		v = rest
+	}
+	if i := strings.IndexAny(v, ":/"); i >= 0 {
+		v = v[:i]
+	}
+	if v != "" && !strings.Contains(v, ".") {
+		v += ".duckdns.org"
+	}
+	return v
+}
+
 func (s *Server) handlePutPanelTLS(w http.ResponseWriter, r *http.Request) {
 	var req panelTLSRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -161,6 +182,9 @@ func (s *Server) handlePutPanelTLS(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Token = strings.TrimSpace(req.Token)
 	provider := sentOr(req.Provider, "")
+	if req.Domain != nil && provider != config.PanelACMEService {
+		*req.Domain = duckName(*req.Domain)
+	}
 
 	// The name service: the router keeps its key and label; the first switch-on registers them (a
 	// network call, made before the lock). The service's address is never taken from the request.
@@ -242,17 +266,11 @@ func (s *Server) handlePutPanelTLS(w http.ResponseWriter, r *http.Request) {
 	}
 	p := s.panelACMEState()
 	// Addresses this setting published go when publishing is switched off or the name changes.
-	if cur != nil && cur.ACME != nil && panelPublishes(*cur.ACME) &&
-		(next == nil || !panelPublishes(*next.ACME) || next.ACME.Domain != cur.ACME.Domain) {
-		old := *cur.ACME
-		p.mu.Lock()
-		p.pendingClear = &old
-		p.mu.Unlock()
-	}
+	s.panelNameLeft(cur, next)
 	// Not forced: a certificate for this name already on disk goes back into service without a new
 	// order (switching off and on again must not spend Let's Encrypt's five-per-week duplicate limit).
 	// The backoff is reset, so a corrected token is tried at once.
-	p.resetBackoff()
+	p.resetBackoff(cur == nil || cur.ACME == nil || next == nil || !samePanelACME(*cur.ACME, *next.ACME))
 	s.KickPanelACME(false)
 	s.handleGetPanelTLS(w, r)
 }
@@ -333,12 +351,18 @@ func (s *Server) handleRenewPanelTLS(w http.ResponseWriter, r *http.Request) {
 	}
 	// A certificate for this name obtained in the last days is not replaced on a click: Let's Encrypt
 	// issues five per week for one set of names, and a renewal that is due needs no click.
-	leaf := s.currentPanelCert().Leaf()
-	if now := s.panelACMEState().clock(); leaf != nil && !panelRenewalDue(leaf, panelCertName(*cfg.PanelTLS.ACME), now) &&
-		now.Sub(leaf.NotBefore) < panelManualRenewMinAge {
+	p := s.panelACMEState()
+	if panelTooNewToRenew(s.currentPanelCert().Leaf(), panelCertName(*cfg.PanelTLS.ACME), p.clock()) {
 		writeErr(w, http.StatusTooManyRequests, "the certificate in service was obtained less than three days ago: it is renewed when due")
 		return
 	}
-	s.KickPanelACME(true)
+	// One is being obtained already: that is what the click asks for. Queued, it would try again the moment
+	// that one failed, and Let's Encrypt allows five failed checks an hour.
+	p.mu.Lock()
+	working := p.working
+	p.mu.Unlock()
+	if !working {
+		s.KickPanelACME(true)
+	}
 	writeJSON(w, http.StatusAccepted, map[string]bool{"started": true}) // the page reads every answer as JSON
 }

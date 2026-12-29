@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"wayhop/internal/cidrfeed"
+	"wayhop/internal/core"
 	"wayhop/internal/model"
 	"wayhop/internal/netdiag"
 	"wayhop/internal/pbr"
@@ -43,10 +44,15 @@ import (
 //     on the Routing page, and the list is asked again on the next hourly tick.
 //   - A group: the operator's order, first healthy member with a link. A member named "direct" counts
 //     as a member, so a group ending in direct is how an operator asks for "tunnels, then the provider".
-//     A group with no direct and no healthy member fails as a tunnel does.
-//   - A proxy outbound (or a group of nothing else): carried by sing-box, with no link for a socket to
-//     bind to. The feed stays on the ordinary path, as it always did, and the Routing page says so.
-//     Refusing would stop feeds that work today, with no way for this socket to reach that outbound.
+//     A group with no direct and no healthy tunnel is asked through its proxies, if it has any, and
+//     otherwise fails as a tunnel does. A group among its members is opened in its place.
+//   - A kill switch over the connection or the group: never the provider. Its "direct" member is passed
+//     over, as in the proxy core (model.GroupMembersHeld), and what no core can lend fails the refresh.
+//   - A proxy outbound (or a group of nothing else): there is no link for a socket to bind to, so the
+//     feed goes through the core that carries the connection, or one started for it (feedcore.go). One
+//     that does not answer fails the refresh as a tunnel does. Only a connection no core can lend, such
+//     as every proxy while sing-box is not installed, leaves the feed on the ordinary path, and the
+//     Routing page says so.
 //
 // sing-box applies the same rule to a rule set: a download_detour that is down keeps the cached set.
 
@@ -79,6 +85,8 @@ func (s *Server) feedIface(via string) (string, error) {
 		switch {
 		case !e.Enabled:
 			return "", fmt.Errorf("%w (%q is switched off)", errFeedPathDown, via)
+		case iface == "" && model.EndpointKillSwitch(&profile, via):
+			return "", errFeedHeld(via)
 		case iface == "":
 			return "", nil // a proxy outbound: no link to bind to
 		}
@@ -92,10 +100,30 @@ func (s *Server) feedIface(via string) (string, error) {
 	return "", fmt.Errorf("%w (%q is no longer in the profile)", errFeedPathDown, via)
 }
 
+// errFeedHeld is a way with no link under a kill switch: the provider is no way out of it.
+func errFeedHeld(id string) error {
+	return fmt.Errorf("%w (nothing in %q can carry it, and its kill switch keeps it off the provider)", errFeedPathDown, id)
+}
+
+// feedWays are the connections a group reaches, in the order to try, and whether that order comes to the
+// provider: what stands after "direct" is never reached. Read from the group's own members only, a group
+// of groups had no link at all and its lists were downloaded over the provider with every tunnel up.
+func feedWays(p *model.Profile, g *model.Group) (ways []*model.Endpoint, provider bool) {
+	for _, id := range reachedMembers(p, g) {
+		if id == model.OutboundDirect {
+			return ways, true
+		}
+		if e := p.EndpointByID(id); e != nil && e.Enabled {
+			ways = append(ways, e)
+		}
+	}
+	return ways, false
+}
+
 func (s *Server) groupFeedIface(p *model.Profile, g *model.Group) (string, error) {
 	alive := map[string]bool{}
 	if s.monitor != nil {
-		for _, h := range s.monitor.MemberHealth(g.Members) {
+		for _, h := range s.monitor.MemberHealth(kernelGroupMembers(p, g)) {
 			alive[h.ID] = h.Alive
 		}
 	}
@@ -105,28 +133,85 @@ func (s *Server) groupFeedIface(p *model.Profile, g *model.Group) (string, error
 // groupFeedPath walks a group's members in order, kept apart from the monitor as electMember is. It also
 // answers for direct members and for proxy-only groups, which the routing-list election has no need to.
 func groupFeedPath(p *model.Profile, g *model.Group, alive map[string]bool, devices map[string]string) (string, error) {
+	ways, provider := feedWays(p, g)
 	links := false
-	for _, id := range g.Members {
-		if id == model.OutboundDirect {
-			return "", nil // the operator's own "then the provider"
-		}
-		e := p.EndpointByID(id)
-		if e == nil || !e.Enabled {
-			continue
-		}
+	for _, e := range ways {
 		iface := pbr.KernelDevice(e, devices)
 		if iface == "" {
 			continue
 		}
 		links = true
-		if alive[id] {
+		if alive[e.ID] {
 			return iface, nil
 		}
 	}
-	if !links {
+	switch {
+	case provider:
+		return "", nil // the operator's own "then the provider"
+	case !links && (model.ListKillSwitch(p, model.RoutingList{Outbound: g.ID}) || model.EndpointKillSwitch(p, g.ID)):
+		return "", errFeedHeld(g.ID)
+	case !links:
 		return "", nil // nothing in this group has a link to bind to
 	}
 	return "", fmt.Errorf("%w (no member of %q is healthy)", errFeedPathDown, g.ID)
+}
+
+// viaProxies are the connections via means when none of it has a link to bind to and a core can lend them
+// for a download: the proxy it names, or its group's, those that are up first. provider is a group's own
+// "then the provider".
+func (s *Server) viaProxies(via string) (out []*model.Endpoint, provider bool) {
+	p := s.store.Profile()
+	var ways []*model.Endpoint
+	if g := p.GroupByID(via); g != nil {
+		ways, provider = feedWays(&p, g)
+	} else if e := p.EndpointByID(via); e != nil && e.Enabled {
+		ways = []*model.Endpoint{e}
+	}
+	for _, e := range ways {
+		if s.coreLends(e) {
+			out = append(out, e)
+		}
+	}
+	return s.upFirst(out), provider
+}
+
+// coreLends reports a connection without a link that one download can be sent through.
+func (s *Server) coreLends(e *model.Endpoint) bool {
+	c := s.config()
+	if c.Demo || pbr.KernelDevice(e, s.appliedKernelDevices()) != "" {
+		return false
+	}
+	if _, err := s.throughputCoreExit(*e); err == nil {
+		return true
+	}
+	if e.Protocol == model.ProtoWireGuard && s.coreHolds(e.ID) {
+		return false // see fetchThroughExit
+	}
+	if s.feedCore.start == nil && !core.New(c.SingBox.Bin, "").Available() {
+		return false
+	}
+	_, err := feedCoreExit(e, s.coreVersion(c))
+	return err == nil
+}
+
+// fetchVia runs fetch the way via says: bound to its link, through its proxies, or over the ordinary path.
+func (s *Server) fetchVia(ctx context.Context, via, source string, note *feedDialNote, fetch func(context.Context, *http.Client) error) error {
+	iface, err := s.feedIface(via) // an error leaves iface empty: a group whose tunnels are down may have a proxy
+	if iface == "" && via != "" && via != model.OutboundDirect {
+		proxies, provider := s.viaProxies(via)
+		if why := s.throughExits(ctx, proxies[:min(len(proxies), maxFeedExits)], feedHost(source), note, fetch); len(proxies) != 0 {
+			if why.done {
+				return why.err
+			}
+			if !provider {
+				return fmt.Errorf("%w (%s)", errFeedPathDown, strings.Join(why.exits, "; "))
+			}
+		}
+	}
+	if err != nil {
+		return err
+	}
+	return feedFetchError(iface, fetch(ctx, s.listFetchClientNoting(via, note)))
 }
 
 // feedPathNote is what the Routing page states about a list's feeds, when the dropdown alone would
@@ -142,12 +227,18 @@ func feedPathNote(s *Server, rl model.RoutingList) string {
 	}
 	iface, err := s.feedIface(via)
 	switch {
-	case errors.Is(err, errFeedPathDown):
+	case errors.Is(err, errFeedPathDown) && !s.viaLends(via):
 		return "The feed is waiting: " + err.Error() + "."
-	case iface == "" && !s.feedEndsInDirect(via):
+	case iface == "" && !s.feedEndsInDirect(via) && !s.viaLends(via):
 		return "This connection has no network link to bind to, so the feed leaves over your provider."
 	}
 	return ""
+}
+
+// viaLends reports a way whose proxies carry the feeds.
+func (s *Server) viaLends(via string) bool {
+	out, _ := s.viaProxies(via)
+	return len(out) != 0
 }
 
 // feedEndsInDirect reports a group the rule above has just fallen through to its direct member, which
@@ -155,7 +246,7 @@ func feedPathNote(s *Server, rl model.RoutingList) string {
 func (s *Server) feedEndsInDirect(via string) bool {
 	profile := s.store.Profile()
 	if g := profile.GroupByID(via); g != nil {
-		return groupHasDirect(g)
+		return groupHasDirect(&profile, g)
 	}
 	return false
 }
@@ -293,13 +384,9 @@ func failedBothWays(err error) []string {
 // through the list's own exit when nobody chose a way and the source did not open directly.
 func (s *Server) fetchFeed(ctx context.Context, rl model.RoutingList, source string, fetch func(context.Context, *http.Client) error) error {
 	via := s.feedVia(rl)
-	iface, err := s.feedIface(via)
-	if err != nil {
-		return err
-	}
 	note := feedDialNoteOf(ctx)
 	if via != "" {
-		return feedFetchError(iface, fetch(ctx, s.listFetchClientNoting(via, note)))
+		return s.fetchVia(ctx, via, source, note, fetch)
 	}
 	pass, _ := ctx.Value(feedPassKey{}).(feedPass)
 	host := feedHost(source)
@@ -317,7 +404,30 @@ func (s *Server) fetchFeed(ctx context.Context, rl model.RoutingList, source str
 	if len(exits) == 0 || s.config().Demo || refuseFarHost(host) != nil {
 		return direct
 	}
-	both := &bothWaysError{source: source, direct: direct}
+	through := s.throughExits(ctx, exits, host, note, fetch)
+	switch {
+	case through.done:
+		if through.err == nil && note != nil {
+			note.exit.Store(&through.exit)
+		}
+		return through.err
+	case len(through.exits) == 0:
+		return direct // out of time before the second way was tried
+	}
+	return &bothWaysError{source: source, direct: direct, exits: through.exits}
+}
+
+// exitsTried is what came of asking for a feed through several connections in turn.
+type exitsTried struct {
+	done  bool     // one of them brought the source's answer
+	exit  string   // its ID
+	err   error    // that answer, nil when the feed came
+	exits []string // the others: "through "NL": why"
+}
+
+// throughExits asks for a feed through each connection until one brings the source's answer.
+func (s *Server) throughExits(ctx context.Context, exits []*model.Endpoint, host string, note *feedDialNote, fetch func(context.Context, *http.Client) error) (out exitsTried) {
+	pass, _ := ctx.Value(feedPassKey{}).(feedPass)
 	for _, e := range exits {
 		if ctx.Err() != nil {
 			break
@@ -328,21 +438,15 @@ func (s *Server) fetchFeed(ctx context.Context, rl model.RoutingList, source str
 			err = s.fetchThroughExit(ctx, e, note, fetch)
 			var unusable *feedExitError
 			if !cidrfeed.PathMatters(err) && !errors.As(err, &unusable) {
-				if err == nil && note != nil {
-					note.exit.Store(&e.ID)
-				}
-				return err
+				return exitsTried{done: true, exit: e.ID, err: err}
 			}
 			if pass != nil && ctx.Err() == nil && (unusable != nil || cidrfeed.NoAnswer(err)) {
 				pass[key] = err
 			}
 		}
-		both.exits = append(both.exits, fmt.Sprintf("through %q: %v", cmp.Or(e.Name, e.ID), err))
+		out.exits = append(out.exits, fmt.Sprintf("through %q: %v", cmp.Or(e.Name, e.ID), err))
 	}
-	if len(both.exits) == 0 {
-		return direct // out of time before the second way was tried
-	}
-	return both
+	return out
 }
 
 // feedHost is the host a feed is fetched from.
@@ -380,6 +484,12 @@ func (s *Server) feedExits(rl model.RoutingList) []*model.Endpoint {
 		}
 	}
 	walk(rl.Outbound)
+	out = s.upFirst(out)
+	return out[:min(len(out), maxFeedExits)]
+}
+
+// upFirst puts the connections that are up before those that are not, each part in the order it had.
+func (s *Server) upFirst(out []*model.Endpoint) []*model.Endpoint {
 	if s.monitor != nil && len(out) > 1 {
 		down := func(e *model.Endpoint) int {
 			if s.monitor.MemberHealth([]string{e.ID})[0].Alive {
@@ -389,7 +499,7 @@ func (s *Server) feedExits(rl model.RoutingList) []*model.Endpoint {
 		}
 		slices.SortStableFunc(out, func(a, b *model.Endpoint) int { return down(a) - down(b) })
 	}
-	return out[:min(len(out), maxFeedExits)]
+	return out
 }
 
 // feedLinkUp reports a network device that is there and up; a variable for the tests.

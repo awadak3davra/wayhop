@@ -31,6 +31,9 @@ const (
 	findingKillSwitchNeedsOpt = "kill_switch.needs_opt"
 	// findingKillSwitchNoPlane: a kill switch in a routing mode without the kernel plane that holds it.
 	findingKillSwitchNoPlane = "kill_switch.no_plane"
+	// killSwitchNoPlaneRemedy names hybrid as Settings does on KeeneticOS, the only system this is said on,
+	// and both choices that hold a list: its group's kill switch and its own "block when all are down".
+	killSwitchNoPlaneRemedy = "In Settings choose the routing mode «Only my lists go through WayHop» (hybrid); it needs ipset and iptables from Entware. Or switch the kill switch off for the group and let the list go by the provider when all its tunnels are down."
 )
 
 // keeneticKillSwitchNoPlane refuses a kill switch on KeeneticOS where the kernel plane does not route
@@ -46,7 +49,7 @@ func keeneticKillSwitchNoPlane(prof model.Profile) []platform.Unsupported {
 			Reason: fmt.Sprintf("%s must not leave by the provider (a kill switch, or \"block when all tunnels are down\"), and in this routing "+
 				"mode KeeneticOS has nothing that holds it: the traffic follows an ordinary route, and while the tunnel is off, or not up yet "+
 				"after a reboot, it would go to the provider", what),
-			Remedy: "In Settings set the routing mode to «All traffic passes through WayHop» (hybrid); it needs ipset and iptables from Entware. Or switch the kill switch off for the group.",
+			Remedy: killSwitchNoPlaneRemedy,
 		})
 	}
 	for _, rl := range prof.RoutingLists {

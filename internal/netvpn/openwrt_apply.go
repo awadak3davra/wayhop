@@ -329,6 +329,9 @@ func rollbackNote(st RollbackState) string {
 // rejects one (`uci set network.wg0.private_key=…`).
 var uciSecretRe = regexp.MustCompile(`((?:private_key|preshared_key|header_protection_key)\s*=\s*)('[^']*'|"[^"]*"|\S+)`)
 
+// CarriesKey says that a uci command writes key material, so it must not be handed over as an argument.
+func CarriesKey(cmd string) bool { return uciSecretRe.MatchString(cmd) }
+
 // scrubUCI removes key material from raw router output before it reaches an error, a result or a
 // log. uci quotes the assignment it choked on, and for this package's writes that assignment is the
 // interface's private key.

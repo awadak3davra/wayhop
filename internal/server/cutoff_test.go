@@ -271,6 +271,36 @@ func TestReviewSaysThatHomeDevicesAreLeftOut(t *testing.T) {
 }
 
 // Blocking type A with no site is blocking the internet; AAAA alone is a normal thing to block.
+// A site's address pasted into a DNS rule was refused as "not a site name", while a routing list takes it.
+func TestDNSRuleReadsAPastedLink(t *testing.T) {
+	rule := func(names ...string) *model.DNSSettings {
+		return &model.DNSSettings{Rules: []model.DNSRule{{ID: "r", DomainSuffix: names, Server: "s"}}}
+	}
+	for _, c := range []struct {
+		old, in []string
+		want    string // the names stored; "" is a refusal
+	}{
+		{nil, []string{"https://www.example.org/watch?v=1"}, "example.org"},
+		{nil, []string{"site.example:8443", "a.example, b.example"}, "site.example a.example b.example"},
+		{nil, []string{"http://site.example/", "site.example", "lan", ".sub.example"}, "site.example lan .sub.example"},
+		{nil, []string{"https://site.example/a", "https://site.example/b"}, "site.example"},
+		{nil, []string{"http://192.0.2.1/"}, ""},
+		{nil, []string{"*.site.example"}, "site.example"},
+		{nil, []string{"site.*"}, ""},
+		{nil, []string{"https://site.example/list.srs"}, ""},
+		{[]string{"old.example/x"}, []string{"old.example/x", "site.example/x"}, "old.example/x site.example"},
+	} {
+		next := rule(c.in...)
+		msg := dnsRuleEntryProblem(rule(c.old...), next)
+		if c.want == "" && !strings.Contains(msg, strconv.Quote(c.in[0])) {
+			t.Errorf("%q: the refusal %q does not name what was typed", c.in, msg)
+		}
+		if got := strings.Join(next.Rules[0].DomainSuffix, " "); (msg == "") != (c.want != "") || c.want != "" && got != c.want {
+			t.Errorf("%q: stored %q, refusal %q, want %q", c.in, got, msg, c.want)
+		}
+	}
+}
+
 func TestDNSRuleCannotBlockEverySite(t *testing.T) {
 	plane := func(rules ...model.DNSRule) *model.DNSSettings { return &model.DNSSettings{Rules: rules} }
 	block := func(id string, types ...string) model.DNSRule {

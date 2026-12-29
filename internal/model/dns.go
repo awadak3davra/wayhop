@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"net"
 	"strings"
+
+	"wayhop/internal/util"
 )
 
 // DNSServer is one upstream resolver in the DNS plane. It maps 1:1 to a sing-box 1.12.x
@@ -60,11 +62,14 @@ type DNSRule struct {
 type DNSSettings struct {
 	Enabled bool `json:"enabled"`
 	// ServeClients exposes the encrypted DNS plane on a loopback inbound for dnsmasq to forward to.
-	ServeClients bool        `json:"serve_clients,omitempty"`
-	Servers      []DNSServer `json:"servers,omitempty"`
-	Rules        []DNSRule   `json:"rules,omitempty"`
-	Final        string      `json:"final,omitempty"`    // default server tag for unmatched queries
-	Strategy     string      `json:"strategy,omitempty"` // prefer_ipv4|prefer_ipv6|ipv4_only|ipv6_only
+	ServeClients bool `json:"serve_clients,omitempty"`
+	// ForwardRouter has WayHop point OpenWrt's dnsmasq at that inbound itself (server/routerdns.go), so the
+	// home's devices are answered from it. Without ServeClients it does nothing.
+	ForwardRouter bool        `json:"forward_router,omitempty"`
+	Servers       []DNSServer `json:"servers,omitempty"`
+	Rules         []DNSRule   `json:"rules,omitempty"`
+	Final         string      `json:"final,omitempty"`    // default server tag for unmatched queries
+	Strategy      string      `json:"strategy,omitempty"` // prefer_ipv4|prefer_ipv6|ipv4_only|ipv6_only
 	// LeakProof = ENCRYPTED-ONLY: reject plaintext (udp/tcp) servers and forbid a plaintext/local
 	// `final`, so query CONTENT can never reach the ISP in the clear — even on the WAN fallback a DoH
 	// query stays encrypted. It deliberately does NOT force a tunnel detour (that would break graceful
@@ -209,12 +214,25 @@ func (p *Profile) ValidateDNS() error {
 	return validateDNS(p.DNS, ids, enabled, p.Endpoints)
 }
 
+// DNSServerAddr is a resolver's address as it is asked: without spaces around, an IPv6 one without its
+// brackets, a name in another script in its xn-- form. sing-box took "[2001:db8::1]" for a name.
+func DNSServerAddr(s string) string {
+	s = strings.TrimSpace(s)
+	if in := strings.TrimSuffix(strings.TrimPrefix(s, "["), "]"); net.ParseIP(in) != nil {
+		return in
+	}
+	if !util.ASCII(s) {
+		s = util.DNSName(s)
+	}
+	return s
+}
+
 // validDNSServerAddr reports whether a resolver's server is an IP literal (an IPv6 one in brackets
 // too) or a host name: labels of letters, digits, '-' and '_', no scheme, port, path or spaces. A
 // URL pasted whole goes in two fields: the host here, the path in DoH path.
 func validDNSServerAddr(s string) bool {
-	s = strings.TrimSpace(s)
-	if net.ParseIP(strings.TrimSuffix(strings.TrimPrefix(s, "["), "]")) != nil {
+	s = DNSServerAddr(s)
+	if net.ParseIP(s) != nil {
 		return true
 	}
 	s = strings.TrimSuffix(s, ".")
@@ -293,7 +311,7 @@ func validateDNS(dns *DNSSettings, ids map[string]string, enabled map[string]boo
 			// A hostname upstream needs a bootstrap resolver, else sing-box does a CLEARTEXT A-lookup
 			// of the DoH/DoT hostname → the ISP sees which resolver you use. IP-literal upstreams
 			// (the secure-default pins 1.1.1.1/9.9.9.9) need none.
-			if encryptedDNSTypes[s.Type] && net.ParseIP(strings.TrimSpace(s.Server)) == nil && strings.TrimSpace(s.DomainResolver) == "" {
+			if encryptedDNSTypes[s.Type] && net.ParseIP(DNSServerAddr(s.Server)) == nil && strings.TrimSpace(s.DomainResolver) == "" {
 				return fmt.Errorf("dns server %q: hostname %q needs a bootstrap domain_resolver (or use an IP literal)", s.Tag, s.Server)
 			}
 			if s.ServerPort != 0 && (s.ServerPort < 1 || s.ServerPort > 65535) {
@@ -321,13 +339,13 @@ func validateDNS(dns *DNSSettings, ids map[string]string, enabled map[string]boo
 				return fmt.Errorf("dns server %q: fakeip needs an inet4_range (e.g. 198.18.0.0/15)", s.Tag)
 			}
 			// A fakeip range MUST be a CIDR (sing-box fakeip needs a prefix), so require the '/'
-			// via net.ParseCIDR — firstInvalidCIDR accepts a bare IP (fine for ip_cidr matchers,
+			// via isPrefix — firstInvalidCIDR accepts a bare IP (fine for ip_cidr matchers,
 			// wrong here), which sing-box then rejects at config load.
-			if _, _, err := net.ParseCIDR(strings.TrimSpace(s.Inet4Range)); err != nil {
+			if !isPrefix(strings.TrimSpace(s.Inet4Range)) {
 				return fmt.Errorf("dns server %q: fakeip inet4_range %q must be a CIDR (e.g. 198.18.0.0/15)", s.Tag, s.Inet4Range)
 			}
 			if strings.TrimSpace(s.Inet6Range) != "" {
-				if _, _, err := net.ParseCIDR(strings.TrimSpace(s.Inet6Range)); err != nil {
+				if !isPrefix(strings.TrimSpace(s.Inet6Range)) {
 					return fmt.Errorf("dns server %q: fakeip inet6_range %q must be a CIDR (e.g. fc00::/18)", s.Tag, s.Inet6Range)
 				}
 			}
@@ -380,7 +398,7 @@ func validateDNS(dns *DNSSettings, ids map[string]string, enabled map[string]boo
 	// malformed value FATALs at config load. Accept an IP or a CIDR (sing-box promotes a bare IP to
 	// /32 or /128), mirroring the fakeip range guard above.
 	if cs := strings.TrimSpace(dns.ClientSubnet); cs != "" {
-		if _, _, err := net.ParseCIDR(cs); err != nil && net.ParseIP(cs) == nil {
+		if !isPrefix(cs) && net.ParseIP(cs) == nil {
 			return fmt.Errorf("dns: client_subnet %q must be an IP or CIDR", dns.ClientSubnet)
 		}
 	}

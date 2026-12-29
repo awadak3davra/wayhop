@@ -322,6 +322,138 @@ func TestListTargetsDownKeepsTable(t *testing.T) {
 	}
 }
 
+// While no target answers anywhere the tunnels are judged by the monitor: a table on a dead one, or on
+// one the operator took off the list, goes to one that works, and a pin is obeyed. A tunnel that works
+// or has not been judged yet keeps the table, however fast another one answers.
+func TestListSilentTargetsFollowTheMonitor(t *testing.T) {
+	up, down := func(ms int) MemberHealth { return MemberHealth{Alive: true, LatencyMs: ms} }, MemberHealth{Down: true}
+	for _, c := range []struct {
+		name, held string
+		mon        monitorStub
+		mut        func(*ListPolicy)
+		noData     string
+		want       string
+		reason     string
+	}{
+		{name: "the tunnel is dead, two work", held: "nwg4", mon: monitorStub{"nl1": up(90), "cz": down, "de": up(40)}, want: "nwg5", reason: ReasonDead},
+		{name: "it works, another is quicker", held: "nwg4", mon: monitorStub{"nl1": up(5), "cz": up(400), "de": up(40)}, want: "nwg4"},
+		{name: "it is not judged yet", held: "nwg4", mon: monitorStub{"nl1": up(5), "de": up(40)}, want: "nwg4"},
+		{name: "all are dead", held: "nwg4", mon: monitorStub{"nl1": down, "cz": down, "de": down}, want: "nwg4"},
+		{name: "it answers and carries no data", held: "nwg4", mon: monitorStub{"nl1": up(90), "cz": up(9), "de": up(40)}, noData: "cz", want: "nwg5", reason: ReasonDead},
+		{name: "excluded", held: "nwg4", mon: monitorStub{"nl1": up(90), "cz": up(9), "de": up(40)}, mut: func(lp *ListPolicy) { lp.Excluded = []string{"cz", "de"} }, want: "nwg1", reason: ReasonManual},
+		{name: "pinned to another", held: "nwg4", mon: monitorStub{"nl1": up(90), "cz": up(9), "de": up(40)}, mut: func(lp *ListPolicy) { lp.Pinned = "nl1" }, want: "nwg1", reason: ReasonPinned},
+		{name: "pinned to a dead one", held: "nwg4", mon: monitorStub{"nl1": down, "cz": up(9), "de": up(40)}, mut: func(lp *ListPolicy) { lp.Pinned = "nl1" }, want: "nwg4"},
+		{name: "the route is gone", held: "", mon: monitorStub{"nl1": up(90), "cz": down, "de": up(40)}, want: "nwg5", reason: ReasonElected},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			u := tgList(c.mut)
+			if c.noData != "" {
+				u.NoData = map[string]bool{c.noData: true}
+			}
+			routes := &fakeTables{held: map[int]string{160: c.held}}
+			e := NewTableElector()
+			silent := listProbes(u, map[string]int{"nwg1": -1, "nwg4": -1, "nwg5": -1})
+			for now := int64(1_000); now <= 121_000; now += 60_000 {
+				e.Tick([]TableUnit{u}, silent, c.mon, routes, now)
+				idle := u
+				lp := *u.List
+				lp.Fresh = false
+				idle.List = &lp
+				e.Tick([]TableUnit{idle}, nil, c.mon, routes, now+20_000) // between cycles nothing is decided
+			}
+			st := e.States()[0]
+			if routes.held[160] != c.want || !st.List.TargetsDown {
+				t.Fatalf("the table holds %q, want %q (targets down %v, writes %v)", routes.held[160], c.want, st.List.TargetsDown, routes.writes)
+			}
+			switches, silences := 0, 0
+			for _, ev := range st.Events {
+				if ev.Wrote {
+					switches++
+					if ev.Reason != c.reason {
+						t.Errorf("moved as %q, want %q", ev.Reason, c.reason)
+					}
+				}
+				if ev.Reason == ReasonTargetsDown {
+					silences++
+				}
+			}
+			if want := map[bool]int{true: 1}[c.reason != ""]; switches != want || silences != 1 {
+				t.Errorf("%d switches (want %d), %d entries of silence (want 1): %+v", switches, want, silences, st.Events)
+			}
+			if got, want := st.List.PinDead, c.name == "pinned to a dead one"; got != want {
+				t.Errorf("pin dead %v, want %v", got, want)
+			}
+		})
+	}
+	// Emptied because the tunnels were dead: one that works again gets the list back, silent targets or not, and the
+	// pinned one before a quicker one. The monitor may notice the outage later than the list did.
+	dead := monitorStub{"nl1": down, "cz": down, "de": down}
+	for _, late := range []bool{false, true} {
+		for pin, want := range map[string]string{"": "nwg4", "nl1": "nwg1"} {
+			u := tgList(func(lp *ListPolicy) { lp.Pinned = pin })
+			routes := &fakeTables{held: map[int]string{160: "nwg4"}}
+			e := NewTableElector()
+			silent := listProbes(u, map[string]int{"nwg1": -1, "nwg4": -1, "nwg5": -1})
+			past := listProbes(u, map[string]int{"nwg1": -1, "nwg4": -1, "nwg5": -1})
+			past[ProbeKey{ReferenceIface, u.Targets[0]}] = ProbeResult{Ran: true, Attempts: 3, Successes: 3}
+			first, second := dead, monitorStub{"nl1": up(90), "cz": up(9), "de": up(40)}
+			if late {
+				first = second
+			}
+			for i, step := range []struct {
+				pr  map[ProbeKey]ProbeResult
+				mon monitorStub
+			}{{past, first}, {past, first}, {silent, dead}, {silent, second}} {
+				if e.Tick([]TableUnit{u}, step.pr, step.mon, routes, int64(61_000*(i+1))); i == 2 && routes.held[160] != "" {
+					t.Fatalf("late %v: the list is on %q with every tunnel dead", late, routes.held[160])
+				}
+			}
+			if st := e.States()[0]; routes.held[160] != want || st.List.AllDown || pin == "" && st.Reason != ReasonRecovered {
+				t.Errorf("late %v, pin %q: the table holds %q, want %q; all down %v, reason %q", late, pin, routes.held[160], want, st.List.AllDown, st.Reason)
+			}
+		}
+	}
+	// A tunnel nobody has judged yet is not a dead one; one taken off the list has no say.
+	for _, c := range []struct {
+		excluded []string
+		before   monitorStub
+		want     string
+	}{
+		{nil, monitorStub{"nl1": down, "cz": down}, ""},
+		{[]string{"de"}, monitorStub{"nl1": down, "cz": down, "de": up(5)}, "nwg4"},
+	} {
+		u := tgList(func(lp *ListPolicy) { lp.Excluded = c.excluded })
+		routes := &fakeTables{held: map[int]string{160: "nwg4"}}
+		e := NewTableElector()
+		silent := listProbes(u, map[string]int{"nwg1": -1, "nwg4": -1, "nwg5": -1})
+		past := listProbes(u, map[string]int{"nwg1": -1, "nwg4": -1, "nwg5": -1})
+		past[ProbeKey{ReferenceIface, u.Targets[0]}] = ProbeResult{Ran: true, Attempts: 3, Successes: 3}
+		e.Tick([]TableUnit{u}, past, c.before, routes, 61_000)
+		e.Tick([]TableUnit{u}, past, c.before, routes, 122_000)
+		if routes.held[160] != "" {
+			t.Fatalf("excluded %q: the list was not emptied: %q", c.excluded, routes.held[160])
+		}
+		e.Tick([]TableUnit{u}, silent, monitorStub{"nl1": up(90), "cz": up(9), "de": up(5)}, routes, 183_000)
+		if routes.held[160] != c.want {
+			t.Errorf("excluded %q: the table holds %q, want %q", c.excluded, routes.held[160], c.want)
+		}
+	}
+	// Emptied on evidence (the targets answered past the tunnels): silence everywhere does not fill it.
+	u := tgList(nil)
+	routes := &fakeTables{held: map[int]string{160: "nwg4"}}
+	e := NewTableElector()
+	silent := listProbes(u, map[string]int{"nwg1": -1, "nwg4": -1, "nwg5": -1})
+	past := listProbes(u, map[string]int{"nwg1": -1, "nwg4": -1, "nwg5": -1})
+	past[ProbeKey{ReferenceIface, u.Targets[0]}] = ProbeResult{Ran: true, Attempts: 3, Successes: 3}
+	all := monitorStub{"nl1": up(90), "cz": up(9), "de": up(40)}
+	for i, pr := range []map[ProbeKey]ProbeResult{past, past, silent, silent} {
+		e.Tick([]TableUnit{u}, pr, all, routes, int64(61_000*(i+1)))
+	}
+	if routes.held[160] != "" || !e.States()[0].List.AllDown {
+		t.Fatalf("an emptied table was filled without an answer: %q", routes.held[160])
+	}
+}
+
 // With the router's own path answering, the candidates are dead by evidence: all-down proceeds.
 func TestListAllDownNeedsReferenceEvidence(t *testing.T) {
 	u := tgList(nil)

@@ -121,6 +121,79 @@ func nativeResolverUpstreams(p *model.Profile, bindings map[string]string) (ups 
 	return ups, skipped
 }
 
+// houseFallback is who the resolver asks when its default server does not answer, for a home whose every
+// name comes here because WayHop pointed dnsmasq at it (dns.forward_router): with one server behind one
+// tunnel, that tunnel going down took the names of the whole house with it, those of sites that need no
+// tunnel too. First the server's own backup ("<tag>_bk", which the secure defaults bring), then both
+// without the tunnel, encrypted servers only: the provider sees that a resolver is asked, not what. Not
+// without the tunnel when a kill switch stands behind it.
+func houseFallback(p *model.Profile, ups []dnsfwd.Upstream, bindings map[string]string) []dnsfwd.Upstream {
+	def := p.DNS.DefaultServer(false)
+	if !p.DNS.ForwardRouter || def == nil {
+		return nil
+	}
+	var out []dnsfwd.Upstream
+	ask := func(sv model.DNSServer, suffix string) {
+		one := *p
+		one.DNS = &model.DNSSettings{Enabled: true, Servers: []model.DNSServer{sv}}
+		rows, _ := nativeResolverUpstreams(&one, bindings)
+		for _, u := range rows {
+			if !slices.ContainsFunc(slices.Concat(ups, out), func(h dnsfwd.Upstream) bool {
+				return h.Type == u.Type && h.Addr == u.Addr && h.Iface == u.Iface && h.Path == u.Path
+			}) {
+				u.Tag += suffix
+				out = append(out, u)
+			}
+		}
+	}
+	for _, sv := range houseServers(p) {
+		ask(sv, "")
+	}
+	for _, sv := range houseServers(p) {
+		if mayGoDirect(p, sv) {
+			sv.Detour = ""
+			ask(sv, "@direct")
+		}
+	}
+	if room := max(0, maxNativeResolverUpstreams-len(ups)); len(out) > room {
+		out = out[:room]
+	}
+	return out
+}
+
+// houseServers are the default server and its own backup.
+func houseServers(p *model.Profile) []model.DNSServer {
+	def := p.DNS.DefaultServer(false)
+	if def == nil {
+		return nil
+	}
+	servers := []model.DNSServer{*def}
+	for _, sv := range p.DNS.Servers {
+		if sv.Enabled && def.Tag != "" && sv.Tag == def.Tag+"_bk" && model.IsEncryptedDNSType(strings.ToLower(strings.TrimSpace(sv.Type))) {
+			servers = append(servers, sv)
+		}
+	}
+	return servers
+}
+
+// mayGoDirect reports whether sv may be asked without its tunnel.
+func mayGoDirect(p *model.Profile, sv model.DNSServer) bool {
+	return model.IsEncryptedDNSType(strings.ToLower(strings.TrimSpace(sv.Type))) && !detourHeld(p, sv.Detour)
+}
+
+// detourHeld reports a kill switch on what goes through detour: on the group itself, on a group it is a
+// member of, or on a list sent to it.
+func detourHeld(p *model.Profile, detour string) bool {
+	for i := range p.Groups {
+		if g := &p.Groups[i]; g.KillSwitch && (g.ID == detour || slices.Contains(g.Members, detour)) {
+			return true
+		}
+	}
+	return slices.ContainsFunc(p.RoutingLists, func(rl model.RoutingList) bool {
+		return rl.Enabled && rl.Outbound == detour && model.EffectiveAllDown(p, rl) == model.OnAllDownBlock
+	})
+}
+
 // ownNamesUpstream is an encrypted server of the plane asked without a tunnel, for the names of the
 // profile's own connections only; nil when none is needed or none can be asked so. dnsmasq passes every
 // question to this forwarder, the router's own included: with all of ups behind a tunnel, the tunnel's
@@ -172,7 +245,11 @@ func nativeResolverIfaces(p *model.Profile, detour string, bindings map[string]s
 	if g := p.GroupByID(detour); g != nil {
 		var out []string
 		for _, m := range g.Members {
-			if dev := device(m); dev != "" {
+			// "direct" in a group is its own last word: with every tunnel down the server is asked over the
+			// WAN. A kill switch on the group outranks it.
+			if m == model.OutboundDirect && !g.KillSwitch {
+				out = append(out, "")
+			} else if dev := device(m); dev != "" {
 				out = append(out, dev)
 			}
 		}
@@ -233,6 +310,7 @@ func (s *Server) nativeResolverWantedFor(rev *appliedRevision, evenOff bool) (cf
 	if len(ups) == 0 {
 		return dnsfwd.Config{}, "", skipped, false
 	}
+	ups = append(ups, houseFallback(&prof, ups, bindings)...)
 	ups = append(ownNamesUpstream(&prof, ups), ups...)
 	// The plane's address-family strategy is the forwarder's to apply (dnsfwd/strategy.go); a value it
 	// does not know is left to the core's validation, and a forwarder without it answers as before.
@@ -261,7 +339,10 @@ func (s *Server) NativeResolverLoop(ctx context.Context) {
 	defer s.stopNativeResolver()
 	kick := s.nativeResolver.kickChan()
 	for {
-		s.reconcileNativeResolver()
+		s.reconcileNativeResolver(ctx)
+		if s.detectedPlatform() == platform.OpenWrt {
+			s.reconcileRouterDNS(ctx)
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -274,11 +355,17 @@ func (s *Server) NativeResolverLoop(ctx context.Context) {
 // reconcileNativeResolver starts, restarts or stops the forwarder so it matches nativeResolverWantedFor.
 // An Apply in progress owns the port (it may be starting a core on it), so a tick that finds applyMu
 // held does nothing; the Apply's record kicks the loop when it is done.
-func (s *Server) reconcileNativeResolver() {
+func (s *Server) reconcileNativeResolver(ctx context.Context) {
 	if !s.applyMu.TryLock() {
 		return
 	}
 	defer s.applyMu.Unlock()
+	if s.detectedPlatform() == platform.OpenWrt && s.routerDNSWanted().port == 0 {
+		// dnsmasq lets go of the resolver before it stops.
+		if err := s.dropRouterDNS(ctx); err != nil {
+			log.Printf("router DNS: %v", err)
+		}
+	}
 	s.reconcileNativeResolverLocked(false)
 }
 

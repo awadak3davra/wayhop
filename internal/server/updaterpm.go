@@ -80,10 +80,31 @@ func (s *Server) handleUpdaterPMRefreshApply(w http.ResponseWriter, r *http.Requ
 		writeErr(w, http.StatusConflict, "the package refresh command changed; review it again")
 		return
 	}
-	pmMu.Lock()
-	defer pmMu.Unlock()
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
 	defer cancel()
+	switch updated, err := s.refreshLists(ctx); {
+	case err != nil:
+		writeErr(w, http.StatusBadGateway, err.Error())
+	case updated > 0:
+		writeJSON(w, http.StatusOK, map[string]any{
+			"manager": string(s.updater.PMKind()), "refreshed": true,
+			"partial": true, "updated_sources": updated,
+			"warning": "some package repositories failed; check their configuration",
+		})
+	default:
+		writeJSON(w, http.StatusOK, map[string]any{
+			"manager": string(s.updater.PMKind()), "refreshed": true,
+		})
+	}
+}
+
+var errListsRefresh = errors.New("package lists could not be refreshed; check the router's internet connection and repository configuration")
+
+// refreshLists fetches the package lists. partial is how many came when some of the sources failed, 0
+// when all of them did.
+func (s *Server) refreshLists(ctx context.Context) (partial int, err error) {
+	pmMu.Lock()
+	defer pmMu.Unlock()
 	output, err := s.updater.RefreshPM(ctx)
 	if err != nil {
 		// opkg returns non-zero when ANY configured feed fails, even after other feeds were fetched
@@ -104,21 +125,12 @@ func (s *Server) handleUpdaterPMRefreshApply(w http.ResponseWriter, r *http.Requ
 			}
 		}
 		if updated > 0 {
-			writeJSON(w, http.StatusOK, map[string]any{
-				"manager": string(s.updater.PMKind()), "refreshed": true,
-				"partial": true, "updated_sources": updated,
-				"warning": "some package repositories failed; check their configuration",
-			})
-			return
+			s.updater.ListsRefreshed()
+			return updated, nil
 		}
-		writeJSON(w, http.StatusBadGateway, map[string]any{
-			"error": "package lists could not be refreshed; check the router's internet connection and repository configuration",
-		})
-		return
+		return 0, errListsRefresh
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"manager": string(s.updater.PMKind()), "refreshed": true,
-	})
+	return 0, nil
 }
 
 func sameUpdaterArgv(a, b []string) bool {
@@ -511,6 +523,11 @@ func (s *Server) handleUpdaterPMApply(w http.ResponseWriter, r *http.Request) {
 	// above a State column still reading "not installed". Say it in the response instead of leaving the page to parse English out of the
 	// package manager's line.
 	resp := map[string]any{"output": out, "plan": plan, "stopped": stoppedProcs, "demo": s.demoMode()}
+	if action != updater.PlanRemove {
+		if on := s.switchOnHeld(ctx, true); len(on) > 0 {
+			resp["switched_on"] = on
+		}
+	}
 	//
 	// A plugin engine has the same problem and needed the same answer: its proc was exec'd from
 	// the old file too, and nothing respawns it on its own — the watchdog's Supervise only relaunches

@@ -33,10 +33,28 @@ const TG_KINDS = [
 ];
 
 const TG_ROLES = [
-  ["owner", L("Owner"), L("Status, alerts, and the buttons that change things (Keep, Roll back). Private chats only.")],
+  ["owner", L("Owner"), L("Status, alerts, and changes to the settings. Private chats only.")],
   ["viewer", L("Viewer"), L("Status and alerts, no buttons that change anything. For family, or a second phone.")],
   ["alerts", L("Alerts only"), L("Only receives alerts. For a group or a channel.")],
 ];
+
+// What the journal calls a change made from a chat (tgbot JournalEntry.op). The bot has the same words in
+// its own texts, which the panel never translates.
+/* i18n:page-only */
+const TG_NO_ACTIONS = L("Nothing yet.");
+const TG_ACTIONS = {
+  "conn.on": L("connection switched on"), "conn.off": L("connection switched off"), "conn.rename": L("connection renamed"),
+  "conn.delete": L("connection deleted"), "conn.replace": L("connection updated from a file"), "conn.adopt": L("router's own connection added"),
+  "list.on": L("list switched on"), "list.off": L("list switched off"), "list.via": L("list sent another way"), "list.add": L("sites added to the list"),
+  "list.drop": L("site removed from the list"), "list.new": L("list created"), "list.preset": L("ready-made list added"), "list.fetch": L("list updated"),
+  "list.delete": L("list deleted"), "address.via": L("site sent another way"), "group.new": L("group created"), "group.add": L("connection added to the group"),
+  "group.drop": L("connection removed from the group"), "group.mode": L("group type changed"), "group.kill": L("kill switch changed"), "group.delete": L("group deleted"),
+  "default.via": L("everything else sent another way"), "dns.use": L("DNS changed"), "dns.off": L("DNS switched off"), "dns.leak": L("DNS leak protection changed"),
+  "undo": L("change undone"), "undo.all": L("all changes undone"), "import": L("connections added"), "import.read": L("file not read"),
+  "comp.install": L("component installed"), "pin.wrong": L("wrong PIN"), "apply": L("test Apply started"), "keep": L("changes kept"), "rollback": L("changes rolled back"),
+  "restart": L("WayHop restarted"), "lists": L("lists refreshed"), "sub": L("subscription refreshed"), "backup": L("backup sent to the chat"), "routeoff": L("routing switched off"), "routeon": L("routing switched on"), "install": L("WayHop updated"),
+};
+/* /i18n:page-only */
 
 // The bot's connection states, as a pill with the reason in its title.
 const TELEGRAM_STATES = {
@@ -133,6 +151,14 @@ async function telegramManage(onChange) {
   // ── Connection ──────────────────────────────────────────────────────────────────────────────
   const tokenInput = el("input", { type: "password", autocomplete: "off", spellcheck: "false",
     placeholder: "123456789:AA…", "aria-label": t("Bot token") });
+  // The whole message of @BotFather: a one-line field joins its lines, and the token ran into the next word.
+  tokenInput.addEventListener("paste", ev => {
+    const m = /\d{6,}:[\w-]{30,}/.exec(ev.clipboardData ? ev.clipboardData.getData("text") : "");
+    if (!m) return;
+    ev.preventDefault();
+    tokenInput.value = m[0];
+    tokenInput.dispatchEvent(new Event("input", { bubbles: true }));
+  });
   const tokenSaved = el("div", { class: "tg-token-saved" });
   const replaceBtn = el("button", { class: "btn btn-sm", type: "button" }, t("Replace token"));
   const checkBtn = el("button", { class: "btn btn-sm", type: "button" }, t("Check"));
@@ -246,6 +272,9 @@ async function telegramManage(onChange) {
     quiet_from: quietOn.checked ? quietFrom.value : "",
     quiet_to: quietOn.checked ? quietTo.value : "",
     digest: digestOn.checked ? digestAt.value : "",
+    control: control.checked ? "" : "basic",
+    pin: pinInput.hidden ? "" : pinInput.value.trim(),
+    clear_pin: pinCleared,
   });
 
   const save = async (btn, okMsg) => {
@@ -260,6 +289,12 @@ async function telegramManage(onChange) {
         return;
       }
     }
+    if (!pinInput.hidden && pinInput.value.trim() && !/^\d{4,8}$/.test(pinInput.value.trim())) {
+      fieldError(pinInput, t("The PIN is 4 to 8 digits."));
+      openFoldsAround(pinInput);
+      pinInput.focus();
+      return;
+    }
     btn.disabled = true;
     // The first token saved switches the bot on (C3B-S1): a pasted token with the bot left off was a
     // bot that silently did nothing, its on/off hidden under "Advanced".
@@ -268,8 +303,11 @@ async function telegramManage(onChange) {
       model = await api.put("/api/telegram", settingsBody());
       delete tokenInput.dataset.replacing;
       tokenInput.value = "";
+      pinInput.value = "";
+      pinReplacing = pinCleared = false;
       fillVia();
       renderToken();
+      renderControl();
       renderLive();
       toast(okMsg, "ok");
       changed();
@@ -319,6 +357,38 @@ async function telegramManage(onChange) {
     clockNote.textContent = model.clock ? t("Router clock: {0}; quiet hours and the summary follow it.",
       "⁦" + model.clock + (model.zone ? " (" + model.zone + ")" : "") + "⁩") : "";
   };
+
+  // ── What the chats may change ───────────────────────────────────────────────────────────────
+  const control = el("input", { type: "checkbox" });
+  const pinInput = el("input", { type: "password", inputmode: "numeric", autocomplete: "off", maxlength: "8", placeholder: "••••", "aria-label": t("PIN for changes") });
+  const pinSaved = el("span", { class: "tg-mask" }, "••••");
+  const pinChange = el("button", { class: "btn btn-sm", type: "button" }, t("Change"));
+  const pinRemove = el("button", { class: "btn btn-sm", type: "button" }, t("Remove"));
+  const controlNote = el("div", { class: "hint", hidden: "" });
+  let pinReplacing = false, pinCleared = false;
+  const renderControl = () => {
+    control.checked = model.control !== "basic";
+    const kept = model.has_pin && !pinReplacing && !pinCleared;
+    pinInput.hidden = kept;
+    pinSaved.hidden = pinChange.hidden = pinRemove.hidden = !kept;
+    controlNote.hidden = !model.untrusted;
+    controlNote.textContent = model.untrusted ? t("The Bot API server above is reached without encryption, so the chats change nothing until its address starts with https://.") : "";
+  };
+  pinChange.addEventListener("click", () => { pinReplacing = true; renderControl(); pinInput.focus(); });
+  pinRemove.addEventListener("click", () => { pinCleared = true; renderControl(); pinInput.focus(); });
+  // What was done from the chats, read when the fold is opened.
+  const actionsBox = el("div", { class: "tg-actions-log" });
+  const actionsFold = el("details", { class: "tg-adv" }, el("summary", {}, t("Changes made from the chats")), actionsBox);
+  actionsFold.addEventListener("toggle", async () => {
+    if (!actionsFold.open) return;
+    try {
+      const list = (await api.get("/api/telegram/actions")).actions || [];
+      actionsBox.replaceChildren(...(list.length ? list.slice(0, 30).map(a => el("div", { class: "tg-action" + (a.err ? " err" : "") },
+        el("span", { class: "hint", title: new Date(a.at).toLocaleString() }, tgAgo(a.at)),
+        el("span", {}, (a.who || String(a.chat)) + ": " + (TG_ACTIONS[a.op] ? t(TG_ACTIONS[a.op]) : a.op) + (a.what ? " «" + a.what + "»" : ""),
+          a.err ? el("span", { class: "hint" }, " ", errNode(a.err)) : ""))) : [el("div", { class: "hint" }, t(TG_NO_ACTIONS))]));
+    } catch (e) { actionsBox.replaceChildren(errNode(e.message)); }
+  });
 
   // ── Chats ───────────────────────────────────────────────────────────────────────────────────
   // The option names are short so they fit a row; what a role may do is the select's title and,
@@ -572,6 +642,12 @@ async function telegramManage(onChange) {
   // The test message comes after the chats it is sent to (C3B-S1), not first in the dialog.
   body.appendChild(section(L("Chats"), chatsBox, pairBox, strangersBox,
     el("div", { class: "tg-actions" }, testBtn, testWhy)));
+  body.appendChild(section(L("Changes from the chat"),
+    el("label", { class: "check tg-kind" }, control, el("span", {}, el("span", { class: "tg-kind-name" }, t("Owners may change the settings")),
+      el("span", { class: "hint" }, t("Connections from a file, lists, groups and DNS. The panel's password and the bot's own settings stay here.")))),
+    el("div", { class: "field" }, el("label", {}, t("PIN for changes")), el("div", { class: "tg-token" }, pinInput, pinSaved, pinChange, pinRemove),
+      el("div", { class: "hint" }, t("The bot asks for it before a change, so an unlocked phone is not enough. 4 to 8 digits."))),
+    controlNote, actionsFold));
   // Alerts fold by default: the dialog opens on what has to be done first (token, chats).
   const alertsFold = el("details", { class: "tg-section tg-alerts" },
     el("summary", { class: "tg-sub" }, t("Alerts")), el("div", {}, kindsGrid,
@@ -587,6 +663,7 @@ async function telegramManage(onChange) {
   apiBase.value = model.api_base || "";
   fillVia();
   renderToken();
+  renderControl();
   renderLive();
   renderPair();
 

@@ -48,7 +48,10 @@ type stat struct {
 	// atStart: first seen within startupWindow of the monitor starting, so it was configured before
 	// this run began. Its outage at boot is news (a tunnel that did not come back after a power cut),
 	// and so is its recovery, unlike a connection added or switched on while the daemon runs.
-	atStart                          bool
+	atStart bool
+	// bootAt is when the monitor started (unix ms) while the endpoint has been alive since then: how
+	// long it was up before that nobody knows. 0 once it came up, or came back, under the monitor's eyes.
+	bootAt                           int64
 	reconnects                       int
 	consecFail                       int   // consecutive Down probes not yet promoted to a flip (fast-out hysteresis)
 	consecOK                         int   // consecutive Alive probes while still marked Down (slow-in recovery hysteresis)
@@ -95,24 +98,25 @@ const flapThreshold = 2
 const aliveThreshold = 2
 
 // probeConcurrency is how many probes one tick runs at a time. Each is a handshake the core makes
-// through one exit, so the number is small for a router's CPU and memory.
-const probeConcurrency = 8
+// through one exit, so the number is small for a router's CPU and memory; an exit that is dead costs
+// neither, only the wait.
+const probeConcurrency = 16
 
 // coldAfter is how many consecutive Down probes make an endpoint cold, and coldPerTick how many cold
 // endpoints one tick still probes, in rotation.
 //
-// A dead exit costs its probe the whole timeout. With probeConcurrency at a time, every 8 dead exits
-// add one timeout to the tick, so a subscription with 44 dead exits out of 54 would hold each tick
-// for half a minute and failover would learn of a live exit failing that much later. Probing every
-// hot endpoint and one round of the cold ones keeps a tick near one timeout whatever the profile
-// holds, and each cold exit is still asked again every len(cold)/coldPerTick ticks. A profile with
+// A dead exit costs its probe the whole timeout. With probeConcurrency at a time, every 16 dead exits
+// add one timeout to the tick, so a subscription with 70 dead exits out of 75 would hold each tick
+// for half a minute and failover would learn of a live exit failing that much later. The cold share
+// leaves room beside it for the exits in use and in reserve, so a tick stays near one timeout whatever
+// the profile holds, and each cold exit is still asked again every len(cold)/coldPerTick ticks. A profile with
 // no more than coldPerTick cold endpoints probes all of them on every tick.
 //
 // An endpoint goes cold only on failures of its own. While the local-fault gate holds (every probe
 // of the tick failed), nothing is counted, so an outage of the uplink leaves the live exits hot.
 const (
 	coldAfter   = 3
-	coldPerTick = probeConcurrency
+	coldPerTick = probeConcurrency - 4
 )
 
 func (s *stat) pushSample(p probeSample) {
@@ -136,6 +140,9 @@ type View struct {
 	Probes       int    `json:"probes"`
 	Reconnects   int    `json:"reconnects"`
 	UptimeS      int64  `json:"uptime_s"`
+	// SinceStartS is how long ago the monitor started, while this endpoint has been alive ever since:
+	// UptimeS then counts from the restart of WayHop, not from when the tunnel came up. 0 otherwise.
+	SinceStartS int64 `json:"since_start_s,omitempty"`
 	// DownSinceMs is when the monitor last saw this endpoint go down (unix ms), set only while its own
 	// probes say down. The panel says "not working since 14:38" instead of an uptime for a down exit.
 	DownSinceMs int64  `json:"down_since_ms,omitempty"`
@@ -165,6 +172,21 @@ type Monitor struct {
 	// the next tick's share of the cold ones starts.
 	probeFails map[string]int
 	coldCursor int
+	// The constants of the same names (spare.go), fields so a test can ask every exit on every tick.
+	spareEvery time.Duration
+	newPerTick int
+	// newAsked is the round (round counts them) an exit with no answer recorded was last asked in, and
+	// leftOut says the last tick did not ask some exit that may well work (pickProbes, LocalFault).
+	newAsked map[string]int64
+	round    int64
+	leftOut  bool
+	moreNew  bool // it left out exits nobody has asked yet (afterRound)
+	// coreNow is the member each group of the core routes through, as the core last said (sampleElection).
+	coreNow map[string]string
+	// recheck: the next tick is due early, an exit in use has just failed a check (afterRound).
+	recheck   bool
+	roundDone func()        // SetRoundDone
+	wake      chan struct{} // CheckNow
 	// onBackup holds the endpoints asked by the backup of the default address (probeTarget), with how
 	// many times in a row it answered.
 	onBackup  map[string]int
@@ -204,6 +226,9 @@ type Monitor struct {
 	coreMu        sync.RWMutex
 	coreAvailable func() bool
 	nameNotFound  func(id string) bool
+	coreFree      func(model.Endpoint) bool
+	handshake     func(id, iface string) Handshake
+	tunnelOff     func(iface string) bool // SetTunnelOff
 
 	causeMu      sync.Mutex
 	causeOwn     map[string]failureCause // by the exit the log line names
@@ -244,6 +269,31 @@ func (m *Monitor) SetNameNotFound(fn func(id string) bool) {
 	m.coreMu.Unlock()
 }
 
+// SetRunsWithoutCore installs what knows the connections the router itself runs once they are applied, though
+// their engine reads sing-box (a WireGuard tunnel on KeeneticOS, or on OpenWrt when Settings says so).
+func (m *Monitor) SetRunsWithoutCore(fn func(model.Endpoint) bool) {
+	m.coreMu.Lock()
+	m.coreFree = fn
+	m.coreMu.Unlock()
+}
+
+// applyAwaitsRouter overrides v for such a connection that is not on the router yet, and says whether it did.
+// Without sing-box it was shown as down, with "install sing-box" as the remedy: nothing is wrong with it, and
+// the Apply it waits for brings it up.
+func (m *Monitor) applyAwaitsRouter(v *View, e model.Endpoint, iface string, coreKnown, coreAvailable bool) bool {
+	if iface != "" || !coreKnown || coreAvailable || e.Engine != model.EngineSingBox {
+		return false
+	}
+	m.coreMu.RLock()
+	fn := m.coreFree
+	m.coreMu.RUnlock()
+	if fn == nil || !fn(e) {
+		return false
+	}
+	*v = View{ID: v.ID, Name: v.Name, Kind: v.Kind, State: string(Unknown), Handshake: "unknown"}
+	return true
+}
+
 func (m *Monitor) coreState() (available, known bool) {
 	m.coreMu.RLock()
 	fn := m.coreAvailable
@@ -269,6 +319,9 @@ func NewMonitor(cl *clash.Client, st *store.Store, logs LogSource, demo bool) *M
 		demo:          demo,
 		testURL:       model.DefaultHealthURL,
 		interval:      10 * time.Second,
+		spareEvery:    spareEvery,
+		newPerTick:    newPerTick,
+		wake:          make(chan struct{}, 1),
 		timeoutMS:     5000,
 		probeHeadroom: 5 * time.Second,
 		ifaceBytesFn:  ifaceBytes,
@@ -413,6 +466,10 @@ func (m *Monitor) record(id, name, kind string, state State, latency int, now in
 				From: string(s.state), To: string(commit), LatencyMS: latency,
 			})
 		}
+		s.bootAt = 0
+		if s.state == Unknown && commit == Alive && s.atStart {
+			s.bootAt = m.startedAt
+		}
 		s.state = commit
 		s.lastChange = now
 	}
@@ -555,7 +612,10 @@ func ifaceProbeHost(target string) string {
 	return defaultIfaceProbeHost
 }
 
-type target struct{ id, name, kind, testURL, iface string }
+type target struct {
+	id, name, kind, testURL, iface string
+	every                          time.Duration // a group's own check interval (memberChecks), 0 = none set
+}
 
 // EndpointIface is the kernel interface an endpoint's traffic leaves by, the one it is probed and
 // measured through. With an authenticated native binding map (known) it is the applied binding, and
@@ -579,6 +639,7 @@ func EndpointIface(e model.Endpoint, native map[string]string, known bool) strin
 // pay for a second deep-cloning store.Profile() on the same tick.
 func (m *Monitor) targetsFrom(p model.Profile) []target {
 	nativeInterfaces, nativeKnown := m.currentNativeInterfaces()
+	groupURL, every := memberChecks(p.Groups)
 	var t []target
 	for _, e := range p.Endpoints {
 		if e.Enabled {
@@ -591,7 +652,10 @@ func (m *Monitor) targetsFrom(p model.Profile) []target {
 			// sing-box outbound (fast mode) falls to the Clash probe, which can't see it, and shows
 			// Unknown health even when the tunnel is up.
 			iface := EndpointIface(e, nativeInterfaces, nativeKnown)
-			t = append(t, target{e.ID, e.Name, "endpoint", u, iface})
+			if u == "" && iface == "" {
+				u = groupURL[e.ID] // the group chooses by this check, so the check is the group's
+			}
+			t = append(t, target{e.ID, e.Name, "endpoint", u, iface, every[e.ID]})
 		}
 	}
 	for _, g := range p.Groups {
@@ -599,7 +663,7 @@ func (m *Monitor) targetsFrom(p model.Profile) []target {
 		if g.Test != nil {
 			u = g.Test.URL
 		}
-		t = append(t, target{g.ID, g.Name, "group", u, ""})
+		t = append(t, target{g.ID, g.Name, "group", u, "", 0})
 	}
 	return t
 }
@@ -611,15 +675,21 @@ func (m *Monitor) Run(ctx context.Context) {
 		m.startedAt = nowMS()
 	}
 	m.mu.Unlock()
-	t := time.NewTicker(m.interval)
-	defer t.Stop()
-	m.tick(ctx)
 	for {
+		began := time.Now()
+		m.tick(ctx)
+		wait := m.afterRound() - time.Since(began)
+		if ctx.Err() != nil {
+			return
+		}
+		t := time.NewTimer(max(wait, 0))
 		select {
 		case <-ctx.Done():
+			t.Stop()
 			return
 		case <-t.C:
-			m.tick(ctx)
+		case <-m.wake:
+			t.Stop()
 		}
 	}
 }
@@ -641,19 +711,24 @@ func (m *Monitor) tick(ctx context.Context) {
 	p := m.store.Profile()
 	tgs := m.targetsFrom(p)
 	now := nowMS()
-	// The endpoints this tick probes: every hot one and one round of the cold ones (pickProbes).
+	// The endpoints this tick probes: the ones in use and a share of the others (pickProbes).
 	// A group is an aggregation/selection policy, not necessarily a concrete Clash outbound. That
 	// is especially true on native-first Keenetic/OpenWrt plans, where the members are kernel
 	// interfaces and no compatibility-core group tag exists. Probing the group ID through Clash
 	// records a false Down even while every member is healthy. Probe only real endpoints;
 	// applyResultsWithGroups derives the group result from their committed member health.
-	probed := m.pickProbes(tgs)
+	m.mu.Lock()
+	used := usedExits(&p, m.coreNow)
+	m.mu.Unlock()
+	probed := m.pickProbes(tgs, used, now)
 	// Probe concurrently into per-index result slots (distinct indices → no data race; wg.Wait
 	// establishes the happens-before before we read them). Recording is deferred until after the
 	// whole tick's results are in, so a tick-global decision (the local-fault gate) can be made
 	// BEFORE any single Down flip is committed.
 	states := make([]State, len(probed))
 	lats := make([]int, len(probed))
+	first := m.noneWorks(tgs)
+	told := make([]bool, len(probed))
 	sem := make(chan struct{}, probeConcurrency)
 	var wg sync.WaitGroup
 	for i, tg := range probed {
@@ -666,6 +741,10 @@ func (m *Monitor) tick(ctx context.Context) {
 			pctx, cancel := context.WithTimeout(ctx, probeBudget)
 			defer cancel()
 			states[i], lats[i] = m.probeTarget(pctx, tg)
+			if first && states[i] == Alive {
+				told[i] = true
+				m.tellFirst(tg, lats[i], now)
+			}
 		}(i, tg)
 	}
 	wg.Wait()
@@ -674,41 +753,17 @@ func (m *Monitor) tick(ctx context.Context) {
 	}
 	// A probe that ran out of its own budget is Unknown, which record holds the committed state
 	// through; every probe that did answer is recorded.
-	m.applyResultsWithGroups(probed, p.Groups, states, lats, now)
-	m.noteProbes(tgs, probed, states, m.LocalFault())
+	m.applyResultsBut(told, probed, p.Groups, states, lats, now)
+	m.noteProbes(tgs, probed, states, m.gated())
+	soon := m.failingInUse(tgs, used)
+	m.mu.Lock()
+	m.recheck = soon
+	m.mu.Unlock()
 	sctx, cancel := context.WithTimeout(ctx, probeBudget)
 	defer cancel()
 	m.sampleTraffic(sctx, tgs, now)
 	m.sampleElection(sctx)
 	m.pruneStats(tgs)
-}
-
-// pickProbes returns the endpoints one tick probes: every hot endpoint, and of the cold ones (those
-// with coldAfter consecutive Down probes behind them) coldPerTick, taken in rotation so each is
-// asked again in its turn. Groups are never probed.
-func (m *Monitor) pickProbes(tgs []target) []target {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	out := make([]target, 0, len(tgs))
-	var cold []target
-	for _, tg := range tgs {
-		switch {
-		case tg.kind != "endpoint":
-		case m.probeFails[tg.id] >= coldAfter:
-			cold = append(cold, tg)
-		default:
-			out = append(out, tg)
-		}
-	}
-	if len(cold) <= coldPerTick {
-		return append(out, cold...)
-	}
-	start := m.coldCursor % len(cold)
-	for i := 0; i < coldPerTick; i++ {
-		out = append(out, cold[(start+i)%len(cold)])
-	}
-	m.coldCursor = (start + coldPerTick) % len(cold)
-	return out
 }
 
 // noteProbes keeps the consecutive-Down count pickProbes reads: a Down probe adds one, an Alive
@@ -764,12 +819,18 @@ func (m *Monitor) applyResults(tgs []target, states []State, lats []int, now int
 // cannot manufacture a group outage. This one recorded truth feeds Snapshot, RecentWindows and
 // the failover event log, preventing those APIs from contradicting each other.
 func (m *Monitor) applyResultsWithGroups(tgs []target, groups []model.Group, states []State, lats []int, now int64) {
+	m.applyResultsBut(nil, tgs, groups, states, lats, now)
+}
+
+// applyResultsBut is applyResultsWithGroups with some answers recorded already (told, by index).
+func (m *Monitor) applyResultsBut(told []bool, tgs []target, groups []model.Group, states []State, lats []int, now int64) {
+	off := m.tunnelsOff(tgs, states)
 	m.mu.Lock()
-	localFault := m.localFaultLocked(tgs, states)
+	localFault := m.localFaultLocked(tgs, states, off)
 	m.localFault = localFault
 	m.held = nil
 	for i, tg := range tgs {
-		if localFault && tg.kind == "endpoint" && states[i] == Down {
+		if localFault && tg.kind == "endpoint" && states[i] == Down && !off[tg.id] {
 			if m.held == nil {
 				m.held = make(map[string]bool, len(tgs))
 			}
@@ -781,8 +842,11 @@ func (m *Monitor) applyResultsWithGroups(tgs []target, groups []model.Group, sta
 		if tg.kind != "endpoint" {
 			continue // groups are derived below; never trust a standalone group probe
 		}
-		if localFault && tg.kind == "endpoint" && states[i] == Down {
+		if localFault && tg.kind == "endpoint" && states[i] == Down && !off[tg.id] {
 			continue // suppress: don't advance this endpoint toward Down during a local fault
+		}
+		if told != nil && told[i] {
+			continue // recorded the moment it answered (tellFirst)
 		}
 		m.record(tg.id, tg.name, tg.kind, states[i], lats[i], now)
 	}
@@ -873,6 +937,34 @@ func allEndpointsDown(tgs []target, states []State) bool {
 	return definite >= 2
 }
 
+// SetTunnelOff installs what tells whether a tunnel's device is off or gone from the router while its uplink
+// is there.
+func (m *Monitor) SetTunnelOff(fn func(iface string) bool) {
+	m.coreMu.Lock()
+	m.tunnelOff = fn
+	m.coreMu.Unlock()
+}
+
+// tunnelsOff is the exits of a tick that answered nothing because the router does not run their tunnels. All
+// of them stopped at once (a restart of the network service that brought none back) was taken for a lost
+// uplink: they were held alive, and the panel said there may be no internet while the lists went out through
+// the provider.
+func (m *Monitor) tunnelsOff(tgs []target, states []State) map[string]bool {
+	m.coreMu.RLock()
+	fn := m.tunnelOff
+	m.coreMu.RUnlock()
+	if fn == nil || !allEndpointsDown(tgs, states) {
+		return nil
+	}
+	off := map[string]bool{}
+	for i, tg := range tgs {
+		if tg.kind == "endpoint" && tg.iface != "" && states[i] == Down && fn(tg.iface) {
+			off[tg.id] = true
+		}
+	}
+	return off
+}
+
 // localFaultLocked is the tick's local-fault verdict: no endpoint answered, and at least two of those
 // that failed were not down already. An exit that has been down for hours failing once more says
 // nothing about the uplink. Counted with the rest, it turned the failure of the one exit that still
@@ -880,15 +972,15 @@ func allEndpointsDown(tgs []target, states []State) bool {
 // with the uplink fine, so list failover and the kernel elector kept sending traffic into it, no
 // "down" event was logged, and the panel showed a local network problem that was not there. Exits the
 // gate holds stay committed alive, so a real outage of the uplink keeps its count from tick to tick.
-// One working exit failing beside dead ones is recorded as any single exit's failure is. Caller
-// holds m.mu.
-func (m *Monitor) localFaultLocked(tgs []target, states []State) bool {
+// One working exit failing beside dead ones is recorded as any single exit's failure is. Nor does an exit in
+// off say anything of the uplink (tunnelsOff). Caller holds m.mu.
+func (m *Monitor) localFaultLocked(tgs []target, states []State, off map[string]bool) bool {
 	if !allEndpointsDown(tgs, states) {
 		return false
 	}
 	fresh := 0
 	for i, tg := range tgs {
-		if tg.kind != "endpoint" || states[i] != Down {
+		if tg.kind != "endpoint" || states[i] != Down || off[tg.id] {
 			continue
 		}
 		if st := m.stats[tg.id]; st == nil || st.state != Down {
@@ -900,8 +992,18 @@ func (m *Monitor) localFaultLocked(tgs []target, states []State) bool {
 
 // LocalFault reports whether the last tick looked like a local-uplink/shared-upstream outage
 // (every endpoint down at once) rather than individual exit failures. Surfaced so the UI can show
-// one honest "local network problem" banner instead of a wall of red exits.
+// one honest "local network problem" banner instead of a wall of red exits. A tick asks a share of the
+// exits, and a share can be dead by chance (sixteen of a new subscription, or the exit in use and two
+// in reserve): its answers are held back all the same (gated), and nothing is said about the line until
+// every exit that may work has been asked.
 func (m *Monitor) LocalFault() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.localFault && !m.leftOut
+}
+
+// gated reports whether the last tick's failed checks were held back (localFaultLocked).
+func (m *Monitor) gated() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.localFault
@@ -921,7 +1023,7 @@ func (m *Monitor) MemberHealth(ids []string) []failover.MemberHealth {
 		if id == "direct" {
 			mh.Alive = true // WAN/direct is always reachable (mirrors Snapshot's group derivation)
 		} else if s := m.stats[id]; s != nil {
-			mh.Alive = s.state == Alive
+			mh.Alive, mh.Down = s.state == Alive, s.state == Down
 			mh.LatencyMs = s.lastLatency
 		}
 		out = append(out, mh)
@@ -948,6 +1050,11 @@ func (m *Monitor) pruneStats(tgs []target) {
 	for id := range m.onBackup {
 		if _, ok := live[id]; !ok {
 			delete(m.onBackup, id)
+		}
+	}
+	for id := range m.newAsked {
+		if _, ok := live[id]; !ok {
+			delete(m.newAsked, id)
 		}
 	}
 	m.mu.Unlock()
@@ -1137,7 +1244,7 @@ func (m *Monitor) ProbeOne(ctx context.Context, id string) View {
 		// Manual group tests use the same member-derived truth as the background monitor. Calling
 		// Clash Delay with a native-only group tag is the false-negative bug this branch prevents.
 		m.recordDerivedGroups(p.Groups, nowMS())
-		return m.viewWithCause(id)
+		return m.groupView(id)
 	}
 	if m.demo {
 		// The demo has no core to dial through: a real probe waited out its timeout (10 s) and then
@@ -1154,7 +1261,7 @@ func (m *Monitor) ProbeOne(ctx context.Context, id string) View {
 		delete(m.probeFails, id)
 		m.mu.Unlock()
 	}
-	if st == Down && tgt.kind == "endpoint" && m.LocalFault() {
+	if st == Down && tgt.kind == "endpoint" && m.gated() {
 		// The ticks hold every exit while the uplink looks down, and a test asked for by hand has to
 		// hold it too: recorded, two presses during an outage (Test, Check all, the bot) committed a
 		// working exit down, logged a "down" event for it, and left it down for two ticks after the
@@ -1196,9 +1303,9 @@ func (m *Monitor) Snapshot() []View {
 	}
 	// The engine per endpoint, so a down exit whose core is missing is told that instead of the
 	// global log-derived cause. Built from the profile already in hand rather than re-fetching.
-	engines := make(map[string]model.Engine, len(p.Endpoints))
+	engines, endpoints := make(map[string]model.Engine, len(p.Endpoints)), make(map[string]model.Endpoint, len(p.Endpoints))
 	for _, e := range p.Endpoints {
-		engines[e.ID] = e.Engine
+		engines[e.ID], endpoints[e.ID] = e.Engine, e
 	}
 	coreAvail, coreKnown := m.coreState()
 	// An exit that only the missing core could carry cannot run, whatever its last probe said, and it
@@ -1209,7 +1316,7 @@ func (m *Monitor) Snapshot() []View {
 		ifaceOf[tg.id] = tg.iface
 	}
 	for i := range views {
-		if views[i].CauseID != causeTunnelNotRunning {
+		if views[i].CauseID != causeTunnelNotRunning && !m.applyAwaitsRouter(&views[i], endpoints[views[i].ID], ifaceOf[views[i].ID], coreKnown, coreAvail) {
 			applyCannotRun(&views[i], engines[views[i].ID], ifaceOf[views[i].ID], coreKnown, coreAvail,
 				m.pluginBinaryMissing(views[i].ID, engines[views[i].ID]))
 		}
@@ -1294,6 +1401,7 @@ func (m *Monitor) Snapshot() []View {
 			mv := views[mi]
 			if mv.State == string(Alive) && (mv.UptimeS != 0 || mv.SuccessRate != 0 || mv.LatencyMs != 0 || mv.AvgLatencyMs != 0) {
 				v.UptimeS, v.SuccessRate, v.LatencyMs, v.AvgLatencyMs = mv.UptimeS, mv.SuccessRate, mv.LatencyMs, mv.AvgLatencyMs
+				v.SinceStartS = mv.SinceStartS
 				break
 			}
 		}
@@ -1347,6 +1455,9 @@ func (m *Monitor) Snapshot() []View {
 	}
 	for i := range views {
 		if views[i].State == "down" && views[i].CauseID != causeTunnelNotRunning {
+			if views[i].CauseID == "" && m.sayHandshake(&views[i], ifaceOf[views[i].ID]) {
+				continue
+			}
 			st, known := m.pluginState(views[i].ID)
 			if cid, t, f, ok := localProxyCause(engines[views[i].ID], st, known, coreKnown, coreAvail); ok {
 				views[i].CauseID, views[i].Cause, views[i].CauseFix = cid, t, f
@@ -1360,6 +1471,7 @@ func (m *Monitor) Snapshot() []View {
 				engines[views[i].ID] == model.EngineSingBox && native[views[i].ID] == "")
 		}
 	}
+	passGroupCauses(p.Groups, views, idx)
 	return views
 }
 
@@ -1377,9 +1489,10 @@ func (m *Monitor) viewWithCause(id string) View {
 	coreAvail, coreKnown := m.coreState()
 	p := m.store.Profile()
 	var engine model.Engine
+	var endpoint model.Endpoint
 	for _, e := range p.Endpoints {
 		if e.ID == id {
-			engine = e.Engine
+			engine, endpoint = e.Engine, e
 			break
 		}
 	}
@@ -1390,7 +1503,10 @@ func (m *Monitor) viewWithCause(id string) View {
 			break
 		}
 	}
-	if applyCannotRun(&v, engine, iface, coreKnown, coreAvail, m.pluginBinaryMissing(id, engine)) || v.State != "down" {
+	if m.applyAwaitsRouter(&v, endpoint, iface, coreKnown, coreAvail) || applyCannotRun(&v, engine, iface, coreKnown, coreAvail, m.pluginBinaryMissing(id, engine)) || v.State != "down" {
+		return v
+	}
+	if m.sayHandshake(&v, iface) {
 		return v
 	}
 	st, known := m.pluginState(id)
@@ -1398,7 +1514,7 @@ func (m *Monitor) viewWithCause(id string) View {
 		v.CauseID, v.Cause, v.CauseFix = cid, t, f
 		return v
 	}
-	if t, f := coreMissingCause(engine, coreKnown, coreAvail); t != "" {
+	if t, f := coreMissingCause(engine, coreKnown, coreAvail); t != "" && iface == "" {
 		v.CauseID, v.Cause, v.CauseFix = causeEngineMissing, t, f
 		return v
 	}
@@ -1444,6 +1560,10 @@ const (
 	causeEngineMissing    = "engine-missing"
 	causeNoResponse       = "no-response"
 	causeTunnelNotRunning = "tunnel-not-running"
+	causeTunnelStopped    = "tunnel-stopped" // one WayHop made: the panel can start it
+	causeServerNoInternet = "server-no-internet"
+	causeWireGuardMissing = "wireguard-missing" // the page reads the ending: what "Install" helps
+	causeAmneziaWGMissing = "amneziawg-missing"
 )
 
 // coreMissingCause answers a question the log-derived cause cannot: is this endpoint down because
@@ -1580,6 +1700,9 @@ func toView(id string, s *stat, now int64) View {
 	}
 	if s.state == Alive {
 		v.UptimeS = (now - s.lastChange) / 1000
+		if s.bootAt != 0 {
+			v.SinceStartS = (now - s.bootAt) / 1000
+		}
 	}
 	if s.state == Down {
 		v.DownSinceMs = s.lastChange

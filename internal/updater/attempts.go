@@ -81,10 +81,11 @@ func (e *FetchError) Error() string {
 	return msg
 }
 
-// Summary is the short label the UI puts on a chip, so it never renders a raw exception.
+// Summary says what went wrong and what to do about it, for the panel and the bot: a key of their
+// dictionary (UPDATER_CHECK_TEXTS in page-updater.js), so it carries no values.
 func (e *FetchError) Summary() string {
 	if len(e.Attempts) == 0 {
-		return "No update source configured"
+		return "No update source is configured."
 	}
 	counts := map[string]int{}
 	for _, a := range e.Attempts {
@@ -98,17 +99,17 @@ func (e *FetchError) Summary() string {
 	}
 	switch main {
 	case CatDNS:
-		return "Update check failed: name not resolved"
+		return "The router could not look up the update server's name. Check its internet connection and DNS, then try again."
 	case CatTimeout:
-		return "Update check timed out"
+		return "The update server did not answer in time. Check the router's internet connection, then try again."
 	case CatConnect:
-		return "Update check failed: cannot connect"
+		return "The router could not connect to the update server. Check its internet connection, then try again."
 	case CatTLS:
-		return "Update check failed: TLS error"
+		return "No secure connection to the update server could be made. Check the router's date and time, then try again."
 	case CatHTTP:
-		return "Update check refused by the server"
+		return "The update server answered with an error. Try again later."
 	default:
-		return "Update check failed"
+		return "The update server's answer could not be used. Try again later."
 	}
 }
 

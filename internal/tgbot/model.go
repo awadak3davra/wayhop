@@ -12,6 +12,7 @@ import (
 // own internals; tests implement it with a fake. Every method must be safe for concurrent use and
 // must return promptly: the caller's context carries the deadline.
 type Backend interface {
+	Configurator
 	// Status is the Dashboard in one value. It never fails as a whole: a part that could not be read
 	// is marked unknown inside it.
 	Status(ctx context.Context) Status
@@ -27,10 +28,10 @@ type Backend interface {
 	// named window (FailSafePulse.Window); ErrWindowChanged when a newer one runs in its place. The
 	// check is the daemon's, under its apply lock: a Test Apply holds that lock for its whole run, so
 	// the bot's own look at the window cannot see one that is about to be recorded.
-	ConfirmApply(ctx context.Context, window string) error
+	ConfirmApply(ctx context.Context, who Actor, window string) error
 	// RollbackApply restores the committed configuration (the panel's Roll back), for the test Apply
 	// named window as ConfirmApply.
-	RollbackApply(ctx context.Context, window string) error
+	RollbackApply(ctx context.Context, who Actor, window string) error
 	// Trace explains where traffic to a domain or IP goes: what it resolves to, the live connections
 	// and the exits they took, and the configured rules and lists that reference it.
 	Trace(ctx context.Context, target string) (Trace, error)
@@ -51,34 +52,35 @@ type Backend interface {
 	// included: ErrBusy while another is running. step is told as each leg starts.
 	SpeedTest(ctx context.Context, exit string, step func(leg string)) (SpeedReport, error)
 
-	// Maintenance: the panel's own operations, for owners.
+	// Maintenance: the panel's own operations, for owners. who asks for what changes the router or hands
+	// out its keys, and the daemon checks it again: ErrDenied for anybody but an owner in their own chat.
 
 	// RestartDaemon restarts the whole WayHop service through the init system. The bot's own
 	// process goes with it; the answer has to be sent before this is called.
-	RestartDaemon(ctx context.Context) error
+	RestartDaemon(ctx context.Context, who Actor) error
 	// RefreshLists re-downloads every routing list that has a source into its cache. Nothing is
 	// activated: the refreshed lists take effect on the next Apply.
-	RefreshLists(ctx context.Context) (ListsRefresh, error)
+	RefreshLists(ctx context.Context, who Actor) (ListsRefresh, error)
 	// RefreshSubscription re-fetches the imported subscription and adds new connections.
-	RefreshSubscription(ctx context.Context) (added int, err error)
+	RefreshSubscription(ctx context.Context, who Actor) (added int, err error)
 	// ApplyPreview reviews the saved changes the way Review & Apply does.
 	ApplyPreview(ctx context.Context) (ApplyPreview, error)
 	// ApplyTest applies the reviewed revision as a test (the fail-safe window, not saved),
 	// acknowledging acks, the findings the owner was shown (ApplyPreview.Acks), and no other:
 	// ErrReviewChanged when the review holds another one by now, or describes another revision.
-	ApplyTest(ctx context.Context, rev string, acks []string) error
+	ApplyTest(ctx context.Context, who Actor, rev string, acks []string) error
 	// SetRouting is the panel's routing switch: on=false takes WayHop's routing off the router (the
 	// tunnels stay up, unrouted, and every client goes out through the WAN), on=true restores the
 	// last applied configuration. The configuration itself is not touched either way.
-	SetRouting(ctx context.Context, on bool) error
+	SetRouting(ctx context.Context, who Actor, on bool) error
 	// Backup is the panel's full backup: every connection, group, list and saved server. It holds
 	// every secret.
-	Backup(ctx context.Context) (name string, data []byte, err error)
+	Backup(ctx context.Context, who Actor) (name string, data []byte, err error)
 	// UpdateCheck asks whether a newer WayHop exists (the Components page's self row). It may reach
 	// GitHub, so the bot calls it on a button and once a day, never per status.
 	UpdateCheck(ctx context.Context) UpdateInfo
 	// UpdateInstall downloads, verifies and swaps in WayHop version, then restarts the service.
-	UpdateInstall(ctx context.Context, version string) (UpdateResult, error)
+	UpdateInstall(ctx context.Context, who Actor, version string) (UpdateResult, error)
 
 	// Say is one of the router's own sentences (a finding's title, a refusal) as the panel words it in
 	// lang, unchanged when its dictionary has none.
@@ -99,7 +101,7 @@ type UpdateInfo struct {
 	Managed   string // the package manager that owns the binary ("apk", "opkg"); "" = self-managed
 	NoChannel bool   // the release list is not published: this build does not self-update
 	Auto      bool   // auto-update is on
-	Err       string // the check failed, in a sentence
+	Err       string // why the check failed: a sentence of the panel's dictionary
 	Busy      bool   // an update is being installed or judged now: nothing else is known until it ends
 	// Note is the last update's outcome when it is news: a rollback or a failure the update
 	// supervisor recorded, in the reader's language; nil = none.
@@ -423,6 +425,7 @@ type Exit struct {
 	AvgLatency  int
 	SuccessRate int // percent
 	UptimeS     int64
+	SinceStartS int64 // health.View.SinceStartS: up since before WayHop started, that long ago
 	RateUp      int64 // bytes per second
 	RateDown    int64
 	// BytesUp and BytesDown are the running totals the monitor attributes to the exit, which the

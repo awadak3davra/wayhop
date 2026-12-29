@@ -34,11 +34,11 @@ func FuzzParseConf(f *testing.F) {
 	}
 	f.Fuzz(func(t *testing.T, data string) {
 		// Contract: no panic / no hang on any input.
+		if e, err := Parse(data); err == nil { // the way in, with the checks every format shares
+			fuzzimporter_storable(t, *e)
+		}
 		e, err := parseConf(data)
 		if err == nil && e != nil {
-			_ = e.ID
-			_ = e.Engine
-			_ = e.Protocol
 			_ = e.Params
 		}
 	})

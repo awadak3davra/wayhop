@@ -121,8 +121,20 @@ func (s *Server) selfSwapAndJudge(ctx context.Context, repo, tag, exe, by string
 			judge = false
 		}
 	}
-	marked := false
+	// Apply is locked out from here to the end of the swap, not while the archive comes: a slow download
+	// held every Apply, and the failover that needs one, for up to three minutes.
+	locked, marked := false, false
 	before := func(line string) error {
+		s.applyMu.Lock()
+		locked = true
+		if ferr := s.updateInFlight(); ferr != nil {
+			return ferr
+		}
+		// The build being installed may be one from before the blob store (a downgrade, or the
+		// supervisor putting the previous build back): leave it a record it can read.
+		if lerr := s.writeLegacyApplyState(); lerr != nil {
+			log.Printf("self-update: %v; an older build would start with an empty apply record", lerr)
+		}
 		if !judge {
 			return nil
 		}
@@ -139,19 +151,15 @@ func (s *Server) selfSwapAndJudge(ctx context.Context, repo, tag, exe, by string
 	if s.selfSwap != nil {
 		swap = s.selfSwap
 	}
-	s.applyMu.Lock()
-	if err = s.updateInFlight(); err == nil {
-		// The build being installed may be one from before the blob store (a downgrade, or the
-		// supervisor putting the previous build back): leave it a record it can read.
-		if lerr := s.writeLegacyApplyState(); lerr != nil {
-			log.Printf("self-update: %v; an older build would start with an empty apply record", lerr)
-		}
+	if err = s.updateInFlight(); err == nil { // selfBusy keeps a second one out until this one is done
 		installed, err = swap(ctx, repo, tag, exe, before)
 		if err != nil && marked {
 			updatetx.Clear(etc) // under the lock: a request queued behind this one must not see it
 		}
 	}
-	s.applyMu.Unlock()
+	if locked {
+		s.applyMu.Unlock()
+	}
 	if err != nil {
 		return "", false, "", err
 	}

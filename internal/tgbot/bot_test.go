@@ -14,6 +14,7 @@ import (
 )
 
 type fakeBackend struct {
+	fakeConfig
 	mu         sync.Mutex
 	status     Status
 	events     EventLog
@@ -34,6 +35,7 @@ type fakeBackend struct {
 	diagGate   chan struct{} // when set, Diagnose waits on it
 	pinged     []string
 	restarts   int
+	refreshed  int // lists and subscription
 	restartErr error
 	lists      ListsRefresh
 	listsGate  chan struct{} // when set, RefreshLists waits on it
@@ -60,7 +62,7 @@ type fakeBackend struct {
 }
 
 // SetRouting flips the fake's routing switch the way the daemon does, unless routeErr is set.
-func (f *fakeBackend) SetRouting(_ context.Context, on bool) error {
+func (f *fakeBackend) SetRouting(_ context.Context, _ Actor, on bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.routed = append(f.routed, on)
@@ -99,7 +101,7 @@ func (f *fakeBackend) setUpdate(u UpdateInfo) {
 	f.update = u
 }
 
-func (f *fakeBackend) UpdateInstall(_ context.Context, version string) (UpdateResult, error) {
+func (f *fakeBackend) UpdateInstall(_ context.Context, _ Actor, version string) (UpdateResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.installed = append(f.installed, version)
@@ -109,14 +111,14 @@ func (f *fakeBackend) UpdateInstall(_ context.Context, version string) (UpdateRe
 	return UpdateResult{Installed: version, Restarting: true}, nil
 }
 
-func (f *fakeBackend) RestartDaemon(context.Context) error {
+func (f *fakeBackend) RestartDaemon(context.Context, Actor) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.restarts++
 	return f.restartErr
 }
 
-func (f *fakeBackend) RefreshLists(context.Context) (ListsRefresh, error) {
+func (f *fakeBackend) RefreshLists(context.Context, Actor) (ListsRefresh, error) {
 	f.mu.Lock()
 	gate := f.listsGate
 	f.mu.Unlock()
@@ -125,12 +127,14 @@ func (f *fakeBackend) RefreshLists(context.Context) (ListsRefresh, error) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.refreshed++
 	return f.lists, nil
 }
 
-func (f *fakeBackend) RefreshSubscription(context.Context) (int, error) {
+func (f *fakeBackend) RefreshSubscription(context.Context, Actor) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.refreshed++
 	return f.subAdded, f.subErr
 }
 
@@ -148,7 +152,7 @@ func (f *fakeBackend) Say(lang, s string) string {
 	return s
 }
 
-func (f *fakeBackend) ApplyTest(ctx context.Context, rev string, acks []string) error {
+func (f *fakeBackend) ApplyTest(ctx context.Context, _ Actor, rev string, acks []string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.applied = append(f.applied, strings.Join(append([]string{rev}, acks...), " "))
@@ -156,7 +160,7 @@ func (f *fakeBackend) ApplyTest(ctx context.Context, rev string, acks []string) 
 	return f.applyErr
 }
 
-func (f *fakeBackend) Backup(context.Context) (string, []byte, error) {
+func (f *fakeBackend) Backup(context.Context, Actor) (string, []byte, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.backups++
@@ -235,14 +239,14 @@ func (f *fakeBackend) Boot() BootInfo {
 	return f.boot
 }
 
-func (f *fakeBackend) ConfirmApply(context.Context, string) error {
+func (f *fakeBackend) ConfirmApply(context.Context, Actor, string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.kept++
 	return f.decideErr
 }
 
-func (f *fakeBackend) RollbackApply(context.Context, string) error {
+func (f *fakeBackend) RollbackApply(context.Context, Actor, string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.rolledBack++
@@ -284,6 +288,7 @@ type fakeStore struct {
 	t  config.Telegram
 	// saves counts the updates that were stored: each is a rewrite of config.json on a router.
 	saves int
+	full  bool // config.json cannot be written
 }
 
 func (s *fakeStore) Telegram() config.Telegram {
@@ -302,6 +307,9 @@ func (s *fakeStore) UpdateTelegram(fn func(*config.Telegram) error) error {
 	}
 	if err := c.Validate(); err != nil {
 		return err
+	}
+	if s.full {
+		return errors.New("no space left on device")
 	}
 	s.t = c
 	s.saves++

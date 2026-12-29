@@ -101,6 +101,7 @@ func TestConfirmationIsBoundToItsChatAndExpires(t *testing.T) {
 	h := newHarness(t, owner, config2Owner)
 	now := testNow
 	h.bot.now = func() time.Time { return now }
+	h.be.pin = "4711"
 	h.press(500, cbAsk+actBackup)
 	yes := h.buttonData("editMessageText", "Send the backup")
 	// Another owner's chat cannot spend it.
@@ -140,10 +141,19 @@ var config2Owner = config.TelegramChat{ID: 501, Name: "Bob", Role: roleOwner, La
 func TestBackupGoesToTheChatAsAFile(t *testing.T) {
 	h := newHarness(t, owner)
 	h.press(500, cbAsk+actBackup)
+	if q := lastEdit(h); !strings.Contains(q, "only when a PIN is set") {
+		t.Fatalf("a backup was offered with no PIN set: %q", q)
+	}
+	h.be.pin = "4711"
+	h.press(500, cbAsk+actBackup)
 	if q := lastEdit(h); !strings.Contains(q, "keys and passwords") {
 		t.Fatalf("the question must say what the file holds: %q", q)
 	}
 	h.press(500, h.buttonData("editMessageText", "Send the backup"))
+	if n := len(h.api.callsTo("sendDocument")); n != 0 || h.be.backups != 0 {
+		t.Fatal("the backup was made before the PIN")
+	}
+	h.typePIN(500, "4711")
 	docs := h.api.callsTo("sendDocument")
 	if len(docs) != 1 || !strings.Contains(string(docs[0].Raw), `filename="wayhop-backup.json"`) ||
 		!strings.Contains(string(docs[0].Raw), "Delete this message once the file is saved elsewhere") {

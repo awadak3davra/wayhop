@@ -47,28 +47,31 @@ func withAppliedNativeTarget(s *Server, target *nativeplan.Plan) {
 	s.applyState.loaded = true
 }
 
-// Only the tunnels NDM creates get a device of NDM's naming; the engine's and the adopted ones are
-// already what pbr derives, and nothing on OpenWrt is renamed.
-func TestKeeneticKernelDevicesNamesWhatNDMCreated(t *testing.T) {
-	got, err := keeneticKernelDevices(keeneticDevicesTarget())
+// Of KeeneticOS's plan only the tunnels NDM creates are named; the engine's and the adopted ones are
+// already what pbr derives. Of OpenWrt's, the interfaces it makes: pbr derives no device for a WireGuard
+// connection of engine sing-box.
+func TestNativeKernelDevicesNamesWhatTheRouterCreated(t *testing.T) {
+	got, err := nativeKernelDevices(keeneticDevicesTarget())
 	if err != nil || !reflect.DeepEqual(got, map[string]string{"ndm": "nwg10"}) {
 		t.Fatalf("devices = %v (%v), want only ndm on nwg10", got, err)
 	}
-	if got, err := keeneticKernelDevices(nil); got != nil || err != nil {
+	if got, err := nativeKernelDevices(nil); got != nil || err != nil {
 		t.Errorf("no plan: %v %v", got, err)
 	}
 	openwrt := &nativeplan.Plan{Platform: platform.OpenWrt, Decisions: []nativeplan.EndpointDecision{
-		{EndpointID: "ndm", Path: nativeplan.PathNativeCreate, Interface: util.AWGIface("ndm")},
+		{EndpointID: "made", Path: nativeplan.PathNativeCreate, Interface: util.AWGIface("made")},
+		{EndpointID: "adopted", Path: nativeplan.PathNativeAdopt, Interface: "wg9"},
+		{EndpointID: "proxy", Path: nativeplan.PathCompatibility},
 	}}
-	if got, err := keeneticKernelDevices(openwrt); got != nil || err != nil {
-		t.Errorf("OpenWrt names its interfaces wr_* on purpose, yet got %v %v", got, err)
+	if got, err := nativeKernelDevices(openwrt); err != nil || !reflect.DeepEqual(got, map[string]string{"made": util.AWGIface("made")}) {
+		t.Errorf("OpenWrt: %v %v, want only the interface it makes", got, err)
 	}
 	// An NDM interface the plane cannot name is refused rather than left to the derived device, which
 	// is the empty table this exists to prevent.
 	for _, name := range []string{"", "nwg10", "Wireguard", "Wireguard1a", "Proxy0"} {
 		bad := keeneticDevicesTarget()
 		bad.Decisions[0].Interface = name
-		if got, err := keeneticKernelDevices(bad); err == nil {
+		if got, err := nativeKernelDevices(bad); err == nil {
 			t.Errorf("NDM interface %q gave %v", name, got)
 		}
 	}
@@ -176,7 +179,8 @@ func TestUpdaterDownloadBindsTheDeviceNDMCreated(t *testing.T) {
 	}
 
 	grouped := profile
-	grouped.Groups = []model.Group{{ID: "grp", Name: "Main", Type: model.GroupFallback, Members: []string{"ndm", "adopted"}}}
+	grouped.Groups = []model.Group{{ID: "grp", Name: "Main", Type: model.GroupFallback, Members: []string{"ndm", "adopted"}},
+		{ID: "outer", Name: "Outer", Type: model.GroupFallback, Members: []string{"grp"}}}
 	g := bindTestServer(t, grouped, "grp")
 	g.applyState.loaded = true
 	withAppliedNativeTarget(g, keeneticDevicesTarget())
@@ -186,6 +190,23 @@ func TestUpdaterDownloadBindsTheDeviceNDMCreated(t *testing.T) {
 	g.monitor = monitor
 	if got := g.updaterDownloadIface(); got != "nwg10" {
 		t.Errorf("download through the group bound to %q, want nwg10", got)
+	}
+	// A group of groups has the links of the groups in it, for a download and for the exit in use.
+	if got := g.outboundIface("outer"); got != "nwg10" {
+		t.Errorf("download through a group of groups bound to %q, want nwg10", got)
+	}
+	offered := false
+	for _, p := range g.downloadPathChoices() {
+		offered = offered || p.ID == "outer" && p.Iface == "nwg10"
+	}
+	if !offered {
+		t.Errorf("a group of groups is not offered with its link: %+v", g.downloadPathChoices())
+	}
+	if got := g.groupMemberInUse(grouped.Groups[1], &grouped, false); got != "ndm" {
+		t.Errorf("exit in use of a group of groups: %q, want ndm", got)
+	}
+	if iface, err := g.feedIface("outer"); iface != "nwg10" || err != nil {
+		t.Errorf("a list through a group of groups: %q %v, want nwg10", iface, err)
 	}
 }
 

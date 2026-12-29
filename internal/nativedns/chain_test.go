@@ -545,7 +545,13 @@ func TestProbeResolver(t *testing.T) {
 		ok    bool
 	}{{"an answer", 0, true}, {"no such name is a working path", 3, true}, {"SERVFAIL is no upstream", 2, false}, {"REFUSED", 5, false}} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
+			// An answer ends the wait at once, however long it may be on a busy machine; a refusal is asked
+			// again until the time is up.
+			wait := 700 * time.Millisecond
+			if tc.ok {
+				wait = 20 * time.Second
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), wait)
 			defer cancel()
 			if err := ProbeResolver(ctx, fakeResolver(t, tc.rcode)); (err == nil) != tc.ok {
 				t.Fatalf("err = %v", err)

@@ -99,6 +99,7 @@ func (p *PanelCert) refreshLocked() {
 	p.checked = now
 	cm, km, err := p.mtimes()
 	if err == nil && cm.Equal(p.certMod) && km.Equal(p.keyMod) {
+		p.failSaid = "" // put back as they were
 		return
 	}
 	var cert *tls.Certificate
@@ -116,6 +117,15 @@ func (p *PanelCert) refreshLocked() {
 	p.cur, p.names, p.certMod, p.keyMod, p.failSaid = cert, names, cm, km, ""
 	log.Printf("panel HTTPS: certificate reloaded (%s, valid until %s)", strings.Join(names, ", "),
 		cert.Leaf.NotAfter.UTC().Format("2006-01-02"))
+}
+
+// NotReloaded says why the files, changed since the certificate in service was loaded, cannot be used. "":
+// they did not change, or can.
+func (p *PanelCert) NotReloaded() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.refreshLocked()
+	return p.failSaid
 }
 
 // GetCertificate is the listener's tls.Config.GetCertificate.

@@ -58,7 +58,7 @@ const (
 	panelACMEKeyFile  = "key.pem"
 )
 
-// backupPanel is cfg's panel HTTPS for a backup, nil when it is off or its files cannot be read.
+// backupPanel is cfg's panel HTTPS for a backup, nil when it is off or its files cannot be used.
 func (s *Server) backupPanel(cfg config.Config) *backupPanelTLS {
 	t := cfg.PanelTLS
 	if t == nil {
@@ -82,15 +82,15 @@ func (s *Server) backupPanel(cfg config.Config) *backupPanelTLS {
 		out := &backupPanelTLS{ACME: &a}
 		if dir := s.panelTLSDir(); dir != "" {
 			out.Cert, out.Key = read(filepath.Join(dir, panelACMECertFile)), read(filepath.Join(dir, panelACMEKeyFile))
-			if out.Cert == "" || out.Key == "" {
+			if _, err := tls.X509KeyPair([]byte(out.Cert), []byte(out.Key)); err != nil {
 				out.Cert, out.Key = "", ""
 			}
 		}
 		return out
 	}
 	c, k := read(t.Cert), read(t.Key)
-	if c == "" || k == "" {
-		return nil
+	if _, err := tls.X509KeyPair([]byte(c), []byte(k)); err != nil {
+		return nil // damaged files are no backup
 	}
 	return &backupPanelTLS{Cert: c, Key: k}
 }

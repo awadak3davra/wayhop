@@ -17,11 +17,15 @@ func TestUpdateViews(t *testing.T) {
 	}{
 		{UpdateInfo{Current: "0.5.6", Managed: "apk"}, "installed by apk here"},
 		{UpdateInfo{Current: "0.5.6", NoChannel: true}, "no update channel"},
-		{UpdateInfo{Current: "0.5.6", Err: "github unreachable"}, "The check failed: github unreachable"},
+		{UpdateInfo{Current: "0.5.6", Err: "GitHub is out of reach."}, "The check failed. GitHub is out of reach."},
 		{UpdateInfo{Current: "0.5.6", Latest: "0.5.6", Decided: true}, "WayHop 0.5.6 is the latest release"},
 		{UpdateInfo{Current: "0.5.6"}, "could not be told"},
 		{UpdateInfo{Current: "0.5.6", Busy: true}, "is being installed and checked right now"},
 		{UpdateInfo{Current: "0.5.6", Latest: "0.5.7", Available: true, Decided: true, Auto: true}, "WayHop 0.5.7 is available</b> (this router runs 0.5.6).\nAuto-update is on"},
+	}
+	ru := view{lang: "ru", now: testNow, role: roleOwner, say: func(s string) string { return "[" + s + "]" }}
+	if text, _ := ru.Update(UpdateInfo{Current: "0.5.6", Err: "GitHub is out of reach."}); !strings.Contains(text, "Проверить не удалось. [GitHub is out of reach.]") {
+		t.Errorf("the reason is not in the reader's language:\n%s", text)
 	}
 	for _, c := range cases {
 		if text, _ := owner.Update(c.info); !strings.Contains(text, c.want) {

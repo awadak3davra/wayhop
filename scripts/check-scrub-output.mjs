@@ -286,8 +286,8 @@ try {
     // simulated remove, and a plain tail buried the "--- FAIL" line under them. So prefer the lines
     // that ARE a diagnosis — the failing test and its assertion, a panic, a compiler or vet
     // complaint — and show the FIRST of those, because the first failure is the one to read.
-    const diag = all.filter((l) => /^s*--- FAIL/.test(l) || /^FAIL/.test(l) || /^panic:/.test(l)
-      || /_test.go:d+:/.test(l) || /^#s/.test(l) || /.go:d+:d+:/.test(l));
+    const diag = all.filter((l) => /^\s*--- FAIL/.test(l) || /^FAIL/.test(l) || /^panic:/.test(l)
+      || /_test\.go:\d+:/.test(l) || /^#\s/.test(l) || /\.go:\d+:\d+:/.test(l));
     if (diag.length) return diag.slice(0, 25).join(String.fromCharCode(10));
     const signal = all.filter((l) => l.trim() && !/^(ok |[?] {3})/.test(l));
     return (signal.length ? signal : all).slice(-25).join(String.fromCharCode(10));

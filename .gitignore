@@ -1,5 +1,6 @@
 # build output
 /dist/
+/web/ui.zip
 # ... and the staging the CI build scatters beside it. The release job makes one directory per
 # architecture, copies the binary and the installer scripts in, and tars it; the matrix job leaves
 # its tarball in the root. All of it is build output, but it sat in the working tree UNTRACKED - so

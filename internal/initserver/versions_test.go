@@ -57,7 +57,7 @@ func TestUpdateScriptFor(t *testing.T) {
 		t.Error("singbox update must back up the old binary")
 	}
 	awg, ok := UpdateScriptFor("awg", "")
-	if !ok || !strings.Contains(awg, "apt-get install") {
+	if !ok || !strings.Contains(awg, "wr_apt install -y --only-upgrade amneziawg") {
 		t.Error("awg script should run an apt upgrade")
 	}
 	if _, ok := UpdateScriptFor("mihomo", "1.0.0"); ok {

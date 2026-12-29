@@ -201,20 +201,38 @@ func TestServerSetupPinSingBoxRuntime(t *testing.T) {
 	}
 }
 
-// setupFragmentOutput runs, under sh in dir, the parts of Set up Server's script for proto that make
-// and hash the certificate and print the client config, exactly as BuildScript emits them; what
-// installs and starts sing-box on a server is left out.
-func setupFragmentOutput(t *testing.T, sh, dir, proto string) string {
+// The real-core test above is skipped without a core, so a script that moved the line it cuts at was found
+// only by the job that runs the cores. This one needs neither a core nor openssl.
+func TestServerSetupScriptHasThePartsThePinTestRuns(t *testing.T) {
+	for _, proto := range []string{initserver.ProtoTrojan, initserver.ProtoHysteria2, initserver.ProtoVMess, initserver.ProtoTUIC, initserver.ProtoAnyTLS} {
+		cert, links := setupFragments(t, proto)
+		if !strings.Contains(cert, "openssl") || !strings.Contains(links, "WR_PROTO") {
+			t.Errorf("%s: the certificate part makes none, or the last part prints no connection", proto)
+		}
+	}
+}
+
+// setupFragments cuts from Set up Server's script for proto the part that makes and hashes the certificate
+// and the part that prints the client config, exactly as BuildScript emits them.
+func setupFragments(t *testing.T, proto string) (cert, links string) {
 	t.Helper()
 	s := initserver.BuildScript([]string{proto}, "127.0.0.1")
-	const sbd, call, unit = "\nSBD=/etc/sing-box\n", "\nwr_tls_pins\n", "systemctl restart sing-box 2>/dev/null || true\n"
+	const sbd, call, unit = "\nSBD=/etc/sing-box\n", "\nwr_tls_pins\n", "\nwr_sb_serve\n"
 	i, j := strings.Index(s, sbd), strings.Index(s, call)
 	k, e := strings.LastIndex(s, unit), strings.LastIndex(s, "\nlog \"done\"")
 	if i < 0 || j < i || k < j || e < k {
 		t.Fatalf("%s: the script no longer has its certificate, pin and link parts where this test looks (%d %d %d %d)", proto, i, j, k, e)
 	}
+	return s[i+len(sbd) : j+len(call)], s[k+len(unit) : e]
+}
+
+// setupFragmentOutput runs, under sh in dir, both parts setupFragments cuts; what installs and starts
+// sing-box on a server is left out.
+func setupFragmentOutput(t *testing.T, sh, dir, proto string) string {
+	t.Helper()
+	cert, links := setupFragments(t, proto)
 	script := "set -e\numask 077\nlog() { echo \"[wayhop-init] $*\"; }\nSBD='" + filepath.ToSlash(dir) + "'\nPUBLIC_IP=127.0.0.1\n" +
-		setupVars + s[i+len(sbd):j+len(call)] + s[k+len(unit):e] + "\n"
+		setupVars + cert + links + "\n"
 	cmd := exec.Command(sh)
 	cmd.Stdin = strings.NewReader(script)
 	cmd.Env = append(os.Environ(), "MSYS_NO_PATHCONV=1", "MSYS2_ARG_CONV_EXCL=*")

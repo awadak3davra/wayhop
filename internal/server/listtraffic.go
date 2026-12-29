@@ -135,6 +135,15 @@ func coreVisibleLists(path string) (ids map[string]bool, ok bool) {
 	return ids, true
 }
 
+// runningCoreLists is coreVisibleLists of the core this router runs: no list where the applied plan runs
+// none, whatever a configuration file left from an earlier plan still says.
+func (s *Server) runningCoreLists() (ids map[string]bool, ok bool) {
+	if s.coreFreeDatapath() {
+		return map[string]bool{}, true
+	}
+	return coreVisibleLists(s.config().SingBox.Config)
+}
+
 // handleRoutingTraffic reports per-list observed traffic plus everything needed to read it honestly.
 func (s *Server) handleRoutingTraffic(w http.ResponseWriter, r *http.Request) {
 	prof := s.store.Profile()
@@ -150,7 +159,7 @@ func (s *Server) handleRoutingTraffic(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"lists": demoListTraffic(ids, time.Now()), "since_ms": s.startedAt.UnixMilli(),
-			"visible_known": true, "core_visible": vis, "sampled": true, "demo": true,
+			"visible_known": true, "core_visible": vis, "kernel": map[string]bool{}, "sampled": true, "demo": true,
 		})
 		return
 	}
@@ -200,14 +209,23 @@ func (s *Server) handleRoutingTraffic(w http.ResponseWriter, r *http.Request) {
 		}
 		out[rl.ID] = st
 	}
-	visible, visibleKnown := coreVisibleLists(s.config().SingBox.Config)
+	visible, visibleKnown := s.runningCoreLists()
 	vis := map[string]bool{}
 	if visibleKnown {
 		for _, rl := range prof.RoutingLists {
 			vis[rl.ID] = visible[rl.ID]
 		}
 	}
+	kernel := map[string]bool{}
+	if base := s.appliedBaseline(); base != nil {
+		if plan := base.Materialization.kernelPlan(); plan != nil {
+			for _, id := range zoneLists(plan, prof.RoutingLists) {
+				kernel[id] = true
+			}
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
+		"kernel":   kernel, // the lists the router's own rules carry
 		"lists":    out,
 		"since_ms": s.startedAt.UnixMilli(),
 		// visible_known=false means the running config could not be read, so a zero is

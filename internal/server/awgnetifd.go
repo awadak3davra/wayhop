@@ -120,7 +120,7 @@ func parseUptime(raw string) (time.Duration, bool) {
 
 // parseProcStartTicks reads starttime, field 22 of /proc/<pid>/stat, in clock ticks since boot. The
 // command name (field 2) is in parentheses and may hold spaces, so fields are counted after its last ')'.
-func parseProcStartTicks(stat string) (uint64, bool) {
+func parseProcStartTicks(stat string) (int64, bool) {
 	i := strings.LastIndexByte(stat, ')')
 	if i < 0 {
 		return 0, false
@@ -130,8 +130,8 @@ func parseProcStartTicks(stat string) (uint64, bool) {
 	if len(f) <= startTimeAfterComm {
 		return 0, false
 	}
-	v, err := strconv.ParseUint(f[startTimeAfterComm], 10, 64)
-	return v, err == nil
+	v, err := strconv.ParseInt(f[startTimeAfterComm], 10, 64)
+	return v, err == nil && v >= 0
 }
 
 // awgNetifdReport is the installer's netifd account, which the updater's verdict parser does not keep.
@@ -221,13 +221,9 @@ func (s *Server) handleAWGRestartNetwork(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	defer pmMu.Unlock()
-	start := startNetworkRestart
-	if s.networkRestartOf != nil {
-		start = s.networkRestartOf
-	}
-	if err := start(); err != nil {
+	if err := s.restartNetwork(r.Context()); err != nil {
 		code := http.StatusInternalServerError
-		if errors.Is(err, errNetworkRestartUnavailable) {
+		if errors.Is(err, errNetworkRestartUnavailable) || errors.Is(err, errApplyRuns) {
 			code = http.StatusServiceUnavailable
 		}
 		writeErr(w, code, "could not restart the network service: "+err.Error())
@@ -237,6 +233,21 @@ func (s *Server) handleAWGRestartNetwork(w http.ResponseWriter, r *http.Request)
 	log.Printf("updater: restarting the network service for AmneziaWG's netifd handler, as the operator asked; %s", effect)
 	writeJSON(w, http.StatusAccepted, map[string]any{"restarting": true,
 		"summary": "The network service is restarting: " + effect + ", then netifd uses the new AmneziaWG handler."})
+}
+
+var errApplyRuns = errors.New("another Apply is still running")
+
+// restartNetwork starts the restart between two Applies: one that is changing the tunnels meanwhile would be
+// checked, and kept or undone, against a network that is going down.
+func (s *Server) restartNetwork(ctx context.Context) error {
+	if !s.lockApply(ctx) {
+		return errApplyRuns
+	}
+	defer s.applyMu.Unlock()
+	if s.networkRestartOf != nil {
+		return s.networkRestartOf()
+	}
+	return startNetworkRestart()
 }
 
 // startNetworkRestart starts the detached restart (networkRestartCommand) and reaps it when it ends:

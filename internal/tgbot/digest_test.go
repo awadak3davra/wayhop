@@ -338,7 +338,7 @@ func TestSummaryOnDemandLeavesTheDigestAlone(t *testing.T) {
 
 	// From the More menu it replaces the menu, and its Refresh redraws it in place.
 	h.press(500, cbMore)
-	if kb := h.api.lastKeyboard(t, "editMessageText"); kb[1][1].CallbackData != cbSummary {
+	if kb := h.api.lastKeyboard(t, "editMessageText"); kb[2][1].CallbackData != cbSummary {
 		t.Fatalf("the More menu lacks the summary: %+v", kb)
 	}
 	h.press(500, cbSummary)

@@ -32,7 +32,14 @@ func (s *Server) dnsForwardCheckOf(ctx context.Context, probe func(context.Conte
 		row.Status, row.Summary = "na", none
 		return row
 	}
-	dhcp, err := s.dnsRunner()("uci", "show", "dhcp")
+	st := s.routerDNSStatus()
+	if st.Wanted && !st.On && st.Error != "" {
+		row.Status, row.Summary = "warn", "the router's DNS is not connected to WayHop's resolver"
+		row.Detail = st.Error
+		row.Fix = "WayHop tries again by itself. Until then the router asks its own DNS servers, and the provider can read the names."
+		return row
+	}
+	dhcp, err := s.dnsReadRunner()("uci", "show", "dhcp")
 	if err != nil {
 		row.Status, row.Summary = "na", "dnsmasq's configuration could not be read"
 		if errors.Is(err, exec.ErrNotFound) {
@@ -48,6 +55,14 @@ func (s *Server) dnsForwardCheckOf(ctx context.Context, probe func(context.Conte
 		return row
 	}
 	if listening, _ := s.dnsPortListener(ctx, port, probe); listening {
+		if st.On {
+			if err := routerDNSAsk(ctx, port); err != nil && ctx.Err() == nil {
+				row.Status, row.Summary = "fail", "WayHop's resolver gets no answer from its DNS servers"
+				row.Detail = "No device at home can open a site by name until they answer: " + err.Error()
+				row.Fix = "Check the tunnel these servers are asked through, or choose other servers on the DNS page."
+				return row
+			}
+		}
 		row.Status, row.Summary = "pass", "WayHop's resolver answers the router's DNS"
 		return row
 	}

@@ -131,7 +131,7 @@ func TestRestoreHWIDOntoPromotedPrimary(t *testing.T) {
 	s.cfg.Subscription = config.Subscription{ID: "sub-aaaaaa", Name: "B", URL: "https://b.example.net/x", HWID: "0123456789abcdef"}
 	mode, gw := s.cfg.RoutingMode, s.cfg.Gateway
 	s.cfgMu.Unlock()
-	if err := s.restoreConfig(mode, gw, "", "", []backupSubHWID{{ID: "sub-aaaaaa", Name: "B", HWID: "fedcba9876543210"}}); err != nil {
+	if err := s.restoreConfig(mode, gw, "", "", []backupSubHWID{{ID: "sub-aaaaaa", Name: "B", HWID: "fedcba9876543210"}}, backupSwitches{}); err != nil {
 		t.Fatal(err)
 	}
 	c := s.config()

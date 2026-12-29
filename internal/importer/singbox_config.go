@@ -371,6 +371,7 @@ func singboxOutboundFields(typ string, ob map[string]any) (*model.Endpoint, erro
 		// spelling that generator.singBoxPortRange converts back.
 		if hp := hopPortsFromSingbox(ob["server_ports"]); hp != "" {
 			e.Params["hop_ports"] = hp
+			e.Port = hopPort(e.Port, hp)
 		}
 		// Bandwidth hints (congestion-window sizing): the generator emits up_mbps/down_mbps when set,
 		// so read them back — else a Generate->import round-trip reverts to unbounded sizing.
@@ -666,6 +667,17 @@ func hopPortsFromSingbox(v any) string {
 		}
 	}
 	return strings.Join(out, ",")
+}
+
+// hopPort is a hysteria2 server's port: the first of its hop_ports when a config names only those, which
+// sing-box and mihomo both take.
+func hopPort(port int, hops string) int {
+	if port != 0 {
+		return port
+	}
+	first, _, _ := strings.Cut(hops, ",")
+	first, _, _ = strings.Cut(first, "-")
+	return atoiDefault(strings.TrimSpace(first), 0)
 }
 
 // anyToStringSlice coerces a JSON value into a []string, tolerating both a single

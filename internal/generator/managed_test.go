@@ -38,13 +38,51 @@ func TestGroupOutboundManagedEmitsSelector(t *testing.T) {
 		t.Errorf("managed group must not emit static interrupt_exist_connections (daemon controls it)")
 	}
 
-	// UNMANAGED urltest is unchanged: still type urltest with the urltest knobs.
-	gu := &model.Group{ID: "g", Type: model.GroupURLTest, Members: []string{"a"}}
-	ob := groupOutbound(gu)
-	if ob["type"] != "urltest" {
-		t.Errorf("unmanaged urltest: type=%v, want urltest (byte-identical)", ob["type"])
+}
+
+// A "fastest" group is a selector the daemon moves, on its first member until then, unless the delays
+// of its members cannot be compared: a tunnel is pinged, a proxy fetches a page, "direct" is neither.
+func TestFastestGroupIsMeasuredByWhoCanCompare(t *testing.T) {
+	proxy := func(id string) model.Endpoint {
+		return model.Endpoint{ID: id, Engine: model.EngineSingBox, Protocol: model.ProtoVLESS, Enabled: true}
 	}
-	if _, ok := ob["idle_timeout"]; !ok {
-		t.Errorf("unmanaged urltest: missing idle_timeout (regressed F2)")
+	p := &model.Profile{
+		Endpoints: []model.Endpoint{proxy("p1"), proxy("p2"),
+			{ID: "awg", Engine: model.EngineAmneziaWG, Protocol: model.ProtoAmneziaWG, Enabled: true},
+			{ID: "ovpn", Engine: model.EngineExternal, Protocol: "openvpn", Enabled: true},
+			{ID: "wg", Engine: model.EngineSingBox, Protocol: model.ProtoWireGuard, Enabled: true}},
+		Groups: []model.Group{
+			{ID: "proxies", Type: model.GroupURLTest, Members: []string{"p1", "p2"}},
+			{ID: "tunnels", Type: model.GroupURLTest, Members: []string{"awg", "ovpn", "wg"}},
+			{ID: "loop", Type: model.GroupURLTest, Members: []string{"p1", "loop"}},
+		},
+	}
+	for _, c := range []struct {
+		name    string
+		typ     model.GroupType
+		members []string
+		core    bool
+	}{
+		{"proxies", model.GroupURLTest, []string{"p1", "p2"}, false},
+		{"tunnels", model.GroupURLTest, []string{"awg", "ovpn", "wg"}, false},
+		{"a tunnel beside a proxy", model.GroupURLTest, []string{"p1", "awg"}, true},
+		{"an adopted tunnel beside a proxy", model.GroupURLTest, []string{"ovpn", "p1"}, true},
+		{"groups of one kind", model.GroupURLTest, []string{"p1", "proxies"}, false},
+		{"groups of two kinds", model.GroupURLTest, []string{"proxies", "tunnels"}, true},
+		{"a group in itself", model.GroupURLTest, []string{"loop"}, false},
+		{"direct as a member", model.GroupURLTest, []string{"p1", "direct"}, true},
+		{"in order", model.GroupFallback, []string{"p1", "awg"}, false},
+		{"manual", model.GroupSelector, []string{"p1", "awg"}, false},
+	} {
+		if got := coreMeasures(p, &model.Group{ID: "g", Type: c.typ, Members: c.members}); got != c.core {
+			t.Errorf("%s: measured by the core = %v, want %v", c.name, got, c.core)
+		}
+	}
+	if coreMeasures(p, &model.Group{ID: "g", Type: model.GroupURLTest, Members: []string{"p1", "awg"}, Managed: true}) {
+		t.Error("a managed group is the daemon's whatever it holds")
+	}
+	ob := groupOutbound(&p.Groups[0])
+	if ob["type"] != "selector" || ob["default"] != "p1" || ob["interval"] != nil || ob["url"] != nil {
+		t.Errorf("a fastest group of proxies: %v", ob)
 	}
 }

@@ -288,7 +288,7 @@ func TestEmptyInputPinConstants(t *testing.T) {
 func fragmentTail(t *testing.T, proto string) string {
 	t.Helper()
 	s := BuildScript([]string{proto}, "198.51.100.7")
-	const unit = "systemctl restart sing-box 2>/dev/null || true\n"
+	const unit = "\nwr_sb_serve\n"
 	i, j := strings.LastIndex(s, unit), strings.LastIndex(s, "\nlog \"done\"")
 	if i < 0 || j < i {
 		t.Fatalf("%s: the fragment no longer ends with the service restart and the link", proto)

@@ -68,8 +68,10 @@ func demoSystemInfo(t time.Time) systemInfo {
 		MemUsedPct: usedPct,
 		Load1:      0.32 + 0.18*math.Sin(s/17+1),
 		UptimeS:    6*24*3600 + int64(s)%(24*3600), // ~6-day uptime, ticking
+		UptimeMs:   t.UnixMilli() - demoEpochMs,
 		TempC:      47 + 3*math.Sin(s/31),
 		Interfaces: demoIfaceCountersAt(t),
+		WAN:        "wan",
 	}
 }
 

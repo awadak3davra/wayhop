@@ -32,6 +32,7 @@ import (
 	"wayhop/internal/importer"
 	"wayhop/internal/model"
 	"wayhop/internal/nativeplan"
+	"wayhop/internal/netdiag"
 	"wayhop/internal/pbr"
 	"wayhop/internal/platform"
 	"wayhop/internal/plugin"
@@ -233,6 +234,7 @@ func (s *Server) handleUpsertEndpoint(w http.ResponseWriter, r *http.Request) {
 	}
 	// Pins as typed in the form (any case, colons, base64) are stored in one form (model/pin.go).
 	e.TLS.CanonicalizePins()
+	e.CanonicalizeNames()
 	cur := s.store.Profile()
 	if msg := wgFieldProblem(cur.EndpointByID(e.ID), e); msg != "" {
 		writeErr(w, http.StatusBadRequest, msg)
@@ -286,9 +288,9 @@ func (s *Server) handlePatchEndpoint(w http.ResponseWriter, r *http.Request) {
 		e.Enabled = enabled
 		ctx := r.Context()
 		if !enabled {
-			// Switching it off is the operator's answer to the hold: a refresh on sing-box-extended
-			// must not switch it back on (model.Endpoint.XHTTPHeld).
-			ctx = context.WithValue(ctx, dropXHTTPHoldKey{}, true)
+			// Switching it off is the operator's answer to a hold: nothing may switch it back on by itself
+			// (model.Endpoint.XHTTPHeld and Held).
+			ctx = context.WithValue(ctx, dropHoldsKey{}, true)
 		}
 		status, out = s.saveEndpoint(ctx, e, r.URL.Query(), store.At(model.EndpointRev(*cur)))
 	}
@@ -299,8 +301,8 @@ func (s *Server) handlePatchEndpoint(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, status, out)
 }
 
-// dropXHTTPHoldKey marks a save in which the operator switched the endpoint off themselves.
-type dropXHTTPHoldKey struct{}
+// dropHoldsKey marks a save in which the operator switched the endpoint off themselves.
+type dropHoldsKey struct{}
 
 // saveEndpoint is the save behind POST /api/endpoints and PATCH /api/endpoints/{id}, committed only
 // while the stored connection is still at rev. It returns the status and the body to answer with: on
@@ -321,17 +323,25 @@ func (s *Server) saveEndpoint(ctx context.Context, e model.Endpoint, q url.Value
 	}
 	// The same for the XHTTP hold: the form does not send it, and an edit that leaves the endpoint off
 	// keeps it, so the refresh on sing-box-extended still switches it on (model.Endpoint.XHTTPHeld).
-	if cur := stored.EndpointByID(e.ID); cur != nil && cur.XHTTPHeld {
-		e.XHTTPHeld = true
+	if cur := stored.EndpointByID(e.ID); cur != nil {
+		e.XHTTPHeld = e.XHTTPHeld || cur.XHTTPHeld
+		if cur.Held != nil {
+			e.Held = cur.Held
+		}
 	}
-	if drop, _ := ctx.Value(dropXHTTPHoldKey{}).(bool); drop {
-		e.XHTTPHeld = false
+	if drop, _ := ctx.Value(dropHoldsKey{}).(bool); drop {
+		e.XHTTPHeld, e.Held = false, nil
 	}
-	e.SettleXHTTPHeld()
+	e.SettleHolds()
 	// Asked first: an empty id read as a disabled exit further down, and the answer was a 409 naming
 	// every list that downloads directly as its dependents.
 	if strings.TrimSpace(e.ID) == "" {
 		return fail(http.StatusBadRequest, "endpoint id is required")
+	}
+	// Held for something this router has by now: it goes on with this save.
+	if e.Held != nil && s.canGoOn(ctx, &stored, e) {
+		e.Enabled = true
+		e.SettleHolds()
 	}
 	if code, msg := s.endpointSaveProblem(ctx, &stored, e); code != 0 {
 		return fail(code, msg)
@@ -505,15 +515,16 @@ func (s *Server) gateEndpoint(ctx context.Context, e model.Endpoint) (int, strin
 const gateReprobeAfter = 5 * time.Second
 
 // routerMakesTunnels reports whether an Apply makes WayHop's own WireGuard and AmneziaWG tunnels as
-// interfaces of the router's. On OpenWrt that takes the firewall zone they join (NativeFirewallZone, set in
-// config.json only); without one the native planner refuses them (nativeplan), and WayHop runs them itself:
+// interfaces of the router's. On OpenWrt that takes the firewall zone they join (NativeFirewallZone, chosen
+// in Settings: tunnelzone.go); without one, or with one the router no longer has, the native planner refuses them (nativeplan), and WayHop runs them itself:
 // sing-box a WireGuard one, the engine plugin an AmneziaWG one. The demo's router is asked for nothing.
 func (s *Server) routerMakesTunnels() bool {
 	switch s.detectedPlatform() {
 	case platform.Keenetic:
 		return true
 	case platform.OpenWrt:
-		return s.config().NativeFirewallZone != ""
+		zone := s.config().NativeFirewallZone
+		return zone != "" && !s.tunnelZoneGone(zone)
 	}
 	return false
 }
@@ -529,10 +540,16 @@ func (s *Server) coreCarriesWireGuard(set platform.CapabilitySet) bool {
 // a save accepts.
 func (s *Server) gateCapabilities(e model.Endpoint, requirements []string, set platform.CapabilitySet) (int, string) {
 	// What WayHop runs itself on OpenWrt asks nothing of netifd: refused for a missing handler, a connection
-	// the next Apply would have brought up could not be saved, nor a running one edited.
-	if (e.Engine == model.EngineSingBox && e.Protocol == model.ProtoWireGuard && s.coreCarriesWireGuard(set)) ||
-		(e.Engine == model.EngineAmneziaWG && s.detectedPlatform() == platform.OpenWrt && !s.config().Demo && !s.routerMakesTunnels()) {
+	// the next Apply would have brought up could not be saved, nor a running one edited. A WireGuard one
+	// then asks for sing-box, which runs it: netifd's handler let it be switched on with no sing-box there,
+	// and the Apply failed.
+	ownEngines := s.detectedPlatform() == platform.OpenWrt && !s.config().Demo && !s.routerMakesTunnels()
+	switch {
+	case e.Engine == model.EngineSingBox && e.Protocol == model.ProtoWireGuard && s.coreCarriesWireGuard(set),
+		e.Engine == model.EngineAmneziaWG && ownEngines:
 		requirements = nil
+	case e.Engine == model.EngineSingBox && e.Protocol == model.ProtoWireGuard && ownEngines:
+		requirements = []string{platform.CapEngineSingbox, platform.CapProtocolPrefix + string(model.ProtoWireGuard)}
 	}
 	// Get synthesizes unknown for an id this build does not evaluate. That is deliberate here: an
 	// enabled future operation must not bypass the gate through an absent matrix entry.
@@ -554,6 +571,9 @@ func (s *Server) gateCapabilities(e model.Endpoint, requirements []string, set p
 		msg = strings.TrimSuffix(msg, ".") + "."
 		if cap.Remedy != "" {
 			msg += " " + cap.Remedy
+		}
+		if ownEngines && requirement == platform.CapEngineSingbox && e.Protocol == model.ProtoWireGuard {
+			msg += s.letRouterRun(set)
 		}
 		// The router's own AmneziaWG definitely cannot create it, and the planner then runs it on
 		// WayHop's AmneziaWG engine, which needs none of these operations (otherwise no new
@@ -864,6 +884,13 @@ func (s *Server) handleUpsertRule(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid rule JSON")
 		return
 	}
+	for i := range ru.SourceIface {
+		ru.SourceIface[i] = strings.TrimSpace(ru.SourceIface[i]) // " br-lan " is an interface no packet comes from
+	}
+	if slices.Contains(ru.Port, 0) || slices.Contains(ru.SourcePort, 0) {
+		writeErr(w, http.StatusBadRequest, "port 0 matches no traffic: use a port from 1 to 65535")
+		return
+	}
 	if err := s.store.UpsertRule(ru); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -904,6 +931,7 @@ func (s *Server) handleUpsertRoutingList(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusBadRequest, fmt.Sprintf("refresh_hours must be 0 (default 24h) or %d–%d hours for a CIDR-source list (flash protection)", model.MinCIDRRefreshHours, model.MaxCIDRRefreshHours))
 		return
 	}
+	rl.Manual = typedEntries(&cur, rl)
 	// Refused when typed, not only at the next Apply: the store keeps an invalid draft, and an entry
 	// with a line break in it would otherwise be saved and only block Apply later.
 	if err := model.ValidateManualEntries(rl); err != nil {
@@ -1093,7 +1121,7 @@ func unmatchableEntries(p model.Profile) []string {
 
 // badManualMessage says which entries were refused and how to write one that is not.
 func badManualMessage(bad []string) string {
-	const how = "Type a site as example.com (no spaces, * or address path; .example.com also matches its subdomains) or an address as 192.0.2.1 or 192.0.2.0/24."
+	const how = "Type a site as example.com (its subdomains are included; no spaces or *) or an address as 192.0.2.1 or 192.0.2.0/24."
 	if len(bad) == 1 {
 		return fmt.Sprintf("Entry %q is not a site name or an IP address. %s", bad[0], how)
 	}
@@ -1102,6 +1130,27 @@ func badManualMessage(bad []string) string {
 		q[i] = strconv.Quote(b)
 	}
 	return fmt.Sprintf("Entries %s are not site names or IP addresses. %s", strings.Join(q, ", "), how)
+}
+
+// typedEntries is rl's list with the lines this save adds read as they were meant (model.TypedEntries).
+// Lines the stored list holds stay as they are.
+func typedEntries(p *model.Profile, rl model.RoutingList) []string {
+	added := map[string]bool{}
+	for _, e := range newManualEntries(p, rl) {
+		added[e] = true
+	}
+	if len(added) == 0 {
+		return rl.Manual
+	}
+	out := make([]string, 0, len(rl.Manual))
+	for _, e := range rl.Manual {
+		if added[e] {
+			out = append(out, model.TypedEntries(e)...)
+		} else {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 // newManualEntries are the typed entries of rl that the stored list of the same id does not hold.
@@ -1380,6 +1429,14 @@ func (s *Server) handleRoutingStatus(w http.ResponseWriter, r *http.Request) {
 		// back by a path that is down, or on the provider because the outbound has no link to bind to.
 		// Or that a device the list is for has another address now (movedDevices).
 		Note string `json:"note,omitempty"`
+		// Kept: the source does not answer, and the daemon routes the list by the copy it has.
+		Kept bool `json:"kept,omitempty"`
+		// Own: WayHop downloads the list's rule-set itself, so "Refresh sources" asks for it too.
+		Own bool `json:"own,omitempty"`
+		// Past: the list's names are in no kernel set now, so its sites do not take its outbound.
+		Past bool `json:"past,omitempty"`
+		// Fix is what the panel can do about it, in FindingFix's words.
+		Fix string `json:"fix,omitempty"`
 	}
 	res := make([]st, len(prof.RoutingLists))
 	// Bound concurrent source fetches: a profile with many auto-refresh lists would
@@ -1395,17 +1452,22 @@ func (s *Server) handleRoutingStatus(w http.ResponseWriter, r *http.Request) {
 			res[i] = st{ID: rl.ID, OK: true, Note: note} // manual list — nothing to download
 			continue
 		}
+		if why, known := s.heldRemoteErr(rl); known {
+			// WayHop downloads this one itself and knows how that went. A probe of its own could answer
+			// 200 a moment after the download failed, and the page then showed nothing wrong.
+			res[i] = st{ID: rl.ID, OK: why == "", Error: why, Note: note}
+			continue
+		}
 		// This probe asks the same host the list downloads from, so it takes the same path: opening the
 		// Routing page must not name the source to the provider while the list itself goes by tunnel.
 		via := s.feedVia(rl)
-		client := s.listFetchClient(via)
 		wg.Add(1)
 		go func(i int, id, src string) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			cur := st{ID: id, Note: note}
-			if _, err := s.feedIface(via); err != nil {
+			if _, err := s.feedIface(via); err != nil && !s.viaLends(via) {
 				cur.Error = redactSubscriptionError(err.Error())
 				res[i] = cur
 				return
@@ -1426,32 +1488,46 @@ func (s *Server) handleRoutingStatus(w http.ResponseWriter, r *http.Request) {
 			}()
 			ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
 			defer cancel()
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, src, nil)
-			if err != nil {
-				cur.Error = "bad url: " + redactSubscriptionError(err.Error())
-				res[i] = cur
-				return
-			}
-			req.Header.Set("User-Agent", "wayhop")
-			resp, err := client.Do(req)
-			if err != nil {
+			if err := s.fetchVia(ctx, via, src, nil, func(ctx context.Context, client *http.Client) error {
+				req, err := http.NewRequestWithContext(ctx, http.MethodGet, src, nil)
+				if err != nil {
+					return fmt.Errorf("bad url: %w", err)
+				}
+				req.Header.Set("User-Agent", "wayhop")
+				resp, err := client.Do(req)
+				if err != nil {
+					return err
+				}
+				// The status line is the whole answer. Reading the body to the end would download every
+				// rule set in full (megabytes, through the tunnel, up to 12 s each) on every Dashboard or
+				// Routing visit, just to colour a dot.
+				resp.Body.Close()
+				cur.Status = resp.StatusCode
+				cur.OK = resp.StatusCode >= 200 && resp.StatusCode < 400
+				if !cur.OK {
+					cur.Error = "HTTP " + resp.Status
+				}
+				return nil
+			}); err != nil {
 				cur.Error = redactSubscriptionError(err.Error())
-				res[i] = cur
-				return
-			}
-			// The status line is the whole answer. Reading the body to the end would download every
-			// rule set in full (megabytes, through the tunnel, up to 12 s each) on every Dashboard or
-			// Routing visit, just to colour a dot.
-			resp.Body.Close()
-			cur.Status = resp.StatusCode
-			cur.OK = resp.StatusCode >= 200 && resp.StatusCode < 400
-			if !cur.OK {
-				cur.Error = "HTTP " + resp.Status
 			}
 			res[i] = cur
 		}(i, rl.ID, rl.Source)
 	}
 	wg.Wait()
+	namesWhy, namesZones := s.namesOff()
+	namesFix := ""
+	if namesWhy != "" && s.dnsFullOffered(r.Context()) {
+		namesFix = fixDnsmasqFull
+	}
+	for i := range res {
+		res[i].Kept = !res[i].OK && s.holdsRemote(prof.RoutingLists[i])
+		res[i].Own = s.fetchesRemote(prof.RoutingLists[i])
+		if why := listNamesOff(namesWhy, namesZones, res[i].ID); why != "" {
+			// Whatever its source answers, what it names goes past it.
+			res[i].OK, res[i].Kept, res[i].Past, res[i].Error, res[i].Fix = false, false, true, why, namesFix
+		}
+	}
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -1733,137 +1809,33 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 	subID := "" // the subscription a fetched URL was stored as
 	name := ""  // subscription display name, from the server's Profile-Title header (URL path only)
 	hwid := ""  // the x-hwid the fetch sent (URL path only)
+	var eps []model.Endpoint
+	var errs, notes []string
 	if body.URL != "" {
-		u, perr := url.Parse(body.URL)
-		if perr != nil {
-			writeErr(w, http.StatusBadRequest, "bad url: "+redactSubscriptionError(perr.Error()))
+		inner, aerr := importer.AppLink(body.URL)
+		if aerr != nil {
+			writeErr(w, http.StatusBadRequest, aerr.Error())
 			return
 		}
-		if u.Scheme != "http" && u.Scheme != "https" {
-			writeErr(w, http.StatusBadRequest, "subscription url must be an http(s) URL")
-			return
-		}
-		if err := checkHWIDRequest(body.HWIDMode, body.HWID); err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		if code, msg := s.subImportTargetProblem(body.Sub, body.URL); code != 0 {
-			writeErr(w, code, msg)
-			return
-		}
-		cfgNow := s.config()
-		storedID := subImportStoredID(&cfgNow, body.Sub, body.URL)
-		// "new" with a link already stored is that subscription fetched again: with no User-Agent
-		// given it asks the way it is stored to, as a refresh would. So does any import of the link
-		// already stored that says nothing about a User-Agent: it wiped the stored one, and a provider
-		// that answers by it sent every later refresh something else.
-		if userAgent == "" && storedID != "new" && (body.UserAgent == nil || body.Sub != nil && *body.Sub == "new") {
-			if sub := cfgNow.SubByID(storedID); sub != nil && sub.URL == body.URL {
-				userAgent = sub.UserAgent
-			}
-		}
-		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-		defer cancel()
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, body.URL, nil)
+		body.URL = inner
+		got, code, err := s.fetchSubscription(r.Context(), body.URL, body.Sub, body.UserAgent, body.HWIDMode, body.HWID)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, "bad url: "+redactSubscriptionError(err.Error()))
-			return
-		}
-		if hwid, err = s.subscriptionHWID(body.HWIDMode, body.HWID, body.URL, storedID); err != nil {
-			code := http.StatusInternalServerError
-			if errors.Is(err, errStoredHWID) {
-				code = http.StatusBadRequest
-			}
 			writeErr(w, code, err.Error())
 			return
 		}
-		setSubscriptionHeaders(req.Header, userAgent, hwid, s.detectedPlatform())
-		resp, err := s.subscriptionFetchClient().Do(req)
-		if err != nil {
-			writeErr(w, http.StatusBadGateway, "fetch failed: "+redactSubscriptionError(err.Error())) // shown on the page: the link is a credential
-			return
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			writeErr(w, http.StatusBadGateway, subscriptionStatusError(resp.Status, resp.StatusCode, hwid))
-			return
-		}
-		b, rerr := io.ReadAll(io.LimitReader(resp.Body, subscriptionMaxBytes+1))
-		if rerr == nil && len(b) > subscriptionMaxBytes {
-			rerr = fmt.Errorf("the subscription is larger than %d bytes", subscriptionMaxBytes)
-		}
-		if rerr != nil {
-			// A connection dropped mid-body leaves a partial one, and its last link cut short would be
-			// previewed as a connection (the refresh path refuses this the same way).
-			writeErr(w, http.StatusBadGateway, "the subscription download broke off before the end: "+redactSubscriptionError(rerr.Error()))
-			return
-		}
-		text = string(b)
-		name = subscriptionTitle(resp.Header) // "" when the server sends no usable title
-		// Remember the URL so the opt-in periodic refresh (SubscriptionRefreshLoop)
-		// can re-fetch it later and add newly-rotated endpoints. This does NOT enable
-		// refresh (RefreshHours stays untouched — opt-in); it only records the source.
-		// Not while a refresh runs: one of the old link, finishing after the new link is stored, would
-		// merge the old link's servers under an origin no subscription has any more (never pruned) and
-		// report a refresh of the new link that never happened. The delete handler waits the same way.
-		s.subStatus.run.Lock()
-		s.cfgMu.Lock()
-		prevSub, prevMore := s.cfg.Subscription, append([]config.Subscription(nil), s.cfg.MoreSubscriptions...)
-		// The User-Agent and HWID that fetched it are kept with it, so the scheduled refresh asks the
-		// same way. Only here, after the fetch: the HWID belongs to this URL, and a failed import (or
-		// one that never got here) must leave the stored URL asking as before.
-		sub, created, terr := s.subImportTargetLocked(body.Sub, body.URL)
-		if terr != nil {
-			s.cfgMu.Unlock()
-			s.subStatus.run.Unlock()
-			writeErr(w, http.StatusBadRequest, terr.Error())
-			return
-		}
-		if sub.Name == "" && name != "" {
-			sub.Name = cleanSubName(name)
-			created = true // saved below with the rest
-		}
-		subID = config.SubIDOf(*sub)
-		// A NEW subscription removes on refresh what its provider drops (config.Subscription.Prune);
-		// the one already stored keeps the setting it had, which for one imported before the setting
-		// existed is off, and an operator's explicit choice is never overridden.
-		newSub := sub.URL != body.URL && sub.Prune == nil
-		relinked := sub.URL != "" && sub.URL != body.URL // its refresh status was the old link's
-		if newSub || sub.URL != body.URL || sub.UserAgent != userAgent || sub.HWID != hwid {
-			if newSub {
-				on := true
-				sub.Prune = &on
-			}
-			if sub.URL != body.URL {
-				sub.TargetGroup = "" // the group belonged to the old subscription; the panel asks again
-			}
-			sub.URL, sub.UserAgent, sub.HWID = body.URL, userAgent, hwid
-			if err := s.cfg.Save(); err != nil {
-				log.Printf("wayhop: could not persist subscription URL for auto-refresh: %v", err)
-				if created {
-					// A new subscription only in memory would be gone after a restart, its servers
-					// with an origin no subscription has: the import stops here instead.
-					s.cfg.Subscription, s.cfg.MoreSubscriptions = prevSub, prevMore
-					s.cfgMu.Unlock()
-					s.subStatus.run.Unlock()
-					writeErr(w, http.StatusInternalServerError, "the subscription could not be saved: "+err.Error())
-					return
-				}
-			}
-		} else if created {
-			if err := s.cfg.Save(); err != nil {
-				log.Printf("wayhop: could not persist the subscription's name: %v", err)
+		if !got.nothing() {
+			if subID, code, err = s.rememberSubscription(body.URL, body.Sub, got); err != nil {
+				writeErr(w, code, err.Error())
+				return
 			}
 		}
-		s.cfgMu.Unlock()
-		if relinked {
-			s.subStatusFor(s.config(), subID).forget()
-		}
-		s.subStatus.run.Unlock()
+		text, name, hwid, eps, errs, notes = got.text, got.name, got.hwid, got.eps, got.errs, got.notes
 	}
 	// Notes are what an entry carried that its endpoint keeps differently or not at all (a Clash smux
 	// setting sing-box has no field for): said in the preview, where the operator still chooses.
-	eps, errs, notes := importer.ParseSubscriptionNotes(text)
+	if body.URL == "" {
+		eps, errs, notes = importer.ParseSubscriptionNotes(text)
+	}
 	if notes == nil {
 		notes = []string{}
 	}
@@ -1911,6 +1883,157 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 		out["sub"] = subID
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// errSubWebPage is said of a provider's page, a sign-in page or an error page in place of the servers.
+var errSubWebPage = errors.New("the subscription address answered with a web page, not with servers")
+
+// fetchedSubscription is what a subscription's address answered, and how it was asked.
+type fetchedSubscription struct {
+	text, name      string // name from the server's Profile-Title header
+	userAgent, hwid string // sent with the request, and kept with the link for its refreshes
+	eps             []model.Endpoint
+	errs, notes     []string
+}
+
+// nothing reports an answer with no server and no message of the provider in it. It is said and not stored:
+// the address of the provider's page became a subscription whose every refresh fails, or took the place of
+// the working one it was given for.
+func (f fetchedSubscription) nothing() bool {
+	return len(f.eps) == 0 && len(importer.SubscriptionInfoLines(f.text)) == 0
+}
+
+// fetchSubscription downloads the subscription at link as an import does and its refreshes will, and saves
+// nothing. sub is where it is to be stored (handleSubscription's "sub"); a nil userAgent is the stored one.
+// The error comes with its HTTP status and never carries the link, which is a credential.
+func (s *Server) fetchSubscription(ctx context.Context, link string, sub, userAgent *string, hwidMode, hwid string) (fetchedSubscription, int, error) {
+	got := fetchedSubscription{userAgent: strings.TrimSpace(sentOr(userAgent, ""))}
+	u, perr := url.Parse(link)
+	if perr != nil {
+		return got, http.StatusBadRequest, errors.New("bad url: " + redactSubscriptionError(perr.Error()))
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return got, http.StatusBadRequest, errors.New("subscription url must be an http(s) URL")
+	}
+	if err := checkHWIDRequest(hwidMode, hwid); err != nil {
+		return got, http.StatusBadRequest, err
+	}
+	if code, msg := s.subImportTargetProblem(sub, link); code != 0 {
+		return got, code, errors.New(msg)
+	}
+	cfgNow := s.config()
+	storedID := subImportStoredID(&cfgNow, sub, link)
+	// "new" with a link already stored is that subscription fetched again: with no User-Agent
+	// given it asks the way it is stored to, as a refresh would. So does any import of the link
+	// already stored that says nothing about a User-Agent: it wiped the stored one, and a provider
+	// that answers by it sent every later refresh something else.
+	if got.userAgent == "" && storedID != "new" && (userAgent == nil || sub != nil && *sub == "new") {
+		if stored := cfgNow.SubByID(storedID); stored != nil && stored.URL == link {
+			got.userAgent = stored.UserAgent
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, link, nil)
+	if err != nil {
+		return got, http.StatusBadRequest, errors.New("bad url: " + redactSubscriptionError(err.Error()))
+	}
+	if got.hwid, err = s.subscriptionHWID(hwidMode, hwid, link, storedID); err != nil {
+		code := http.StatusInternalServerError
+		if errors.Is(err, errStoredHWID) {
+			code = http.StatusBadRequest
+		}
+		return got, code, err
+	}
+	setSubscriptionHeaders(req.Header, got.userAgent, got.hwid, s.detectedPlatform())
+	resp, err := s.subscriptionFetchClient().Do(req)
+	if err != nil {
+		return got, http.StatusBadGateway, errors.New("fetch failed: " + redactSubscriptionError(err.Error())) // shown on the page: the link is a credential
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return got, http.StatusBadGateway, errors.New(subscriptionStatusError(resp.Status, resp.StatusCode, got.hwid))
+	}
+	b, rerr := io.ReadAll(io.LimitReader(resp.Body, subscriptionMaxBytes+1))
+	if rerr == nil && len(b) > subscriptionMaxBytes {
+		rerr = fmt.Errorf("the subscription is larger than %d bytes", subscriptionMaxBytes)
+	}
+	if rerr != nil {
+		// A connection dropped mid-body leaves a partial one, and its last link cut short would be
+		// previewed as a connection (the refresh path refuses this the same way).
+		return got, http.StatusBadGateway, errors.New("the subscription download broke off before the end: " + redactSubscriptionError(rerr.Error()))
+	}
+	got.text = string(b)
+	got.name = subscriptionTitle(resp.Header) // "" when the server sends no usable title
+	got.eps, got.errs, got.notes = importer.ParseSubscriptionNotes(got.text)
+	if got.nothing() && cidrfeed.LooksLikeHTML(resp.Header.Get("Content-Type"), b) {
+		return got, http.StatusBadGateway, errSubWebPage
+	}
+	return got, 0, nil
+}
+
+// rememberSubscription stores link as the subscription target names, asked the way got was, and returns
+// its id.
+func (s *Server) rememberSubscription(link string, target *string, got fetchedSubscription) (subID string, code int, err error) {
+	// Remember the URL so the opt-in periodic refresh (SubscriptionRefreshLoop)
+	// can re-fetch it later and add newly-rotated endpoints. This does NOT enable
+	// refresh (RefreshHours stays untouched — opt-in); it only records the source.
+	// Not while a refresh runs: one of the old link, finishing after the new link is stored, would
+	// merge the old link's servers under an origin no subscription has any more (never pruned) and
+	// report a refresh of the new link that never happened. The delete handler waits the same way.
+	s.subStatus.run.Lock()
+	s.cfgMu.Lock()
+	prevSub, prevMore := s.cfg.Subscription, append([]config.Subscription(nil), s.cfg.MoreSubscriptions...)
+	// The User-Agent and HWID that fetched it are kept with it, so the scheduled refresh asks the
+	// same way. Only here, after the fetch: the HWID belongs to this URL, and a failed import (or
+	// one that never got here) must leave the stored URL asking as before.
+	sub, created, terr := s.subImportTargetLocked(target, link)
+	if terr != nil {
+		s.cfgMu.Unlock()
+		s.subStatus.run.Unlock()
+		return "", http.StatusBadRequest, terr
+	}
+	if sub.Name == "" && got.name != "" {
+		sub.Name = cleanSubName(got.name)
+		created = true // saved below with the rest
+	}
+	subID = config.SubIDOf(*sub)
+	// A NEW subscription removes on refresh what its provider drops (config.Subscription.Prune);
+	// the one already stored keeps the setting it had, which for one imported before the setting
+	// existed is off, and an operator's explicit choice is never overridden.
+	newSub := sub.URL != link && sub.Prune == nil
+	relinked := sub.URL != "" && sub.URL != link // its refresh status was the old link's
+	if newSub || sub.URL != link || sub.UserAgent != got.userAgent || sub.HWID != got.hwid {
+		if newSub {
+			on := true
+			sub.Prune = &on
+		}
+		if sub.URL != link {
+			sub.TargetGroup = "" // the group belonged to the old subscription; the panel asks again
+		}
+		sub.URL, sub.UserAgent, sub.HWID = link, got.userAgent, got.hwid
+		if err := s.cfg.Save(); err != nil {
+			log.Printf("wayhop: could not persist subscription URL for auto-refresh: %v", err)
+			if created {
+				// A new subscription only in memory would be gone after a restart, its servers
+				// with an origin no subscription has: the import stops here instead.
+				s.cfg.Subscription, s.cfg.MoreSubscriptions = prevSub, prevMore
+				s.cfgMu.Unlock()
+				s.subStatus.run.Unlock()
+				return "", http.StatusInternalServerError, errors.New("the subscription could not be saved: " + err.Error())
+			}
+		}
+	} else if created {
+		if err := s.cfg.Save(); err != nil {
+			log.Printf("wayhop: could not persist the subscription's name: %v", err)
+		}
+	}
+	s.cfgMu.Unlock()
+	if relinked {
+		s.subStatusFor(s.config(), subID).forget()
+	}
+	s.subStatus.run.Unlock()
+	return subID, 0, nil
 }
 
 // subscriptionFetchClient is an http.Client for fetching a user-supplied
@@ -2013,6 +2136,16 @@ func isInternalDialIP(ip net.IP) bool {
 	return false
 }
 
+func init() { netdiag.OwnNetwork = ownNetwork }
+
+// ownNetwork says whether a public ip is this router's or on a network it is attached to.
+func ownNetwork(ip net.IP) bool {
+	if _, own := localAddrs()[normalizeHost(ip.String())]; own {
+		return true
+	}
+	return slices.ContainsFunc(localNets(), func(n *net.IPNet) bool { return n.Contains(ip) })
+}
+
 // blockInternalDial rejects a dial to a loopback/private/link-local/unspecified
 // address, to one of the router's own addresses and to a neighbour on a network the
 // router is attached to. address is host:port with host already resolved to an IP
@@ -2111,12 +2244,12 @@ func (s *Server) bulkImport(ctx context.Context, p model.Profile, incoming []mod
 	for _, e := range eps {
 		have, ok := byID[e.ID]
 		if ok && e.ID != "" && importer.KeptServerKeyPin(e, linkOf[e.ID]) {
-			importNotes = append(importNotes, e.Name+" ("+string(e.Protocol)+"): kept: server public-key pin. Set up "+
+			importNotes = append(importNotes, nameOrID(e.Name, e.ID)+" ("+string(e.Protocol)+"): kept: server public-key pin. Set up "+
 				"Server, the connection form, or an imported sing-box config added it and no share link carries one; if the server's key changed, remove it in the connection's form.")
 		}
 		if ok && e.ID != "" {
 			if cleared := importer.ClearedWireGuardKnobs(*have, e); len(cleared) > 0 {
-				importNotes = append(importNotes, e.Name+" ("+string(e.Protocol)+"): cleared by the re-import: "+
+				importNotes = append(importNotes, nameOrID(e.Name, e.ID)+" ("+string(e.Protocol)+"): cleared by the re-import: "+
 					strings.Join(cleared, ", ")+". The incoming link omits them.")
 			}
 		}
@@ -2146,12 +2279,20 @@ func (s *Server) bulkImport(ctx context.Context, p model.Profile, incoming []mod
 	// Unknown is different and refuses the batch: the host has not finished answering, so disabling
 	// would be a guess in one direction and enabling a guess in the other.
 	gated, notes := make([]string, 0), importNotes
+	hold := &model.Hold{} // what a connection stored off here goes on for later (switchOnHeld)
+	if group != nil {
+		hold.Group, hold.Type = group.Name, group.Type
+	}
+	groupWaits := false
 	extended := generator.CoreIsExtended(s.coreVersion(s.config()))
 	for i := range eps {
 		// Held off in the preview for want of XHTTP, and the core has it now (it was installed, or
 		// identified, since): it goes in on, through the same gate as any other.
-		if eps[i].XHTTPHeld && !eps[i].Enabled && eps[i].UsesXHTTP() && extended {
-			eps[i].Enabled = true
+		if eps[i].XHTTPHeld && !eps[i].Enabled && eps[i].UsesXHTTP() {
+			eps[i].Enabled, eps[i].Held = extended, hold
+		}
+		if eps[i].Held != nil && !eps[i].Enabled && !eps[i].XHTTPHeld {
+			eps[i].Enabled = true // held on the router it comes from, or here before
 		}
 		code, msg := s.gateEndpoint(ctx, eps[i])
 		switch code {
@@ -2161,29 +2302,30 @@ func (s *Server) bulkImport(ctx context.Context, p model.Profile, incoming []mod
 			return fail(http.StatusServiceUnavailable, "this host has not finished reporting what it can run, "+
 				"so this import would be a guess: "+msg)
 		default:
-			eps[i].Enabled = false
+			eps[i].Enabled, eps[i].Held = false, hold
 			if generator.XHTTPNeedsExtended(&eps[i], s.coreVersion(s.config())) {
 				eps[i].HoldXHTTP() // a refresh on sing-box-extended switches it on (model.Endpoint.XHTTPHeld)
 			}
-			gated = append(gated, eps[i].Name+" ("+string(eps[i].Protocol)+"): "+msg)
+			gated = append(gated, nameOrID(eps[i].Name, eps[i].ID)+" ("+string(eps[i].Protocol)+"): "+msg)
 		}
 		// The same holds for an entry that cannot load at all (for example a sing-box openvpn-client
 		// with no certificate). Stored enabled it fails model.Validate, and that blocks every Apply.
 		if eps[i].Enabled {
-			if p := model.EndpointParamProblem(&eps[i]); p != "" {
+			if p := importProblem(&eps[i]); p != "" {
 				eps[i].Enabled = false
-				gated = append(gated, eps[i].Name+" ("+string(eps[i].Protocol)+"): "+p)
+				gated = append(gated, nameOrID(eps[i].Name, eps[i].ID)+" ("+string(eps[i].Protocol)+"): "+p)
 			} else if p := model.RealityKeyProblem(&eps[i]); p != "" {
 				// Reality with no usable key would run as plain TLS against a Reality server.
 				eps[i].Enabled = false
-				gated = append(gated, eps[i].Name+" ("+string(eps[i].Protocol)+"): "+p)
+				gated = append(gated, nameOrID(eps[i].Name, eps[i].ID)+" ("+string(eps[i].Protocol)+"): "+p)
 			}
 		}
 		// Said once, here, and not on every Apply: nothing about it can or need be changed.
 		if generator.ECHConfigOnReality(&eps[i]) {
-			notes = append(notes, eps[i].Name+" ("+string(eps[i].Protocol)+"): "+echOnRealityNote)
+			notes = append(notes, nameOrID(eps[i].Name, eps[i].ID)+" ("+string(eps[i].Protocol)+"): "+echOnRealityNote)
 		}
-		eps[i].SettleXHTTPHeld()
+		eps[i].SettleHolds()
+		groupWaits = groupWaits || group != nil && eps[i].Held != nil
 	}
 	// Persist the whole deduped set in ONE write. A per-endpoint UpsertEndpoint loop rewrites the
 	// entire growing profile and fsyncs once per endpoint — O(N^2) bytes + a multi-minute wmu stall +
@@ -2208,14 +2350,19 @@ func (s *Server) bulkImport(ctx context.Context, p model.Profile, incoming []mod
 		if errors.As(err, &stranded) {
 			return fail(http.StatusConflict, "nothing was imported: "+err.Error())
 		}
+		var refused *store.RefusedError
+		if errors.As(err, &refused) {
+			return fail(http.StatusBadRequest, "nothing was imported: "+err.Error())
+		}
 		return fail(http.StatusInternalServerError, "persist endpoints: "+err.Error())
 	}
 	for range skipped {
 		errs = append(errs, "skipped an endpoint with no id")
 	}
 	// saved is every connection written (added + updated), as before; the three counts say which. ids is
-	// where each entry sent is stored, and group the new group ("" when none of them is switched on).
-	return http.StatusOK, map[string]any{"ids": ids, "group": groupID,
+	// where each entry sent is stored, and group the new group ("" when none of them is switched on;
+	// group_waits then says that it is made once one of them goes on by itself).
+	return http.StatusOK, map[string]any{"ids": ids, "group": groupID, "group_waits": groupWaits && groupID == "",
 		"saved": len(eps) - len(skipped), "added": added - len(skipped),
 		"updated": updated, "unchanged": unchanged, "duplicates": dupes,
 		"errors": errs, "stored_disabled": gated, "notes": notes}
@@ -2489,6 +2636,7 @@ func (s *Server) genOptionsWithPlan(p *model.Profile, c config.Config) (generato
 	// Flow-offload (fast mode only) is baked into the plan at Compile; see pbrCompileOptions.
 	compileOpts := s.pbrCompileOptions(c)
 	compileOpts.NDMPolicies = opts.NDMPolicies
+	compileOpts.Devices = s.openwrtWireGuardDevices(c, p)
 	plan, _, err := pbr.Compile(p, compileOpts)
 	if err != nil {
 		// Fail-safe: never emit a half-hybrid config that excludes CIDRs nothing routes.
@@ -2595,6 +2743,9 @@ func (s *Server) nativeOnlyCached() bool {
 	}
 	gen := s.store.Gen()
 	mode := s.routingMode(s.config())
+	if zone := s.config().NativeFirewallZone; zone != "" {
+		mode += " " + zone // it decides who runs a WireGuard connection (openwrtWireGuardDevices)
+	}
 	s.nativeOnlyMu.Lock()
 	if s.nativeOnlyOK && s.nativeOnlyGen == gen && s.nativeOnlyMode == mode {
 		v := s.nativeOnlyVal

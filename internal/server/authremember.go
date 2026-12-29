@@ -83,10 +83,19 @@ type rememberStore struct {
 	path  func() string
 	now   func() time.Time
 	token func() (string, error)
-	// started is when this store was made, with the monotonic reading of time.Now (redate).
+	write func(path string, b []byte, mode os.FileMode) error
+	// started is when this store was made, with the monotonic reading of time.Now; steady is the time
+	// since then by a clock nobody sets (a variable for tests).
 	started time.Time
-	loaded  bool
-	list    []rememberedBrowser
+	steady  func() time.Duration
+	// ahead is how far the clock had been set since started when it was last looked at (followClock).
+	ahead time.Duration
+	// dated is the records whose dates come from this run's clock; true: Created too.
+	dated  map[string]bool
+	loaded bool
+	list   []rememberedBrowser
+	// behind: the file still names a browser forgotten since, and the next start would let it back in.
+	behind bool
 	// grace is the tokens spent within authRememberGrace, by record: tabs that woke up together send
 	// the same one, and the slowest of them is not a thief.
 	grace map[string]map[string]time.Time
@@ -96,8 +105,10 @@ type rememberStore struct {
 }
 
 func newRememberStore(path func() string, now func() time.Time, token func() (string, error)) *rememberStore {
-	return &rememberStore{path: path, now: now, token: token, started: now(),
-		grace: map[string]map[string]time.Time{}, csrf: map[string]string{}}
+	st := &rememberStore{path: path, now: now, token: token, write: writeFileAtomic, started: now(),
+		dated: map[string]bool{}, grace: map[string]map[string]time.Time{}, csrf: map[string]string{}}
+	st.steady = func() time.Duration { return now().Sub(st.started) }
+	return st
 }
 
 // credentialMark names a stored password without giving anything about it away: the stored form is a
@@ -152,10 +163,10 @@ func (st *rememberStore) load() {
 }
 
 // save writes the file; mu is held. A failure is logged: what is in RAM works until the next restart.
-func (st *rememberStore) save() {
+func (st *rememberStore) save() error {
 	p := st.path()
 	if p == "" {
-		return
+		return nil
 	}
 	var err error
 	if len(st.list) == 0 {
@@ -167,18 +178,81 @@ func (st *rememberStore) save() {
 	} else {
 		var b []byte
 		if b, err = json.Marshal(rememberFile{Version: authRememberFileVersion, Browsers: st.list}); err == nil {
-			err = writeFileAtomic(p, b, 0o600)
+			err = st.write(p, b, 0o600)
 		}
 	}
 	if err != nil {
 		log.Printf("remembered browsers: not saved (they hold until WayHop restarts): %v", err)
+	} else {
+		st.behind = false
 	}
+	return err
+}
+
+// saveWithout is save after a browser was forgotten; mu is held. When the list cannot be written (a full
+// disk), its file goes: it still names that browser, and the next start would let a lost phone back in.
+// The others hold until then, and need the password after it. A disk that turned read-only keeps the
+// file: st.behind says so to the panel, and stillOnDisk tries again.
+func (st *rememberStore) saveWithout() {
+	if st.save() == nil {
+		return
+	}
+	p := st.path()
+	if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Printf("remembered browsers: %v", err)
+		st.behind = true
+		return
+	}
+	st.behind = false
+	atomicfile.SyncDir(filepath.Dir(p))
+}
+
+// stillOnDisk reports whether the next start would let a forgotten browser back in, after one more try
+// at the file.
+func (st *rememberStore) stillOnDisk() bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.behind {
+		st.saveWithout()
+	}
+	return st.behind
 }
 
 // live reports whether b is still good under cred. A clock behind b.Used (a router without a clock
 // chip, before NTP) never expires it.
 func (b rememberedBrowser) live(cred string, now time.Time) bool {
 	return b.Cred == cred && now.Unix() < b.Expires
+}
+
+func (st *rememberStore) noteDated(id string, created bool) {
+	st.dated[id] = st.dated[id] || created
+}
+
+// followClock moves the dates this run gave with a clock that was set since: they say how long ago, and that
+// did not change. Else a browser remembered by a clock months behind (the firmware's build date, until the
+// internet is back) ran out the moment the clock came right. It reports whether any moved; mu is held.
+func (st *rememberStore) followClock(now time.Time) bool {
+	ahead := now.Round(0).Sub(st.started.Round(0)) - st.steady()
+	set := ahead - st.ahead
+	if set.Abs() < panelClockStep {
+		return false
+	}
+	st.ahead = ahead
+	moved := false
+	for i := range st.list {
+		b := &st.list[i]
+		created, ok := st.dated[b.ID]
+		if !ok {
+			continue
+		}
+		if created {
+			b.Created += int64(set / time.Second)
+		}
+		b.Used += int64(set / time.Second)
+		b.Expires += int64(set / time.Second)
+		moved = true
+	}
+	return moved
 }
 
 // redate puts right the records a wrong clock dated; mu is held. A browser remembered before the router
@@ -188,11 +262,11 @@ func (b rememberedBrowser) live(cred string, now time.Time) bool {
 // authRememberSettled of running: until NTP answers it may be the firmware's build date, and then the
 // records are the ones in the right.
 func (st *rememberStore) redate(now time.Time) {
+	changed := st.followClock(now)
 	if now.Before(throughputClockFloor) {
 		return
 	}
 	settled := now.Sub(st.started) >= authRememberSettled
-	changed := false
 	for i := range st.list {
 		b := &st.list[i]
 		if b.Used >= throughputClockFloor.Unix() && (!settled || b.Used <= now.Add(throughputClockSlack).Unix()) {
@@ -200,17 +274,20 @@ func (st *rememberStore) redate(now time.Time) {
 		}
 		if b.Created < throughputClockFloor.Unix() || b.Created > now.Unix() {
 			b.Created = now.Unix()
+			st.noteDated(b.ID, true)
 		}
+		st.noteDated(b.ID, false)
 		b.Used, b.Expires = now.Unix(), now.Add(authRememberFor).Unix()
 		changed = true
 	}
 	if changed {
-		st.save()
+		_ = st.save()
 	}
 }
 
 // dropRAM forgets what is kept in RAM only about record id; mu is held.
 func (st *rememberStore) dropRAM(id string) {
+	delete(st.dated, id)
 	delete(st.grace, id)
 	delete(st.csrf, id)
 }
@@ -254,7 +331,8 @@ func (st *rememberStore) issue(cred, label, ip string, https bool) (id, token st
 		ID: id, Cur: rememberHash(secret), Cred: cred, HTTPS: https, Label: label, IP: ip,
 		Created: now.Unix(), Used: now.Unix(), Expires: now.Add(authRememberFor).Unix(),
 	})
-	st.save()
+	st.noteDated(id, true)
+	_ = st.save()
 	return id, id + "." + secret, nil
 }
 
@@ -283,10 +361,10 @@ func (st *rememberStore) resume(token, cred, ip string, https bool) (id, next st
 	drop := func() {
 		st.dropRAM(id)
 		st.list = slices.Delete(st.list, i, i+1)
-		st.save()
 	}
 	if !b.live(cred, now) {
 		drop()
+		_ = st.save() // a record that ran out opens nothing, saved or not
 		return "", "", false, false
 	}
 	hash := rememberHash(secret)
@@ -318,6 +396,7 @@ func (st *rememberStore) resume(token, cred, ip string, https bool) (id, next st
 		}
 		log.Printf("remembered browsers: an outdated sign-in of %s (last used from %s) came from %s: it is forgotten, the password is needed again", label, b.IP, ip)
 		drop()
+		st.saveWithout()
 		return id, "", false, true
 	}
 	b.Next = append(b.Next, rememberHash(fresh))
@@ -327,8 +406,9 @@ func (st *rememberStore) resume(token, cred, ip string, https bool) (id, next st
 	b.IP = ip
 	if now.Unix() >= b.Used { // a clock that is behind moves nothing back
 		b.Used, b.Expires = now.Unix(), now.Add(authRememberFor).Unix()
+		st.noteDated(id, false)
 	}
-	st.save()
+	_ = st.save()
 	return id, id + "." + fresh, true, false
 }
 
@@ -387,7 +467,7 @@ func (st *rememberStore) forget(drop func(rememberedBrowser) bool) []string {
 		return true
 	})
 	if len(gone) > 0 {
-		st.save()
+		st.saveWithout()
 	}
 	return gone
 }
@@ -431,10 +511,7 @@ func setRememberCookie(w http.ResponseWriter, r *http.Request, token string) {
 	if token == "" {
 		age = -1
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name: rememberCookieName(r), Value: token, Path: rememberCookiePath(r), HttpOnly: true,
-		Secure: requestHTTPS(r), SameSite: http.SameSiteStrictMode, MaxAge: age,
-	})
+	setCookie(w, r, rememberCookieName(r), token, rememberCookiePath(r), age)
 }
 
 // browserLabel names a browser for the list in Settings from its User-Agent: only words from here, so
@@ -544,15 +621,16 @@ func (s *Server) handleRememberedList(w http.ResponseWriter, r *http.Request) {
 		Expires int64  `json:"expires"`
 		Current bool   `json:"current,omitempty"`
 	}
-	out := []view{}
+	out, behind := []view{}, false
 	if s != nil && s.auth != nil && s.auth.configured() {
+		behind = s.auth.remember.stillOnDisk()
 		session, _ := s.auth.sessionForRequest(r, false)
 		for _, b := range s.auth.remember.browsers(credentialMark(s.auth.credentials())) {
 			out = append(out, view{ID: b.ID, Label: b.Label, IP: b.IP, HTTPS: b.HTTPS, Created: b.Created,
 				Used: b.Used, Expires: b.Expires, Current: b.ID == session.Remember})
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"browsers": out})
+	writeJSON(w, http.StatusOK, map[string]any{"browsers": out, "unsaved": behind})
 }
 
 // handleRememberedForget (DELETE /api/auth/remembered/{id}) forgets one browser and ends its sessions.
@@ -609,7 +687,7 @@ func (s *Server) handleForgetThisBrowser(w http.ResponseWriter, r *http.Request)
 	setRememberCookie(w, r, "")
 	if requestHTTPS(r) { // the plain page's too: its cookie comes along, and goes
 		forget(authRememberCookie, false)
-		clearPlainCookie(w, authRememberCookie, authRememberPath)
+		clearPlainCookie(w, r, authRememberCookie, authRememberPath)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"forgotten": n})
 }

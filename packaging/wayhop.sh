@@ -357,6 +357,13 @@ undo_feed() { # an install that did not happen leaves the package manager as it 
   UNDO_FEED=0; UNDO_KEY=""
 }
 
+# What apk was told to keep WayHop at: "file" for a package added from a downloaded .apk (apk writes
+# "wayhop><hash" by itself, and no upgrade touches it), "version" for one somebody named (wayhop=0.6.6).
+kept_at() {
+  [ "$PMK" = apk ] || return 0
+  sed -n -e 's/^wayhop><.*/file/p' -e 's/^wayhop[=<~].*/version/p' "$R/etc/apk/world" 2>/dev/null | head -n 1
+}
+
 refresh_lists() {
   say "Reading the package lists..." "Читаю списки пакетов..."
   # shellcheck disable=SC2086
@@ -548,7 +555,7 @@ dry_plan() {
     has_feed || say "Would add WayHop's signed feed to $PMK: $(feed_url)" "Добавлю в $PMK подписанный источник WayHop: $(feed_url)"
     case "$1:$PMK" in
       install:apk) dp="apk update; apk add wayhop" ;; install:*) dp="opkg update; opkg install wayhop" ;;
-      update:apk) dp="apk update; apk upgrade --force-missing-repositories wayhop" ;; *) dp="opkg update; opkg upgrade wayhop" ;;
+      update:apk) dp="apk update; $([ "$(kept_at)" = file ] && echo "apk add wayhop; ")apk upgrade --force-missing-repositories wayhop" ;; *) dp="opkg update; opkg upgrade wayhop" ;;
     esac
     say "Would run: $dp" "Выполню: $dp"
   elif [ "$WAY" = feed ]; then say "Would take the package from $(feed_url), check it and run: opkg install" "Возьму пакет из $(feed_url), проверю его и выполню: opkg install"
@@ -653,12 +660,20 @@ do_update() {
     feed_failed && explain_pm
     say "Updating WayHop..." "Обновляю WayHop..."
     # apk upgrades nothing while any of the router's package sources is unreachable, unless told so.
-    if [ "$PMK" = apk ]; then quiet apk upgrade --force-missing-repositories wayhop; else quiet opkg upgrade wayhop; fi
+    if [ "$PMK" = apk ]; then
+      [ "$(kept_at)" = file ] && quiet apk add wayhop
+      quiet apk upgrade --force-missing-repositories wayhop
+    else quiet opkg upgrade wayhop; fi
     du_rc=$?
     if [ "$(pkg_version wayhop)" = "$PKG_VER" ]; then
       [ "$du_rc" = 0 ] || explain_pm
       if [ "${VER%%-*}" = "${PKG_VER%%-*}" ]; then
         wake_up || explain_panel
+        if [ "$(kept_at)" = version ]; then
+          tell "WayHop stays at $PKG_VER: this version is fixed in the router's package settings (/etc/apk/world). To get new versions again, run: apk add wayhop" \
+               "WayHop остаётся на $PKG_VER: эта версия закреплена в настройках пакетов роутера (/etc/apk/world). Чтобы снова получать новые версии, выполните: apk add wayhop"
+          return 0
+        fi
         already_newest "$PKG_VER"; return 0
       fi
       # The package is the newest, the running program is another build: an update that was undone, or an

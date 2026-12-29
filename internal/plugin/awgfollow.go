@@ -55,6 +55,7 @@ func (m *Manager) awgFollow(id string, p *proc) {
 type awgSession struct {
 	at    netip.AddrPort
 	shake time.Time
+	rx    int64 // bytes received
 }
 
 // awgSeen returns the reading of p's sessions by the server's public key. It is prepared with m.mu held and
@@ -77,7 +78,7 @@ func (m *Manager) awgSeen(p *proc) func(context.Context) (map[string]awgSession,
 					v[kv.Key] = kv.Value
 				}
 				key, _ := hex.DecodeString(v["public_key"])
-				out[base64.StdEncoding.EncodeToString(key)] = awgSessionOf(v["endpoint"], v["last_handshake_time_sec"])
+				out[base64.StdEncoding.EncodeToString(key)] = awgSessionOf(v["endpoint"], v["last_handshake_time_sec"], v["rx_bytes"])
 			}
 			return out, nil
 		}
@@ -92,14 +93,36 @@ func (m *Manager) awgSeen(p *proc) func(context.Context) (map[string]awgSession,
 		out := map[string]awgSession{}
 		for _, line := range strings.Split(string(dump), "\n")[1:] { // the first is the tunnel's own
 			if f := strings.Split(line, "\t"); len(f) >= 8 { // key, psk, endpoint, allowed IPs, handshake, rx, tx, keepalive
-				out[f[0]] = awgSessionOf(f[2], f[4])
+				out[f[0]] = awgSessionOf(f[2], f[4], f[5])
 			}
 		}
 		return out, nil
 	}
 }
 
-func awgSessionOf(endpoint, shake string) (s awgSession) {
+// LastHandshake is when the AmneziaWG tunnel id last shook hands with a server, zero for never, and how many
+// bytes it has received; false when WayHop's own engine does not run it, or it did not say.
+func (m *Manager) LastHandshake(ctx context.Context, id string) (at time.Time, rx int64, ok bool) {
+	m.mu.Lock()
+	p := m.procs[id]
+	if p == nil || p.iface == "" {
+		m.mu.Unlock()
+		return at, 0, false
+	}
+	look := m.awgSeen(p)
+	m.mu.Unlock()
+	seen, err := look(ctx)
+	for _, s := range seen {
+		rx += s.rx
+		if s.shake.After(at) {
+			at = s.shake
+		}
+	}
+	return at, rx, err == nil && len(seen) != 0
+}
+
+func awgSessionOf(endpoint, shake, rx string) (s awgSession) {
+	s.rx, _ = strconv.ParseInt(rx, 10, 64)
 	if a, err := netip.ParseAddrPort(endpoint); err == nil {
 		s.at = netip.AddrPortFrom(a.Addr().Unmap(), a.Port())
 	}

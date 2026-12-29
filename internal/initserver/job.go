@@ -44,6 +44,7 @@ type Job struct {
 	id       string
 	kind     string
 	serverID string
+	host     string // the server it changes; "" for a job that only reads
 
 	mu      sync.Mutex
 	steps   []Step
@@ -183,10 +184,22 @@ func NewJobManager() *JobManager { return &JobManager{jobs: map[string]*Job{}} }
 
 // New creates and registers a job, returning it for the worker to drive.
 func (m *JobManager) New(kind, serverID string) *Job {
+	j, _ := m.NewOn("", kind, serverID)
+	return j
+}
+
+// NewOn is New for a job that changes the server at host. Two at once would write the same files there, so
+// while one is at work that one is returned as busy and no job is made.
+func (m *JobManager) NewOn(host, kind, serverID string) (job, busy *Job) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	for _, j := range m.jobs {
+		if host != "" && j.host == host && !j.Snapshot().Done {
+			return nil, j
+		}
+	}
 	m.seq++
-	j := &Job{id: "job-" + strconv.Itoa(m.seq), kind: kind, serverID: serverID}
+	j := &Job{id: "job-" + strconv.Itoa(m.seq), kind: kind, serverID: serverID, host: host}
 	m.jobs[j.id] = j
 	m.order = append(m.order, j.id)
 	// Keep memory bounded: evict the genuinely oldest job (by creation order, not
@@ -196,7 +209,7 @@ func (m *JobManager) New(kind, serverID string) *Job {
 		m.order = m.order[1:]
 		delete(m.jobs, old)
 	}
-	return j
+	return j, nil
 }
 
 // Get returns a job by id.

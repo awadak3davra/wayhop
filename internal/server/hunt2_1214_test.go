@@ -52,7 +52,7 @@ func TestSubsReview_BotRefreshAllPartialFailure(t *testing.T) {
 	b.set(multisub_b1)
 	// The backend reports both what was added and the failure; tgbot/maint.go shows both and keeps
 	// the Apply button for what was staged.
-	n, err := (tgBackend{s}).RefreshSubscription(context.Background())
+	n, err := (tgBackend{s}).RefreshSubscription(context.Background(), asOwner(s))
 	if n == 0 || err == nil {
 		t.Errorf("a partial refresh must report both: added %d, err %v", n, err)
 	}
@@ -77,7 +77,7 @@ func TestSubsReview_BotDeadlinePoisonsOtherStatus(t *testing.T) {
 	s.cfg.MoreSubscriptions = []config.Subscription{{ID: "sub-bbbbbb", Name: "B", URL: fine.URL, RefreshHours: 24}}
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
-	_, err := (tgBackend{s}).RefreshSubscription(ctx)
+	_, err := (tgBackend{s}).RefreshSubscription(ctx, asOwner(s))
 	c := s.config()
 	_, _, bErr := s.subStatusFor(c, "sub-bbbbbb").snapshot()
 	t.Logf("bot err %v; B's recorded last error %q", err, bErr)

@@ -760,11 +760,13 @@ if [ -n "$MISSING" ] && command -v opkg >/dev/null 2>&1; then
   fi
 fi
 
-# nftables: needed for the hybrid kernel PBR mode (optional — sing-box TUN mode works without it).
+# nftables: the kernel plane of Fast and Hybrid on Linux routers. KeeneticOS has none, and WayHop uses ipset and
+# iptables there; what it needs besides is dnsmasq, for lists of site names.
 if command -v nft >/dev/null 2>&1; then
   ok "nft:      $(nft --version 2>/dev/null | head -1)"
 elif [ "$PLATFORM" = keenetic ]; then
-  info "nft:      not present -- expected on KeeneticOS (Fast/Hybrid modes need nftables; use native Mixed mode or the optional sing-box TUN compatibility mode)"
+  ok "nft:      not needed on KeeneticOS (Fast and Hybrid use ipset and iptables there)"
+  if command -v dnsmasq >/dev/null 2>&1; then ok "dnsmasq present"; else info "dnsmasq:  not found (lists of site names need it as the router's DNS; lists of addresses work without it. Steps: https://github.com/awadak3davra/wayhop/blob/main/docs/INSTALL_SIMPLE.md)"; fi
 else
   info "nft:      not found (install nftables for hybrid PBR mode; sing-box TUN mode works without it)"
 fi
@@ -880,6 +882,11 @@ UPGRADE=0
 if [ -x "$INITD/S99wayhop" ] || [ -x /opt/sbin/wayhop ]; then
   UPGRADE=1
   ok "existing WayHop install detected -- this will upgrade it in place"
+fi
+
+# A settings file lost to a power cut comes back from WayHop's own copy, the panel's password with it.
+if [ ! -s "$ETC/config.json" ] && [ -s "$ETC/config.json.good" ]; then
+  cp -p "$ETC/config.json.good" "$ETC/config.json" && sync && ok "config.json was lost; its copy took its place"
 fi
 
 # 4a'. Port persistence: adopt the port the existing config already listens on UNLESS the user

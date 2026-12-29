@@ -53,6 +53,7 @@ func TestTickDerivesGroupHistoryFromMembers(t *testing.T) {
 		},
 	}
 	m := NewMonitor(cl, health_newStore(t, p), nil, false)
+	askAll(m)
 
 	for i := 0; i < healthWindow; i++ {
 		m.tick(context.Background())

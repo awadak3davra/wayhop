@@ -57,7 +57,7 @@ func TestUpsertRoutingListRefusesABadFeedSource(t *testing.T) {
 
 // U-B1: garbage manual entries were stored and emitted as domain suffixes, duplicates kept.
 func TestUpsertRoutingListRefusesGarbageEntriesAndDropsDuplicates(t *testing.T) {
-	for _, bad := range []string{"foo bar", "999.999.999.999", "300.1.1.1", "*.wild.example", "a..b", "-bad-.com", "not a domain!!", "2001:db8::zz"} {
+	for _, bad := range []string{"foo bar", "999.999.999.999", "300.1.1.1", "wild.*", "a..b", "-bad-.com", "not a domain!!", "2001:db8::zz"} {
 		s, _ := sharehandlers_server(t)
 		w := postRoutingList(s, `{"id":"l","name":"L","manual":["a.a","`+bad+`"],"outbound":"direct","enabled":true}`)
 		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), bad) {
@@ -65,12 +65,12 @@ func TestUpsertRoutingListRefusesGarbageEntriesAndDropsDuplicates(t *testing.T) 
 		}
 	}
 	s, _ := sharehandlers_server(t)
-	w := postRoutingList(s, `{"id":"l","name":"L","manual":["example.com","пример.рф",".sub.example.org","intranet","192.0.2.1","2001:db8::1","192.0.2.0/24","# note","example.com"," EXAMPLE.COM","xn--e1afmkfd.xn--p1ai"],"outbound":"direct","enabled":true}`)
+	w := postRoutingList(s, `{"id":"l","name":"L","manual":["example.com","пример.рф",".sub.example.org","intranet","192.0.2.1","2001:db8::1","192.0.2.0/24","# note","example.com"," EXAMPLE.COM","xn--e1afmkfd.xn--p1ai","*.wild.example"],"outbound":"direct","enabled":true}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("good entries = %d (%s), want 200", w.Code, w.Body)
 	}
 	got := s.store.Profile().RoutingLists[0].Manual
-	want := []string{"example.com", "пример.рф", ".sub.example.org", "intranet", "192.0.2.1", "2001:db8::1", "192.0.2.0/24", "# note", "xn--e1afmkfd.xn--p1ai"}
+	want := []string{"example.com", "пример.рф", ".sub.example.org", "intranet", "192.0.2.1", "2001:db8::1", "192.0.2.0/24", "# note", "xn--e1afmkfd.xn--p1ai", "wild.example"}
 	if strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Errorf("stored %q, want %q", got, want)
 	}
@@ -115,5 +115,20 @@ func TestUpsertGroupRefusesADuplicateName(t *testing.T) {
 	}
 	if w := post(`{"id":"dup","name":"Other","type":"urltest","members":["direct"],"interval":0}`); w.Code != http.StatusOK {
 		t.Errorf("an unchanged stored duplicate = %d (%s), want 200", w.Code, w.Body)
+	}
+}
+
+func TestUpsertRuleTakesNoValueThatMatchesNothing(t *testing.T) {
+	s := dnsSeed(t)
+	if w := profilehandlers_post(s.handleUpsertRule, `{"id":"r","outbound":"nl","port":[443,0]}`); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "port 0 ") {
+		t.Errorf("port 0 = %d %s", w.Code, w.Body)
+	}
+	if w := profilehandlers_post(s.handleUpsertRule, `{"id":"r","outbound":"nl","source_port":[null]}`); w.Code != http.StatusBadRequest {
+		t.Errorf("source_port null = %d %s", w.Code, w.Body)
+	}
+	w := profilehandlers_post(s.handleUpsertRule, `{"id":"r","outbound":"nl","source_iface":[" br-lan "],"port":[443]}`)
+	p := s.store.Profile()
+	if w.Code != http.StatusOK || len(p.Rules) != 1 || p.Rules[0].SourceIface[0] != "br-lan" {
+		t.Errorf("%d %s, stored %+v", w.Code, w.Body, p.Rules)
 	}
 }

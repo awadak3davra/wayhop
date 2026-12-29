@@ -1,6 +1,8 @@
 package generator
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 
 	"wayhop/internal/model"
@@ -116,8 +118,76 @@ func TestSplitDomainsIPsLeavesOutASlashEntryThatIsNoPrefix(t *testing.T) {
 	if len(ips) != 2 || ips[0] != "192.0.2.0/24" || ips[1] != "192.0.2.7/32" {
 		t.Errorf("ips = %v, want the prefix and the address", ips)
 	}
+	// A dot in front is the subdomains alone to the core; to a list, as in the kernel plane, it is the site
+	// with them. A lone dot is dropped: an empty suffix matches every name.
+	if domains, _ = splitDomainsIPs([]string{".example.com", "."}); len(domains) != 1 || domains[0] != "example.com" {
+		t.Errorf("domains = %q, want example.com", domains)
+	}
 	p := &model.Profile{RoutingLists: []model.RoutingList{{ID: "r", Enabled: true, Outbound: "direct", Manual: []string{"10.0.0.0/99"}}}}
 	if sets, rules := routingFrom(p, false, ""); len(sets) != 0 || len(rules) != 0 {
 		t.Errorf("a list of one unreadable entry gave sets=%v rules=%v, want none", sets, rules)
+	}
+}
+
+// sing-box compares a rule's name with the lower-case xn-- form a query and a TLS hello carry, letter by
+// letter: "Example.com" as a phone types it, or "пример.рф", matched nothing and the site went past the VPN.
+func TestNamesReachTheCoreAsDNSCarriesThem(t *testing.T) {
+	d, ips := splitDomainsIPs([]string{"Example.com", "example.org.", ".Dot.example", "*.Star.example", "Пример.рф", "::ffff:192.0.2.1", "10.0.0.0/08"})
+	if got, want := strings.Join(d, " "), "example.com example.org dot.example star.example xn--e1afmkfd.xn--p1ai"; got != want {
+		t.Errorf("a list's names: %s, want %s", got, want)
+	}
+	if got := strings.Join(ips, " "); got != "192.0.2.1/32" { // the core refuses its whole config over "/08"
+		t.Errorf("a list's addresses: %s", got)
+	}
+	p := &model.Profile{
+		Endpoints: []model.Endpoint{{ID: "v", Name: "v", Engine: model.EngineSingBox, Protocol: "trojan", Enabled: true, Server: "203.0.113.9", Port: 443, Params: map[string]any{"password": "x"}}},
+		Rules:     []model.Rule{{ID: "r", Domain: []string{"Кино.рф"}, DomainSuffix: []string{".Example.NET."}, Outbound: "v"}},
+		DNS: &model.DNSSettings{Enabled: true, Servers: []model.DNSServer{{Tag: "d", Type: "udp", Server: "192.0.2.53", Enabled: true}}, Final: "d",
+			Rules: []model.DNSRule{{ID: "q", Domain: []string{"Кино.рф"}, DomainSuffix: []string{".Example.NET."}, Server: "d"}}},
+	}
+	r, err := Generate(p, Options{MixedPort: 2080, CoreVersion: "1.13.13"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, part := range []string{"route", "dns"} {
+		b, _ := json.Marshal(r.Config[part])
+		for _, want := range []string{`"domain":["xn--h1adke.xn--p1ai"]`, `"domain_suffix":[".example.net"]`} {
+			if !strings.Contains(string(b), want) {
+				t.Errorf("%s has no %s: %s", part, want, b)
+			}
+		}
+	}
+}
+
+// One value the core cannot read and it refuses its whole config; one it reads otherwise matches nothing.
+func TestOddRuleAndDNSValuesReachTheCoreInItsOwnForm(t *testing.T) {
+	p := &model.Profile{
+		Endpoints: []model.Endpoint{{ID: "v", Name: "v", Engine: model.EngineSingBox, Protocol: "trojan", Enabled: true, Server: "203.0.113.9", Port: 443, Params: map[string]any{"password": "x"}}},
+		Rules: []model.Rule{{ID: "r", IPCIDR: []string{" 192.0.2.1 ", "::ffff:198.51.100.0/120", "::ffff:0.0.0.0/96", "2001:db8::/32"}, SourceIPCIDR: []string{"::ffff:192.0.2.7"},
+			GeoSite: []string{"Google", "geosite:youtube", "geosite-google.srs", "geosite"}, GeoIP: []string{"GeoIP:RU"}, Outbound: "v"}},
+		RoutingLists: []model.RoutingList{{ID: "l", Name: "l", Enabled: true, Outbound: "v", Source: "https://lists.example/a.srs", RefreshHours: 1 << 40, ScopeMode: "only", ScopeGroups: []string{"d"}}},
+		DeviceGroups: []model.DeviceGroup{{ID: "d", Name: "d", Members: []model.DeviceMember{{IP: "::ffff:192.0.2.9"}}}},
+		DNS: &model.DNSSettings{Enabled: true, Final: "d", Servers: []model.DNSServer{{Tag: "d", Type: "https", Server: " [2001:db8::53] ", Path: "/a%", SNI: "Пример.рф", Enabled: true}},
+			Rules: []model.DNSRule{{ID: "q", Domain: []string{"a.example"}, QueryType: []string{"28", "HTTPS", " "}, Server: "d"}}},
+	}
+	r, err := Generate(p, Options{MixedPort: 2080, CoreVersion: "1.13.13"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal(r.Config)
+	for _, want := range []string{`"ip_cidr":["192.0.2.1","198.51.100.0/24","0.0.0.0/0","2001:db8::/32"]`, `"source_ip_cidr":["192.0.2.7"]`, `"source_ip_cidr":["192.0.2.9"]`,
+		`/geosite-google.srs"`, `/geosite-youtube.srs"`, `/geosite-geosite.srs"`, `/geoip-ru.srs"`, `"update_interval":"8760h"`,
+		`"query_type":[28,"HTTPS"]`, `"server":"2001:db8::53"`, `"path":"/a%25"`, `"server_name":"xn--e1afmkfd.xn--p1ai"`} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("no %s in %s", want, b)
+		}
+	}
+	if strings.Count(string(b), `/geosite-google.srs"`) != 1 || strings.Contains(string(b), ".srs.srs") {
+		t.Error("one category written two ways is downloaded twice")
+	}
+	for in, want := range map[string]string{"geosite:": "geosite:", "GeoIP-DE": "de", "geositely": "geositely", " Google.SRS ": "google"} {
+		if got := geoName(in); got != want {
+			t.Errorf("geoName(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"net"
 	"net/netip"
 	"slices"
@@ -126,17 +127,58 @@ func openwrtResolverBindings(prof *model.Profile, native *nativeplan.Plan) map[s
 }
 
 // openwrtReviewBindings is openwrtResolverBindings before a native plan is compiled, for who asks
-// whether one will need the core at all: a plain WireGuard connection (engine sing-box, what an imported
-// .conf becomes) gets a device of the router's own there (compileOpenWrtNativeEndpoint), under
-// netvpn.InterfaceName. Read as sing-box's, a resolver through it kept a router without sing-box from
-// switching routing on.
-func openwrtReviewBindings(prof *model.Profile) map[string]string {
+// whether one will need the core at all: devices are the plain WireGuard connections the router will run
+// itself (openwrtWireGuardDevices). Read as sing-box's, a resolver through one kept a router without
+// sing-box from switching routing on.
+func openwrtReviewBindings(prof *model.Profile, devices map[string]string) map[string]string {
 	out := openwrtResolverBindings(prof, nil)
+	for id, device := range devices {
+		if out[id] == "" {
+			out[id] = device
+		}
+	}
+	return out
+}
+
+func plainWireGuard(e *model.Endpoint) bool {
+	return e.Enabled && e.Engine == model.EngineSingBox && e.Protocol == model.ProtoWireGuard && !e.IsExternal()
+}
+
+// openwrtWireGuardDevices is, by connection, the interface OpenWrt runs each enabled plain WireGuard
+// connection on once cfg is applied: what nativeKernelDevices reads from the compiled plan, for a review,
+// which has none. A connection left out is sing-box's to carry.
+func (s *Server) openwrtWireGuardDevices(cfg config.Config, prof *model.Profile) map[string]string {
+	if prof == nil || cfg.Demo || cfg.NativeFirewallZone == "" || s.detectedPlatform() != platform.OpenWrt ||
+		!slices.ContainsFunc(prof.Endpoints, func(e model.Endpoint) bool { return plainWireGuard(&e) }) || s.tunnelZoneGone(cfg.NativeFirewallZone) {
+		return nil
+	}
+	set := s.capabilitySet(context.Background(), false)
+	out := map[string]string{}
 	for i := range prof.Endpoints {
-		e := &prof.Endpoints[i]
-		if out[e.ID] == "" && e.Enabled && e.Engine == model.EngineSingBox && e.Protocol == model.ProtoWireGuard && e.OwnsResource() {
+		if e := &prof.Endpoints[i]; plainWireGuard(e) && nativeplan.OpenWrtMakesWireGuard(*e, set) {
 			out[e.ID] = netvpn.InterfaceName(*e)
 		}
 	}
 	return out
+}
+
+// openwrtCoreWireGuard names the enabled WireGuard connections sing-box has to run there. The generic
+// predicates count WireGuard as the router's own: with no firewall zone named the review called such a
+// configuration free of sing-box, and the Apply then failed for want of it.
+func openwrtCoreWireGuard(prof *model.Profile, devices map[string]string) []string {
+	var out []string
+	for i := range prof.Endpoints {
+		if e := &prof.Endpoints[i]; plainWireGuard(e) && devices[e.ID] == "" {
+			out = append(out, endpointName(prof, e.ID))
+		}
+	}
+	return out
+}
+
+// reviewKernelDevices is pbr.Options.Devices for a review of prof, on either platform.
+func (s *Server) reviewKernelDevices(cfg config.Config, prof *model.Profile) map[string]string {
+	if s.detectedPlatform() == platform.Keenetic {
+		return s.reviewKeeneticDevices(prof)
+	}
+	return s.openwrtWireGuardDevices(cfg, prof)
 }

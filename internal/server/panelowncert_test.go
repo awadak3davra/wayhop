@@ -373,3 +373,37 @@ func TestPanelOwnCertLeavesOtherSettingsAlone(t *testing.T) {
 		}
 	}
 }
+
+// Room for the pair and none for the setting: the upload is refused, and the private key does not stay on
+// the router. A pair in service stays when the next one is refused.
+func TestPanelOwnCertRefusedLeavesNoKey(t *testing.T) {
+	good := goodOwnPair(t)
+	for _, inService := range []bool{false, true} {
+		s, dir := ownTestServer(t, nil)
+		certPath, keyPath := s.panelOwnPaths()
+		if inService {
+			if w := putOwn(s, good.cert, good.key); w.Code != http.StatusOK {
+				t.Fatalf("PUT answered %d %s", w.Code, w.Body.String())
+			}
+		}
+		conf := filepath.Join(dir, "config.json")
+		if err := os.Remove(conf); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(conf, "in-the-way"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		next := goodOwnPair(t)
+		if w := putOwn(s, next.cert, next.key); w.Code != http.StatusInternalServerError {
+			t.Fatalf("PUT without a place for the setting answered %d %s", w.Code, w.Body.String())
+		}
+		for _, p := range []string{certPath, keyPath} {
+			if _, err := os.Stat(p); inService != (err == nil) {
+				t.Errorf("in service before: %v, %s after the refusal: %v", inService, filepath.Base(p), err)
+			}
+		}
+		if on := s.config().PanelTLS != nil; on != inService {
+			t.Errorf("HTTPS is on: %v, was %v", on, inService)
+		}
+	}
+}

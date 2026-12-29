@@ -152,8 +152,11 @@ type Health struct {
 	Backup []string `json:"backup_urls,omitempty"`
 	// DataCheck asks more of a group's member than an answer: that it carries data (server/datacheck.go).
 	DataCheck bool `json:"data_check,omitempty"`
-	Interval  int  `json:"interval,omitempty"`  // seconds
-	Tolerance int  `json:"tolerance,omitempty"` // ms
+	// Interval is how often a member in reserve is checked, in seconds. The one in use is checked on
+	// every tick of the monitor whatever it says; 0, and the 60 every dialog of the panel writes,
+	// leave it to the monitor (internal/health/spare.go).
+	Interval  int `json:"interval,omitempty"`
+	Tolerance int `json:"tolerance,omitempty"` // ms
 	// FailCycles is how many consecutive probe cycles without a success make the group's elected
 	// member dead on the kernel plane (a link that is down is dead at once). 0 = the default (3);
 	// valid 1..MaxFailCycles.
@@ -346,6 +349,17 @@ type Endpoint struct {
 	// mark and is left alone. Cleared once the endpoint is on or no longer XHTTP. omitempty, so an
 	// existing profile stays byte-identical.
 	XHTTPHeld bool `json:"xhttp_held,omitempty"`
+	// Held marks an endpoint WayHop itself stored switched off because this router could not run it then
+	// (sing-box missing, say). It goes on by itself once the router can (switchOnHeld in server); one the
+	// operator switched off carries no mark. omitempty, so an existing profile stays byte-identical.
+	Held *Hold `json:"held,omitempty"`
+}
+
+// Hold is what a held endpoint was meant for: Group is the name of the group it was imported into and Type
+// that group's type, for the group to be made with the first of them to go on. Empty when none was asked for.
+type Hold struct {
+	Group string    `json:"group,omitempty"`
+	Type  GroupType `json:"type,omitempty"`
 }
 
 // ElectionMode selects the measurements an automatic election optimizes for.

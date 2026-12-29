@@ -56,7 +56,9 @@ func (s *Server) openwrtPlaneFindings(ctx context.Context, cfg config.Config, pr
 	if mode != "hybrid" && mode != "fast" {
 		return nil
 	}
-	plan, _, err := pbr.Compile(prof, s.pbrCompileOptions(cfg))
+	opts := s.pbrCompileOptions(cfg)
+	opts.Devices = s.openwrtWireGuardDevices(cfg, prof)
+	plan, _, err := pbr.Compile(prof, opts)
 	if err != nil || plan == nil {
 		return nil
 	}

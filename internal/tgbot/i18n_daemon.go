@@ -73,9 +73,15 @@ var daemonText = map[string][2]string{
 	"Apply a config with at least one routing list to activate the kernel policy plane.": {
 		"Примените конфигурацию хотя бы с одним списком маршрутизации, чтобы включить правила маршрутизации в ядре.",
 		"Застосуйте конфігурацію хоча б з одним списком маршрутизації, щоб увімкнути правила маршрутизації в ядрі."},
-	"Switch routing mode to tun or mixed — those route entirely through the sing-box TUN and need no kernel plane.": {
-		"Переключите режим маршрутизации на tun или mixed — они идут целиком через TUN sing-box и не требуют правил в ядре.",
-		"Перемкніть режим маршрутизації на tun або mixed — вони йдуть повністю через TUN sing-box і не потребують правил у ядрі."},
+	"Install nftables support, or use \"tun\" routing.": {
+		"Установите поддержку nftables или используйте маршрутизацию «tun».",
+		"Встановіть підтримку nftables або використовуйте маршрутизацію «tun»."},
+	"In this mode devices at home do not use your lists and tunnels. Only apps set up to use the router's proxy do.": {
+		"В этом режиме домашние устройства не пользуются вашими списками и туннелями. Ими пользуются только приложения, в которых указан прокси роутера.",
+		"У цьому режимі домашні пристрої не користуються вашими списками й тунелями. Ними користуються лише застосунки, у яких указано проксі роутера."},
+	"If you do not want that, choose another routing mode in Settings.": {
+		"Если это не то, что нужно, выберите другой режим маршрутизации в «Настройках».",
+		"Якщо ви цього не хочете, виберіть інший режим маршрутизації в «Налаштуваннях»."},
 	"Apply a config with at least one routing list to activate kernel PBR.": {
 		"Примените конфигурацию хотя бы с одним списком маршрутизации, чтобы активировать PBR ядра.",
 		"Застосуйте конфігурацію хоча б з одним списком маршрутизації, щоб активувати PBR ядра."},
@@ -106,6 +112,48 @@ var daemonText = map[string][2]string{
 	"WayHop couldn't re-fetch your subscription, so it may be missing servers your provider rotated in. Check the subscription URL is reachable from the router (the DNS/reachability diagnostics help) or re-import it.": {
 		"WayHop не смог заново загрузить подписку, так что в ней может не быть серверов, которые провайдер добавил с тех пор. Проверьте, что адрес подписки доступен с роутера (помогут проверки DNS и доступности), или импортируйте её заново.",
 		"WayHop не зміг заново завантажити підписку, тож у ній може не бути серверів, які провайдер додав відтоді. Перевірте, що адреса підписки доступна з роутера (допоможуть перевірки DNS і доступності), або імпортуйте її заново."},
+	"this connection is switched off: switch it on first": {
+		"это подключение выключено: сначала включите его",
+		"це підключення вимкнено: спершу увімкніть його"},
+	"a name is 1 to 64 characters on one line": {
+		"имя — от 1 до 64 знаков в одну строку",
+		"назва — від 1 до 64 знаків в один рядок"},
+	"a list needs a name and at least one site": {
+		"списку нужны имя и хотя бы один сайт",
+		"списку потрібні назва і хоча б один сайт"},
+	"this list is already added": {
+		"этот список уже добавлен",
+		"цей список уже додано"},
+	"this list needs sing-box, which is not installed: add it on the Components page first": {
+		"этому списку нужен sing-box, а он не установлен: сначала добавьте его в «Компонентах»",
+		"цьому списку потрібен sing-box, а його не встановлено: спершу додайте його в «Компонентах»"},
+	"The list is saved; its source did not answer and is asked again later.": {
+		"Список сохранён; его источник не ответил, WayHop спросит его позже.",
+		"Список збережено; його джерело не відповіло, WayHop запитає його пізніше."},
+	"a rule on the Routing page sends this site elsewhere, and rules come before lists: change it there": {
+		"этот сайт уже направляет правило со страницы «Маршрутизация», а правила важнее списков: измените его там",
+		"цей сайт уже спрямовує правило зі сторінки «Маршрутизація», а правила важливіші за списки: змініть його там"},
+	"the subscription address answered with a web page, not with servers": {
+		"по этому адресу открывается веб-страница, а не список серверов: скопируйте на ней ссылку на подписку и пришлите её",
+		"за цією адресою відкривається вебсторінка, а не список серверів: скопіюйте на ній посилання на підписку і надішліть його"},
+	"this link is encrypted for one app only: ask the provider for the subscription address itself, which starts with https://": {
+		"эта ссылка зашифрована для одного приложения: попросите у провайдера сам адрес подписки, он начинается с https://",
+		"це посилання зашифроване для одного застосунку: попросіть у провайдера саму адресу підписки, вона починається з https://"},
+	"the subscription has no connections": {
+		"в подписке нет подключений",
+		"у підписці немає підключень"},
+	"the file has no connections": {
+		"в файле нет подключений",
+		"у файлі немає підключень"},
+	"the file has several connections, and one can only be updated from one": {
+		"в файле несколько подключений, а обновить одно можно только из одного",
+		"у файлі кілька підключень, а оновити одне можна лише з одного"},
+	"the router's package manager installed this: update it there": {
+		"это установил менеджер пакетов роутера: обновляйте там же",
+		"це встановив менеджер пакетів роутера: оновлюйте там само"},
+	"the router refused the request": {
+		"роутер отказал в запросе",
+		"роутер відмовив у запиті"},
 }
 
 // daemonPattern is a sentence of the router's with a number or a name in it: the router's own
@@ -118,6 +166,8 @@ type daemonPattern struct {
 }
 
 var daemonPatterns = []daemonPattern{
+	{"line %d (%s): %s", regexp.MustCompile(`^line (\d+) \(.*?\): .+$`),
+		"строка %s — не подключение", "рядок %s — не підключення"},
 	{"clock is off by ", regexp.MustCompile(`^clock is off by (.+)$`),
 		"часы сбиты на %s", "годинник збився на %s"},
 	{"clock is wrong by ", regexp.MustCompile(`^clock is wrong by (.+)$`),
@@ -174,7 +224,10 @@ func daemonIn(lang, s string) string {
 // rest in the panel's words for them, or as they came.
 func errorText(v view, err error) string {
 	var de *DaemonError
+	var used *InUseError
 	switch {
+	case errors.As(err, &used):
+		return v.inUse(used)
 	case errors.Is(err, ErrReviewChanged):
 		return v.t("mt.apply.changed")
 	case errors.As(err, &de) && de.Remedy != "":

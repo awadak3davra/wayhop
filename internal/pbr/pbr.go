@@ -532,7 +532,8 @@ func KernelIface(e *model.Endpoint) string { return kernelIface(e) }
 // for an endpoint wins even when KernelIface derives none: KeeneticOS creates a plain WireGuard
 // endpoint (engine sing-box, what an imported .conf becomes) natively as nwgN, and taking it for a
 // proxy gave its lists no zone while no core ran either, so their traffic left by the WAN (OPUS-D22).
-// Only the KeeneticOS native plan fills devices, so elsewhere the kernel/proxy partition is as before.
+// OpenWrt makes one too, under the name derived for WayHop's own devices, once a firewall zone is named
+// for it. Without devices the partition is by engine alone.
 func KernelDevice(e *model.Endpoint, devices map[string]string) string {
 	derived := kernelIface(e)
 	if derived == "" && e.Protocol != model.ProtoWireGuard {
@@ -1768,7 +1769,7 @@ func notInName(r rune) bool {
 	return r <= ' ' || r == 0x7f || strings.ContainsRune("#!/,=\"'\\;", r) || unicode.IsSpace(r) || unicode.IsControl(r)
 }
 
-// normalizeDomains lowercases, trims, de-dups, and drops obvious non-domain noise (comments,
+// normalizeDomains writes names as DNS carries them (util.DNSName), de-dups, and drops obvious non-domain noise (comments,
 // entries with spaces, leading wildcards) from the non-IP entries of a list, producing the
 // domain set for a dnsmasq `ipset=` directive. dnsmasq matches a domain and every subdomain,
 // so a leading "*." / "." is stripped (youtube.com already covers www.youtube.com).
@@ -1776,8 +1777,7 @@ func normalizeDomains(in []string) []string {
 	seen := map[string]bool{}
 	var out []string
 	for _, s := range in {
-		s = strings.ToLower(strings.TrimSpace(s))
-		s = strings.TrimPrefix(s, "*.")
+		s = strings.TrimPrefix(util.DNSName(s), "*.")
 		s = strings.TrimPrefix(s, ".")
 		if s == "" || strings.ContainsFunc(s, notInName) || !strings.Contains(s, ".") {
 			continue
@@ -1798,8 +1798,7 @@ func SingleLabelNames(in []string) []string {
 	seen := map[string]bool{}
 	var out []string
 	for _, s := range in {
-		s = strings.ToLower(strings.TrimSpace(s))
-		s = strings.TrimPrefix(s, "*.")
+		s = strings.TrimPrefix(util.DNSName(s), "*.")
 		s = strings.TrimPrefix(s, ".")
 		if s == "" || strings.ContainsAny(s, " \t#!/.:") || seen[s] {
 			continue

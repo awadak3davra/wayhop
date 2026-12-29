@@ -112,7 +112,7 @@ func TestSourceRuleCheck(t *testing.T) {
 	if err := s.store.UpsertEndpoint(model.Endpoint{ID: "tunnel-a", Engine: model.EngineExternal, Server: "198.51.100.20", Enabled: true, Params: map[string]any{"interface": "awg1"}}); err != nil {
 		t.Fatalf("UpsertEndpoint: %v", err)
 	}
-	if err := s.store.UpsertRule(model.Rule{ID: "r", SourceIface: []string{"zzz-nonexistent-iface-99"}, IPCIDR: []string{"8.8.8.0/24"}, Outbound: "tunnel-a"}); err != nil {
+	if err := s.store.UpsertRule(model.Rule{ID: "r", SourceIface: []string{"zzz-none-99"}, IPCIDR: []string{"8.8.8.0/24"}, Outbound: "tunnel-a"}); err != nil {
 		t.Fatalf("UpsertRule: %v", err)
 	}
 	got := s.sourceRuleCheck(context.Background())

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -18,12 +19,12 @@ func TestSupportBundle_HidesServersInIDsAndNames(t *testing.T) {
 		{ID: "amneziawg-my-home-example-test-51820", Name: "Home (My-Home.example.test)", Server: "my-home.example.test", Port: 51820},
 		{ID: "trojan-vpn-443", Name: "vpnfan", Server: "vpn", Port: 443, TLS: &model.TLS{SNI: "front.example.test"}},
 	} {
-		e.Engine, e.Enabled = model.EngineSingBox, true
+		e.Engine, e.Protocol = model.EngineSingBox, model.Protocol(e.ID[:strings.IndexByte(e.ID, '-')]) // switched off: they have no keys
 		if err := s.store.UpsertEndpoint(e); err != nil {
 			t.Fatal(err)
 		}
 	}
-	b := s.buildSupportBundle()
+	b := s.buildSupportBundle(context.Background(), nil)
 	js, err := json.Marshal(b)
 	if err != nil {
 		t.Fatal(err)

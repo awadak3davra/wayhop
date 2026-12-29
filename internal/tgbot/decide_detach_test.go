@@ -22,8 +22,8 @@ func (s slowDecision) run(ctx context.Context) error {
 	return ctx.Err()
 }
 
-func (s slowDecision) ConfirmApply(ctx context.Context, _ string) error  { return s.run(ctx) }
-func (s slowDecision) RollbackApply(ctx context.Context, _ string) error { return s.run(ctx) }
+func (s slowDecision) ConfirmApply(ctx context.Context, _ Actor, _ string) error  { return s.run(ctx) }
+func (s slowDecision) RollbackApply(ctx context.Context, _ Actor, _ string) error { return s.run(ctx) }
 
 // The bot is restarted whenever its token, API server or route is saved in the panel, and stopped
 // with the daemon. Keep and Roll back ran on the bot's own context, so that stop cancelled a Keep

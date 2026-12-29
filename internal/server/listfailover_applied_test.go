@@ -178,8 +178,10 @@ func TestListFailoverRepointsIPv6Too(t *testing.T) {
 		return s, itoa(egressTable(t, plan, "grp"))
 	}
 
+	groupUp := map[string]bool{"nwg3": true, "nwg5": true} // the other list's tunnel is not these tests' matter
+
 	t.Run("the elected member dies", func(t *testing.T) {
-		tables := &fakeTables{}
+		tables := &fakeTables{up: groupUp}
 		s, table := newServer(t, tables)
 		tables.show = map[bool]string{
 			false: "default dev nwg3 scope link table " + table + "\n",
@@ -193,7 +195,7 @@ func TestListFailoverRepointsIPv6Too(t *testing.T) {
 	})
 
 	t.Run("it comes back to a flushed v6 table", func(t *testing.T) {
-		tables := &fakeTables{}
+		tables := &fakeTables{up: groupUp}
 		s, table := newServer(t, tables)
 		tables.show = map[bool]string{false: "default dev nwg5 scope link table " + table + "\n", true: ""}
 		s.monitor = healthWith(t, []string{"m1", "m2"}, "spare")
@@ -204,7 +206,7 @@ func TestListFailoverRepointsIPv6Too(t *testing.T) {
 	})
 
 	t.Run("an unreadable v6 family is not an empty one", func(t *testing.T) {
-		tables := &fakeTables{}
+		tables := &fakeTables{up: groupUp}
 		s, table := newServer(t, tables)
 		tables.show = map[bool]string{false: "default dev nwg3 scope link table " + table + "\n"}
 		tables.readErr = map[bool]error{true: errString("ip -6: not supported")}
@@ -216,7 +218,7 @@ func TestListFailoverRepointsIPv6Too(t *testing.T) {
 	})
 
 	t.Run("a v4-only plan writes no v6", func(t *testing.T) {
-		tables := &fakeTables{}
+		tables := &fakeTables{up: groupUp}
 		s, plan := appliedFailoverServer(t, failoverProfile(), failoverProfile(), tables)
 		table := itoa(egressTable(t, plan, "grp"))
 		tables.show = map[bool]string{false: "default dev nwg3 scope link table " + table + "\n", true: ""}

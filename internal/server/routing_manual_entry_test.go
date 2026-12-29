@@ -33,7 +33,7 @@ func TestUpsertRoutingListRefusesASlashEntryThatIsNoPrefix(t *testing.T) {
 		s.handleUpsertRoutingList(w, httptest.NewRequest(http.MethodPost, "/api/routing", strings.NewReader(body)))
 		return w
 	}
-	for _, bad := range []string{"10.0.0.0/99", "example.com/path", "https://example.com"} {
+	for _, bad := range []string{"10.0.0.0/99", "https://example.com/lists/ru.txt", "vless://id@example.com"} {
 		s, _ := sharehandlers_server(t)
 		w := post(s, `{"id":"l","name":"L","manual":["a.a","`+bad+`"],"outbound":"direct","enabled":true}`)
 		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), bad) {
@@ -60,5 +60,24 @@ func TestUpsertRoutingListRefusesASlashEntryThatIsNoPrefix(t *testing.T) {
 	}
 	if w := post(s, `{"id":"old","name":"Renamed","manual":["a.a","10.0.0.0/99","10.0.0.0/88"],"outbound":"direct","enabled":true}`); w.Code != http.StatusBadRequest {
 		t.Errorf("an edit that adds another = %d, want 400", w.Code)
+	}
+}
+
+// What a person pastes is a link from the browser's address bar, or several names on one line. It was
+// refused with "is not a site name". Only what stands for a site is read so; the rest is refused as typed.
+func TestUpsertRoutingListReadsAPastedLink(t *testing.T) {
+	s, _ := sharehandlers_server(t)
+	if err := s.store.UpsertRoutingList(model.RoutingList{ID: "l", Name: "L", Outbound: "direct", Manual: []string{"https://old.example/x"}}); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	body := `{"id":"l","name":"L","manual":["https://old.example/x","https://www.Site.example/watch?v=1","site.example","a.example, b.example"],"outbound":"direct","enabled":true}`
+	s.handleUpsertRoutingList(w, httptest.NewRequest(http.MethodPost, "/api/routing", strings.NewReader(body)))
+	got := s.store.Profile().RoutingLists[0].Manual
+	if w.Code != http.StatusOK || strings.Join(got, "|") != "https://old.example/x|site.example|a.example|b.example" {
+		t.Fatalf("%d, stored %q", w.Code, got)
+	}
+	if !strings.Contains(w.Body.String(), `"site.example"`) {
+		t.Errorf("the answer does not say what the link became: %s", w.Body)
 	}
 }

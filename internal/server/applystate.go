@@ -114,6 +114,10 @@ type applyStateRecord struct {
 	LiveFromOff *liveFromOff `json:"live_from_off,omitempty"`
 	// Previous names the settings the last Apply replaced, for a day (applyprevious.go).
 	Previous *previousRevision `json:"previous,omitempty"`
+	// RecordLost says that something was applied here before and the record of it could not be read
+	// (applystatekeep.go). It stays until something is applied again: not in restored.json, which the
+	// operator dismisses.
+	RecordLost bool `json:"record_lost,omitempty"`
 }
 
 // liveFromOff names the live Test that switched routing on, and the DNS-page chain the off state kept
@@ -300,6 +304,7 @@ func (s *Server) stateLocked() *applyStateRecord {
 	// Temps a crash left between persistLocked's create and rename; every write loads the record first
 	// under st.mu, so none is in flight while it loads.
 	atomicfile.RemoveStale(st.path)
+	atomicfile.RemoveStale(st.path + safeCopyExt)
 	st.rec = applyStateRecord{Schema: applyStateSchema, Acks: map[string]int64{}}
 	raw, err := os.ReadFile(st.path)
 	switch {
@@ -307,22 +312,33 @@ func (s *Server) stateLocked() *applyStateRecord {
 		atomicfile.RemoveStaleMatching(s.applyBlobDir(), "*"+applyBlobExt+".*.tmp")
 		rec, decErr := s.decodeApplyState(raw)
 		if decErr != nil {
+			if s.stateFromCopyLocked(decErr) {
+				return &st.rec
+			}
 			// A corrupt record (or a blob it names) means "WayHop owns nothing it can prove". Apply
 			// still works; it will simply not remove anything it did not create in this life. Never fatal.
 			log.Printf("apply-state: %s is unreadable (%v) — starting with an empty record", st.path, decErr)
+			s.noteStateLostLocked(raw, decErr)
 			return &st.rec
 		}
-		if rec.Acks == nil {
-			rec.Acks = map[string]int64{}
-		}
 		st.rec = rec
-		s.expirePreviousLocked()
+		s.settleLoadedLocked()
+	case s.stateFromCopyLocked(err):
 	case errors.Is(err, os.ErrNotExist):
 		s.migrateApplyStateLocked()
 	default:
 		log.Printf("apply-state: cannot read %s: %v — starting with an empty record", st.path, err)
+		s.noteStateLostLocked([]byte("?"), err)
 	}
 	return &st.rec
+}
+
+// settleLoadedLocked is what follows a record read from disk. Caller holds st.mu.
+func (s *Server) settleLoadedLocked() {
+	if s.applyState.rec.Acks == nil {
+		s.applyState.rec.Acks = map[string]int64{}
+	}
+	s.expirePreviousLocked()
 }
 
 // persistLocked writes the record atomically. A failed write never fails an Apply — the datapath is
@@ -330,6 +346,7 @@ func (s *Server) stateLocked() *applyStateRecord {
 func (s *Server) persistLocked() {
 	st := &s.applyState
 	s.syncGuardFormLiveLocked() // every change to the record goes through here
+	st.rec.RecordLost = st.rec.RecordLost && st.rec.Committed == nil
 	// Blobs first, then the record that names them, then the sweep of blobs nothing names any more
 	// (applystateblobs.go has the crash-safety argument).
 	b, keep, err := s.encodeApplyState()
@@ -337,6 +354,7 @@ func (s *Server) persistLocked() {
 		err = atomicfile.Write(st.path, b, 0o600)
 	}
 	if err == nil {
+		s.keepStateCopyLocked(b, keep)
 		s.sweepApplyBlobs(keep)
 	}
 	if err != nil {
@@ -1098,7 +1116,11 @@ func (s *Server) effectiveState(base *appliedRevision) (verdict, reason string) 
 			return effectiveDrift, "the applied configuration does not use sing-box, but WayHop's core is running"
 		}
 		if m.Kernel.Action == ExecutionEnsurePresent {
-			switch s.kernelPlaneObserved() {
+			observed := s.kernelPlaneObserved()
+			if why, _ := s.namesOff(); why != "" && observed != kernelPlaneMissing {
+				return effectiveDrift, why
+			}
+			switch observed {
 			case kernelPlanePresent:
 				return effectiveApplied, "kernel routing plane verified in place"
 			case kernelPlaneMissing:
@@ -1186,6 +1208,7 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		LiveUnsaved: view.WindowOpen && !failsafeArmed,
 		Effective:   verdict, EffectiveReason: reason,
 		NothingConfigured: view.NothingConfigured,
+		NeverApplied:      base == nil && !s.routingIsOff() && (s.singbox == nil || !s.singbox.Running()),
 	})
 	_, saveErr := s.applyStateSnapshot()
 	resp := map[string]any{
@@ -1218,6 +1241,12 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		resp["engine_update"] = changes.EngineUpdate
 	}
 	resp["routing"] = s.routingSwitchView()
+	if why, _ := s.namesOff(); why != "" {
+		resp["names_off"] = why
+	}
+	if ev := s.restoredNow(); len(ev) > 0 {
+		resp["restored"] = ev
+	}
 	if p := s.previousSettings(); p != nil {
 		resp["previous"] = p
 	}

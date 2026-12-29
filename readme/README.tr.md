@@ -7,7 +7,7 @@
 [English](../README.md) · [Русский](../README.ru.md) · [Українська](README.uk.md) · [Беларуская](README.be.md) · [Deutsch](README.de.md) · [Español](README.es.md) · [Français](README.fr.md) · [Português](README.pt.md) · **Türkçe** · [فارسی](README.fa.md) · [简体中文](README.zh-CN.md)
 
 [![Lisans: MIT](https://img.shields.io/badge/license-MIT-22a06b?style=flat-square)](../LICENSE)
-[![Sürüm](https://img.shields.io/badge/release-v0.6.7-0097dc?style=flat-square)](../../../releases/latest)
+[![Sürüm](https://img.shields.io/badge/release-v0.6.8-0097dc?style=flat-square)](../../../releases/latest)
 [![Go](https://img.shields.io/badge/go-1.25+-00ADD8?style=flat-square&logo=go&logoColor=white)](../go.mod)
 [![Platformlar](https://img.shields.io/badge/router-OpenWrt%20%C2%B7%20Keenetic%20%C2%B7%20Entware-151c28?style=flat-square)](#desteklenen-platformlar-ve-işlemciler)
 [![Mimariler](https://img.shields.io/badge/arch-mipsle%20%C2%B7%20mips%20%C2%B7%20arm%20%C2%B7%20arm64%20%C2%B7%20amd64-555?style=flat-square)](#desteklenen-platformlar-ve-işlemciler)
@@ -352,7 +352,7 @@ eski sürüm çalışmaya devam eder. Yalnızca WayHop'un kendi servisi durdurul
 **Bileşenler** sayfası da WayHop'un kendisini panelden güncelleyebilir; isteğe bağlı otomatik
 denetim de vardır. Her router'da, yalnızca geliştiricinin imzasını taşıyan bir sürümü kurar. Paket
 deposundan yapılan kurulumlar bunun yerine `opkg upgrade wayhop` (OpenWrt 25.12+ üzerinde
-`apk add -u wayhop`) kullanabilir.
+`apk upgrade wayhop`) kullanabilir.
 
 Güncellemeden sonra **İncele ve Uygula** sayfasını açıp bir kez uygulayın: o zamana kadar router,
 önceki sürümün oluşturduğu kuralları kullanmayı sürdürür. Nelerin değiştiğini [değişiklik
@@ -463,7 +463,7 @@ kurar:
 
 | Mod | Genel LAN trafiği | Ayrılan hedefler | Gereken |
 |---|---|---|---|
-| `mixed` *(varsayılan)* | yakalanmaz; yalnızca yerel SOCKS/HTTP proxy'sine ayarlanmış uygulamalar | yok | hiçbir şey |
+| `mixed` | yakalanmaz; yalnızca yerel SOCKS/HTTP proxy'sine ayarlanmış uygulamalar | yok | hiçbir şey |
 | `tun` | tümü sing-box TUN üzerinden | alan adı veya IP | sing-box |
 | `hybrid` | TUN üzerinden | çekirdekte ayrılan IP/CIDR ve ayrıca TUN'un algıladığı alan adları | sing-box + çekirdek düzlemi |
 | `fast` | çekirdeğin hızlı yolunda kalır | çekirdekte ayrılan IP/CIDR ve ayrıca router'daki `dnsmasq`'ın çözdüğü alan adları | çekirdek düzlemi |
@@ -471,7 +471,8 @@ kurar:
 `fast` modunda her şeyi yakalayan bir TUN yoktur; hızlı olmasının nedeni de bedeli de tam olarak
 budur. SNI'yı okuyacak bir TUN olmadığından bir ad, router'daki `dnsmasq` onu çözdüğünde eşleşir
 (OpenWrt'de `dnsmasq-full`, KeeneticOS'ta Entware'in `dnsmasq`'ı); bu yüzden bir uygulamanın kendi
-şifreli DNS'i üzerinden sorduğu ad gözden kaçar. Mod Ayarlar bölümünde seçilir ve bir sonraki
+şifreli DNS'i üzerinden sorduğu ad gözden kaçar. Yeni bir router'da ilk inceleme, router'ın
+yapabildiğine göre `fast` ya da `hybrid` seçer; başka bir mod Ayarlar bölümünde seçilir ve bir sonraki
 uygulamada etkili olur; router'ın gerçekleştiremeyeceği bir mod kaydedilmez, reddedilir.
 
 Bir liste, adlandırılmış cihaz gruplarıyla da sınırlanabilir; böylece bir kural LAN'daki bazı
@@ -553,6 +554,16 @@ alabilir, kayıtlı değişiklikleri deneme olarak uygulayabilir, yönlendirme l
 yenileyebilir, yedek dosyası alabilir, WayHop'u yeniden başlatabilir ve bir güncelleme kurabilir.
 Uygulama, yeniden başlatma, güncelleme ve yedek gönderme önce süresi dolan bir düğmeyle onay ister;
 yenileme ise yeni içeriği yalnızca bir sonraki uygulamaya kadar hazırda bekletir.
+
+**WayHop'u sohbetten kurmak.** Bir sahip, bota bir `.conf` dosyası, bağlantı linki, abonelik adresi veya
+bir QR kodun fotoğrafını gönderebilir. Bot, içindekileri anahtarlar olmadan gösterir, anahtarları taşıyan
+mesajı siler ve düğmeye bastığınızda bağlantıyı ekler. `/setup` boş bir yönlendiriciyi adım adım çalışır
+hale getirir; `/settings` bağlantıları, listeleri, grupları, DNS'i ve bileşenleri açar; "youtube.com neden
+açılmıyor?" sorusuna nedenini söyler ve bir düzeltme önerir. Değişiklikler panelde olduğu gibi
+uygulanmayı bekler. Panelde bir **Değişiklikler için PIN** belirleyin: silme, korumayı zayıflatma ve yedek
+gönderme her seferinde bu PIN'i sorar. Parola, HTTPS, botun jetonu ve sohbetleri yalnızca panelde değişir.
+Bota yalnızca durum ve bakımı bırakmak için **Sahipler ayarları değiştirebilir** kutusunun işaretini
+kaldırın.
 
 `/speed`, sağlayıcının hattını, testin kullandığı sitenin WayHop üzerinden izlediği rotayla ya da
 kartından seçilen tek bir WireGuard veya AmneziaWG tüneliyle karşılaştırır; test o tünele bağlanır,
@@ -646,7 +657,7 @@ Tek bir mimariyi elle derlemek için:
 
 ```sh
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath \
-  -ldflags "-s -w -X wayhop/internal/version.Version=0.6.7" \
+  -ldflags "-s -w -X wayhop/internal/version.Version=0.6.8" \
   -o wayhop-arm64 ./cmd/wayhop
 ```
 
@@ -673,7 +684,10 @@ Sorun kayıtları ve pull request'ler memnuniyetle karşılanır. Temel yapı pr
 yeni bir protokol eklemek `model` → `importer` → `generator` → `exporter` zincirini etkiler,
 doğrulama ise genel kalır.
 
-**Sorun bildirme.** Hatalar ve sorular [sorun kayıtlarına](../../../issues) yazılır. Güvenliği
+**Sorun bildirme.** Hatalar ve sorular [sorun kayıtlarına](../../../issues) yazılır.
+**Tanılama → Sorun bildir** dosyasını ekleyin: yönlendiriciyi ve ürün yazılımını, neyin çalışmadığını
+ve günlüğün sonunu içerir; anahtarlar, bağlantı adresleri, genel adresler ve site adları değiştirilmiştir.
+Güvenliği
 etkileyen her şey için (oturum açmadan içeri girmenin bir yolu, tünelden geçmesi gereken trafiğin
 sızması, panelin sakladığı anahtarlarla ilgili herhangi bir şey) herkese açık bir kayıt yerine bir
 [güvenlik bildirimi](../../../security/advisories/new) açın; böylece sorun açıklanmadan önce

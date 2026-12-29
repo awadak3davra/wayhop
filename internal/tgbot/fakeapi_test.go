@@ -18,6 +18,7 @@ type apiCall struct {
 	Params map[string]any
 	Raw    []byte
 	CT     string
+	ID     int64 // the number a message sent by this call got
 }
 
 // fakeAPI is an in-process Bot API. Handlers default to {"ok":true,"result":true}; a test overrides
@@ -29,6 +30,7 @@ type fakeAPI struct {
 	calls []apiCall
 	hs    map[string]func(p map[string]any) (int, string)
 	msgID int64
+	files map[string][]byte // by file id; downloaded from /file/bot<token>/files/<id>
 }
 
 func newFakeAPI(t *testing.T) *fakeAPI {
@@ -48,6 +50,14 @@ func (f *fakeAPI) on(method string, h func(p map[string]any) (int, string)) {
 }
 
 func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
+	if id, ok := strings.CutPrefix(r.URL.Path, "/file/bot"+testToken+"/files/"); ok {
+		f.mu.Lock()
+		f.calls = append(f.calls, apiCall{Method: "download"})
+		data := f.files[id]
+		f.mu.Unlock()
+		_, _ = w.Write(data)
+		return
+	}
 	prefix := "/bot" + testToken + "/"
 	if !strings.HasPrefix(r.URL.Path, prefix) {
 		w.WriteHeader(http.StatusNotFound)
@@ -61,10 +71,10 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 		_ = json.Unmarshal(raw, &p)
 	}
 	f.mu.Lock()
-	f.calls = append(f.calls, apiCall{Method: method, Params: p, Raw: raw, CT: r.Header.Get("Content-Type")})
-	h := f.hs[method]
 	f.msgID++
 	id := f.msgID
+	f.calls = append(f.calls, apiCall{Method: method, Params: p, Raw: raw, CT: r.Header.Get("Content-Type"), ID: id})
+	h := f.hs[method]
 	f.mu.Unlock()
 	if h != nil {
 		code, body := h(p)
@@ -77,6 +87,9 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 		chat, _ := p["chat_id"].(float64)
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{
 			"message_id": id, "chat": map[string]any{"id": int64(chat), "type": "private"}, "date": 1}})
+	case "getFile":
+		id, _ := p["file_id"].(string)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{"file_path": "files/" + id}})
 	case "getUpdates":
 		_, _ = io.WriteString(w, `{"ok":true,"result":[]}`)
 	default:

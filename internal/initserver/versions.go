@@ -135,23 +135,26 @@ fi
 # the running version in place instead of a truncated one.
 install -m 0755 "$BIN" "$DST.wayhop.new" && cmp -s "$BIN" "$DST.wayhop.new" && mv -f "$DST.wayhop.new" "$DST" ||
   { rm -f "$DST.wayhop.new"; echo "WR_UPDATE_ERR=could not write the new sing-box (disk full?)"; exit 1; }
-( systemctl restart sing-box 2>/dev/null || service sing-box restart 2>/dev/null ) || true
-sleep 2
 # Confirm the SERVICE actually came back up — not merely that the new binary prints a
 # version. A version bump whose config the new sing-box rejects would otherwise leave the
 # endpoint DEAD while we report success. If it is not up, roll back to the backup binary,
 # restart, and report the failure so the VPS keeps working.
-if systemctl is-active --quiet sing-box 2>/dev/null || pgrep -x sing-box >/dev/null 2>&1; then
+sb_up() {
+  if command -v systemctl >/dev/null 2>&1; then wr_steady sing-box; return; fi
+  service sing-box restart 2>/dev/null || true
+  sleep 2; pgrep -x sing-box >/dev/null 2>&1
+}
+if sb_up; then
   echo "WR_UPDATE_OK=$("$DST" version 2>/dev/null | head -n1)"
 else
   log "sing-box did not come back up after update — rolling back"
   if [ -f "$DST.wayhop.bak" ]; then install -m 0755 "$DST.wayhop.bak" "$DST" || true; fi
-  ( systemctl restart sing-box 2>/dev/null || service sing-box restart 2>/dev/null ) || true
-  echo "WR_UPDATE_ERR=sing-box did not restart after update; rolled back to the previous binary"
+  if sb_up; then echo "WR_UPDATE_ERR=sing-box did not restart after update; rolled back to the previous binary"
+  else echo "WR_UPDATE_ERR=sing-box did not restart after update, nor with the previous binary put back; see journalctl -u sing-box on the server"; fi
   exit 1
 fi
 log "done"
-`, mirrorFetchShell(mirrors)+updatePinShell(pin, clean)+sbDigestFromAPI, clean)
+`, mirrorFetchShell(mirrors)+updatePinShell(pin, clean)+sbDigestFromAPI+serverSteadyShell, clean)
 }
 
 // updatePinShell renders the digest lines of pin when it is for version, else nothing.
@@ -173,8 +176,9 @@ func updatePinShell(pin *SingBoxPin, version string) string {
 const UpdateAWGScript = `#!/bin/sh
 set -e
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq
-apt-get install -y --only-upgrade amneziawg amneziawg-tools 2>/dev/null || apt-get install -y --only-upgrade amneziawg-dkms amneziawg-tools
+log(){ echo "[wayhop-update] $*"; }
+` + aptShell + `wr_apt update -qq
+wr_apt install -y --only-upgrade amneziawg amneziawg-tools || wr_apt install -y --only-upgrade amneziawg-dkms amneziawg-tools
 echo "WR_UPDATE_OK=$(dpkg-query -W -f='${Version}' amneziawg 2>/dev/null)"
 `
 

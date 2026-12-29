@@ -303,7 +303,8 @@ func interceptGapVerdict(domainLists []string, interceptOn bool) (status, summar
 // whether the caller read the saved profile or the applied one, and the first version of this fix
 // passed such a gate while reading the wrong one.
 func (s *Server) interceptGapRow() (status, summary, fix string) {
-	return interceptGapVerdict(domainRoutedLists(s.store.Profile()), s.dnsInterceptApplied())
+	lists := domainRoutedLists(s.store.Profile())
+	return interceptGapVerdict(lists, len(lists) > 0 && s.dnsInterceptApplied())
 }
 
 // dnsInterceptOn reports whether a profile asks for clients' plain DNS to be answered by this router
@@ -322,6 +323,10 @@ func (s *Server) dnsInterceptApplied() bool {
 	if base == nil || base.Desired == nil {
 		return false
 	}
+	// Fast mode on OpenWrt sends the LAN's :53 to dnsmasq by itself, whatever the DNS page's switch says.
+	if s.installedKernelPlan().DNSEnforceActive() && !s.routingIsOff() {
+		return true
+	}
 	return interceptEnforced(base.Desired.Profile, base.Materialization.Kernel,
 		platform.Detect() == platform.Keenetic, dnsFirewallHijacks53)
 }
@@ -330,15 +335,13 @@ func (s *Server) dnsInterceptApplied() bool {
 // alone was taken for the fact. WayHop renders the redirect only into the KeeneticOS kernel plane,
 // which exists only in hybrid and fast with zones; in mixed or tun, and on OpenWrt in every mode,
 // nothing installed it, yet this check passed on "answered by this router". Off KeeneticOS
-// the door is shut only if the firewall itself sends the LAN's :53 to this router.
+// the door is shut only if the firewall itself sends the LAN's :53 to this router. Nor does a redirect
+// need the flag: fast mode on KeeneticOS installs one of its own.
 func interceptEnforced(p model.Profile, k executionKernelArtifactV1, keenetic bool, firewallHijacks53 func() bool) bool {
-	if !dnsInterceptOn(p) {
-		return false
-	}
 	if k.Ipset != nil {
 		return bytes.Contains(k.Ipset.Script, []byte("--dport 53 -j REDIRECT"))
 	}
-	if keenetic {
+	if keenetic || !dnsInterceptOn(p) {
 		return false
 	}
 	return firewallHijacks53()

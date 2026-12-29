@@ -15,7 +15,8 @@ const (
 	ReasonManual   = "manual"   // the incumbent was excluded by the operator
 	ReasonFlapping = "flapping" // too many switches in an hour; the list calms down
 	// ReasonTargetsDown: the list's targets answered through no candidate and not by the router's own
-	// path either. That is the targets' problem, not the tunnels': the table is kept as it is.
+	// path either. That is the targets' problem, not the tunnels': the table is kept while its tunnel
+	// works by the monitor's word (tickSilentLocked).
 	ReasonTargetsDown = "targets_down"
 )
 
@@ -91,20 +92,23 @@ type ProbeCell struct {
 
 // ListState is what a list unit shows beyond a group's state.
 type ListState struct {
-	List      string                          `json:"list"`
-	Pinned    string                          `json:"pinned,omitempty"`
-	PinUntil  int64                           `json:"pin_until,omitempty"`
-	PinDead   bool                            `json:"pin_dead,omitempty"` // pinned candidate unavailable: automatic meanwhile
-	Excluded  []string                        `json:"excluded,omitempty"`
-	OnAllDown string                          `json:"on_all_down"`
-	AllDown   bool                            `json:"all_down,omitempty"`
-	Calm      bool                            `json:"calm,omitempty"` // flapping: dwell x4
-	Fails     map[string]int                  `json:"fails,omitempty"`
-	Matrix    map[string]map[string]ProbeCell `json:"matrix,omitempty"` // candidate -> target -> cell
+	List      string   `json:"list"`
+	Pinned    string   `json:"pinned,omitempty"`
+	PinUntil  int64    `json:"pin_until,omitempty"`
+	PinDead   bool     `json:"pin_dead,omitempty"` // pinned candidate unavailable: automatic meanwhile
+	Excluded  []string `json:"excluded,omitempty"`
+	OnAllDown string   `json:"on_all_down"`
+	AllDown   bool     `json:"all_down,omitempty"`
+	// TunnelsDead: since AllDown the monitor called every candidate dead by its own checks, so the tunnels
+	// were what failed, and one that works again ends it whether or not the targets answer.
+	TunnelsDead bool                            `json:"-"`
+	Calm        bool                            `json:"calm,omitempty"` // flapping: dwell x4
+	Fails       map[string]int                  `json:"fails,omitempty"`
+	Matrix      map[string]map[string]ProbeCell `json:"matrix,omitempty"` // candidate -> target -> cell
 	// DeadTargets answered through no candidate in the last cycle: measuring them says nothing.
 	DeadTargets []string `json:"dead_targets,omitempty"`
-	// TargetsDown: no target answered through any candidate, nor by the router's own path. The
-	// candidates were not judged and the table was kept.
+	// TargetsDown: no target answered through any candidate, nor by the router's own path. They judge
+	// no candidate then; the monitor does.
 	TargetsDown bool  `json:"targets_down,omitempty"`
 	LastCycle   int64 `json:"last_cycle,omitempty"`
 	// Mode is what the table is doing: "auto", "pinned", "fallback" (pin dead / chosen by order),
@@ -282,6 +286,33 @@ func (e *TableElector) tickListLocked(u TableUnit, st *UnitState, probes map[Pro
 	// candidates are judged by the targets that answered somewhere. When none did, only a reference
 	// measurement by the router's own path can tell dead tunnels from dead targets.
 	judge := u
+	from := u.CandidateFor(current)
+	var measurements map[string]Measurement
+	r := e.runners[u.Key]
+	if r == nil {
+		r = NewRunner()
+		e.runners[u.Key] = r
+	}
+	commit := func(to, reason, detail string, emergency bool) []UnitEvent {
+		iface := u.Iface[to]
+		wrote := false
+		if iface != current {
+			if err := routes.Replace(u.Key.Table, iface); err != nil {
+				return nil
+			}
+			wrote = true
+		}
+		ev := UnitEvent{At: now, From: from, To: to, FromIface: current, ToIface: iface, Reason: reason, Detail: detail,
+			Emergency: emergency, RTTFrom: measurements[from].MedianMs, RTTTo: measurements[to].MedianMs, Wrote: wrote}
+		e.committed[u.Key] = to
+		r.lastSwitch[u.Key.String()] = now
+		delete(r.pending, u.Key.String())
+		st.Since, st.Reason = now, reason
+		ls.AllDown = false
+		e.recordLocked(u, st, ev)
+		ev.Key = u.Key
+		return []UnitEvent{ev}
+	}
 	if live := answeredTargets(u, probes); len(live) > 0 {
 		judge.Targets = live
 	} else if TargetsUnanswered(u, probes) && (lp.TargetsOnTrial || !referenceAnswered(u, probes)) {
@@ -297,10 +328,16 @@ func (e *TableElector) tickListLocked(u TableUnit, st *UnitState, probes map[Pro
 			e.recordLocked(u, st, UnitEvent{At: now, From: u.CandidateFor(current), To: u.CandidateFor(current), FromIface: current,
 				ToIface: current, Reason: ReasonTargetsDown, Detail: detail})
 		}
-		return nil
+		var to, reason string
+		to, reason, measurements = tickSilent(u, st, fallback, current, now)
+		if to == "" {
+			return nil
+		}
+		return commit(to, reason, "no target answers; the tunnels are judged by their own checks", reason == ReasonDead)
 	}
 	ls.TargetsDown = false
-	health, measurements := HealthFor(judge, probes, fallback, now)
+	var health []MemberHealth
+	health, measurements = HealthFor(judge, probes, fallback, now)
 	// A candidate is dead only after DeadAfter cycles in a row without one success: one lost cycle
 	// keeps it alive at a 100 % loss penalty, so it is not chosen but nothing hard-cuts off it yet.
 	for i := range health {
@@ -337,7 +374,6 @@ func (e *TableElector) tickListLocked(u TableUnit, st *UnitState, probes map[Pro
 		}
 	}
 	st.Measurements = measurements
-	from := u.CandidateFor(current)
 	alive := map[string]bool{}
 	anyAlive := false
 	for _, h := range health {
@@ -355,31 +391,6 @@ func (e *TableElector) tickListLocked(u TableUnit, st *UnitState, probes map[Pro
 				Reason: ReasonRecovered, Detail: "the tunnel the table kept works again"})
 		}
 	}
-	r := e.runners[u.Key]
-	if r == nil {
-		r = NewRunner()
-		e.runners[u.Key] = r
-	}
-	commit := func(to, reason, detail string, emergency bool) []UnitEvent {
-		iface := u.Iface[to]
-		wrote := false
-		if iface != current {
-			if err := routes.Replace(u.Key.Table, iface); err != nil {
-				return nil
-			}
-			wrote = true
-		}
-		ev := UnitEvent{At: now, From: from, To: to, FromIface: current, ToIface: iface, Reason: reason, Detail: detail,
-			Emergency: emergency, RTTFrom: measurements[from].MedianMs, RTTTo: measurements[to].MedianMs, Wrote: wrote}
-		e.committed[u.Key] = to
-		r.lastSwitch[u.Key.String()] = now
-		delete(r.pending, u.Key.String())
-		st.Since, st.Reason = now, reason
-		ls.AllDown = false
-		e.recordLocked(u, st, ev)
-		ev.Key = u.Key
-		return []UnitEvent{ev}
-	}
 
 	// The operator's pin wins while its candidate works, at once and with no hold.
 	ls.PinDead = false
@@ -394,6 +405,8 @@ func (e *TableElector) tickListLocked(u TableUnit, st *UnitState, probes map[Pro
 	}
 
 	if !anyAlive {
+		own, _ := HealthFor(u, nil, fallback, now)
+		ls.TunnelsDead = ls.AllDown && ls.TunnelsDead || allDead(own, excluded)
 		if ls.AllDown {
 			// The plane's install script seeds `default dev <first>` into an empty table (`add ||
 			// true`), and the netfilter.d hook re-runs it on every firewall rebuild, which comes with
@@ -470,6 +483,65 @@ func (e *TableElector) tickListLocked(u TableUnit, st *UnitState, probes map[Pro
 		out = append(out, ev)
 	}
 	return out
+}
+
+// tickSilent picks the tunnel of a list whose targets answered nowhere, "" to leave the table as it is.
+// Silent targets say nothing about the tunnels, but the monitor checks those by themselves. Without its
+// word a list of closed ports or game servers rode a dead tunnel for good beside one that worked, and
+// the operator's pin or exclusion did nothing. A tunnel that works, or that nobody has judged yet, keeps
+// the table: how fast it answers a ping is no reason to leave it.
+func tickSilent(u TableUnit, st *UnitState, monitor HealthSource, current string, now int64) (to, reason string, ms map[string]Measurement) {
+	health, ms := HealthFor(u, nil, monitor, now)
+	st.Measurements = ms
+	excluded := map[string]bool{}
+	for _, x := range u.List.Excluded {
+		excluded[x] = true
+	}
+	alive, dead := map[string]bool{}, map[string]bool{}
+	for i := range health {
+		h := &health[i]
+		h.Alive = h.Alive && !excluded[h.ID]
+		alive[h.ID], dead[h.ID] = h.Alive, h.Down || ms[h.ID].NoData
+	}
+	from, pin := u.CandidateFor(current), u.List.Pinned
+	st.List.PinDead = pin != "" && !alive[pin]
+	if st.List.AllDown && allDead(health, excluded) {
+		st.List.TunnelsDead = true
+	}
+	switch {
+	case current == "" && st.List.AllDown && !st.List.TunnelsDead:
+		return "", "", ms // emptied while the targets answered elsewhere: only an answer ends that
+	case pin != "" && alive[pin]:
+		if from == pin {
+			return "", "", ms
+		}
+		return pin, ReasonPinned, ms
+	case current == "" && st.List.AllDown:
+		reason = ReasonRecovered
+	case current == "":
+		reason = ReasonElected
+	case excluded[from]:
+		reason = ReasonManual
+	case dead[from]:
+		reason = ReasonDead
+	default:
+		return "", "", ms
+	}
+	return bestAlive(health, u.Policy, u.Cfg, now), reason, ms
+}
+
+// allDead reports that every candidate the list may take is judged dead.
+func allDead(h []MemberHealth, excluded map[string]bool) bool {
+	n := 0
+	for _, c := range h {
+		if excluded[c.ID] {
+			continue
+		}
+		if n++; !c.Down {
+			return false
+		}
+	}
+	return n > 0
 }
 
 func bestAlive(h []MemberHealth, policy Policy, cfg Config, now int64) string {

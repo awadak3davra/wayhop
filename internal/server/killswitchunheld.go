@@ -31,11 +31,7 @@ func (s *Server) killSwitchUnheldFindings(cfg config.Config, prof *model.Profile
 	if s == nil || prof == nil || cfg.Demo {
 		return nil
 	}
-	var devices map[string]string
-	if s.detectedPlatform() == platform.Keenetic {
-		devices = s.reviewKeeneticDevices(prof)
-	}
-	return killSwitchUnheld(s.detectedPlatform(), s.routingMode(cfg), prof, devices)
+	return killSwitchUnheld(s.detectedPlatform(), s.routingMode(cfg), prof, s.reviewKernelDevices(cfg, prof))
 }
 
 func killSwitchUnheld(p platform.Platform, mode string, prof *model.Profile, devices map[string]string) []PlanFinding {

@@ -62,7 +62,8 @@ start_service() {
 	# Don't try to start if the binary or config is missing; procd would just
 	# respawn-loop. Fail loudly into the log instead.
 	[ -x "$PROG" ] || { echo "wayhop: $PROG not found or not executable" >&2; return 1; }
-	[ -f "$CONF" ] || { echo "wayhop: config $CONF missing" >&2; return 1; }
+	# A lost one comes back from its copy when the daemon starts.
+	[ -f "$CONF" ] || [ -s "$CONF.good" ] || { echo "wayhop: config $CONF missing" >&2; return 1; }
 
 	procd_open_instance
 	procd_set_param command "$PROG" --config "$CONF"

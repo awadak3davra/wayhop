@@ -31,8 +31,11 @@ func (e *Endpoint) HoldXHTTP() {
 	e.XHTTPHeld = true
 }
 
-// SettleXHTTPHeld drops an XHTTPHeld mark that no longer applies: the endpoint is on, or not XHTTP.
-func (e *Endpoint) SettleXHTTPHeld() {
+// SettleHolds drops the marks that no longer apply: the endpoint is on, or for XHTTPHeld not XHTTP.
+func (e *Endpoint) SettleHolds() {
+	if e.Enabled {
+		e.Held = nil
+	}
 	if e.Enabled || !e.UsesXHTTP() {
 		e.XHTTPHeld = false
 	}

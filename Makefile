@@ -8,7 +8,7 @@ VERSION ?= $(if $(GOVERSION),$(GOVERSION),0.0.0-dev)
 # the same identity a release does rather than reporting (unknown, unknown).
 LDFLAGS := -s -w $(shell sh scripts/buildinfo.sh $(VERSION))
 
-.PHONY: build run demo clean tidy vet mipsle mips arm arm64 all-arch
+.PHONY: build run demo clean tidy vet mipsle mips arm arm64 amd64 all-arch web/ui.zip
 
 build:
 	go build -ldflags "$(LDFLAGS)" -o dist/$(BIN) ./cmd/wayhop
@@ -23,21 +23,24 @@ run: build
 vet:
 	go vet ./...
 
-# --- Cross-compiles for common Entware targets ---
-mipsle:
-	GOOS=linux GOARCH=mipsle GOMIPS=softfloat go build -ldflags "$(LDFLAGS)" -o dist/$(BIN)-mipsle ./cmd/wayhop
+# --- Cross-compiles for common Entware targets, with the panel compressed (see web/embed.go) ---
+web/ui.zip:
+	go run ./web/pack
 
-mips:
-	GOOS=linux GOARCH=mips GOMIPS=softfloat go build -ldflags "$(LDFLAGS)" -o dist/$(BIN)-mips ./cmd/wayhop
+mipsle: web/ui.zip
+	GOOS=linux GOARCH=mipsle GOMIPS=softfloat go build -tags packed_ui -ldflags "$(LDFLAGS)" -o dist/$(BIN)-mipsle ./cmd/wayhop
 
-arm:
-	GOOS=linux GOARCH=arm GOARM=7 go build -ldflags "$(LDFLAGS)" -o dist/$(BIN)-arm ./cmd/wayhop
+mips: web/ui.zip
+	GOOS=linux GOARCH=mips GOMIPS=softfloat go build -tags packed_ui -ldflags "$(LDFLAGS)" -o dist/$(BIN)-mips ./cmd/wayhop
 
-arm64:
-	GOOS=linux GOARCH=arm64 go build -ldflags "$(LDFLAGS)" -o dist/$(BIN)-arm64 ./cmd/wayhop
+arm: web/ui.zip
+	GOOS=linux GOARCH=arm GOARM=7 go build -tags packed_ui -ldflags "$(LDFLAGS)" -o dist/$(BIN)-arm ./cmd/wayhop
 
-amd64:
-	GOOS=linux GOARCH=amd64 go build -ldflags "$(LDFLAGS)" -o dist/$(BIN)-amd64 ./cmd/wayhop
+arm64: web/ui.zip
+	GOOS=linux GOARCH=arm64 go build -tags packed_ui -ldflags "$(LDFLAGS)" -o dist/$(BIN)-arm64 ./cmd/wayhop
+
+amd64: web/ui.zip
+	GOOS=linux GOARCH=amd64 go build -tags packed_ui -ldflags "$(LDFLAGS)" -o dist/$(BIN)-amd64 ./cmd/wayhop
 
 all-arch: mipsle mips arm arm64 amd64
 

@@ -4,6 +4,7 @@ import (
 	"container/heap"
 	"context"
 	"net/http"
+	"net/netip"
 	"os"
 	"sort"
 	"strconv"
@@ -175,6 +176,9 @@ type clientAgg struct {
 	UpBytes   int64  `json:"up_bytes"`
 	DownBytes int64  `json:"down_bytes"`
 	Conns     int    `json:"conns"`
+	// Router: the address is one of the router's own. Most of such traffic is the tunnels' own packets,
+	// whose content is counted for the device that sent it as well.
+	Router bool `json:"router,omitempty"`
 }
 
 // handleConntrack reports the REAL connection table for the Dashboard: top connections by
@@ -234,14 +238,29 @@ func conntrackSummary(data string, labels traceLabels, leases map[string]string,
 	parseConntrackInto(data, func(c Conn) {
 		total++
 		c.Exit = labels.exitOf(&c)
-		exits[c.Exit] += c.UpBytes + c.DownBytes
-		ca := clientsM[c.Src]
-		if ca == nil {
-			ca = &clientAgg{IP: c.Src, Name: leases[c.Src]}
-			clientsM[c.Src] = ca
+		_, own := labels.local(c.Src)
+		if own && c.Exit == model.OutboundDirect {
+			// A tunnel's packets to its server, the core's own legs, a download: counted as "direct" they
+			// made the devices' VPN traffic read as traffic past the VPN.
+			exits[traceExitRouter] += c.UpBytes + c.DownBytes
+		} else {
+			exits[c.Exit] += c.UpBytes + c.DownBytes
 		}
-		ca.UpBytes += c.UpBytes
-		ca.DownBytes += c.DownBytes
+		who, up, down := c.Src, c.UpBytes, c.DownBytes
+		if !own && c.ReplySrc != "" && internetHost(c.Src) {
+			// Opened from the internet: its owner here is the router (a tunnel's server that called back)
+			// or the device a forwarded port leads to.
+			if _, own = labels.local(c.ReplySrc); own || !internetHost(c.ReplySrc) {
+				who, up, down = c.ReplySrc, down, up
+			}
+		}
+		ca := clientsM[who]
+		if ca == nil {
+			ca = &clientAgg{IP: who, Name: leases[who], Router: own}
+			clientsM[who] = ca
+		}
+		ca.UpBytes += up
+		ca.DownBytes += down
 		ca.Conns++
 		// Retain only the maxRows heaviest flows: push until full, then replace the lightest
 		// (heap root) whenever a heavier flow arrives.
@@ -267,6 +286,15 @@ func conntrackSummary(data string, labels traceLabels, leases map[string]string,
 	})
 	return conns, total, exits, clients
 }
+
+// internetHost: an address of the internet, so no device of this network. IPv4 only: devices have public
+// IPv6 addresses of their own.
+func internetHost(addr string) bool {
+	a, err := netip.ParseAddr(addr)
+	return err == nil && a.Is4() && a.IsGlobalUnicast() && !a.IsPrivate() && !cgnat4.Contains(a)
+}
+
+var cgnat4 = netip.MustParsePrefix("100.64.0.0/10")
 
 // exitResolverTTL bounds how stale the cached connmark→exit-tag map may be. The map only
 // changes on Apply, so a few seconds is invisible; this turns a per-poll Profile()+Compile()

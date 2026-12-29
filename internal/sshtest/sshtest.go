@@ -29,6 +29,11 @@ type Config struct {
 	Answer string
 	Exit   uint32
 	Wait   chan struct{}
+	// Run answers in place of Answer and Exit, for the command that came and its input.
+	Run func(command string, stdin []byte) (string, uint32)
+	// Cut ends the connection without saying how the script ended; Mute leaves the client's questions whether
+	// the server is there unanswered.
+	Cut, Mute bool
 	// HostKeys are what it identifies itself with.
 	HostKeys []ssh.Signer
 }
@@ -177,11 +182,18 @@ func (s *Server) sshConfig(c Config) *ssh.ServerConfig {
 func (s *Server) serve(conn net.Conn) {
 	defer func() { _ = conn.Close() }()
 	c := s.config()
-	_, chans, reqs, err := ssh.NewServerConn(conn, s.sshConfig(c))
+	sc, chans, reqs, err := ssh.NewServerConn(conn, s.sshConfig(c))
 	if err != nil {
 		return
 	}
-	go ssh.DiscardRequests(reqs)
+	go func() {
+		for r := range reqs {
+			s.saw("request " + r.Type)
+			if r.WantReply && !c.Mute {
+				_ = r.Reply(false, nil)
+			}
+		}
+	}()
 	for nc := range chans {
 		ch, creqs, err := nc.Accept()
 		if err != nil {
@@ -199,7 +211,16 @@ func (s *Server) serve(conn net.Conn) {
 			if c.Wait != nil {
 				<-c.Wait
 			}
+			if c.Run != nil {
+				var cmd struct{ Line string }
+				_ = ssh.Unmarshal(r.Payload, &cmd)
+				c.Answer, c.Exit = c.Run(cmd.Line, script)
+			}
 			_, _ = io.WriteString(ch, c.Answer)
+			if c.Cut {
+				_ = sc.Close()
+				return
+			}
 			_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{c.Exit}))
 			_ = ch.Close()
 		}

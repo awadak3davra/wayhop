@@ -66,7 +66,7 @@ func (s *Server) noteFeedRefresh(rl model.RoutingList, now time.Time, err error)
 	if !ok || cur.feeds != feedsOf(rl) {
 		cur = feedFailure{since: now, feeds: feedsOf(rl)}
 	}
-	if cur.fails == 0 || now.Sub(cur.last) >= feedFailGap {
+	if cur.fails == 0 || now.Sub(cur.last) >= feedFailGap-subTickSlack { // the loop's tick may come a moment early
 		cur.fails++
 		cur.last = now
 	}

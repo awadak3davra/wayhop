@@ -18,41 +18,49 @@ function dashboardTick() {
   paintSetup();
   paintDashLists();
   paintConnections();
+  exitGridTick();
+  fastestTick().then(info => { if (info) { paintHero(); paintDashLists(); } });
 }
 
 // setupSteps is what is left to do before WayHop carries the first site, in the order to do it; null once
 // a configuration was applied and kept (or before the router has said whether one was). Judged only
 // from what the page already reads.
-function setupSteps() {
+// setupSteps(true) is the one step that may be left after that: the lists are in place and no device follows
+// them, because nobody chose a routing mode.
+function setupSteps(after) {
   const as = state.applyState || {}, rs = as.routing, p = state.profile || {}, eps = p.endpoints || [];
-  if (!rs || rs.restorable && eps.length) return null;
+  if (!rs || !after && rs.restorable && eps.length) return null;
   const out = o => o && o !== "direct" && o !== "block";
   const on = eps.some(e => e.enabled), has = eps.length > 0;
   const sites = (p.routing_lists || []).some(l => l.enabled && out(l.outbound)) || (p.rules || []).some(r => !r.disabled && out(r.outbound));
   const sb = state.health && !state.health.demo && state.health.singbox || {};
   // One that needs the core is saved switched off while the core is missing, so it counts here too.
   const needs = eps.some(e => foGroupNeedsCore({ members: [e.id] }, 1)), hybrid = rs.proxy_only && rs.suggest_core;
+  // Saved off for want of sing-box: it goes on by itself with the install, so there is nothing to turn on.
+  const waits = sb.available === false && !on && eps.some(e => e.held);
   const steps = [{ id: "add", done: has, title: t("Add your VPN connection"),
     text: t("A link, a .conf file or a subscription address from your provider."), label: t("Add a connection"), go: () => setupAdd() }];
   // Installed and unable to start is worse than missing: nothing here said so.
   if (sb.start_failed && (needs || hybrid)) steps.push({ id: "core", done: false, title: t("sing-box does not start"),
     text: t("It is installed, but it does not run on this router. Components says why."), label: t("Open Components"), go: () => { location.hash = "#updater"; } });
   else if (sb.available === false && (needs || hybrid)) steps.push({ id: "core", done: false, title: t("Install sing-box"),
-    text: needs ? t("Your connection runs on this program.") : t("This router sends sites through the VPN with this program."), label: t("Install sing-box"), go: () => { location.hash = "#updater"; } });
-  if (has && !on) steps.push({ id: "on", done: false, title: t("Turn your connection on"), wait: steps.length < 2 ? "" : sb.start_failed ? t("sing-box does not start") : t("Install sing-box first."),
+    text: waits ? t("Your connection runs on this program and switches on by itself once it is installed.") : needs ? t("Your connection runs on this program.") : t("This router sends sites through the VPN with this program."), label: t("Install sing-box"), go: () => { location.hash = "#updater"; } });
+  const noCore = steps.length < 2 ? "" : sb.start_failed ? t("sing-box does not start") : t("Install sing-box first.");
+  if (has && !on && !waits) steps.push({ id: "on", done: false, title: t("Turn your connection on"), wait: noCore,
     text: t("It was saved switched off."), label: t("Turn on"), go: btn => setupOn(btn, eps) });
   // A list chosen before any connection is on is saved as "Direct", past the VPN (rlDefaultExit).
-  const notOn = on ? "" : has ? t("Turn your connection on first.") : t("Add a connection first.");
+  const notOn = on ? "" : waits ? noCore : has ? t("Turn your connection on first.") : t("Add a connection first.");
   steps.push({ id: "sites", done: sites, title: t("Choose which sites go through it"),
     text: t("Ready-made lists (YouTube, Telegram and others) or your own sites. Everything else goes as before."), label: t("Choose sites"), wait: notOn, go: () => { location.hash = "#routing"; } });
-  if (rs.proxy_only) steps.push({ id: "mode", done: false, title: t("Switch your lists on for all devices"),
+  // Before the first Apply its review takes the mode by itself (modeSettles).
+  if (rs.proxy_only && !(rs.mode_unset && setupLeft())) steps.push({ id: "mode", done: false, title: t("Switch your lists on for all devices"),
     text: !rs.suggest_core ? t("The router then sends the sites in your lists through the VPN. Everything else keeps its usual path.")
       : t("All traffic then passes through WayHop, and your lists decide what goes through the VPN."),
-    label: t("Switch on"), go: btn => setupMode(btn, rs.suggest_mode || "hybrid"),
+    label: t("Switch on"), wait: hybrid ? noCore : "", go: btn => setupMode(btn, rs.suggest_mode || "hybrid", after), // hybrid is refused without the core
     more: el("a", { class: "conn-link", href: "#settings?q=" + encodeURIComponent(t("Routing mode")) }, t("Other modes")) });
   steps.push({ id: "apply", done: false, title: t("Review & Apply"), wait: notOn ? notOn : !sites ? t("Choose sites first.") : "",
     text: t("Nothing changes on the router until then. «Test safely» tries it and goes back by itself unless you keep it."), label: t("Review & Apply"), go: () => openReviewChanges() });
-  return steps;
+  return !after ? steps : rs.mode_unset && on && sites ? steps.filter(s => s.id === "mode") : null;
 }
 // setupAdd opens the add dialog over the Dashboard: the step used to lead to a page with one more button.
 async function setupAdd() {
@@ -68,12 +76,13 @@ async function setupOn(btn, eps) {
   paintSetup();
 }
 // setupMode takes the routing mode the daemon suggests; the change waits for Apply like any other.
-async function setupMode(btn, mode) {
+async function setupMode(btn, mode, review) {
   btn.disabled = true;
   try {
     const cfg = await api.get("/api/config");
     await api.put("/api/config", Object.assign(cfg, { routing_mode: mode }), { "If-Match": cfg.rev });
     await refreshApplyState();
+    if (review) openReviewChanges(); // no Apply step stands below it then
   } catch (e) { toast(errSaid(e), "err"); btn.disabled = false; }
   paintSetup();
 }
@@ -86,7 +95,7 @@ function previousLine() {
     btn.disabled = true;
     try {
       await api.post("/api/apply/previous", {});
-      state.profile = await api.get("/api/profile");
+      await reread();
       await refreshApplyState();
       openReviewChanges();
     } catch (e) { toast(errSaid(e), "err"); }
@@ -94,11 +103,40 @@ function previousLine() {
   });
   return el("div", { class: "hint dash-previous" }, t("Something stopped working after the last change?"), " ", btn);
 }
+// restoredCard tells of a settings file that was lost or damaged, and what took its place at the start:
+// the last changes may be missing, and an edit made by hand was not taken.
+function restoredCard(events) {
+  const btn = el("button", { class: "btn btn-sm", type: "button" }, t("Got it"));
+  btn.addEventListener("click", async () => {
+    btn.disabled = true;
+    try { await api.post("/api/state/restored/seen", {}); state.applyState.restored = null; paintSetup(); }
+    catch (e) { toast(errSaid(e), "err"); btn.disabled = false; }
+  });
+  const rows = events.map(e => {
+    const why = e.why === "missing" ? t("the file was gone") : e.why === "empty" ? t("the file was empty") : e.line ? t("a mistake in line {0}", e.line) : t("the file was damaged");
+    const when = e.from ? fmtStamp(e.from * 1000) : "";
+    if (e.file === "apply-state.json") return el("p", {}, t("WayHop could not read what was applied last ({0}), and there was no copy. Until you press “Review & Apply”, nothing goes through the VPN and lists with a kill switch stay blocked.", why));
+    return el("p", {}, e.file === "config.json" ? t("WayHop could not read its settings ({0}). It runs with the copy it saved last ({1}).", why, when)
+      : when ? t("WayHop could not read the connections and lists ({0}). It took the ones applied last ({1}); changes made after that are gone.", why, when)
+      : t("WayHop could not read the connections and lists ({0}), and there was no copy. Restore a backup or add them again.", why),
+      e.aside ? " " + t("The damaged file is kept: {0}", e.aside) : null);
+  });
+  return el("div", { class: "card", role: "status" }, el("div", { class: "card-title" }, t("A settings file was lost or damaged")), ...rows, btn);
+}
+function paintRestored(box) {
+  const ev = (state.applyState || {}).restored, was = document.getElementById("dash-restored");
+  if (!ev || !ev.length) { if (was) was.remove(); return; }
+  if (was) return;
+  const card = restoredCard(ev);
+  card.id = "dash-restored";
+  box.before(card);
+}
 let setupDrawn = null;
 function paintSetup() {
   const box = document.getElementById("dash-setup");
   if (!box) return;
-  const steps = state.testWindow ? null : setupSteps(); // the Test banner says what to do while one runs
+  paintRestored(box);
+  const steps = state.testWindow ? null : setupSteps() || setupSteps(true); // the Test banner says what to do while one runs
   const prev = !steps && !state.testWindow && state.applyState.previous;
   const key = steps ? JSON.stringify(steps.map(s => [s.id, s.done, s.wait || "", s.text])) : prev ? prev.rev : "";
   if (box.firstChild ? key === setupDrawn : !key) return;
@@ -116,7 +154,7 @@ function paintSetup() {
   const found = el("div", { class: "hint" });
   box.replaceChildren(el("div", { class: "card" }, el("div", { class: "card-title" }, t("Set up WayHop")), found, list));
   // Tunnels the router already carries can be taken over instead of typed in again.
-  if (!steps[0].done) api.get("/api/vpn/discover").then(d => {
+  if (steps[0].id === "add" && !steps[0].done) api.get("/api/vpn/discover").then(d => {
     const v = (d && d.vpns) || [];
     if (v.length) found.textContent = tn("This router already carries {0} connection WayHop can import: {1}.|This router already carries {0} connections WayHop can import: {1}.", v.length, v.map(x => x.name || x.iface).join(", "));
   }).catch(() => {});
@@ -176,21 +214,54 @@ const EXITS_VISIBLE = 10; // two rows of five at 947px
 
 let exitGridAll = false;
 
+// What the exit tiles on screen say, by exit. They were painted once per visit: on a Dashboard left open a
+// connection that had stopped went on reading as working, and one that was back as broken with its old reason.
+let exitGridNow = { ids: [], said: "", more: false, at: 0 };
+const exitGridSaid = ids => ids.map(id => {
+  const s = findEndpoint(id) ? exitState(id) : { kind: (healthMap[id] || {}).state };
+  return [id, s.kind, s.reason || ""].join(" ");
+}).join("\n");
+// exitGridTick repaints them when that changed, and looks again now and then for an address still missing.
+function exitGridTick() {
+  const g = exitGridNow;
+  if (!g.at || !document.getElementById("exit-grid")) return;
+  if (exitGridSaid(g.ids) !== g.said || g.more && Date.now() - g.at > 30000) paintExitGrid();
+}
+
+// routerTile: the router's whole internet traffic, beside what each VPN connection carries of it. The
+// figures come with the system poll (app.js paintThroughput), which also shows it once the uplink is known.
+function routerTile() {
+  const s = ifaceSeries[graphWan];
+  return el("div", { class: "exit-tile", id: "router-tile", hidden: graphWan ? null : "",
+    title: t("Everything the router sends and receives through the provider, its VPN tunnels included.") },
+    el("div", { class: "exit-name" }, t("Router, all traffic")),
+    el("div", { class: "exit-mid" }, el("span", { class: "exit-ip" }, "…")),
+    el("div", { class: "exit-prov" }, t("VPN included")),
+    el("div", { class: "exit-rate" }, el("span", { class: "exit-swatch", style: "background:" + WAN_COLOR, title: t("Line colour on the graph") }),
+      el("span", { class: "exit-rate-v", "data-iface": graphWan }, s && s.length ? fmtRate(s[s.length - 1].r) : "—")));
+}
+
 function paintExitGrid() {
   const grid = document.getElementById("exit-grid");
   if (!grid) return;
   const show = vis => { grid.style.display = vis ? "" : "none"; };
+  const now = exitGridNow = { ids: exitGridNow.ids, said: exitGridSaid(exitGridNow.ids), more: false, at: Date.now() };
   // Fetch the exit list and the live per-endpoint health together so each tile is outlined green
   // (up) / red (down) by its endpoint's current state; an unknown/unprobed state stays neutral.
   Promise.all([
     api.get("/api/exit-ips"),
     api.get("/api/health/endpoints").catch(() => []),
   ]).then(([d, health]) => {
+    if (now !== exitGridNow) return; // a later call answers
     const exits = (d && d.available && Array.isArray(d.exits)) ? d.exits : [];
-    if (!exits.length) { grid.innerHTML = ""; show(false); return; }
+    const held = grid.contains(document.activeElement) && document.activeElement.getAttribute("data-exit");
+    now.ids = exits.map(x => x.id);
+    now.said = exitGridSaid(now.ids);
+    now.more = !exits.length || exits.some(x => !x.ip && findEndpoint(x.id) && exitState(x.id).kind !== "down");
+    if (!exits.length) { grid.replaceChildren(routerTile()); show(!!graphWan); return; }
     const stateById = {};
     (health || []).forEach(h => { if (h && h.id) stateById[h.id] = h.state; });
-    grid.innerHTML = "";
+    grid.replaceChildren(routerTile());
     // Every address is primary dashboard information. Keep all cards in one responsive surface:
     // CSS distributes them across the available width and centres any partially-filled final row.
     // The old four-card <details> fold created a second, narrow grid when opened, which is precisely
@@ -250,7 +321,7 @@ function paintExitGrid() {
             onclick: ev => { ev.preventDefault(); dashOpenItem(x.id); } }, "+" + (all.length - head.length))] : []));
       };
       lists._live();
-      const tile = el("div", { class: cls }, el("a", { class: "exit-open", href: "#connections",
+      const tile = el("div", { class: cls }, el("a", { class: "exit-open", href: "#connections", "data-exit": x.id,
         title: (es ? es.text : st === "alive" ? t("working") : st === "down" ? t("not answering") : "") || t("Open its details"),
         onclick: ev => { if (findEndpoint(x.id)) { ev.preventDefault(); dashOpenItem(x.id); } } },
         el("div", { class: "exit-name", title: label }, ufShort(label)),
@@ -274,7 +345,8 @@ function paintExitGrid() {
       grid.appendChild(el("div", { class: "exit-more" }, more));
     }
     show(true);
-  }).catch(() => { grid.innerHTML = ""; show(false); });
+    if (held) { const a = [...grid.querySelectorAll("[data-exit]")].find(n => n.getAttribute("data-exit") === held); if (a) a.focus(); }
+  }).catch(() => { if (now === exitGridNow) { now.more = true; grid.replaceChildren(routerTile()); show(!!graphWan); } });
 }
 
 // groupConnsByIP aggregates a normalized connection list ({ip,port,proto,up,down,exit})
@@ -409,6 +481,7 @@ function exitsSummary(exits) {
     const tag = splitExit(label).tag;
     byTag[tag] = (byTag[tag] || 0) + bytes;
   });
+  delete byTag.router; // the tunnels' own packets: what is inside them is counted by its exit
   return Object.entries(byTag).sort((a, b) => b[1] - a[1]).slice(0, 3)
     .map(([tag, bytes]) => exitLabel(tag) + " " + fmtBytes(bytes)).join("  ·  ");
 }
@@ -442,7 +515,7 @@ function renderConnList(list, data) {
   }
   if (!rows) return;
   const device = {};
-  (data.clients || []).forEach(c => { device[c.ip] = c.name; });
+  (data.clients || []).forEach(c => { device[c.ip] = c.router ? t("the router itself") : c.name; });
   const groups = groupConnsByIP(conns.map(c => ({ ip: c.dst, port: c.dport, proto: c.proto, up: c.up_bytes, down: c.down_bytes, exit: c.exit, coreID: c.core_id,
     host: c.host, lists: c.lists, device: device[c.src] || c.src })));
   groups.slice(0, 40).forEach(g => list.appendChild(connGroupItem(g)));
@@ -467,17 +540,22 @@ function renderConnListClash(list, conns) {
 // aggregates per LAN client (name from DHCP leases + total up/down + conn count). Ranked
 // with a proportional bar. Real — includes the kernel fast-path, unlike the Clash view.
 function paintTopTalkers(list, data) {
-  const clients = (data && data.clients) || [];
+  const all = (data && data.clients) || [], clients = all.filter(c => !c.router);
+  const bytes = c => (c.up_bytes || 0) + (c.down_bytes || 0);
+  const own = all.reduce((n, c) => n + (c.router ? bytes(c) : 0), 0);
+  // The router is not a device: its tunnels carry what the devices send, and above them it dwarfed them all.
+  const ownLine = () => { if (own) list.appendChild(el("div", { class: "hint", style: "margin-top:8px",
+    title: t("What a device sends through a tunnel is counted for the device too.") }, t("The router itself, with its VPN tunnels: {0}", fmtBytes(own)))); };
   list.innerHTML = "";
-  if (!clients.length) { list.appendChild(el("div", { class: "empty" }, t("No traffic"))); return; }
+  if (!clients.length) { list.appendChild(el("div", { class: "empty" }, t("No traffic"))); ownLine(); return; }
   // Ranked, and SAY it is ranked. Showing 8 of a real LAN's clients under a bare "Top talkers"
   // heading is the same partial-as-complete defect this audit keeps finding: the reader cannot tell
   // whether 8 is everyone or the first page of thirty.
   const top = clients;
-  const max = ((top[0].up_bytes || 0) + (top[0].down_bytes || 0)) || 1;
+  const max = bytes(top[0]) || 1;
   const rows = [];
   top.forEach(c => {
-    const total = (c.up_bytes || 0) + (c.down_bytes || 0);
+    const total = bytes(c);
     rows.push(el("div", { class: "talker" },
       el("div", { class: "talker-row" },
         el("span", { class: "talker-host", title: c.ip + "  ·  " + tn("{0} conn|{0} conns", c.conns || 0) }, c.name || c.ip),
@@ -485,6 +563,7 @@ function paintTopTalkers(list, data) {
       el("div", { class: "talker-bar" }, el("span", { class: "talker-bar-fill", style: "width:" + Math.max(2, Math.round(total / max * 100)) + "%" }))));
   });
   foldList(list, rows, 5); // the shared top-5 + "Show all N"
+  ownLine();
 }
 
 // paintTopTalkersClash — demo / off-router fallback (aggregate sing-box conns by host).
@@ -607,7 +686,7 @@ function paintDashLists() {
     if (rl && dashListExitDead(rl)) {
       down++; bad.push(rl.name || rl.id);
       ico.textContent = "✕"; ico.style.color = "var(--err)";
-      d.title = dashExitReason(rl.outbound);
+      d.title = listExitReason(rl);
       note.textContent = t("exit not working");
       return;
     }
@@ -619,7 +698,13 @@ function paintDashLists() {
       return;
     }
     if (!s) return; // leave the muted "…" until first probe lands
-    if (s.ok) { ok++; ico.textContent = "✓"; ico.style.color = "var(--ok)"; d.title = s.status ? t("reachable (HTTP {0})", s.status) : t("OK"); note.textContent = ""; }
+    if (s.past) {
+      down++; if (rl) bad.push(rl.name || rl.id);
+      ico.textContent = "✕"; ico.style.color = "var(--err)";
+      d.title = errSaid(s.error); note.textContent = t("goes past its exit");
+      return;
+    }
+    if (s.ok || s.kept) { ok++; ico.textContent = "✓"; ico.style.color = "var(--ok)"; d.title = s.kept ? t("The list keeps working with what it downloaded before. WayHop asks the source again by itself.") : s.status ? t("reachable (HTTP {0})", s.status) : t("OK"); note.textContent = ""; }
     else { down++; if (rl) bad.push(rl.name || rl.id); ico.textContent = "✕"; ico.style.color = "var(--err)"; d.title = s.error || t("error"); note.textContent = s.status ? "HTTP " + s.status : t("unreachable"); }
   });
   dashHealth.lists = { ok, down, off, bad };

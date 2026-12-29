@@ -4,6 +4,7 @@ import (
 	"net/netip"
 	"sort"
 	"strings"
+	"wayhop/internal/util"
 )
 
 // refuse.go: names the router's resolver refuses instead of resolving (Plan.RefusedNames,
@@ -56,7 +57,7 @@ func UnrefusableNames(in []string) []string {
 		if _, err := netip.ParseAddr(e); err == nil {
 			continue
 		}
-		n := strings.TrimPrefix(strings.TrimPrefix(strings.ToLower(e), "*."), ".")
+		n := strings.TrimPrefix(strings.TrimPrefix(util.DNSName(e), "*."), ".")
 		if !ok[n] {
 			out = append(out, e)
 		}

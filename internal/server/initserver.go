@@ -250,6 +250,7 @@ type provisionReq struct {
 	User      string   `json:"user"`
 	Password  string   `json:"password"`
 	Key       string   `json:"key"`
+	Sudo      string   `json:"sudo_password"`
 	HostKey   string   `json:"host_key"` // the fingerprint confirmed in the panel (handleServerHostKey)
 	Protocols []string `json:"protocols"`
 }
@@ -293,15 +294,31 @@ func (s *Server) handleServerProvision(w http.ResponseWriter, r *http.Request) {
 	if b.Port == 0 {
 		b.Port = 22
 	}
-	job := s.jobs.New("provision", b.ServerID)
-	go s.runProvision(job, b)
+	s.startServerJob(w, b.Host, "provision", b.ServerID, func(job *initserver.Job) { s.runProvision(job, b) })
+}
+
+// startServerJob starts a job that changes a server and answers with its id. While another one is at work there
+// the answer is 409 with the id and kind of that one: a panel that was closed or reloaded meanwhile shows it.
+func (s *Server) startServerJob(w http.ResponseWriter, host, kind, serverID string, run func(*initserver.Job)) {
+	job, busy := s.jobs.NewOn(hostForm(host), kind, serverID)
+	if busy != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "WayHop is still working on this server; wait until it is done", "job_id": busy.ID(), "kind": busy.Snapshot().Kind})
+		return
+	}
+	go run(job)
 	writeJSON(w, http.StatusOK, map[string]any{"job_id": job.ID()})
 }
+
+// A small server builds AmneziaWG's kernel module for minutes, and a new one may first finish its own updates.
+const (
+	setUpLimit  = 15 * time.Minute
+	updateLimit = 10 * time.Minute
+)
 
 // runProvision drives the connect -> install -> create-client -> add-to-Connections
 // -> test pipeline, narrating each step into the job's console.
 func (s *Server) runProvision(job *initserver.Job, b provisionReq) {
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), setUpLimit)
 	defer cancel()
 	defer func() {
 		if rec := recover(); rec != nil {
@@ -376,7 +393,7 @@ func (s *Server) runProvision(job *initserver.Job, b provisionReq) {
 		// act on a line that says why.
 		gateWhy := ""
 		if code, why := s.gateEndpoint(ctx, *ep); code != 0 {
-			ep.Enabled = false
+			ep.Enabled, ep.Held = false, &model.Hold{}
 			gateWhy = why
 		}
 		if err := s.store.UpsertEndpoint(*ep); err != nil {
@@ -457,8 +474,8 @@ func (s *Server) provisionReal(ctx context.Context, job *initserver.Job, b provi
 
 	job.Start("Install " + strings.Join(protoNames(b.Protocols), " + "))
 	script := initserver.BuildScriptPinned(b.Protocols, b.Host, s.singBoxPin(ctx, ""), s.config().Updater.Mirrors...)
-	creds := initserver.Creds{Host: b.Host, Port: b.Port, User: b.User, Password: b.Password, Key: b.Key, KnownHostsFile: s.sshKnownHostsPath(), HostKey: b.HostKey}
-	out, ran, err := initserver.Provision(ctx, creds, script)
+	creds := initserver.Creds{Host: b.Host, Port: b.Port, User: b.User, Password: b.Password, Key: b.Key, SudoPassword: b.Sudo, KnownHostsFile: s.sshKnownHostsPath(), HostKey: b.HostKey}
+	out, ran, err := initserver.ProvisionRoot(ctx, creds, script)
 	if !ran {
 		job.Fail(noSignIn, "Enter the SSH password or key, or use Preview script and run it on the server yourself.")
 		job.Logf("one-liner: %s", initserver.OneLiner(creds))
@@ -470,8 +487,16 @@ func (s *Server) provisionReal(ctx context.Context, job *initserver.Job, b provi
 	if tl := tail(redactSecrets(out), 1200); tl != "" {
 		job.Output(tl)
 	}
+	if detail, hint := cutShort(err); detail != "" {
+		job.Fail(detail, hint)
+		return out, true // what was set up before that has printed its config
+	}
 	if err != nil {
-		job.Fail("the installer reported an error", "Review the output above. Common causes: a blocked apt mirror/PPA, no outbound internet, or insufficient privileges (need root).")
+		why := initserver.StopReason(redactSecrets(out))
+		if why == "" {
+			why = "Review the output above. Common causes: a blocked apt mirror/PPA, no outbound internet, or insufficient privileges (need root)."
+		}
+		job.Fail("the installer reported an error", why)
 		return out, true // keep going only if configs were still printed
 	}
 	job.OK("installer finished")
@@ -501,17 +526,16 @@ func (s *Server) askedOnly(job *initserver.Job, b provisionReq, configs []initse
 	return configs, links
 }
 
-// sameHost compares two spellings of a host: case, a trailing dot, an IPv6 address's brackets and form.
-func sameHost(a, b string) bool {
-	norm := func(h string) string {
-		h = strings.ToLower(strings.TrimSuffix(strings.Trim(strings.TrimSpace(h), "[]"), "."))
-		if ip := net.ParseIP(h); ip != nil {
-			return ip.String()
-		}
-		return h
+// hostForm is the one spelling of a host: case, a trailing dot, an IPv6 address's brackets and form.
+func hostForm(h string) string {
+	h = strings.ToLower(strings.TrimSuffix(strings.Trim(strings.TrimSpace(h), "[]"), "."))
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.String()
 	}
-	return norm(a) == norm(b)
+	return h
 }
+
+func sameHost(a, b string) bool { return hostForm(a) == hostForm(b) }
 
 // freeEndpointID is ep's id, or the next free one when the id belongs to a connection to another server:
 // ids are made of the host with every other character turned into a dash, so vpn-a.example and
@@ -633,10 +657,25 @@ func signInStopped(job *initserver.Job, err error) bool {
 		job.Fail("the private key is protected with a passphrase", "WayHop cannot enter it. Use a key without a passphrase, or the password.")
 	case errors.Is(err, initserver.ErrKeyUnreadable):
 		job.Fail("the private key could not be read", "Paste the whole private key, from its -----BEGIN line to its -----END line.")
+	case errors.Is(err, initserver.ErrNotRoot):
+		job.Fail("this user may not act as root on the server", "Sign in as root, or as a user who may use sudo. With a key, also enter the password sudo asks for.")
 	default:
 		return false
 	}
 	return true
+}
+
+// cutShort says what became of a script that was still at work when the connection to the server ended.
+func cutShort(err error) (detail, hint string) {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		detail = "the server did not finish in time"
+	case errors.Is(err, initserver.ErrCut):
+		detail = "the connection to the server broke off"
+	default:
+		return "", ""
+	}
+	return detail, "What is already done stays on the server, so run it again."
 }
 
 // handleServerHostKey asks a server for its host key, before the panel sends it anything secret. The
@@ -692,7 +731,8 @@ type hardenReq struct {
 	User     string `json:"user"`
 	Password string `json:"password"`
 	Key      string `json:"key"`
-	HostKey  string `json:"host_key"` // the fingerprint confirmed in the panel (handleServerHostKey)
+	Sudo     string `json:"sudo_password"` // what sudo asks a user signed in with a key
+	HostKey  string `json:"host_key"`      // the fingerprint confirmed in the panel (handleServerHostKey)
 }
 
 // savedAddress is where a job for a saved server signs in: at the server's own host, with the port and
@@ -737,9 +777,7 @@ func (s *Server) handleServerHardenKeys(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusBadRequest, "host and SSH user are required")
 		return
 	}
-	job := s.jobs.New("harden-keys", b.ServerID)
-	go s.runHardenKeys(job, b)
-	writeJSON(w, http.StatusOK, map[string]any{"job_id": job.ID()})
+	s.startServerJob(w, b.Host, "harden-keys", b.ServerID, func(job *initserver.Job) { s.runHardenKeys(job, b) })
 }
 
 func (s *Server) runHardenKeys(job *initserver.Job, b hardenReq) {
@@ -802,9 +840,7 @@ func (s *Server) handleServerLockdown(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "lockdown requires the new SSH key (so wayhop can verify key-auth works first)")
 		return
 	}
-	job := s.jobs.New("lockdown", b.ServerID)
-	go s.runLockdown(job, b)
-	writeJSON(w, http.StatusOK, map[string]any{"job_id": job.ID()})
+	s.startServerJob(w, b.Host, "lockdown", b.ServerID, func(job *initserver.Job) { s.runLockdown(job, b) })
 }
 
 func (s *Server) runLockdown(job *initserver.Job, b hardenReq) {
@@ -827,7 +863,7 @@ func (s *Server) runLockdown(job *initserver.Job, b hardenReq) {
 		job.Finish(true, map[string]any{"hardened": true})
 		return
 	}
-	creds := initserver.Creds{Host: b.Host, Port: b.Port, User: b.User, Key: b.Key, KnownHostsFile: s.sshKnownHostsPath(), HostKey: b.HostKey}
+	creds := initserver.Creds{Host: b.Host, Port: b.Port, User: b.User, Key: b.Key, SudoPassword: b.Sudo, KnownHostsFile: s.sshKnownHostsPath(), HostKey: b.HostKey}
 
 	job.Start("Verify key-based login")
 	if _, ran, err := initserver.Provision(ctx, creds, "echo WR_KEY_OK"); !ran || err != nil {
@@ -842,7 +878,12 @@ func (s *Server) runLockdown(job *initserver.Job, b hardenReq) {
 	job.OK("key-based login confirmed")
 
 	job.Start("Disable password authentication")
-	out, ran, err := initserver.Provision(ctx, creds, initserver.HardenLockdownScript)
+	out, ran, err := initserver.ProvisionRoot(ctx, creds, initserver.HardenLockdownScript)
+	if errors.Is(err, initserver.ErrNotRoot) {
+		signInStopped(job, err)
+		job.Finish(false, nil)
+		return
+	}
 	if !ran || err != nil || !initserver.LockdownConfirmed(out) {
 		job.Output(tail(redactSecrets(out), 800))
 		job.Fail("could not disable password auth", "sshd may have rejected the change; password login is unchanged. Review the output and harden manually if needed.")
@@ -962,7 +1003,7 @@ func (s *Server) resolveBinaryVersions(ctx context.Context, found map[string]str
 		}
 		row := map[string]any{"key": b.Key, "name": b.Name, "managed": b.Managed, "installed": installed}
 		if b.Managed == "github" && b.Repo != "" {
-			if rel, err := s.updater.Latest(ctx, updater.Engine{Repo: b.Repo}); err == nil && rel.Tag != "" {
+			if rel, err := s.updater.Latest(updater.ForServer(ctx), updater.Engine{Repo: b.Repo}); err == nil && rel.Tag != "" {
 				row["latest"] = updater.ParseVersion(rel.Tag)
 				row["latest_tag"] = rel.Tag
 				row["update_available"] = updater.Newer(raw, rel.Tag)
@@ -1001,9 +1042,7 @@ func (s *Server) handleServerUpdateBinary(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusBadRequest, "update must be explicitly confirmed")
 		return
 	}
-	job := s.jobs.New("update-binary", b.ServerID)
-	go s.runUpdateServerBinary(job, b)
-	writeJSON(w, http.StatusOK, map[string]any{"job_id": job.ID()})
+	s.startServerJob(w, b.Host, "update-binary", b.ServerID, func(job *initserver.Job) { s.runUpdateServerBinary(job, b) })
 }
 
 func (s *Server) runUpdateServerBinary(job *initserver.Job, b serverBinUpdateReq) {
@@ -1013,7 +1052,7 @@ func (s *Server) runUpdateServerBinary(job *initserver.Job, b serverBinUpdateReq
 			job.Finish(false, nil)
 		}
 	}()
-	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), updateLimit)
 	defer cancel()
 	name := b.Binary
 	for _, sb := range initserver.ServerBinaries {
@@ -1032,9 +1071,9 @@ func (s *Server) runUpdateServerBinary(job *initserver.Job, b serverBinUpdateReq
 	if b.Binary == "singbox" {
 		script = initserver.UpdateSingBoxScriptPinned(b.Version, s.singBoxPin(ctx, b.Version), s.config().Updater.Mirrors...)
 	}
-	creds := initserver.Creds{Host: b.Host, Port: b.Port, User: b.User, Password: b.Password, Key: b.Key, KnownHostsFile: s.sshKnownHostsPath(), HostKey: b.HostKey}
+	creds := initserver.Creds{Host: b.Host, Port: b.Port, User: b.User, Password: b.Password, Key: b.Key, SudoPassword: b.Sudo, KnownHostsFile: s.sshKnownHostsPath(), HostKey: b.HostKey}
 	job.Logf("the current binary is backed up as <path>.wayhop.bak on the server before the swap")
-	out, ran, err := initserver.Provision(ctx, creds, script)
+	out, ran, err := initserver.ProvisionRoot(ctx, creds, script)
 	if !ran {
 		job.Fail(noSignIn, "Enter the SSH password or key.")
 		job.Finish(false, nil)
@@ -1047,7 +1086,11 @@ func (s *Server) runUpdateServerBinary(job *initserver.Job, b serverBinUpdateReq
 	okUp, newVer := initserver.UpdateConfirmed(out)
 	if err != nil || !okUp {
 		job.Output(tail(redactSecrets(out), 1200))
-		job.Fail("the update did not confirm success", "The service may not have restarted; a .wayhop.bak of the old binary is on the server. Review the output.")
+		detail, hint := cutShort(err)
+		if detail == "" {
+			detail, hint = "the update did not confirm success", "The service may not have restarted; a .wayhop.bak of the old binary is on the server. Review the output."
+		}
+		job.Fail(detail, hint)
 		job.Finish(false, nil)
 		return
 	}

@@ -114,6 +114,10 @@ mkroot() {
   printf 'conf-dir=/var/run/dnsmasq,*.wayhop-fastpath\n' > "$ROOT/etc/dnsmasq.d/wayhop-fastpath.conf"
   printf 'nftset=/x/4#inet#wayhop_dns#dlist_a\n' > "$ROOT/var/run/dnsmasq/nftset.wayhop-fastpath"
   printf '# WayHop\n' > "$ROOT/srv/cd/wayhop-fastpath.conf"
+  printf '# WayHop\nno-resolv\n' > "$ROOT/tmp/dnsmasq.d/wayhop-dns.conf"
+  printf '# WayHop\nno-resolv\n' > "$ROOT/tmp/dnsmasq.guest.d/wayhop-dns.conf"
+  printf 'conf-dir=/var/run/dnsmasq,*.wayhop-dns\n' > "$ROOT/etc/dnsmasq.d/wayhop-dns.conf"
+  printf 'no-resolv\nserver=127.0.0.1#5353\n' > "$ROOT/var/run/dnsmasq/forward.wayhop-dns"
   printf 'conf-dir=/srv/cd\n' > "$ROOT/var/etc/dnsmasq.conf.cfg01411c"
   printf 'address=/foreign/192.0.2.1\n' > "$ROOT/tmp/dnsmasq.d/other.conf"
   printf '12345\n' > "$ROOT/var/run/dnsmasq/dnsmasq.cfg01411c.pid"
@@ -122,6 +126,12 @@ mkroot() {
   printf '{\n  "ports": {\n    "ui": 8088,\n    "dns": 5354\n  }\n}\n' > "$ROOT/etc/wayhop/config.json"
   for t in wayhop_pbr wayhop_dns wayhop_ks wayhop_fw sing-box fw4; do : > "$IP_STATE/nft-$t"; done
   rm -f "$IP_STATE/uci.server" "$IP_STATE/uci.noresolv"
+  printf '#!/bin/sh\necho "init $*" >> "$STUB_LOG"\n' > "$ROOT/etc/init.d/wayhop"; chmod +x "$ROOT/etc/init.d/wayhop"
+  if [ "${2:-}" = with_binary ]; then
+    mkdir -p "$ROOT/usr/sbin"
+    printf '#!/bin/sh\necho "wayhop $*" >> "$STUB_LOG"\n[ "${WAYHOP_RC:-0}" = 0 ] || echo "routing-off: remove the tunnels WayHop created: no" >&2\nexit "${WAYHOP_RC:-0}"\n' > "$ROOT/usr/sbin/wayhop"
+    chmod +x "$ROOT/usr/sbin/wayhop"
+  fi
 }
 
 seed() {
@@ -182,6 +192,20 @@ if [ "$flushed" = "ip -4 route flush 151 ip -4 route flush 152 ip -4 route flush
 else bad "flushed tables" "$flushed"; fi
 grep -q 'routing rules cleared' "$WORK/out" && ok "reports the cleanup" || bad "reports the cleanup" "$(cat "$WORK/out")"
 
+echo "== the program switches routing off first =="
+for rc in 0 1; do
+  seed; mkroot "bin$rc" with_binary
+  WAYHOP_RC=$rc run_uninstall --purge --yes || bad "uninstall exits 0" "$(cat "$WORK/out")"
+  order="$(grep -E '^(init|wayhop) ' "$STUB_LOG" | tr '\n' '|')"
+  if [ "$order" = "init stop|init disable|wayhop --config $ROOT/etc/wayhop/config.json routing-off|" ]; then
+    ok "rc=$rc: once, after the service stopped, with the installed config"; else bad "rc=$rc: routing-off call" "$order"; fi
+  if [ "$(cat "$IP_STATE/rules-4")" = "$want4" ] && [ ! -e "$ROOT/usr/sbin/wayhop" ] && [ ! -e "$ROOT/etc/wayhop" ]; then
+    ok "rc=$rc: the rest goes as before"; else bad "rc=$rc: the rest goes as before"; fi
+done
+if grep -q 'could not switch its routing off: routing-off: remove the tunnels' "$WORK/out" && grep -q '/etc/config/network' "$WORK/out"; then
+  ok "a failure is said, with where to look"; else bad "failure report" "$(cat "$WORK/out")"; fi
+seed; mkroot root1; run_uninstall || bad "uninstall exits 0"
+
 echo "== idempotent =="
 : > "$STUB_LOG"
 run_uninstall || bad "second run exits 0"
@@ -201,7 +225,8 @@ if [ -f "$IP_STATE/nft-fw4" ]; then ok "foreign nft table fw4 kept"; else bad "f
 if [ -e "$ROOT/etc/nftables.d/0-sing-box-auto-redirect.nft" ]; then bad "sing-box's firewall file for WayHop's TUN removed"; else ok "sing-box's firewall file for WayHop's TUN removed"; fi
 left=""
 for f in tmp/dnsmasq.d/wayhop-fastpath.conf tmp/dnsmasq.guest.d/wayhop-fastpath.conf \
-         etc/dnsmasq.d/wayhop-fastpath.conf var/run/dnsmasq/nftset.wayhop-fastpath srv/cd/wayhop-fastpath.conf; do
+         etc/dnsmasq.d/wayhop-fastpath.conf var/run/dnsmasq/nftset.wayhop-fastpath srv/cd/wayhop-fastpath.conf \
+         tmp/dnsmasq.d/wayhop-dns.conf tmp/dnsmasq.guest.d/wayhop-dns.conf etc/dnsmasq.d/wayhop-dns.conf var/run/dnsmasq/forward.wayhop-dns; do
   [ -e "$ROOT/$f" ] && left="$left $f"
 done
 if [ -z "$left" ]; then ok "every fast-path snippet and the RAM copy removed"; else bad "snippets left:$left"; fi
@@ -253,7 +278,8 @@ echo "== DNS: nothing of WayHop's =="
 seed; mkroot root4
 rm -f "$IP_STATE/nft-wayhop_dns" "$ROOT/tmp/dnsmasq.d/wayhop-fastpath.conf" "$ROOT/tmp/dnsmasq.guest.d/wayhop-fastpath.conf" \
   "$ROOT/etc/dnsmasq.d/wayhop-fastpath.conf" "$ROOT/var/run/dnsmasq/nftset.wayhop-fastpath" \
-  "$ROOT/srv/cd/wayhop-fastpath.conf" "$ROOT/etc/wayhop/config.json"
+  "$ROOT/srv/cd/wayhop-fastpath.conf" "$ROOT/etc/wayhop/config.json" "$ROOT"/tmp/dnsmasq*.d/wayhop-dns.conf \
+  "$ROOT/etc/dnsmasq.d/wayhop-dns.conf" "$ROOT/var/run/dnsmasq/forward.wayhop-dns"
 printf '%s\n' '127.0.0.1#5354' > "$IP_STATE/uci.server"   # without a config WayHop's port is 5353
 echo 1 > "$IP_STATE/uci.noresolv"
 run_uninstall || bad "uninstall exits 0" "$(cat "$WORK/out")"

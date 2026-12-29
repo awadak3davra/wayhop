@@ -420,7 +420,8 @@ func (s *Server) dnsAutoDecideNow(now time.Time, cfg config.Config, prof *model.
 		s.dnsAutoDecide(now, d)
 		return
 	}
-	if a := cfg.DNSAutoFastest; a != nil && !a.LastSwitchAt.IsZero() && now.Sub(a.LastSwitchAt) < dnsAutoDecideEvery {
+	if a := cfg.DNSAutoFastest; a != nil && !a.LastSwitchAt.IsZero() && now.Sub(a.LastSwitchAt).Abs() < dnsAutoDecideEvery {
+		// Abs: a switch made while the clock stood years ahead must not hold the next one back for years.
 		d.Outcome, d.Reason = dnsAutoHeld, "it switched less than a day ago"
 		s.dnsAutoDecide(now, d)
 		return

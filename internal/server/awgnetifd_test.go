@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -21,7 +22,7 @@ func TestParseProcStartTicks(t *testing.T) {
 	if v, ok := parseProcStartTicks(stat); !ok || v != 2345 {
 		t.Errorf("starttime %d %v", v, ok)
 	}
-	for _, bad := range []string{"", "812 netifd S 1", "812 (netifd) S 1 2 3"} {
+	for _, bad := range []string{"", "812 netifd S 1", "812 (netifd) S 1 2 3", strings.Replace(stat, " 2345 ", " -2345 ", 1)} {
 		if _, ok := parseProcStartTicks(bad); ok {
 			t.Errorf("%q parsed", bad)
 		}
@@ -193,6 +194,16 @@ func TestAWGRestartNetwork(t *testing.T) {
 	pmMu.Unlock()
 	if w.Code != http.StatusConflict || started != 1 {
 		t.Errorf("under a package operation: %d, started %d", w.Code, started)
+	}
+
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	s.applyMu.Lock()
+	w = httptest.NewRecorder()
+	s.handleAWGRestartNetwork(w, httptest.NewRequest(http.MethodPost, "/api/updater/awg/restart-network", nil).WithContext(gone))
+	s.applyMu.Unlock()
+	if w.Code != http.StatusServiceUnavailable || started != 1 {
+		t.Errorf("under an Apply: %d %s, started %d", w.Code, w.Body, started)
 	}
 
 	s.networkRestartOf = func() error { return errNetworkRestartUnavailable }

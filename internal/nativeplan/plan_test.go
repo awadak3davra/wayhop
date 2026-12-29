@@ -73,6 +73,37 @@ func TestCompileOpenWrtExistingOwnedInterfaceRequiresUpdateAuthority(t *testing.
 	}
 }
 
+// The record of the last Apply was lost, the tunnel it made is still there: it is taken over by the key it
+// runs on, and no other tunnel of that name is.
+func TestCompileOpenWrtTakesItsTunnelBackByItsKey(t *testing.T) {
+	endpoint := managedAWG()
+	iface := netvpn.InterfaceName(endpoint)
+	own, err := netvpn.InterfaceFromEndpoint(endpoint, iface, "amneziawg")
+	if err != nil || own.PrivateKey == "" {
+		t.Fatalf("%+v, %v", own, err)
+	}
+	for key, want := range map[string]bool{own.PrivateKey: true, strings.Repeat("B", 43) + "=": false, "": false} {
+		facts := openWrtFacts(endpoint)
+		facts.NetworkUCI = "network." + iface + "=interface\nnetwork." + iface + ".proto='amneziawg'\n"
+		if key != "" {
+			facts.NetworkUCI += "network." + iface + ".private_key='" + key + "'\n"
+		}
+		plan, err := Compile(&model.Profile{Endpoints: []model.Endpoint{endpoint}}, facts)
+		if !want {
+			if err == nil || !strings.Contains(err.Error(), "without authenticated ownership") {
+				t.Fatalf("a tunnel with another key: %v", err)
+			}
+			continue
+		}
+		if err != nil || plan.Decisions[0].Path != PathNativeCreate || plan.Decisions[0].Interface != iface || len(plan.OpenWrt) != 1 {
+			t.Fatalf("its own tunnel: %+v, %v", plan, err)
+		}
+		if _, err := Reconcile(nil, plan, facts.Capabilities, facts.NetworkUCI, facts.FirewallUCI); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestCompileOpenWrtExistingInterfaceNeedsAuthenticatedOwnership(t *testing.T) {
 	endpoint := managedAWG()
 	endpoint.Engine = model.EngineSingBox

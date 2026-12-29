@@ -86,13 +86,16 @@ func TestOpenEmptyOrGarbage(t *testing.T) {
 		}
 	}
 
-	// A genuinely-corrupt NON-empty file must still surface its parse error.
+	// A genuinely corrupt NON-empty file must not be written over: it is set aside whole (hurt_test.go).
 	path := filepath.Join(t.TempDir(), "profile.json")
 	if err := os.WriteFile(path, []byte("{not json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Open(path); err == nil {
-		t.Fatal("Open(garbage) should error, not swallow real corruption")
+	if _, err := Open(path); err != nil {
+		t.Fatalf("Open(garbage): %v", err)
+	}
+	if kept, err := os.ReadFile(path + ".damaged"); err != nil || string(kept) != "{not json" {
+		t.Fatalf("the corrupt file was swallowed: %q, %v", kept, err)
 	}
 }
 

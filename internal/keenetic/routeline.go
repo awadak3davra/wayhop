@@ -2,6 +2,7 @@ package keenetic
 
 import (
 	"net/netip"
+	"slices"
 	"strings"
 )
 
@@ -21,11 +22,7 @@ func CanonicalRouteLine(line string) string {
 	if dst, err := netip.ParseAddr(f[2]); err != nil || !dst.Is4() || ipv4Netmask(f[3]) {
 		return strings.Join(f, " ")
 	}
-	out := make([]string, 0, len(f)+1)
-	out = append(out, f[:3]...)
-	out = append(out, "255.255.255.255")
-	out = append(out, f[3:]...)
-	return strings.Join(out, " ")
+	return strings.Join(slices.Insert(f, 3, "255.255.255.255"), " ")
 }
 
 // ipv4Netmask reports whether s is a dotted IPv4 netmask: ones, then zeros (0.0.0.0 included).

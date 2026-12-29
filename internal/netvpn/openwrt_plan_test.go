@@ -102,6 +102,43 @@ func TestPreflight_NoticesAnInterfaceThatAppeared(t *testing.T) {
 	}
 }
 
+// The uninstaller takes WayHop's tunnel away and keeps its record. A plan that changed that tunnel then puts
+// it back whole, into its zone too, which such a plan has no command for; every other plan runs as it is.
+func TestRemade_OnlyAChangeOfATunnelThatIsGone(t *testing.T) {
+	inZone := strings.Replace(liveFirewallShow, "firewall.@zone[1].network='wan'", "firewall.@zone[1].network='wan' 'awg0'", 1)
+	change, err := BuildPlanFor(newIface("awg0"), testRouterProtos, "wan", liveUCIShow, inZone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if change.Expected.Name == "" || change.stagesAttach() {
+		t.Fatalf("setup: want a change of a tunnel already in its zone, got %+v", change.Commands)
+	}
+	change.RequestedProto, change.Fallback = ProtoWireGuard, true
+	if _, ok, err := change.Remade(liveUCIShow, inZone); ok || err != nil {
+		t.Errorf("with the tunnel there: ok=%v err=%v", ok, err)
+	}
+	got, ok, err := change.Remade("network.lan=interface\n", liveFirewallShow)
+	if !ok || err != nil {
+		t.Fatalf("with the tunnel gone: ok=%v err=%v", ok, err)
+	}
+	if d := got.PreflightAgainst("network.lan=interface\n"); len(d) != 0 || !got.stagesAttach() || got.Zone != "wan" {
+		t.Errorf("the new plan does not make it: %v %v", d, got.Commands)
+	}
+	if !got.Fallback || got.RequestedProto != ProtoWireGuard || got.Proto != change.Proto || len(DiffInterface(got.Intended, change.Intended)) != 0 {
+		t.Errorf("the new plan is for another tunnel: %+v", got)
+	}
+	if _, _, err := change.Remade("network.lan=interface\n", "firewall.@zone[0]=zone\nfirewall.@zone[0].name='lan'\n"); err == nil {
+		t.Error("a zone that is gone was not said")
+	}
+	create, err := BuildPlanFor(newIface("awg7"), testRouterProtos, "wan", liveUCIShow, liveFirewallShow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := create.Remade("network.lan=interface\n", liveFirewallShow); ok || err != nil {
+		t.Errorf("a plan that creates its tunnel: ok=%v err=%v", ok, err)
+	}
+}
+
 // After the write, the device is compared against Intended. This is the only evidence the write did
 // what it said — a zero exit status is not.
 func TestVerify_ComparesAgainstTheIntendedResult(t *testing.T) {

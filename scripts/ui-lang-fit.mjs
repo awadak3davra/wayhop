@@ -11,7 +11,9 @@
 //   • the document scrolling horizontally — the whole-page symptom;
 //   • any element whose text is CLIPPED by its own box (scrollWidth past clientWidth) among the
 //     surfaces that are actually width-constrained: buttons, chips/badges/pills, table cells, nav;
-//   • any element whose content spills outside its parent's right edge.
+//   • any element whose content spills outside its parent's right edge;
+//   • a right-aligned group of buttons wider than its place: it grows to the left, over the text of the
+//     column before it, and scrollWidth does not count that side. This one fails in English too.
 // English is measured first and used as the baseline: a control that already clips in English is the
 // layout's problem, not the translation's, and reporting it against fifteen languages would bury the
 // ones that matter. Only regressions against that baseline are counted.
@@ -89,7 +91,9 @@ try {
 
   // One measurement pass over every route for whatever language is currently active.
   const MEASURE = `(async () => {
-    const out = { pages: {}, bodyScroll: [] };
+    const out = { pages: {}, bodyScroll: [], covers: [], english: [], menus: [] };
+    const d = typeof DICTS === 'object' && DICTS[lang()] || {};
+    const keys = Object.keys(d).filter(k => k.length > 25 && d[k] !== k);
     const routes = ${JSON.stringify(routes)};
     // A clipped box is only meaningful where width is constrained. A paragraph wraps; a chip does not.
     const SEL = '#view button, #view .badge, #view .pill, #view .chip, #view td, #view th, '
@@ -109,7 +113,27 @@ try {
         }
       }
       out.pages[r] = clipped;
+      for (const el of document.querySelectorAll('#view *')) {
+        const cs = getComputedStyle(el);
+        if (cs.display !== 'flex' || !/(^|-)end$/.test(cs.justifyContent) || !cs.flexDirection.startsWith('row') || !el.checkVisibility()) continue;
+        const box = el.getBoundingClientRect(), rtl = cs.direction === 'rtl';
+        if (box.width < 1) continue;
+        const over = Math.round(Math.max(0, ...[...el.children].map(c => c.getBoundingClientRect()).filter(b => b.width > 0).map(b => rtl ? b.right - box.right : box.left - b.left)));
+        if (over > 1) out.covers.push({ route: r, cls: String(el.className).slice(0, 40), over, text: (el.textContent || '').trim().slice(0, 44) });
+      }
       if (document.documentElement.scrollWidth - document.documentElement.clientWidth > 2) out.bodyScroll.push(r);
+      // English on a translated page: a text the dictionary has whole, or one it only has the longer form of.
+      const w = document.createTreeWalker(document.querySelector('#view'), NodeFilter.SHOW_TEXT);
+      for (let n = w.nextNode(); n; n = w.nextNode()) {
+        const x = n.nodeValue.trim();
+        if (x.length > 25 && !n.parentElement.closest('[translate="no"], pre, code, textarea') && keys.some(k => k.startsWith(x))) out.english.push({ route: r, text: x.slice(0, 70) });
+      }
+      for (const b of [...document.querySelectorAll('#view [aria-haspopup="menu"]')].filter(e => e.checkVisibility()).slice(0, 5)) {
+        b.scrollIntoView({ block: 'center' }); b.click(); await new Promise(x => setTimeout(x, 60));
+        const m = [...document.querySelectorAll('[role="menu"]')].find(e => e.checkVisibility()), q = m && m.getBoundingClientRect();
+        if (!q || q.left < 0 || q.right > document.documentElement.clientWidth) out.menus.push({ route: r, text: (b.getAttribute('aria-label') || b.textContent).trim().slice(0, 44), at: q ? Math.round(q.left) + '..' + Math.round(q.right) : 'did not open' });
+        if (typeof closeMenus === 'function') closeMenus(false);
+      }
     }
     return out;
   })()`;
@@ -133,6 +157,8 @@ try {
     + `${base.bodyScroll.length} page(s) scrolling sideways`);
   if (base.bodyScroll.length) console.log(`      pages: ${base.bodyScroll.join(', ')}`);
 
+  const covers = base.covers.map((c) => ({ code: 'en', ...c }));
+  const menus = base.menus.map((c) => ({ code: 'en', ...c })), english = [];
   const rows = [];
   for (const code of langs) {
     await setLangAndReload(code);
@@ -144,6 +170,9 @@ try {
     }
     const newScroll = m.bodyScroll.filter((r) => !base.bodyScroll.includes(r));
     rows.push({ code, rtl, news, newScroll });
+    covers.push(...m.covers.map((c) => ({ code, ...c })));
+    menus.push(...m.menus.map((c) => ({ code, ...c })));
+    english.push(...m.english.map((c) => ({ code, ...c })));
     const worst = news.slice().sort((a, b) => b.over - a.over).slice(0, 2);
     console.log(`  ${code.padEnd(3)}${rtl === 'rtl' ? ' rtl' : '    '} new-clipped=${String(news.length).padStart(3)} `
       + `new-sideways-scroll=${newScroll.length}`
@@ -174,6 +203,17 @@ try {
   }
   console.log(`\n  ${langs.length} languages, ${routes.length} routes: ${totalNew} control(s) clipped that `
     + `are not clipped in English, ${totalScroll} page(s) newly scrolling sideways`);
+  for (const c of covers.sort((a, b) => b.over - a.over).slice(0, 12)) console.log(`  ${c.code} ${c.route}/${c.cls}: ${c.over}px over the column before it "${c.text}"`);
+  for (const [list, what] of [[english, 'text(s) left in English on a translated page'], [menus, 'menu(s) partly off the screen']]) {
+    if (!list.length) continue;
+    for (const c of list.slice(0, 12)) console.log(`  ${c.code} ${c.route}: "${c.text}" ${c.at || ''}`);
+    console.log(`  FAIL  ${list.length} ${what}.`);
+    exitCode = 1;
+  }
+  if (covers.length) {
+    console.log(`  FAIL  ${covers.length} group(s) of buttons cover the text beside them.`);
+    exitCode = 1;
+  }
   if (totalScroll) {
     console.log('  FAIL  a page that scrolls sideways only in some languages is a translation-caused layout break.');
     exitCode = 1;

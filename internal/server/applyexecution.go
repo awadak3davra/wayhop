@@ -341,7 +341,7 @@ func applyNativeConnectionBindings(profile *model.Profile, plan *nativeplan.Plan
 	// A natively created endpoint becomes an external interface the core binds its outbound to, and
 	// bind_interface takes a kernel device: OpenWrt's wr_* interface is one, NDM's WireguardN is not -
 	// the kernel calls it nwgN.
-	devices, err := keeneticKernelDevices(plan)
+	devices, err := nativeKernelDevices(plan)
 	if err != nil {
 		return errExecutionInvalidCapture
 	}

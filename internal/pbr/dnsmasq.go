@@ -121,7 +121,7 @@ func RenderDnsmasqSets(sets []DomainSet, opt DnsmasqOptions) string {
 // lowercases, trims wildcards/comments, and de-dupes so the emitted domain list matches
 // exactly what populates the kernel set.
 func renderDirective(ds DomainSet, opt DnsmasqOptions) string {
-	doms := normalizeDomains(ds.Domains)
+	doms := validNames(normalizeDomains(ds.Domains))
 	if len(doms) == 0 || ds.SetBase == "" {
 		return ""
 	}
@@ -170,7 +170,7 @@ func dnsmasqSetNames(sets []DomainSet, opt DnsmasqOptions) []string {
 		}
 	}
 	for _, ds := range sets {
-		if len(normalizeDomains(ds.Domains)) == 0 || ds.SetBase == "" {
+		if len(validNames(normalizeDomains(ds.Domains))) == 0 || ds.SetBase == "" {
 			continue
 		}
 		add(ds.SetBase + "_4")

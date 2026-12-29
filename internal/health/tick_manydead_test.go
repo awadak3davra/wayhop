@@ -53,6 +53,10 @@ func (f *manyDeadClash) client(t *testing.T) *clash.Client {
 	return c
 }
 
+// askAll makes every tick ask every exit that is not cold, for tests of what is not about the turns
+// the exits in reserve take (spare_test.go).
+func askAll(m *Monitor) { m.spareEvery, m.newPerTick = 0, 1<<20 }
+
 // manyDeadProfile is dead exits first, then live ones: the order a subscription that kept its stale
 // entries has them in.
 func manyDeadProfile(dead, live int) model.Profile {
@@ -89,6 +93,7 @@ func TestTickRecordsLiveExitsBesideManyDead(t *testing.T) {
 	const dead, live = 160, 10
 	m := NewMonitor(f.client(t), health_newStore(t, manyDeadProfile(dead, live)), nil, false)
 	m.timeoutMS, m.probeHeadroom = 100, 400*time.Millisecond
+	askAll(m)
 	m.localFault = true // an earlier tick, before the uplink came up
 
 	m.tick(context.Background())
@@ -112,28 +117,26 @@ func TestTickRecordsLiveExitsBesideManyDead(t *testing.T) {
 	}
 }
 
-// Dead exits past coldAfter failed probes are probed coldPerTick at a time, in rotation, while the
-// live ones are probed on every tick; each cold exit still gets its turn.
+// Exits that never answered are probed coldPerTick at a time, in rotation, from their first failure,
+// while the live ones are probed on every tick; each cold exit still gets its turn.
 func TestTickRotatesColdExits(t *testing.T) {
 	f := &manyDeadClash{deadDelay: time.Millisecond}
 	f.up.Store(true)
 	const dead, live = 20, 3
 	m := NewMonitor(f.client(t), health_newStore(t, manyDeadProfile(dead, live)), nil, false)
 	m.timeoutMS, m.probeHeadroom = 100, 2*time.Second
+	askAll(m)
 
-	for i := 0; i < coldAfter; i++ {
-		m.tick(context.Background())
-	}
-	if got := f.asked.Load(); got != int64(coldAfter*(dead+live)) {
-		t.Fatalf("the first %d ticks asked for %d delay tests, want every exit each time (%d)",
-			coldAfter, got, coldAfter*(dead+live))
+	m.tick(context.Background())
+	if got := f.asked.Load(); got != int64(dead+live) {
+		t.Fatalf("the first tick asked for %d delay tests, want every exit (%d)", got, dead+live)
 	}
 
 	seen := map[string]int{}
 	rounds := (dead + coldPerTick - 1) / coldPerTick
 	for i := 0; i < rounds; i++ {
 		before := f.asked.Load()
-		picked := m.pickProbes(m.targetsFrom(m.store.Profile()))
+		picked := m.pickProbes(m.targetsFrom(m.store.Profile()), nil, nowMS())
 		for _, tg := range picked {
 			seen[tg.id]++
 		}
@@ -168,6 +171,7 @@ func TestTickProbesFewColdExitsEveryTick(t *testing.T) {
 	const dead, live = coldPerTick, 2
 	m := NewMonitor(f.client(t), health_newStore(t, manyDeadProfile(dead, live)), nil, false)
 	m.timeoutMS, m.probeHeadroom = 100, 2*time.Second
+	askAll(m)
 	const ticks = coldAfter + 3
 	for i := 0; i < ticks; i++ {
 		m.tick(context.Background())
@@ -187,6 +191,7 @@ func TestTickKeepsLiveExitsHotThroughAnOutage(t *testing.T) {
 	const dead, live = 40, 4
 	m := NewMonitor(f.client(t), health_newStore(t, manyDeadProfile(dead, live)), nil, false)
 	m.timeoutMS, m.probeHeadroom = 100, 2*time.Second
+	askAll(m)
 	for i := 0; i < coldAfter+1; i++ { // the dead ones go cold
 		m.tick(context.Background())
 	}

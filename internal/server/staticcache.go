@@ -27,10 +27,19 @@ import (
 //
 // Memory cost is bounded and small — the whole compressed UI is ~200 KB, versus the seconds of CPU
 // it replaces on exactly the device that can least afford it.
+//
+// A program built for routers has the panel packed (web.Packed): its bodies are finished, and are served
+// from where they are.
 type staticGzipCache struct {
 	ui fs.FS
 	mu sync.RWMutex
 	m  map[string][]byte // clean path -> gzipped body
+}
+
+// packedPanel is what web.Packed adds to a file system.
+type packedPanel interface {
+	Gzip(name string) ([]byte, bool)
+	Tag() string
 }
 
 func newStaticGzipCache(ui fs.FS) *staticGzipCache {
@@ -44,6 +53,10 @@ const gzipMinBytes = 1024
 // get returns the gzipped body for name, compressing on first use. ok=false means "serve normally"
 // (missing, too small, or not a compressible type) — never an error the caller must handle.
 func (c *staticGzipCache) get(name string) (body []byte, ok bool) {
+	if p, is := c.ui.(packedPanel); is {
+		body, ok = p.Gzip(name)
+		return body, ok && gzipCompressible(contentTypeFor(name))
+	}
 	c.mu.RLock()
 	b, hit := c.m[name]
 	c.mu.RUnlock()

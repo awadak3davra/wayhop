@@ -57,6 +57,18 @@ type fakeTables struct {
 	probes map[failover.ProbeKey]failover.ProbeResult
 }
 
+// writesTo is what was written into one table: a fixture that shows one table only has the others refilled.
+func (f *fakeTables) writesTo(table int) (out []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, w := range f.writes {
+		if strings.HasSuffix(w, fmt.Sprintf(" %d", table)) {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
 func (f *fakeTables) io() *routeTableIO {
 	io := &routeTableIO{
 		read: func(_ context.Context, v6 bool) (string, error) {
@@ -74,7 +86,7 @@ func (f *fakeTables) io() *routeTableIO {
 			f.writes = append(f.writes, fmt.Sprintf("v%s %s %d", family, iface, table))
 			return nil
 		},
-		up: func(iface string) bool { return f.up[iface] },
+		up: func(iface string) bool { return f.up == nil || f.up[iface] }, // nil: nothing is down
 		probe: func(context.Context, []failover.ProbeKey) map[failover.ProbeKey]failover.ProbeResult {
 			return f.probes
 		},

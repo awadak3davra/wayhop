@@ -1,8 +1,10 @@
 package server
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -243,5 +245,29 @@ func TestParseConntrackReplySport(t *testing.T) {
 		"src=192.168.77.1 dst=192.168.77.5 sport=53 dport=51000 packets=1 bytes=90 mark=0 zone=0 use=2\n")
 	if len(c) != 1 || c[0].Sport != 51000 || c[0].ReplySport != 53 || c[0].ReplySrc != "192.168.77.1" {
 		t.Fatalf("parsed %+v", c)
+	}
+}
+
+// A list's "Пример.рф" or "Example.com" and the name asked about are one site however either is written.
+func TestTraceReadsNamesAsDNSCarriesThem(t *testing.T) {
+	s, _ := sharehandlers_server(t)
+	p := s.store.Profile()
+	p.RoutingLists = append(p.RoutingLists, model.RoutingList{ID: "zz", Name: "zz", Enabled: true, Outbound: "direct", Manual: []string{"Пример.рф", "Example.NET."}})
+	if err := s.store.Replace(p); err != nil {
+		t.Fatal(err)
+	}
+	was := traceLookupHost
+	t.Cleanup(func() { traceLookupHost = was })
+	var asked string
+	traceLookupHost = func(_ context.Context, host string) ([]string, error) {
+		asked = host
+		return []string{"203.0.113.80"}, nil
+	}
+	for in, want := range map[string]string{"www.Пример.рф": "www.xn--e1afmkfd.xn--p1ai", "EXAMPLE.net": "example.net"} {
+		w := httptest.NewRecorder()
+		s.handleTrace(w, httptest.NewRequest(http.MethodGet, "/api/diagnostics/trace?domain="+url.QueryEscape(in), nil))
+		if w.Code != http.StatusOK || asked != want || !strings.Contains(w.Body.String(), `"id":"zz"`) {
+			t.Errorf("%s: %d, looked up %q, %s", in, w.Code, asked, w.Body)
+		}
 	}
 }

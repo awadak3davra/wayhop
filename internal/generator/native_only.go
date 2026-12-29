@@ -130,15 +130,16 @@ func EndpointNeedsSingbox(e *model.Endpoint) bool {
 // kernel plane (pbr fwmark routes + WAN fall-through) so the sing-box userspace core need not run
 // at all? Skipping the core is the ONLY change that can black-hole traffic by omission, so this
 // predicate is FAIL-SAFE FIRST: it returns true ONLY when every condition below holds and returns
-// false on ANY ambiguity (nil/empty profile, non-fast mode, a default routed out a tunnel, or any
+// false on ANY ambiguity (nil profile, non-fast mode, a default routed out a tunnel, or any
 // reference that would survive into sing-box). When in doubt, KEEP sing-box (the caller runs the
 // core) — that is always safe; it just runs as a redundant capture path in fast mode when the
 // kernel already handles everything.
 //
 // It returns true IFF ALL of the following hold (design §(a) 1–5):
 //
-//  1. ProfileNativeOnly(p) — every enabled endpoint is kernel-native AND there is at least
-//     one enabled endpoint. (Necessary but not sufficient on its own; see that doc.)
+//  1. Every enabled endpoint is kernel-native (ProfileNativeOnly). None at all is the same answer:
+//     with the last connection removed there is nothing left to carry, and asking for the core refused
+//     that Apply on a router that has none, so the removed tunnel went on running.
 //  2. routingMode == "fast". Reject "tun"/"hybrid"/"mixed": tun/hybrid keep a capture-all
 //     TUN as the default datapath (skipping the core there black-holes every non-carve-out
 //     dest, design §0); mixed exists specifically to serve the sing-box mixed-proxy inbound.
@@ -167,8 +168,7 @@ func EndpointNeedsSingbox(e *model.Endpoint) bool {
 // The verdict is PURE (model + mode string only; no host I/O) and must be recomputed every
 // apply from the live profile+mode — never cached across edits.
 func DatapathNativeOnly(p *model.Profile, routingMode string) bool {
-	// (1) Necessary floor: nil/empty/no-enabled-endpoints or any sing-box-only endpoint
-	// fails here. ProfileNativeOnly also rules out nil p, so the calls below are nil-safe.
+	// (1) Necessary floor: a nil profile or any sing-box-only endpoint fails here.
 	if !ProfileNativeOnly(p) {
 		return false
 	}
@@ -275,12 +275,8 @@ func ruleHasDomainOrGeo(r *model.Rule) bool {
 }
 
 // ProfileNativeOnly reports whether a profile COULD run with NO sing-box process — i.e.
-// EVERY enabled endpoint is kernel-native (!EndpointNeedsSingbox) AND there is at least
-// one enabled endpoint. Disabled endpoints are ignored (they emit nothing). An empty
-// profile — or one with no enabled endpoints — is NOT "native-only" for this purpose:
-// there is nothing to route, so claiming the core can be skipped is meaningless and a
-// future caller should treat "no enabled endpoints" as its own (separate) case rather
-// than as a license to tear down sing-box.
+// EVERY enabled endpoint is kernel-native (!EndpointNeedsSingbox). Disabled endpoints are
+// ignored (they emit nothing), and a profile with none enabled needs sing-box for none.
 //
 // IMPORTANT — this is only a NECESSARY condition, not the full "skip sing-box" decision.
 // Even when this returns true, P4 must still check the routing mode, the default egress,
@@ -288,23 +284,17 @@ func ruleHasDomainOrGeo(r *model.Rule) bool {
 // it can safely run without the core. A future caller MUST NOT treat a true result here as
 // sufficient on its own; it only rules sing-box OUT when it returns false.
 //
-// A nil profile returns false (no enabled endpoints).
+// A nil profile returns false.
 func ProfileNativeOnly(p *model.Profile) bool {
 	if p == nil {
 		return false
 	}
-	enabled := 0
 	for i := range p.Endpoints {
-		e := &p.Endpoints[i]
-		if !e.Enabled {
-			continue
-		}
-		enabled++
-		if EndpointNeedsSingbox(e) {
+		if e := &p.Endpoints[i]; e.Enabled && EndpointNeedsSingbox(e) {
 			return false
 		}
 	}
-	return enabled > 0
+	return true
 }
 
 // FastPlaneCoreFree is the profile half of "no core" for an OpenWrt fast plan that pins nothing to the

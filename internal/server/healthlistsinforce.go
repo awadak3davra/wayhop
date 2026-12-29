@@ -108,7 +108,7 @@ func (s *Server) listsInForceCheck(ctx context.Context) healthRow {
 			corePin = plan.CorePin
 		}
 	}
-	coreVisible, coreConfigKnown := coreVisibleLists(cfg.SingBox.Config)
+	coreVisible, coreConfigKnown := s.runningCoreLists()
 	if cfg.Demo {
 		// The demo runs no sing-box, so the file this reads never exists and every list would report
 		// "not checked" — leaving the warn path, the whole point of this row, as the one path the demo
@@ -132,6 +132,15 @@ func (s *Server) listsInForceCheck(ctx context.Context) healthRow {
 
 	in, out, unknown := listsInForce(profile.RoutingLists, zones, coreVisible, coreConfigKnown, coreSeesLAN)
 	switch {
+	case mode == "mixed" && !keenetic && len(in) == 0:
+		// Nothing carries a list for the devices at home here, whatever the core's file says: the row called
+		// the lists "not checked", or advised to rewrite them as IP/CIDR "so the kernel can carry them in
+		// mixed mode". A list the kernel holds means that the applied mode is still another one.
+		n := len(out) + len(unknown)
+		row.Status, row.Summary = "warn", fmt.Sprintf("%d of %d configured lists match nothing on this router", n, n)
+		row.Detail = "In this mode devices at home do not use your lists and tunnels. Only apps set up to use the router's proxy do."
+		row.Fix = "If you do not want that, choose another routing mode in Settings."
+		return row
 	case keenetic && s.keeneticNamesUnread.Load():
 		row.Status = "warn"
 		row.Summary = "the router's DNS did not restart, so the site names in your lists do not work yet"

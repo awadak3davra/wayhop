@@ -442,7 +442,7 @@ func TestProfilehandlers_GenerateWithEngineEndpointSummarizesPlugin(t *testing.T
 func TestProfilehandlers_GenerateInvalidProfile400(t *testing.T) {
 	s, _ := sharehandlers_server(t)
 	// A rule pointing at a non-existent outbound fails model.Validate -> 400.
-	if err := s.store.UpsertRule(model.Rule{ID: "r1", Outbound: "does-not-exist"}); err != nil {
+	if err := s.store.UpsertRule(model.Rule{ID: "r1", Domain: []string{"a.example"}, Outbound: "does-not-exist"}); err != nil {
 		t.Fatalf("seed rule: %v", err)
 	}
 	req := httptest.NewRequest(http.MethodGet, "/api/generate", nil)

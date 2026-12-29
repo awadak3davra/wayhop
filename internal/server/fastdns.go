@@ -119,8 +119,10 @@ type fastDNSRuntime struct {
 	// inflight is the lists being fetched now.
 	inflight map[string]bool
 	// nftset caches the dnsmasq probe: 0 unknown, 1 has nftset, -1 lacks it.
+	// nftsetOf is the program it was asked of.
 	nftset   int
 	nftsetAt time.Time
+	nftsetOf string
 	// snippet is what was last written, dirs where, err the last failure, restarted when.
 	snippet   string
 	dirs      []string
@@ -176,7 +178,21 @@ type fastRemoteEntry struct {
 	set     pbr.RemoteSet
 	fetched time.Time // zero: never loaded
 	tried   time.Time
-	err     string
+	err     string // why the last download failed, "" when it did not
+	fails   int    // downloads in a row that failed
+}
+
+// retryIn is how long a rule-set that failed waits for its next download. Content that is missing is
+// asked for every minute: its list routes nothing. A copy that is held can wait, twice as long after
+// each failure and an hour at most; a source gone for good was asked every minute for ever.
+func (e fastRemoteEntry) retryIn(held bool) time.Duration {
+	switch {
+	case !held || e.fails < 2:
+		return fastRemoteRetry
+	case e.fails > 6:
+		return time.Hour
+	}
+	return fastRemoteRetry << (e.fails - 1)
 }
 
 // fastDNSOn reports whether the fast DNS plane applies: routing mode "fast" on OpenWrt, the only
@@ -255,6 +271,18 @@ func (s *Server) fastRemoteSets(c config.Config) map[string]pbr.RemoteSet {
 	return out
 }
 
+// holdsRemote reports that rl's rule-set is loaded in this daemon, from the source it has now: a source
+// that stopped answering takes nothing from the list.
+func (s *Server) holdsRemote(rl model.RoutingList) bool {
+	if !s.fastDNSOn(s.config()) {
+		return false
+	}
+	s.fastDNS.mu.Lock()
+	defer s.fastDNS.mu.Unlock()
+	e := s.fastDNS.remote[rl.ID]
+	return rl.Source != "" && !e.fetched.IsZero() && e.set.Source == rl.Source
+}
+
 // fastRemoteRefresh loads the remote lists whose content is missing, of another source, or older than
 // the list's refresh interval. Each list is fetched by one caller at a time; a missing one is tried at
 // most once a minute. Content that changed is logged: it reaches the kernel at the next Apply.
@@ -263,6 +291,7 @@ func (s *Server) fastRemoteRefresh(ctx context.Context, now time.Time) {
 		return
 	}
 	p := s.store.Profile()
+	ctx = withFeedPass(ctx)
 	loaded := false
 	defer func() {
 		if loaded {
@@ -270,52 +299,128 @@ func (s *Server) fastRemoteRefresh(ctx context.Context, now time.Time) {
 		}
 	}()
 	for _, rl := range p.RoutingLists {
-		if !rl.Enabled || rl.Source == "" {
+		if !rl.Enabled || rl.Source == "" || !s.claimRemote(rl, now, false) {
 			continue
 		}
-		interval := time.Duration(cidrIntervalHours(rl)) * time.Hour
-		s.fastDNS.mu.Lock()
-		if s.fastDNS.remote == nil {
-			s.fastDNS.remote = map[string]fastRemoteEntry{}
-			s.fastDNS.inflight = map[string]bool{}
-		}
-		e := s.fastDNS.remote[rl.ID]
-		fresh := !e.fetched.IsZero() && e.set.Source == rl.Source && now.Sub(e.fetched) < interval
-		soon := now.Sub(e.tried) < fastRemoteRetry
-		busy := s.fastDNS.inflight[rl.ID]
-		if fresh || soon || busy {
-			s.fastDNS.mu.Unlock()
-			continue
-		}
-		s.fastDNS.inflight[rl.ID] = true
-		s.fastDNS.mu.Unlock()
-
-		fctx, cancel := context.WithTimeout(ctx, 90*time.Second)
-		set, err := s.fetchRemoteSet(fctx, rl)
-		cancel()
-
-		s.fastDNS.mu.Lock()
-		delete(s.fastDNS.inflight, rl.ID)
-		e = s.fastDNS.remote[rl.ID]
-		e.tried = now
-		if err != nil {
-			// The transport's error quotes the whole address, a token in its query included.
-			e.err = redactSubscriptionError(err.Error())
-			log.Printf("fast path: remote list %q: %s (the last good content stays)", rl.ID, e.err)
-		} else {
-			changed := e.fetched.IsZero() || !sameRemoteSet(e.set, set)
-			e.set, e.fetched, e.err = set, now, ""
+		if _, err := s.fetchClaimedRemote(ctx, rl, now); err == nil {
 			loaded = true
-			if changed {
-				// FastDNSLoop reloads the installed sets and snippet from the new copy.
-				s.fastDNS.remoteGen++
-				log.Printf("fast path: remote list %q loaded (%d names, %d prefixes)", rl.ID, len(set.Domains), len(set.CIDRs))
-				saveRemoteCopy(rl.ID, set)
-			}
 		}
-		s.fastDNS.remote[rl.ID] = e
-		s.fastDNS.mu.Unlock()
 	}
+}
+
+// claimRemote marks rl's rule-set as being downloaded and reports whether the caller is to download it.
+// One that is loaded and not yet due, or failed a moment ago (retryIn), is left alone unless the user
+// asked for it (asked); one somebody is downloading already is left alone either way.
+func (s *Server) claimRemote(rl model.RoutingList, now time.Time, asked bool) bool {
+	interval := time.Duration(cidrIntervalHours(rl)) * time.Hour
+	s.fastDNS.mu.Lock()
+	defer s.fastDNS.mu.Unlock()
+	if s.fastDNS.remote == nil {
+		s.fastDNS.remote = map[string]fastRemoteEntry{}
+		s.fastDNS.inflight = map[string]bool{}
+	}
+	e := s.fastDNS.remote[rl.ID]
+	held := !e.fetched.IsZero() && e.set.Source == rl.Source
+	age := now.Sub(e.fetched)
+	// A copy kept on flash while the clock stood years ahead would count as new for those years.
+	ahead := age < -throughputClockSlack && !now.Before(throughputClockFloor)
+	fresh := held && e.err == "" && age < interval && !ahead
+	soon := now.Sub(e.tried) < e.retryIn(held)
+	if s.fastDNS.inflight[rl.ID] || !asked && (fresh || soon) {
+		return false
+	}
+	s.fastDNS.inflight[rl.ID] = true
+	return true
+}
+
+// fetchClaimedRemote downloads the rule-set claimRemote gave the caller, and reports whether it holds
+// something else than the copy before it. A failure leaves that copy in service.
+func (s *Server) fetchClaimedRemote(ctx context.Context, rl model.RoutingList, now time.Time) (changed bool, err error) {
+	fctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	set, err := s.fetchRemoteSet(fctx, rl)
+	cancel()
+
+	s.fastDNS.mu.Lock()
+	defer s.fastDNS.mu.Unlock()
+	delete(s.fastDNS.inflight, rl.ID)
+	if err != nil && ctx.Err() != nil {
+		// The caller's time ran out, or the panel left: that says nothing about the source.
+		return false, errFeedNotTried
+	}
+	e := s.fastDNS.remote[rl.ID]
+	e.tried = now
+	if err != nil {
+		// The transport's error quotes the whole address, a token in its query included.
+		why := redactSubscriptionError(err.Error())
+		if why != e.err {
+			log.Printf("fast path: remote list %q: %s (the last good content stays)", rl.ID, why)
+		}
+		e.err = why
+		e.fails++
+	} else {
+		changed = e.fetched.IsZero() || !sameRemoteSet(e.set, set)
+		e.set, e.fetched, e.err, e.fails = set, now, "", 0
+		if changed {
+			// FastDNSLoop reloads the installed sets and snippet from the new copy.
+			s.fastDNS.remoteGen++
+			log.Printf("fast path: remote list %q loaded (%d names, %d prefixes)", rl.ID, len(set.Domains), len(set.CIDRs))
+			saveRemoteCopy(rl.ID, set)
+		}
+	}
+	s.fastDNS.remote[rl.ID] = e
+	return changed, err
+}
+
+// fetchesRemote reports that WayHop downloads rl's rule-set itself. In the other modes the proxy core
+// does, and nothing here can ask it to download one again.
+func (s *Server) fetchesRemote(rl model.RoutingList) bool {
+	c := s.config()
+	return rl.Enabled && rl.Source != "" && !c.Demo && s.fastDNSOn(c)
+}
+
+// remoteAsked is one rule-set refreshRemoteLists asked for.
+type remoteAsked struct {
+	list    model.RoutingList
+	changed bool
+	err     error
+}
+
+// heldRemoteErr is how the last download of a rule-set WayHop holds went ("" when it came). known is
+// false for one it does not hold, or does not download itself: only asking its source can tell.
+func (s *Server) heldRemoteErr(rl model.RoutingList) (why string, known bool) {
+	if !s.fetchesRemote(rl) || !s.holdsRemote(rl) {
+		return "", false
+	}
+	s.fastDNS.mu.Lock()
+	defer s.fastDNS.mu.Unlock()
+	return s.fastDNS.remote[rl.ID].err, true
+}
+
+// refreshRemoteLists downloads the rule-sets WayHop holds itself again, due or not, for "Refresh
+// sources": all of them, or the one of the list named by id. What changed goes into service by itself,
+// as after the daily download (FastDNSLoop).
+func (s *Server) refreshRemoteLists(ctx context.Context, id string) []remoteAsked {
+	var out []remoteAsked
+	ctx = withFeedPass(ctx)
+	loaded := false
+	for _, rl := range s.store.Profile().RoutingLists {
+		if id != "" && rl.ID != id || !s.fetchesRemote(rl) {
+			continue
+		}
+		a, now := remoteAsked{list: rl}, time.Now()
+		if s.claimRemote(rl, now, true) {
+			a.changed, a.err = s.fetchClaimedRemote(ctx, rl, now)
+			loaded = loaded || a.err == nil
+		}
+		if a.err != nil {
+			a.err = fmt.Errorf("refresh %q: %w", rl.ID, a.err)
+		}
+		out = append(out, a)
+	}
+	if loaded {
+		s.persistRemoteLists(time.Now())
+	}
+	return out
 }
 
 func sameRemoteSet(a, b pbr.RemoteSet) bool {
@@ -323,35 +428,17 @@ func sameRemoteSet(a, b pbr.RemoteSet) bool {
 		strings.Join(a.CIDRs, "\n") == strings.Join(b.CIDRs, "\n") && strings.Join(a.Unrepresentable, ",") == strings.Join(b.Unrepresentable, ",")
 }
 
-// fetchRemoteSet downloads a list's rule-set by the list's own download path (the same client the
-// CIDR and domain feeds use: a socket bound to the tunnel the list names, because the router's own
-// direct HTTPS may not get through) and reads it: a binary one with internal/srs, or, when that does
-// not know the rule-set's version, decompiled by the installed core (ViaCore; both files are in /tmp
-// and removed afterwards).
+// fetchRemoteSet downloads a list's rule-set as its CIDR and domain feeds are (fetchFeed: by the path the
+// list names, or, where nobody chose one, directly and then through the list's own exit) and reads it:
+// a binary one with internal/srs, or, when that does not know the rule-set's version, decompiled by the
+// installed core (ViaCore; both files are in /tmp and removed afterwards).
 func (s *Server) fetchRemoteSet(ctx context.Context, rl model.RoutingList) (pbr.RemoteSet, error) {
-	via := s.feedVia(rl)
-	iface, err := s.feedIface(via)
-	if err != nil {
+	var body []byte
+	if err := s.fetchFeed(ctx, rl, rl.Source, func(ctx context.Context, client *http.Client) (err error) {
+		body, err = cidrfeed.Body(ctx, client, rl.Source, fastRemoteMaxBytes)
+		return err
+	}); err != nil {
 		return pbr.RemoteSet{}, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rl.Source, nil)
-	if err != nil {
-		return pbr.RemoteSet{}, err
-	}
-	resp, err := s.listFetchClient(via).Do(req)
-	if err != nil {
-		return pbr.RemoteSet{}, feedFetchError(iface, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return pbr.RemoteSet{}, fmt.Errorf("download: HTTP %d", resp.StatusCode)
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, fastRemoteMaxBytes+1))
-	if err != nil {
-		return pbr.RemoteSet{}, fmt.Errorf("download: %w", err)
-	}
-	if len(body) > fastRemoteMaxBytes {
-		return pbr.RemoteSet{}, fmt.Errorf("download: larger than %d MiB", fastRemoteMaxBytes>>20)
 	}
 	src := body
 	viaCore := false
@@ -918,7 +1005,7 @@ func (s *Server) syncFastDNSMode(ctx context.Context, plan *pbr.Plan, keep bool)
 		var why string
 		switch {
 		case s.dnsmasqNftset(ctx) < 0:
-			why = "the router's dnsmasq is built without nftset (install dnsmasq-full)"
+			why = errNoNftset
 		case len(dirs) == 0:
 			why = "dnsmasq's conf-dir was not found (no conf-dir= in " + fastDNSConfGlob + " and no " + fastDNSDefaultConfDir + ")"
 		}
@@ -995,6 +1082,12 @@ func (s *Server) syncFastDNSMode(ctx context.Context, plan *pbr.Plan, keep bool)
 // writeFastSnippet writes content into each of dirs (removing it where content is empty) and removes
 // it from a directory written before that is no longer read. changed says a file moved.
 func writeFastSnippet(content string, dirs, prevDirs []string) (changed bool, errs []string) {
+	return dnsmasqFile{conf: fastDNSSnippetName, ram: fastDNSRAMFile, ext: fastDNSRAMExt,
+		what: "WayHop fast path: the snippet lives in RAM (generated; removed with the plane)"}.write(content, dirs, prevDirs)
+}
+
+// write is writeFastSnippet for any file WayHop owns there.
+func (f dnsmasqFile) write(content string, dirs, prevDirs []string) (changed bool, errs []string) {
 	all := sortedUniqueStrings(append(append([]string(nil), dirs...), prevDirs...))
 	put := func(file, want string) {
 		old, readErr := os.ReadFile(file)
@@ -1024,7 +1117,7 @@ func writeFastSnippet(content string, dirs, prevDirs []string) (changed bool, er
 			want = ""
 		}
 		if fastDNSIsRAM(dir) {
-			put(filepath.Join(dir, fastDNSSnippetName), want)
+			put(filepath.Join(dir, f.conf), want)
 			continue
 		}
 		// A conf-dir on flash (OpenWrt 25.12 with confdir '/etc/dnsmasq.d'): the
@@ -1035,14 +1128,13 @@ func writeFastSnippet(content string, dirs, prevDirs []string) (changed bool, er
 		// canary after the restart: a jail that does not see it fails the step).
 		pointer := ""
 		if want != "" {
-			pointer = "# WayHop fast path: the snippet lives in RAM (generated; removed with the plane)\nconf-dir=" +
-				fastDNSRAMDir + ",*" + fastDNSRAMExt + "\n"
+			pointer = "# " + f.what + "\nconf-dir=" + fastDNSRAMDir + ",*" + f.ext + "\n"
 			ramWanted = want
 		}
-		put(filepath.Join(dir, fastDNSSnippetName), pointer)
+		put(filepath.Join(dir, f.conf), pointer)
 	}
 	if ramWanted != "" || content == "" {
-		put(filepath.Join(fastDNSRAMDir, fastDNSRAMFile), ramWanted)
+		put(filepath.Join(fastDNSRAMDir, f.ram), ramWanted)
 	}
 	return changed, errs
 }
@@ -1051,6 +1143,9 @@ func writeFastSnippet(content string, dirs, prevDirs []string) (changed bool, er
 var fastDNSIsRAM = func(dir string) bool {
 	return strings.HasPrefix(dir, "/tmp/") || strings.HasPrefix(dir, "/var/") || dir == "/tmp"
 }
+
+// fastDNSVerifyStep is the pause between two looks at a dnsmasq just restarted.
+var fastDNSVerifyStep = time.Second
 
 // fastDNSRestartVerified restarts dnsmasq and waits up to ten seconds for it to run and answer;
 // canary asks that the answer is the snippet's own (the resolver on :53 is this dnsmasq with it), and
@@ -1072,17 +1167,19 @@ func fastDNSRestartVerified(ctx context.Context, canary, upstream bool) error {
 		select {
 		case <-rctx.Done():
 			return err
-		case <-time.After(time.Second):
+		case <-time.After(fastDNSVerifyStep):
 		}
 	}
 	return err
 }
 
-// dnsmasqNftset reports whether dnsmasq can fill nft sets (dnsmasq-full), cached for ten minutes:
+// dnsmasqNftset reports whether dnsmasq can fill nft sets (dnsmasq-full), cached for ten minutes or
+// until the program is another one:
 // 1 yes, -1 no, 0 not known (the probe failed to run).
 func (s *Server) dnsmasqNftset(ctx context.Context) int {
+	of := dnsmasqIdentity()
 	s.fastDNS.mu.Lock()
-	if s.fastDNS.nftset != 0 && time.Since(s.fastDNS.nftsetAt) < 10*time.Minute {
+	if s.fastDNS.nftset != 0 && s.fastDNS.nftsetOf == of && time.Since(s.fastDNS.nftsetAt) < 10*time.Minute {
 		v := s.fastDNS.nftset
 		s.fastDNS.mu.Unlock()
 		return v
@@ -1099,7 +1196,7 @@ func (s *Server) dnsmasqNftset(ctx context.Context) int {
 		v = 0
 	}
 	s.fastDNS.mu.Lock()
-	s.fastDNS.nftset, s.fastDNS.nftsetAt = v, time.Now()
+	s.fastDNS.nftset, s.fastDNS.nftsetAt, s.fastDNS.nftsetOf = v, time.Now(), of
 	s.fastDNS.mu.Unlock()
 	return v
 }
@@ -1346,7 +1443,7 @@ const fastDNSHybridRemedy = "Switch routing mode to hybrid, where the core match
 // fastDNSFindings is the fast DNS plane's review: what refuses the Apply (a list the plane cannot
 // express, content not loaded, a kill switch, a resolver that cannot fill the sets, unknown LAN
 // devices beside a core pin, too many names) and what Review should say about it (a widened name,
-// DNS enforcement off, the caveats).
+// DNS enforcement off).
 func fastDNSFindings(cfg config.Config, prof *model.Profile, plan *pbr.Plan, facts fastReviewFacts) []PlanFinding {
 	if prof == nil || plan == nil || !plan.FastDNS {
 		return nil
@@ -1531,8 +1628,7 @@ func fastDNSFindings(cfg config.Config, prof *model.Profile, plan *pbr.Plan, fac
 	if facts.nftset < 0 {
 		block("fast_path.dnsmasq_nftset", "dnsmasq",
 			"The router's dnsmasq is built without nftset, so it cannot put the lists' names into the kernel's sets.",
-			"Install dnsmasq-full in place of dnsmasq: on OpenWrt 25.12 `apk del dnsmasq && apk add dnsmasq-full`, on 24.10 "+
-				"`opkg remove dnsmasq && opkg install dnsmasq-full`. Or switch routing mode to hybrid.",
+			"Install dnsmasq-full in its place, or switch routing mode to hybrid.", // Review says more: findingTemplate
 			platform.ReasonBinaryLacksFeature)
 	}
 	if facts.resolver != "" {
@@ -1551,11 +1647,9 @@ func fastDNSFindings(cfg config.Config, prof *model.Profile, plan *pbr.Plan, fac
 		note("fast_path.dns_enforce_unknown_lan", "DNS enforcement", "The LAN's devices are not known (the firewall's zones could not be read), so "+
 			"the DNS redirect is not installed.", "Check that `uci show firewall` works on the router.")
 	}
-	note("fast_path.caveats", "names in fast mode",
-		"Names are routed by the addresses dnsmasq answers with. Every other site on a listed name's address (a shared CDN) "+
-			"goes the same way; after a router reboot a device with a cached answer reaches a listed site directly until it "+
-			"asks again; names an app resolves over DNS over HTTPS are not seen (the resolver's use-application-dns.net and "+
-			"iCloud Private Relay blocks are the answer to that).", "")
+	// What is always so in this mode (a shared address goes with the listed site, DNS over HTTPS is not seen)
+	// is said where the mode is chosen: as a note here it made every Review a
+	// warning about nothing that could be put right.
 	return out
 }
 
@@ -1691,6 +1785,15 @@ func (s *Server) fastDNSReview(ctx context.Context, cfg config.Config, prof *mod
 		facts.resolver = fastDNSResolverProblem(ctx)
 	}
 	out := fastDNSFindings(cfg, prof, plan, facts)
+	for i := range out {
+		if f := &out[i]; f.ID == "fast_path.dnsmasq_nftset" {
+			// Review has words of its own for it (findingTemplate), which are translated.
+			f.Tech, f.Detail, f.Remedy, f.Requested, f.Effective = f.Detail, "", "", "", ""
+			if s.dnsFullOffered(ctx) {
+				f.Fix = &FindingFix{Action: fixDnsmasqFull}
+			}
+		}
+	}
 	if base := s.supervisedBaseline(); base != nil && staleFastPlan(base.Materialization.Kernel) {
 		out = append(out, PlanFinding{ID: "fast_path.earlier_build", Setting: "routing mode fast", Item: "routing plane",
 			Severity: platform.SeverityDegraded, Reason: platform.ReasonOperatorChoice, Blocks: platform.BlocksNothing,
@@ -1779,6 +1882,9 @@ func (s *Server) fastDNSCheck(ctx context.Context) healthRow {
 		row.Fix = "Switch routing mode to hybrid, or Apply again once the resolver is healthy."
 	case ferr != "":
 		row.Status = "warn"
+		if snippet == "" {
+			row.Status = "fail"
+		}
 		row.Detail = ferr
 		row.Fix = "Check that dnsmasq-full is installed and running; Apply again to rewrite the snippet."
 	case readErr != nil && len(plan.DlistSets()) > 0:

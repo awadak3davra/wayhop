@@ -19,7 +19,7 @@ var errNotPaired = errors.New("not a paired chat")
 // of the same move, changes nothing. A new id that is already paired keeps its own record, and the
 // old one is dropped.
 func (b *Bot) migrate(from, to int64) bool {
-	if from == 0 || to == 0 || from == to {
+	if from >= 0 || to >= 0 || from == to { // a person's chat has a positive id and never moves
 		return false
 	}
 	err := b.st.UpdateTelegram(func(t *config.Telegram) error {

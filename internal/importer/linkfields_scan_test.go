@@ -46,6 +46,10 @@ var formatEntries = map[string][]string{
 	FormatOpenVPN:                 {"parseOpenVPN"},
 }
 
+// keptWhenAbsent are params a format may carry and mostly does not, so a file without one says nothing
+// about the one typed in the form: a re-import takes it when it is there and never clears it.
+var keptWhenAbsent = map[string][]string{FormatOpenVPN: {"username", "password"}}
+
 type scanWrites struct {
 	params, tls, knobs map[string]bool
 	unresolved         []string
@@ -126,7 +130,7 @@ func TestSourceFields_CoverEveryHelperTheParserCalls(t *testing.T) {
 				t.Errorf("%s: %s writes a params key this scan cannot resolve (%s): teach the scan, or write the key plainly", format, n, u)
 			}
 			for k := range w.params {
-				if !containsPin(spec.params, k) {
+				if !containsPin(spec.params, k) && !containsPin(keptWhenAbsent[format], k) {
 					t.Errorf("%s: %s writes param %q, which the %s list does not name", format, n, k, format)
 				}
 			}

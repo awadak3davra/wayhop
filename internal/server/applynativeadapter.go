@@ -84,9 +84,10 @@ func (adapter *exactNativePlatformAdapter) abort(ctx context.Context, target nat
 		}
 		return adapter.keenetic.abort(ctx, target)
 	case platform.OpenWrt:
-		// Each OpenWrt Plan.Apply rolls its own partially staged transaction back. Cross-plane
-		// rollback remains owned by the durable recovery journal, never an inferred UCI delete.
-		return nil
+		if adapter.openwrt == nil {
+			return errExactNativePlatform
+		}
+		return adapter.openwrt.abort(ctx, target)
 	default:
 		return errExactNativePlatform
 	}

@@ -43,8 +43,8 @@ const (
 	coreRulesPause = 2 * time.Minute
 )
 
-// reconcileCoreRules is the reconcile tick's part in the core's own rules.
-func (s *Server) reconcileCoreRules(ctx context.Context, artifact executionCoreArtifactV1) {
+// reconcileCoreRules is the reconcile pass's part in the core's own rules; settle is the pass's.
+func (s *Server) reconcileCoreRules(ctx context.Context, artifact executionCoreArtifactV1, settle time.Duration) {
 	w := &s.coreRules
 	c := w.core
 	if c == nil {
@@ -72,7 +72,7 @@ func (s *Server) reconcileCoreRules(ctx context.Context, artifact executionCoreA
 	select {
 	case <-ctx.Done():
 		return
-	case <-time.After(applyReconcileSettle):
+	case <-time.After(settle):
 	}
 	if !c.Running() || c.PID() != pid || !w.lost(ctx, pid) {
 		return

@@ -12,24 +12,26 @@ while pidof wayhop >/dev/null 2>&1 && [ "$i" -lt 25 ]; do sleep 1; i=$((i + 1));
 { [ "${PKG_UPGRADE:-0}" = 1 ] || [ "${1:-}" = upgrade ]; } && exit 0
 /etc/init.d/wayhop disable 2>/dev/null
 # WayHop's routing goes with it, by the panel's own switch run by the binary (`wayhop routing-off`):
-# the planes, the kill switch, the ip rules, dnsmasq's forward to WayHop's resolver and the panel's
-# name. Left behind, the kill switch held its addresses until a reboot, and a LAN whose DNS went
+# the planes, the kill switch, the ip rules, dnsmasq's forward to WayHop's resolver, the panel's name and
+# the tunnels WayHop made in /etc/config/network. Left behind, the kill switch held its addresses until a reboot, and a LAN whose DNS went
 # through WayHop had none, reboot or not. What follows removes the kernel side by name either way.
-if [ -x /usr/sbin/wayhop ] && [ -f /etc/wayhop/config.json ]; then
+if [ -x /usr/sbin/wayhop ] && { [ -f /etc/wayhop/config.json ] || [ -s /etc/wayhop/config.json.good ]; }; then
 	/usr/sbin/wayhop --config /etc/wayhop/config.json routing-off >/dev/null 2>&1 ||
 		echo "wayhop: routing could not be switched off completely; run uninstall.sh from the release to remove the rest" >&2
 fi
-rm -f /etc/rc.d/S18wayhop-guard /etc/init.d/wayhop-guard /etc/wayhop/ks-guard.nft /etc/wayhop/ks-learned.nft
+rm -f /etc/rc.d/S18wayhop-guard /etc/init.d/wayhop-guard /etc/wayhop/ks-guard.nft /etc/wayhop/ks-guard.nft.good /etc/wayhop/ks-learned.nft
 [ -e /tmp/hosts/wayhop-panel ] && rm -f /tmp/hosts/wayhop-panel && restart_dnsmasq=1
 # The fast path's dnsmasq snippet: a pointer on flash (in any conf-dir uci names) and the snippet in
 # RAM (reviews FASTPATH-3 F5, FASTPATH-4 R5).
 confdirs="$(uci -q show dhcp 2>/dev/null | sed -n "s/^dhcp\.[^.]*\.confdir='\{0,1\}\([^']*\)'\{0,1\}$/\1/p")"
 for d in /etc/dnsmasq.d /tmp/dnsmasq*.d $confdirs; do
-	f="$d/wayhop-fastpath.conf"
+	for f in "$d/wayhop-fastpath.conf" "$d/wayhop-dns.conf"; do
+		[ -e "$f" ] && rm -f "$f" && restart_dnsmasq=1
+	done
+done
+for f in /var/run/dnsmasq/nftset.wayhop-fastpath /var/run/dnsmasq/forward.wayhop-dns; do
 	[ -e "$f" ] && rm -f "$f" && restart_dnsmasq=1
 done
-f=/var/run/dnsmasq/nftset.wayhop-fastpath
-[ -e "$f" ] && rm -f "$f" && restart_dnsmasq=1
 [ -n "${restart_dnsmasq:-}" ] && /etc/init.d/dnsmasq restart 2>/dev/null
 # The daemon is stopped: its nft tables go too (the routing plane and the fast path's DNS sets).
 nft delete table inet wayhop_dns 2>/dev/null

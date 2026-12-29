@@ -26,6 +26,8 @@ type AdviseInput struct {
 	ViaByIface map[string]string
 	// ChainLocked: this platform has no chain editor to open.
 	ChainLocked bool
+	// Own is whom WayHop's resolver asks, when it is the one the router asks.
+	Own []Upstream
 }
 
 // SettleMeasured withdraws "measured" when the table shows nothing for a plain first row. The test lookup
@@ -415,6 +417,16 @@ func forgedOnUpstream(in AdviseInput, index int) (ResolverResult, bool) {
 }
 
 func singleUsablePath(in AdviseInput) (bool, string) {
+	if len(in.Own) > 0 {
+		addrs, ifaces := map[string]bool{}, map[string]bool{}
+		for _, u := range in.Own {
+			addrs[u.Address], ifaces[u.Iface] = true, true
+		}
+		if iface := in.Own[0].Iface; len(ifaces) == 1 && iface != "" {
+			return true, iface
+		}
+		return len(addrs) == 1, ""
+	}
 	seenIfaces := map[string]bool{}
 	emptyCount := 0
 	lastIface := ""

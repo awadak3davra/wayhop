@@ -28,12 +28,23 @@ func FastestWord(f *model.FastestPolicy) string {
 	} else {
 		b.WriteString("off")
 	}
-	mode := string(f.Mode)
-	if mode == "" {
-		mode = "auto" // the list's own default (mixed for a media list, else latency); no list here
+	// Only what is not the default: one tick read as a line of terms nobody had touched.
+	var d model.FastestPolicy
+	if f.Mode != "" {
+		b.WriteString("; mode " + string(f.Mode))
 	}
-	fmt.Fprintf(&b, "; mode %s; every %d s; switch when %d ms and %d %% faster; at least %d s on a tunnel; all down: %s",
-		mode, f.Interval(), f.DeltaMs(), f.DeltaPct(), f.Dwell(), f.AllDown())
+	if f.Interval() != d.Interval() {
+		fmt.Fprintf(&b, "; every %d s", f.Interval())
+	}
+	if f.DeltaMs() != d.DeltaMs() || f.DeltaPct() != d.DeltaPct() {
+		fmt.Fprintf(&b, "; switch when %d ms and %d %% faster", f.DeltaMs(), f.DeltaPct())
+	}
+	if f.Dwell() != d.Dwell() {
+		fmt.Fprintf(&b, "; at least %d s on a tunnel", f.Dwell())
+	}
+	if f.AllDown() != d.AllDown() {
+		b.WriteString("; all down: " + f.AllDown())
+	}
 	if len(f.Targets) > 0 {
 		b.WriteString("; targets " + strings.Join(f.Targets, ", "))
 	}

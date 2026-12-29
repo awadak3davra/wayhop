@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"net/netip"
 	"os"
 	"slices"
@@ -219,5 +220,16 @@ func TestAWGOnePeerNotFound(t *testing.T) {
 	m.Sync(spec)
 	if s := m.Status()[0]; !s.Running || strings.Contains(s.Note, "not found") || len(u.told()) != 2 {
 		t.Errorf("after an Apply: %+v, told %q", s, u.told())
+	}
+}
+
+// A port that is not one leaves its [Peer] out; cut to 16 bits it would be another server's.
+func TestAWGPeerWithAnImpossiblePortIsLeftOut(t *testing.T) {
+	for port, want := range map[any]int{51820.0: 2, "65535": 2, 65536.0: 1, "65979": 1, 0.0: 1, -1.0: 1, "x": 1, "": 1} {
+		e := awgpeers_mesh()
+		e.Params["peers"].([]any)[1].(map[string]any)["port"] = port
+		if got := awgPeers(e); len(got) != want || want == 2 && fmt.Sprint(got[1].port) != fmt.Sprint(port) {
+			t.Errorf("port %v: %d peers, want %d", port, len(got), want)
+		}
 	}
 }

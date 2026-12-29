@@ -81,7 +81,7 @@ const sbDigestFromAPI = `wr_sb_digest() {
 // checking its sha256, taking the version and digest from the router's pin when there is one and
 // from api.github.com otherwise. Without a 64-hex digest it refuses.
 const singBoxInstallShell = sbDigestFromAPI + `wr_sb_install() {
-  apt-get install -y curl tar >/dev/null 2>&1 || true
+  if ! command -v curl >/dev/null 2>&1 || ! command -v tar >/dev/null 2>&1; then wr_apt update || true; wr_apt install -y curl tar || true; fi
   A=$(dpkg --print-architecture 2>/dev/null || echo amd64)
   case "$A" in amd64) SB=amd64;; arm64) SB=arm64;; armhf) SB=armv7;; *) SB=amd64;; esac
   VER="${SB_PIN_VER:-}"

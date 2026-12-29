@@ -141,15 +141,16 @@ func TestProbeScheduleFairAndBounded(t *testing.T) {
 		}
 		defer inFlight.Add(-1)
 		select {
-		case <-time.After(30 * time.Millisecond):
+		case <-time.After(200 * time.Millisecond):
 			return 0, false, true // a timed-out handshake
 		case <-ctx.Done():
 			return 0, false, false
 		}
 	}
 	resolve := func(ctx context.Context, t string) (string, error) { return "198.51.100.1:443", nil }
-	// 24 keys x 3 attempts at 8 in flight need 9 rounds; the budget fits about 4.
-	ctx, cancel := context.WithTimeout(context.Background(), 130*time.Millisecond)
+	// 24 keys x 3 attempts at 8 in flight need 9 rounds; the budget fits about 5. Every key's first
+	// attempt takes 3 of them, which leaves a busy machine 400 ms to be late by.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	out := probeKeysWith(ctx, keys, resolve, dial)
 	for _, k := range keys {

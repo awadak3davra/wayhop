@@ -106,6 +106,8 @@ when `panel_tls.acme.service` in `config.json` names one you run yourself.
   a certificate for them, but not without a trace in the Certificate Transparency logs. WayHop counts
   every certificate for its label there, also one from before the router got the label.
 - Switching HTTPS off and on keeps the name: the key is also kept in `tls/name-service.json`.
+- An address still in public DNS after the switch-off (no internet at that moment) is kept with its token in
+  `tls/uncleared-names.json` and tried every hour, for up to 30 days; the file goes once the record is cleared.
 - What the service learns: the router's public address (it makes the requests), its private LAN
   addresses and the short-lived challenge value. Never the certificate or its key.
 - Switching HTTPS off removes the public address records; the label stays with the router. A label
@@ -145,11 +147,11 @@ no warning, because nothing sends it to the HTTPS address unless its check succe
 3. Install `ca.crt` as a trusted root on the devices that should use HTTPS.
 
 The pair is kept in `tls/own-cert.pem` and `tls/own-key.pem` beside `config.json` (readable by root
-only), and `panel_tls` points at them, so it stays in service after a restart. It is in service at
+only), with a second copy (`.good`) that goes back by itself when a file is lost or damaged, and `panel_tls` points at them, so it stays in service after a restart. It is in service at
 once, with no restart. When it carries `wayhop.lan`, the router's own DNS answers that name, as for a
 certificate WayHop obtains. A plain page opened at an address the certificate carries is moved to
 that same address over HTTPS. **Replace the certificate** puts a new pair in service at once;
-**Remove** returns the panel to plain HTTP and deletes both files. WayHop does not renew this
+**Remove** returns the panel to plain HTTP and deletes both files, their second copies included. WayHop does not renew this
 certificate: replace it before it expires.
 
 ## Setting it up by hand

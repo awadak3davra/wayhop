@@ -18,7 +18,9 @@ func applyblobs_files(t *testing.T, s *Server) []string {
 	}
 	var out []string
 	for _, e := range entries {
-		out = append(out, e.Name())
+		if !strings.HasSuffix(e.Name(), safeCopyExt) { // applystatekeep_test.go has those
+			out = append(out, e.Name())
+		}
 	}
 	return out
 }
@@ -148,14 +150,16 @@ func TestApplyStateBlobs_CrashRecovery(t *testing.T) {
 		t.Fatalf("orphan blob survived the next write: %v", err)
 	}
 
-	// A record naming a blob that is gone (or corrupt) is unreadable as a whole.
+	// A record naming a blob that is gone (or corrupt), its second copy too, is unreadable as a whole.
 	var disk applyStateDisk
 	raw, _ := os.ReadFile(recPath)
 	if err := json.Unmarshal(raw, &disk); err != nil || disk.Committed == nil {
 		t.Fatalf("record: %v", err)
 	}
-	if err := os.WriteFile(blobPath(blobDir, disk.Committed.Materialization), []byte("not gzip"), 0o600); err != nil {
-		t.Fatal(err)
+	for _, ext := range []string{"", safeCopyExt} {
+		if err := os.WriteFile(blobPath(blobDir, disk.Committed.Materialization)+ext, []byte("not gzip"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	broken := &Server{cfg: s.cfg, store: s.store, applyStateDir: s.applyStateDir}
 	if broken.committedRevision() != nil {

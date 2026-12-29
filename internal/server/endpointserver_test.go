@@ -3,6 +3,7 @@ package server
 import (
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -41,5 +42,18 @@ func TestUpsertEndpointRefusesAServerNoDiallerCanUse(t *testing.T) {
 	}
 	if w := post(s, ep("old", "exa mple.com")); w.Code != http.StatusOK {
 		t.Fatalf("a stored server, unchanged = %d %s, want 200", w.Code, w.Body)
+	}
+}
+
+func TestAServerInCyrillicIsStoredAsDNSCarriesIt(t *testing.T) {
+	s, _ := sharehandlers_server(t)
+	w := profilehandlers_post(s.handleUpsertEndpoint, `{"id":"zz","name":"zz","engine":"singbox","protocol":"vless","server":"Пример.рф","port":443,"enabled":true,"params":{"uuid":"11111111-2222-3333-4444-555555555555"},"tls":{"enabled":true,"sni":"Кино.рф"}}`)
+	p := s.store.Profile()
+	i := slices.IndexFunc(p.Endpoints, func(e model.Endpoint) bool { return e.ID == "zz" })
+	if w.Code != http.StatusOK || i < 0 {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	if e := p.Endpoints[i]; e.Server != "xn--e1afmkfd.xn--p1ai" || e.TLS.SNI != "xn--h1adke.xn--p1ai" {
+		t.Errorf("stored %q, %q", e.Server, e.TLS.SNI)
 	}
 }

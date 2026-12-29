@@ -158,6 +158,12 @@ func TestRunApply_RecordsWhatItInstallsOnce(t *testing.T) {
 		t.Fatalf("blobs during %d, after %d", len(during), len(after))
 	}
 	for name, fi := range after {
+		if strings.HasSuffix(name, safeCopyExt) { // the second copy is made once the Apply is settled, not before
+			if during[name] != nil {
+				t.Errorf("%s was written while the Apply ran", name)
+			}
+			continue
+		}
 		if was := during[name]; was == nil || !os.SameFile(was, fi) {
 			t.Errorf("blob %s was written again when the Apply finished", name)
 		}

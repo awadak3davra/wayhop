@@ -132,11 +132,16 @@ func TestBuildScriptUnknownProtocolIgnored(t *testing.T) {
 // unit (ExecStart carries -C /etc/sing-box/conf.d) and restart the service, so provisioning Reality
 // after another protocol keeps that protocol's conf.d drop-in inbound loaded instead of clobbering it.
 func TestBuildScriptRealityUnitIsConfdAware(t *testing.T) {
-	s := BuildScript([]string{ProtoReality}, "203.0.113.1")
-	if !strings.Contains(s, "sing-box run -c /etc/sing-box/config.json -C /etc/sing-box/conf.d") {
-		t.Errorf("Reality unit ExecStart must be conf.d-aware (-C /etc/sing-box/conf.d) so it can't clobber other protocols' inbounds:\n%s", s)
+	s := newTestServer(t, "", "1.14.3")
+	calls := "echo \"$*\" >> " + s.etc + "/calls\n"
+	s.stand(t, "systemctl", calls+"case \"$1\" in is-*) exit 1;; show) echo MainPID=77;; esac\n")
+	if out, err := s.run(t, ProtoReality); err != nil {
+		t.Fatalf("%v\n%s", err, out)
 	}
-	if !strings.Contains(s, "systemctl restart sing-box") {
+	if u := s.read(t, "systemd/system/sing-box.service"); !strings.Contains(u, "sing-box run -c "+s.etc+"/sing-box/config.json -C "+s.etc+"/sing-box/conf.d\n") {
+		t.Errorf("Reality unit ExecStart must be conf.d-aware (-C /etc/sing-box/conf.d) so it can't clobber other protocols' inbounds:\n%s", u)
+	}
+	if !strings.Contains(s.read(t, "calls"), "restart sing-box") {
 		t.Error("Reality provisioning must restart sing-box so a re-provision reloads the new inbound")
 	}
 }

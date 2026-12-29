@@ -93,8 +93,10 @@ func newFeedCoreLab(t *testing.T, p model.Profile, far map[string]http.HandlerFu
 		user := in["users"].([]any)[0].(map[string]any)
 		auth := "Basic " + base64.StdEncoding.EncodeToString([]byte(user["username"].(string)+":"+user["password"].(string)))
 		ln, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%.0f", in["listen_port"]))
-		if err != nil {
-			return nil, err
+		if err != nil { // the core starts, says so and ends
+			f.log = []string{fmt.Sprintf("FATAL[0000] start service: start inbound/http[in]: listen tcp4 127.0.0.1:%.0f: bind: address already in use", in["listen_port"])}
+			f.closed.Store(true)
+			return f, nil
 		}
 		f.srv = &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Header.Get("Proxy-Authorization") != auth {
@@ -208,7 +210,6 @@ func TestNoSecondWayWhereNoneWasLeftToWayHop(t *testing.T) {
 		demo    bool
 	}{
 		"direct chosen":           {list: func() model.RoutingList { r := youTubeList("nl"); r.DownloadVia = "direct"; return r }()},
-		"a connection chosen":     {list: func() model.RoutingList { r := youTubeList("nl"); r.DownloadVia = "de"; return r }()},
 		"chosen for every list":   {list: youTubeList("nl"), profile: "direct"},
 		"the list goes direct":    {list: youTubeList("direct")},
 		"the list is blocked":     {list: youTubeList("block")},
@@ -225,6 +226,144 @@ func TestNoSecondWayWhereNoneWasLeftToWayHop(t *testing.T) {
 				t.Fatalf("err %v, %d helpers started", err, len(l.started))
 			}
 		})
+	}
+}
+
+// A proxy chosen for the download carries it: before, the feed left over the provider, who read the source's
+// name, although the list was set to go through a connection.
+func TestTheChosenProxyCarriesTheDownload(t *testing.T) {
+	group := func(id string, members ...string) model.Group {
+		return model.Group{ID: id, Name: id, Type: model.GroupFallback, Members: members}
+	}
+	works := map[string]http.HandlerFunc{"de": feedText("youtube.com\n")}
+	for name, tc := range map[string]struct {
+		via     string
+		profile bool // chosen for every list
+		far     map[string]http.HandlerFunc
+		asked   []string
+		down    bool // the list waits for its path
+		wan     bool // the provider was asked
+	}{
+		"a proxy":                         {via: "de", far: works, asked: []string{"de"}},
+		"a proxy for every list":          {via: "de", profile: true, far: works, asked: []string{"de"}},
+		"a proxy that is down":            {via: "nl", far: works, asked: []string{"nl"}, down: true},
+		"a group, its first one down":     {via: "both", far: works, asked: []string{"nl", "de"}},
+		"a group that is down":            {via: "both", asked: []string{"nl", "de"}, down: true},
+		"a group ending in the provider":  {via: "then-wan", asked: []string{"nl"}, wan: true},
+		"a group that starts with direct": {via: "wan-first", far: works, wan: true},
+		"a group whose tunnel is down":    {via: "mixed", far: works, asked: []string{"de"}},
+		"a mixed group that is down":      {via: "mixed", asked: []string{"de"}, down: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			list := youTubeList("direct")
+			p := proxyProfile(list)
+			p.Groups = append(p.Groups, group("both", "nl", "de"), group("then-wan", "nl", "direct"), group("wan-first", "direct", "de"), group("mixed", "wg", "de"))
+			l := newFeedCoreLab(t, p, tc.far)
+			if tc.profile {
+				l.cfg.RuleSetDetour = tc.via
+			} else {
+				list.DownloadVia = tc.via
+			}
+			var path feedDialNote
+			_, _, err := l.fetchDomainsOne(withFeedDialNote(context.Background(), &path), list)
+			if errors.Is(err, errFeedPathDown) != tc.down || (err == nil) == (tc.down || tc.wan) {
+				t.Errorf("err %v", err)
+			}
+			var asked []string
+			for _, f := range l.started {
+				asked = append(asked, f.tag())
+			}
+			if !slices.Equal(asked, tc.asked) {
+				t.Errorf("asked through %v, want %v", asked, tc.asked)
+			}
+			// Names under .example resolve nowhere, so the provider's way shows as a lookup that failed.
+			if wan := err != nil && !errors.Is(err, errFeedPathDown); wan != tc.wan {
+				t.Errorf("over the provider: %v, err %v", wan, err)
+			}
+			if err == nil && l.feedFetchedOverWAN(&path, list) {
+				t.Error("noted as downloaded over the provider")
+			}
+			if note := feedPathNote(l.Server, list); note != "" {
+				t.Errorf("the page says %q", note)
+			}
+		})
+	}
+}
+
+// The other downloads of a list take the same way: the rule-set WayHop reads itself, and the page's check
+// of the source.
+func TestTheChosenProxyCarriesARuleSetToo(t *testing.T) {
+	for _, via := range []string{"de", "mixed"} { // mixed: a tunnel that is down, then the proxy
+		t.Run(via, func(t *testing.T) { theChosenProxyCarriesARuleSet(t, via) })
+	}
+}
+
+func theChosenProxyCarriesARuleSet(t *testing.T, via string) {
+	list := model.RoutingList{ID: "rs", Name: "rs", Enabled: true, Outbound: "nl", DownloadVia: via,
+		Source: "http://feed.example/set.json", Format: "source"}
+	p := proxyProfile(list)
+	p.Groups = append(p.Groups, model.Group{ID: "mixed", Name: "Mixed", Type: model.GroupFallback, Members: []string{"wg", "de"}})
+	l := newFeedCoreLab(t, p, map[string]http.HandlerFunc{
+		"de": feedText(`{"version":1,"rules":[{"domain_suffix":["yt.example"]}]}`)})
+	set, err := l.fetchRemoteSet(context.Background(), list)
+	if err != nil || !slices.Contains(set.Domains, "yt.example") {
+		t.Fatalf("names %v, %v", set.Domains, err)
+	}
+	if everyone, err := l.fetchListShape(context.Background(), list); err != nil || everyone {
+		t.Fatalf("shape %v, %v", everyone, err)
+	}
+	rec := httptest.NewRecorder()
+	l.handleRoutingStatus(rec, httptest.NewRequest(http.MethodGet, "/api/routing/status", nil))
+	if !strings.Contains(rec.Body.String(), `"ok":true`) {
+		t.Errorf("the page says %s", rec.Body)
+	}
+	if len(l.started) != 1 || l.started[0].tag() != "de" || len(l.started[0].hosts()) != 3 {
+		t.Errorf("%d helpers", len(l.started))
+	}
+}
+
+// The helper's port is picked before the helper starts, so another program can take it in between.
+func TestAHelperWhosePortWasTakenStartsOnAnother(t *testing.T) {
+	list := youTubeList("nl")
+	list.DownloadVia = "de"
+	l := newFeedCoreLab(t, proxyProfile(list), map[string]http.HandlerFunc{"de": feedText("youtube.com\n")})
+	start, ports := l.feedCore.start, []string{}
+	l.feedCore.start = func(bin string, conf []byte) (feedCoreProc, error) {
+		var c struct {
+			Inbounds []struct {
+				Port int `json:"listen_port"`
+			} `json:"inbounds"`
+		}
+		if err := json.Unmarshal(conf, &c); err != nil {
+			return nil, err
+		}
+		ports = append(ports, fmt.Sprintf("127.0.0.1:%d", c.Inbounds[0].Port))
+		if len(ports) == 1 {
+			other, err := net.Listen("tcp4", ports[0])
+			if err != nil {
+				return nil, err
+			}
+			defer other.Close()
+		}
+		return start(bin, conf)
+	}
+	if _, _, err := l.fetchDomainsOne(context.Background(), list); err != nil || len(ports) != 2 || len(l.started) != 1 {
+		t.Errorf("err %v, asked for %v, %d helpers", err, ports, len(l.started))
+	}
+}
+
+// Without a core to lend the proxy the download goes as it always did, and the page says so.
+func TestAProxyNoCoreCanLend(t *testing.T) {
+	list := youTubeList("nl")
+	list.DownloadVia = "de"
+	l := newFeedCoreLab(t, proxyProfile(list), nil)
+	l.feedCore.start = nil
+	l.cfg.SingBox.Bin = filepath.Join(t.TempDir(), "sing-box")
+	if note := feedPathNote(l.Server, list); !strings.Contains(note, "over your provider") {
+		t.Errorf("the page says %q", note)
+	}
+	if _, _, err := l.fetchDomainsOne(context.Background(), list); err == nil || errors.Is(err, errFeedPathDown) || !l.feedLeftOverWAN(list) {
+		t.Errorf("err %v", err)
 	}
 }
 
@@ -339,12 +478,20 @@ func TestAConnectionWhoseInterfaceIsDown(t *testing.T) {
 
 func TestTheHelperStopsWhenIdleAndWhenCalledOff(t *testing.T) {
 	l := newFeedCoreLab(t, proxyProfile(youTubeList("nl")), map[string]http.HandlerFunc{"nl": feedText("youtube.com\n")})
-	l.feedCore.idleAfter = 50 * time.Millisecond
-	if _, _, err := l.fetchDomainsOne(context.Background(), youTubeList("nl")); err != nil {
-		t.Fatal(err)
+	l.feedCore.idleAfter = time.Hour
+	fetch := func() {
+		t.Helper()
+		if _, _, err := l.fetchDomainsOne(context.Background(), youTubeList("nl")); err != nil {
+			t.Fatal(err)
+		}
 	}
+	fetch()
 	if !l.started[0].Alive() {
 		t.Error("closed before the next feed could use it")
+	}
+	l.feedCore.idleAfter = 50 * time.Millisecond
+	if fetch(); len(l.started) != 1 {
+		t.Fatalf("%d started for two feeds in a row", len(l.started))
 	}
 	for end := time.Now().Add(5 * time.Second); l.started[0].Alive(); time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(end) {

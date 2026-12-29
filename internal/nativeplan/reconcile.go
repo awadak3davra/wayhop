@@ -122,6 +122,32 @@ func validateManagedTargetOwnership(previous, target *Plan) error {
 	return nil
 }
 
+// UndoOpenWrt is what takes target off an OpenWrt router again, for a rollback with no native plan to go
+// back to: the interfaces it created, their peers and firewall zone entries, and the devices it put into a
+// zone. Built from the router's configuration as it is now: an interface that is not there needs no
+// removal, and only names target itself owned are in it. Adopted interfaces are never listed.
+func UndoOpenWrt(target *Plan, networkUCI, firewallUCI string) (*Reconciliation, error) {
+	empty := &Plan{Platform: platform.OpenWrt}
+	if target == nil || target.Platform != platform.OpenWrt {
+		return nil, fmt.Errorf("native undo: no OpenWrt plan")
+	}
+	out := &Reconciliation{Platform: platform.OpenWrt, Target: empty,
+		OpenWrtUnbindings: reconcileOpenWrtBindings(target, empty, firewallUCI)}
+	live := netvpn.ParseUCIShow(networkUCI)
+	for _, decision := range target.Decisions {
+		if _, there := live[decision.Interface]; !there || !nativeManagedPath(decision.Path) {
+			continue
+		}
+		removal, err := netvpn.BuildRemovalPlan(decision.Interface, networkUCI, firewallUCI)
+		if err != nil {
+			return nil, fmt.Errorf("native undo: endpoint %q: %w", decision.EndpointID, err)
+		}
+		out.OpenWrtRemovals = append(out.OpenWrtRemovals, removal)
+	}
+	sort.Slice(out.OpenWrtRemovals, func(i, j int) bool { return out.OpenWrtRemovals[i].Iface < out.OpenWrtRemovals[j].Iface })
+	return out, nil
+}
+
 func reconcileOpenWrt(previous, target *Plan, capabilities platform.CapabilitySet, networkUCI, firewallUCI string) ([]netvpn.RemovalPlan, error) {
 	if previous.Keenetic != nil || target.Keenetic != nil {
 		return nil, fmt.Errorf("native reconcile: OpenWrt plan contains Keenetic artifacts")

@@ -65,7 +65,9 @@ type HostFacts struct {
 	// NativeResolver says WayHop's own forwarder carries the DNS plane (keenetic.CompileOptions).
 	NativeResolver bool
 	// OwnedInterfaces comes only from the authenticated previous native plan. A live UCI section
-	// or deterministic wr_* name is not ownership evidence and must never authorize an update.
+	// or deterministic wr_* name is not ownership evidence and must never authorize an update. With no such
+	// plan (its record was lost) a section of that name that holds the endpoint's own private key is taken
+	// over as if WayHop created it now: compileOpenWrtNativeEndpoint.
 	OwnedInterfaces    map[string]string
 	OccupiedInterfaces map[string]bool
 	// KeeneticOwnedBlocks likewise comes only from the authenticated previous native plan (see the
@@ -216,6 +218,23 @@ func compileOpenWrt(profile *model.Profile, facts HostFacts) (*Plan, error) {
 	return plan, nil
 }
 
+// OpenWrtMakesWireGuard reports whether an Apply gives a plain WireGuard connection (engine sing-box, what
+// an imported .conf becomes) an interface of OpenWrt's own, for a review that has no plan yet: what
+// compileOpenWrtNativeEndpoint asks before it looks at the router's own configuration. The caller knows a
+// firewall zone is named. Where this is false sing-box carries the connection (compatibilityDecision).
+func OpenWrtMakesWireGuard(endpoint model.Endpoint, capabilities platform.CapabilitySet) bool {
+	if endpoint.Engine != model.EngineSingBox || endpoint.Protocol != model.ProtoWireGuard || !endpoint.OwnsResource() {
+		return false
+	}
+	for _, operation := range []platform.NativeOperation{platform.NativeCreate, platform.NativeRemove} {
+		if requireCapability(capabilities, platform.NativeOperationCapabilityID(string(endpoint.Protocol), operation), endpoint.ID) != nil {
+			return false
+		}
+	}
+	_, err := netvpn.InterfaceFromEndpoint(endpoint, netvpn.InterfaceName(endpoint), netvpn.ProtoWireGuard)
+	return err == nil
+}
+
 func compileOpenWrtNativeEndpoint(
 	endpoint model.Endpoint,
 	protocol netvpn.Proto,
@@ -233,13 +252,13 @@ func compileOpenWrtNativeEndpoint(
 	}
 	operation := platform.NativeCreate
 	path := PathNativeCreate
-	if _, found := existing[name]; found {
-		if facts.OwnedInterfaces[endpoint.ID] != name {
-			return EndpointDecision{}, netvpn.Plan{},
-				fmt.Errorf("native plan: endpoint %q cannot update existing interface %q without authenticated ownership", endpoint.ID, name)
-		}
+	current, found := existing[name]
+	if found && facts.OwnedInterfaces[endpoint.ID] == name {
 		operation = platform.NativeUpdate
 		path = PathNativeUpdate
+	} else if found && !holdsKeyOf(current, endpoint, name, protocol, facts.AWGKernel) {
+		return EndpointDecision{}, netvpn.Plan{},
+			fmt.Errorf("native plan: endpoint %q cannot update existing interface %q without authenticated ownership", endpoint.ID, name)
 	}
 	capability := platform.NativeOperationCapabilityID(string(endpoint.Protocol), operation)
 	if err := requireCapability(facts.Capabilities, capability, endpoint.ID); err != nil {
@@ -267,6 +286,13 @@ func compileOpenWrtNativeEndpoint(
 		EndpointID: endpoint.ID, Protocol: endpoint.Protocol, Path: path, Interface: name,
 		Capability: capability, RollbackCap: removeCapability,
 	}, devicePlan, nil
+}
+
+// holdsKeyOf reports that the router's interface runs on this endpoint's own private key: what WayHop wrote
+// for it before the record of that Apply was lost.
+func holdsKeyOf(current netvpn.AWGInterface, endpoint model.Endpoint, name string, protocol netvpn.Proto, kernel awg.Generation) bool {
+	intended, err := netvpn.InterfaceFromEndpointFor(endpoint, name, protocol, kernel)
+	return err == nil && intended.PrivateKey != "" && intended.PrivateKey == current.PrivateKey
 }
 
 func reserveInterface(claimed map[string]string, name, endpointID string) error {

@@ -1352,7 +1352,8 @@ func (pl *Plan) DnsmasqIpsetConfig(io IpsetOptions, maxLine int) string {
 			if io.DynamicDomainSets {
 				set4, set6 = io.dynamicSetName(z.Name, "4"), io.dynamicSetName(z.Name, "6")
 			}
-			zones = append(zones, dz{sets: set4 + "," + set6, domains: z.Domains,
+			// One name dnsmasq does not take, and it takes nothing of the file.
+			zones = append(zones, dz{sets: set4 + "," + set6, domains: validNames(z.Domains),
 				failClosed: failClosed[z.EgressTag], fakeIP: z.FakeIP && fakeOn})
 		}
 	}

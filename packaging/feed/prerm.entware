@@ -12,7 +12,7 @@
 # OpenWrt's prerm: opkg builds differ in whether they pass "upgrade" or set PKG_UPGRADE, and taken for a
 # removal an update would delete the tunnels WayHop created from the router's configuration.
 { [ "${PKG_UPGRADE:-0}" = 1 ] || [ "${1:-}" = upgrade ]; } && exit 0
-if [ -x /opt/sbin/wayhop ] && [ -f /opt/etc/wayhop/config.json ]; then
+if [ -x /opt/sbin/wayhop ] && { [ -f /opt/etc/wayhop/config.json ] || [ -s /opt/etc/wayhop/config.json.good ]; }; then
 	/opt/sbin/wayhop --config /opt/etc/wayhop/config.json routing-off >/dev/null 2>&1 ||
 		echo "wayhop: routing could not be switched off; run uninstall.sh from the release to remove it" >&2
 fi

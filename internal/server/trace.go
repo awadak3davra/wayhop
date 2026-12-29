@@ -14,6 +14,7 @@ import (
 	"wayhop/internal/generator"
 	"wayhop/internal/model"
 	"wayhop/internal/pbr"
+	"wayhop/internal/util"
 )
 
 // traceConn is one live connection to a traced domain's IP, with the egress it actually took.
@@ -74,7 +75,8 @@ func validTraceDomain(d string) bool {
 // down, or the flow closed between the two reads). Never "direct": the core decided where it went.
 const traceExitCore = "core"
 
-// traceExitRouter labels a flow the router itself answered (a redirect to its own DNS).
+// traceExitRouter labels a flow the router itself answered (its panel, a redirect to its own DNS, a
+// tunnel's server that called back).
 const traceExitRouter = "router"
 
 // traceLabels is what tells a conntrack row's real exit.
@@ -128,6 +130,14 @@ func (l *traceLabels) tunnelOf(c *Conn) uint32 {
 	return marks[0]
 }
 
+// local is localIface where there is one.
+func (l *traceLabels) local(addr string) (string, bool) {
+	if l.localIface == nil {
+		return "", false
+	}
+	return l.localIface(addr)
+}
+
 // exitOf is the exit a conntrack row took.
 func (l *traceLabels) exitOf(c *Conn) string {
 	if l.localIface != nil {
@@ -153,6 +163,11 @@ func (l *traceLabels) exitOf(c *Conn) string {
 			}
 			return model.OutboundDirect
 		}
+		if c.ReplySrc != "" && c.ReplySrc == c.Dst {
+			if _, local := l.localIface(c.Dst); local {
+				return traceExitRouter // sent to the router itself: it goes no further
+			}
+		}
 	}
 	// The core's TUN carries it (UDP): its route, as for a redirected flow.
 	if l.coreMark != 0 && c.Mark&^l.mask == l.coreMark {
@@ -171,7 +186,15 @@ func (l *traceLabels) exitOf(c *Conn) string {
 		c.tunnelMark = m
 		return l.markExit(m)
 	}
-	return l.markExit(c.Mark)
+	exit := l.markExit(c.Mark)
+	if exit == model.OutboundDirect && l.localIface != nil && c.replyDst != c.Src {
+		// Left to the router's own routes, and one of those leads into a tunnel (a network behind it): the
+		// address the masquerade gave the flow is that tunnel's.
+		if iface, local := l.localIface(c.replyDst); local && l.ifaceExit[iface] != "" {
+			return l.ifaceExit[iface]
+		}
+	}
+	return exit
 }
 
 // connLabels is the exit attribution the trace and the Dashboard share (traceLabels): the installed
@@ -340,17 +363,19 @@ func ipInCIDRs(ips []netip.Addr, entries []string) string {
 }
 
 // matchDomainIP returns a human "why" if the domain matches any exact/suffix pattern or any IP
-// falls in any of the cidr entries; "" otherwise. domain_suffix uses a raw suffix match, mirroring
-// sing-box.
+// falls in any of the cidr entries; "" otherwise. A suffix matches as in sing-box: "example.com" is the
+// name and everything under it (not a longer word that ends so), ".example.com" what is under it only.
 func matchDomainIP(domain string, ips []netip.Addr, exact, suffix, cidrs []string) string {
+	domain = util.DNSName(domain)
 	for _, d := range exact {
-		if d = strings.TrimSpace(d); d != "" && domain == d {
+		if d = strings.TrimSpace(d); d != "" && domain == util.DNSName(d) {
 			return "domain " + d
 		}
 	}
 	for _, sfx := range suffix {
-		if sfx = strings.TrimSpace(sfx); sfx != "" && strings.HasSuffix(domain, sfx) {
-			return "domain_suffix " + sfx
+		n := util.DNSName(sfx)
+		if n != "" && (domain == n || strings.HasSuffix(domain, "."+strings.TrimPrefix(n, "."))) {
+			return "domain_suffix " + strings.TrimSpace(sfx)
 		}
 	}
 	if c := ipInCIDRs(ips, cidrs); c != "" {
@@ -371,7 +396,7 @@ func splitInline(manual []string) (domains, cidrs []string) {
 		} else if _, err := netip.ParseAddr(t); err == nil {
 			cidrs = append(cidrs, t)
 		} else {
-			domains = append(domains, t)
+			domains = append(domains, strings.TrimPrefix(t, ".")) // as the generator's splitDomainsIPs
 		}
 	}
 	return
@@ -482,7 +507,7 @@ func clashTraceMatches(domain string, conns []clash.Conn, seenDsts map[string]bo
 // half of the per-domain trace; a static "which rule should match" prediction is future work.
 // GET /api/diagnostics/trace?domain=<host>.
 func (s *Server) handleTrace(w http.ResponseWriter, r *http.Request) {
-	domain := strings.TrimSpace(r.URL.Query().Get("domain"))
+	domain := util.DNSName(r.URL.Query().Get("domain"))
 	if !validTraceDomain(domain) {
 		writeErr(w, http.StatusBadRequest, "a valid domain is required")
 		return

@@ -60,7 +60,7 @@ func groupDepthConsequence(killSwitch bool) string {
 	if killSwitch {
 		return "once none of those is up, that traffic is dropped"
 	}
-	return "once none of those is up, that traffic leaves through the provider"
+	return "once none of those works, that traffic stops, or leaves through the provider if the router drops the tunnel itself"
 }
 
 // groupDepthCheck is the battery row.

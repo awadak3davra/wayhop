@@ -7,7 +7,7 @@
 [English](../README.md) · [Русский](../README.ru.md) · [Українська](README.uk.md) · [Беларуская](README.be.md) · **Deutsch** · [Español](README.es.md) · [Français](README.fr.md) · [Português](README.pt.md) · [Türkçe](README.tr.md) · [فارسی](README.fa.md) · [简体中文](README.zh-CN.md)
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-22a06b?style=flat-square)](../LICENSE)
-[![Release](https://img.shields.io/badge/release-v0.6.7-0097dc?style=flat-square)](../../../releases/latest)
+[![Release](https://img.shields.io/badge/release-v0.6.8-0097dc?style=flat-square)](../../../releases/latest)
 [![Go](https://img.shields.io/badge/go-1.25+-00ADD8?style=flat-square&logo=go&logoColor=white)](../go.mod)
 [![Platforms](https://img.shields.io/badge/router-OpenWrt%20%C2%B7%20Keenetic%20%C2%B7%20Entware-151c28?style=flat-square)](#unterstützte-plattformen-und-cpus)
 [![Arches](https://img.shields.io/badge/arch-mipsle%20%C2%B7%20mips%20%C2%B7%20arm%20%C2%B7%20arm64%20%C2%B7%20amd64-555?style=flat-square)](#unterstützte-plattformen-und-cpus)
@@ -367,7 +367,7 @@ Angehalten wird nur der eigene Dienst von WayHop, ein fremdes `sing-box` wird ni
 Auch die Seite **Komponenten** kann WayHop selbst aus dem Panel heraus aktualisieren, mit einer
 optionalen automatischen Suche. Sie installiert ein Release nur mit der Signatur des Entwicklers, auf
 jedem Router. Installationen aus dem Paket-Feed können stattdessen `opkg upgrade wayhop` nutzen (oder
-`apk add -u wayhop` auf OpenWrt 25.12+).
+`apk upgrade wayhop` auf OpenWrt 25.12+).
 
 Öffnen Sie nach einem Update **„Prüfen & anwenden“** und wenden Sie einmal an: Bis dahin behält der
 Router die Regeln, die die vorherige Version angelegt hat. Was sich geändert hat, steht im
@@ -476,7 +476,7 @@ Vier Routing-Modi wägen Durchsatz gegen die Genauigkeit der Auswahl ab:
 
 | Modus | Gewöhnlicher LAN-Datenverkehr | Herausgegriffener Datenverkehr | Benötigt |
 |---|---|---|---|
-| `mixed` *(Standard)* | wird nicht abgefangen; nur Apps, die auf den lokalen SOCKS/HTTP-Proxy eingestellt sind | keiner | nichts |
+| `mixed` | wird nicht abgefangen; nur Apps, die auf den lokalen SOCKS/HTTP-Proxy eingestellt sind | keiner | nichts |
 | `tun` | vollständig durch das TUN von sing-box | Domains oder IP | sing-box |
 | `hybrid` | durch das TUN | IP/CIDR im Kernel, dazu Domains, die das TUN erkennt | sing-box + Kernel-Ebene |
 | `fast` | bleibt auf dem schnellen Weg im Kernel | IP/CIDR im Kernel, dazu Domains, die das `dnsmasq` des Routers auflöst | Kernel-Ebene |
@@ -484,8 +484,9 @@ Vier Routing-Modi wägen Durchsatz gegen die Genauigkeit der Auswahl ab:
 `fast` hat kein TUN, das alles abfängt. Genau deshalb ist es schnell, und genau das ist der Preis:
 Ohne ein TUN, das die SNI liest, wird ein Name dann erkannt, wenn das `dnsmasq` des Routers ihn
 auflöst (`dnsmasq-full` auf OpenWrt, das `dnsmasq` aus Entware auf KeeneticOS). Ein Name, den eine
-App über ihr eigenes verschlüsseltes DNS nachschlägt, wird also übersehen. Der Modus wird in den
-Einstellungen gewählt und gilt ab dem nächsten Anwenden; ein Modus, den der Router nicht umsetzen
+App über ihr eigenes verschlüsseltes DNS nachschlägt, wird also übersehen. Auf einem neuen Router
+wählt die erste Prüfung `fast` oder `hybrid`, je nachdem, was der Router kann. Ein anderer Modus wird
+in den Einstellungen gewählt und gilt ab dem nächsten Anwenden; ein Modus, den der Router nicht umsetzen
 kann, wird abgelehnt und nicht gespeichert.
 
 Eine Liste lässt sich auch auf benannte Gerätegruppen beschränken, sodass eine Regel für manche Geräte
@@ -573,6 +574,16 @@ Abonnement aktualisieren, eine Sicherungsdatei erhalten, WayHop neu starten und 
 installieren. Vor dem Anwenden, einem Neustart, einem Update und dem Senden einer Sicherung fragt
 der Bot nach, mit einer Schaltfläche, die nach einer Weile verfällt. Das Aktualisieren von Listen
 und Abonnement stellt neue Inhalte nur bis zum nächsten Anwenden bereit.
+
+**WayHop aus dem Chat einrichten.** Ein Besitzer kann dem Bot eine `.conf`-Datei, einen Verbindungslink,
+eine Abonnement-Adresse oder ein Foto eines QR-Codes schicken. Der Bot zeigt den Inhalt ohne die
+Schlüssel, löscht die Nachricht mit ihnen und fügt die Verbindung auf Knopfdruck hinzu. `/setup` führt
+Schritt für Schritt vom leeren zum funktionierenden Router; `/settings` öffnet Verbindungen, Listen,
+Gruppen, DNS und Komponenten; auf „Warum öffnet sich youtube.com nicht?“ nennt der Bot den Grund und
+bietet eine Lösung an. Änderungen warten wie im Panel auf das Anwenden. Legen Sie im Panel eine **PIN für
+Änderungen** fest: Löschen, ein Lockern des Schutzes und das Senden einer Sicherung fragen jedes Mal
+danach. Passwort, HTTPS sowie Token und Chats des Bots ändern sich nur im Panel. Soll der Bot nur Status
+und Wartung behalten, entfernen Sie das Häkchen bei **Besitzer dürfen die Einstellungen ändern**.
 
 `/speed` misst die Leitung des Anbieters im Vergleich zu dem Weg, den die Website des Tests durch
 WayHop nimmt, oder im Vergleich zu einem einzelnen WireGuard- oder AmneziaWG-Tunnel (über dessen
@@ -669,7 +680,7 @@ Eine einzelne Architektur von Hand:
 
 ```sh
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath \
-  -ldflags "-s -w -X wayhop/internal/version.Version=0.6.7" \
+  -ldflags "-s -w -X wayhop/internal/version.Version=0.6.8" \
   -o wayhop-arm64 ./cmd/wayhop
 ```
 
@@ -696,7 +707,11 @@ Issues und Pull Requests sind willkommen. Der Kern des Codes ist nicht an Protok
 neues Protokoll betrifft `model` → `importer` → `generator` → `exporter`, und die Validierung bleibt
 allgemein.
 
-**Probleme melden.** Fehler und Fragen gehören in die [Issues](../../../issues). Bei allem, was die
+**Probleme melden.** Fehler und Fragen gehören in die [Issues](../../../issues).
+Hängen Sie die Datei aus **Diagnose → Problem melden** an: Sie enthält den Router und seine Firmware,
+was nicht funktioniert und das Ende des Protokolls; Schlüssel, Links, öffentliche Adressen und Namen von
+Websites sind ersetzt.
+Bei allem, was die
 Sicherheit betrifft (ein Weg an der Anmeldung vorbei, ein Leck von Datenverkehr, der durch einen
 Tunnel hätte gehen sollen, alles rund um die Schlüssel, die das Panel speichert), eröffnen Sie bitte
 ein [Security Advisory](../../../security/advisories/new) statt eines öffentlichen Issues, damit das

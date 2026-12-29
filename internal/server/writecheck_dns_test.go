@@ -30,7 +30,7 @@ func TestHandleSetDNS_RefusesBadRuleEntries(t *testing.T) {
 		"type 65536":       {QueryType: []string{"65536"}},
 		"type -1":          {QueryType: []string{"-1"}},
 		"suffix spaces":    {DomainSuffix: []string{"bad pattern!!"}},
-		"suffix star":      {DomainSuffix: []string{"*.star.example"}},
+		"suffix star":      {DomainSuffix: []string{"star.*"}},
 		"suffix two words": {DomainSuffix: []string{"two words.example"}},
 		"suffix empty lbl": {DomainSuffix: []string{"a..b"}},
 		"domain dot":       {Domain: []string{".x.com"}},
@@ -64,5 +64,47 @@ func TestHandleSetDNS_RefusesBadRuleEntries(t *testing.T) {
 	}
 	if w := put(s, plane(model.DNSRule{QueryType: []string{"XYZ"}, DomainSuffix: []string{"bad pattern!!", "new.example"}})); w.Code != http.StatusOK {
 		t.Errorf("an edit that keeps stored entries = %d (%s), want 200", w.Code, w.Body)
+	}
+}
+
+// "1.1.1" is a slip of the finger, not a host name; a server stored with one stays editable.
+func TestSetDNSReadsAServersAddress(t *testing.T) {
+	put := func(s *Server, server string) *httptest.ResponseRecorder {
+		b, _ := json.Marshal(model.DNSSettings{Enabled: true, Final: "p", Servers: []model.DNSServer{{Tag: "p", Type: "https", Server: "192.0.2.53", Enabled: true},
+			{Tag: "d", Type: "tls", Server: server, DomainResolver: "p", Enabled: true}}})
+		w := httptest.NewRecorder()
+		s.handleSetDNS(w, dnsPut(b, s.store.Gen()))
+		return w
+	}
+	for in, want := range map[string]string{" 192.0.2.7 ": "192.0.2.7", "[2001:db8::7]": "2001:db8::7", "Пример.рф": "xn--e1afmkfd.xn--p1ai", "dns.example": "dns.example",
+		"1.1.1": "", "999.1.1.1": "", "192.0.2.7:853": "", "tls://dns.example": ""} {
+		s := dnsSeed(t)
+		w := put(s, in)
+		if want == "" {
+			if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "is not an IP address or a host name") {
+				t.Errorf("%q = %d %s, want it refused by name", in, w.Code, w.Body)
+			}
+			continue
+		}
+		if d := s.store.Profile().DNS; w.Code != http.StatusOK || d.Servers[1].Server != want {
+			t.Errorf("%q = %d %s, stored %+v", in, w.Code, w.Body, d)
+		}
+	}
+	for sni, ok := range map[string]bool{"dns.example": true, "192.0.2.7": true, "https://dns.example/q": false, "192.0.2.7:853": false} {
+		s := dnsSeed(t)
+		b, _ := json.Marshal(model.DNSSettings{Enabled: true, Final: "p", Servers: []model.DNSServer{{Tag: "p", Type: "tls", Server: "192.0.2.53", SNI: sni, Enabled: true}}})
+		w := httptest.NewRecorder()
+		if s.handleSetDNS(w, dnsPut(b, s.store.Gen())); (w.Code == http.StatusOK) != ok || !ok && !strings.Contains(w.Body.String(), "certificate name") {
+			t.Errorf("sni %q = %d %s", sni, w.Code, w.Body)
+		}
+	}
+	s := dnsSeed(t)
+	p := s.store.Profile()
+	p.DNS = &model.DNSSettings{Enabled: true, Final: "p", Servers: []model.DNSServer{{Tag: "p", Type: "https", Server: "192.0.2.53", Enabled: true}, {Tag: "d", Type: "tls", Server: "1.1.1", DomainResolver: "p", Enabled: true}}}
+	if err := s.store.Replace(p); err != nil {
+		t.Fatal(err)
+	}
+	if w := put(s, "1.1.1"); w.Code != http.StatusOK {
+		t.Errorf("a stored address blocks an unrelated edit: %d %s", w.Code, w.Body)
 	}
 }

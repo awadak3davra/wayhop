@@ -28,6 +28,37 @@ type asks struct {
 type pendingAsk struct {
 	kind  string
 	until time.Time
+	// For a question asked by the settings (kind askConfig): who it was put to, and what about.
+	user int64
+	act  act
+}
+
+const askConfig = "config"
+
+// ask puts a settings question to one person.
+func (a *asks) ask(chat, user int64, what act, until time.Time) {
+	a.set(chat, askConfig, until)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.m[chat] = pendingAsk{kind: askConfig, until: until, user: user, act: what}
+}
+
+// config is take for a settings question: it leaves any other in place.
+func (a *asks) config(chat, user int64, now time.Time) (act, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	p, ok := a.m[chat]
+	if !ok || p.kind != askConfig || p.user != user {
+		return act{}, false
+	}
+	delete(a.m, chat)
+	return p.act, !now.After(p.until)
+}
+
+func (a *asks) drop(chat int64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.m, chat)
 }
 
 func (a *asks) set(chat int64, kind string, until time.Time) {
@@ -222,6 +253,8 @@ func (b *Bot) toolCommand(ctx context.Context, v view, rec config.TelegramChat, 
 		b.ping(ctx, v, chat, arg)
 	case "dns", "resolve", "nslookup":
 		b.lookup(ctx, v, chat, arg)
+	case "fix", "why", "doctor":
+		b.doctor(ctx, v, Actor{Chat: chat, User: chat}, arg, nil)
 	case "summary", "digest":
 		b.summary(ctx, v, chat, nil)
 	case "more", "tools":
@@ -252,6 +285,10 @@ func (b *Bot) toolCallback(ctx context.Context, v view, q *CallbackQuery) bool {
 		}
 		b.answer(ctx, q, "🔎", false)
 		b.route(ctx, v, m.Chat.ID, target, m)
+	case strings.HasPrefix(q.Data, cbDoctor):
+		b.answer(ctx, q, "", false)
+		site, _ := b.refs.resolve(strings.TrimPrefix(q.Data, cbDoctor))
+		b.doctor(ctx, v, actorOf(q), site, m)
 	case q.Data == cbDevices:
 		b.answer(ctx, q, "", false)
 		b.devices(ctx, v, m.Chat.ID, m)

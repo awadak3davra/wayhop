@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base32"
+	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -245,20 +246,34 @@ func (b *Bot) maintCallback(ctx context.Context, v view, q *CallbackQuery, rec c
 		b.show(ctx, m, text, kb)
 	case strings.HasPrefix(data, cbDo):
 		b.answer(ctx, q, "", false)
+		do := strings.TrimPrefix(data, cbDo)
+		if why := b.maintRefusal(do); why != "" && do != actUpdate { // looking for an update changes nothing
+			b.show(ctx, m, v.t(why), v.maintBack())
+			return true
+		}
+		who := actorOf(q)
 		// A refresh runs for up to a minute and an update check reaches GitHub: off the handler
 		// slots, like the confirmed actions below, so that four of them cannot hold every slot while
 		// an owner's Keep waits behind them.
-		switch strings.TrimPrefix(data, cbDo) {
+		switch do {
 		case actLists:
-			b.detach(func() { b.refreshLists(ctx, v, m) })
+			b.withPIN(ctx, v, who, m, false, func(ctx context.Context, m *Message) {
+				b.detach(func() { b.refreshLists(ctx, v, m, who) })
+			})
 		case actSub:
-			b.detach(func() { b.refreshSub(ctx, v, m) })
+			b.withPIN(ctx, v, who, m, false, func(ctx context.Context, m *Message) {
+				b.detach(func() { b.refreshSub(ctx, v, m, who) })
+			})
 		case actUpdate:
 			b.detach(func() { b.updateCheck(ctx, v, m) })
 		}
 	case strings.HasPrefix(data, cbAsk):
 		b.answer(ctx, q, "", false)
 		action, ref, _ := strings.Cut(strings.TrimPrefix(data, cbAsk), ":")
+		if why := b.maintRefusal(action); why != "" {
+			b.show(ctx, m, v.t(why), v.maintBack())
+			return true
+		}
 		if action == actInstall {
 			// The question follows a fresh update check, which may take its 45 seconds.
 			b.detach(func() { b.ask(ctx, v, m, action, ref) })
@@ -280,6 +295,13 @@ func (b *Bot) maintCallback(ctx context.Context, v view, q *CallbackQuery, rec c
 			b.answer(ctx, q, v.t(ended), false)
 			return true
 		}
+		if ok {
+			if why := b.maintRefusal(cf.action); why != "" { // changed since the question
+				b.answer(ctx, q, "", false)
+				b.show(ctx, m, v.t(why), v.maintBack())
+				return true
+			}
+		}
 		if !ok {
 			b.answer(ctx, q, v.t("mt.expired"), true)
 			text, kb := b.backFrom(ctx, v, cf)
@@ -287,11 +309,45 @@ func (b *Bot) maintCallback(ctx context.Context, v view, q *CallbackQuery, rec c
 			return true
 		}
 		b.answer(ctx, q, "", false)
-		who := q.From.DisplayName()
-		b.logf("telegram: %s (chat %d) confirmed %s", who, m.Chat.ID, cf.action)
-		b.run(ctx, v, m, cf, who)
+		who := actorOf(q)
+		run := func(ctx context.Context, m *Message) {
+			b.logf("telegram: %s (chat %d) confirmed %s", who.Name, who.Chat, cf.action)
+			if cf.action != actSpeed {
+				b.journal(who, cf.action, cf.what(), nil)
+			}
+			b.run(ctx, v, m, cf, who)
+		}
+		if needs, always := strongMaint(cf.action); needs {
+			b.withPIN(ctx, v, who, m, always, run)
+			return true
+		}
+		run(ctx, m)
 	}
 	return true
+}
+
+// what names the object of a confirmed action for the journal: the version an update installs.
+func (cf confirmation) what() string {
+	if cf.action == actInstall {
+		return cf.arg
+	}
+	return ""
+}
+
+// maintRefusal is why an action may not be asked for now, as a text's key, or "".
+func (b *Bot) maintRefusal(action string) string {
+	acc := b.be.Access()
+	switch {
+	case action == actSpeed:
+		return ""
+	case acc.Untrusted:
+		return "cfg.server"
+	case action == actBackup && !acc.PIN:
+		return "mt.backup.nopin"
+	case action == actBackup && b.tokens.shared(b.now()):
+		return "tok.nofiles"
+	}
+	return ""
 }
 
 // ask turns the message into the question for an action that changes the router, or explains why
@@ -395,7 +451,7 @@ func firstN(ss []string, n int) []string {
 // run performs a confirmed action and leaves its outcome in the message. What takes long (an Apply,
 // a backup upload, a routing switch, an install, a speed test) runs outside the handler slots: an
 // Apply that holds a slot for its minutes is exactly when an owner's Keep must not queue behind it.
-func (b *Bot) run(ctx context.Context, v view, m *Message, cf confirmation, who string) {
+func (b *Bot) run(ctx context.Context, v view, m *Message, cf confirmation, who Actor) {
 	switch cf.action {
 	case actApply:
 		b.detachAction(func() { b.applyTest(ctx, v, m, cf, who) })
@@ -403,19 +459,19 @@ func (b *Bot) run(ctx context.Context, v view, m *Message, cf confirmation, who 
 		// Said first: the restart takes this process down with it.
 		b.show(ctx, m, v.t("mt.restart.run"), nil)
 		cctx, cancel := context.WithTimeout(ctx, backendWait)
-		err := b.be.RestartDaemon(cctx)
+		err := b.be.RestartDaemon(cctx, who)
 		cancel()
 		if err != nil {
 			b.show(ctx, m, v.t("mt.restart.fail", esc(errorText(v, err))), v.maintBack())
 		}
 	case actBackup:
-		b.detach(func() { b.backup(ctx, v, m) })
+		b.detach(func() { b.backup(ctx, v, m, who) })
 	case actRoutingOff, actRoutingOn:
 		// Up to two minutes of tearing routes down or putting them back, so like an Apply it runs
 		// outside the handler slots.
 		b.detachAction(func() { b.switchRouting(ctx, v, m, cf.action == actRoutingOn, who) })
 	case actInstall:
-		b.detachAction(func() { b.install(ctx, v, m, cf.arg) })
+		b.detachAction(func() { b.install(ctx, v, m, who, cf.arg) })
 	case actSpeed:
 		// Up to a minute of measuring must not hold one of the handler slots other chats' presses
 		// wait for; the speed-test lock already keeps tests one at a time.
@@ -431,34 +487,34 @@ func (b *Bot) run(ctx context.Context, v view, m *Message, cf confirmation, who 
 
 // applyTest is the confirmed Apply, as a test: the watcher sees the window open and sends Keep /
 // Roll back to every owner.
-func (b *Bot) applyTest(ctx context.Context, v view, m *Message, cf confirmation, who string) {
+func (b *Bot) applyTest(ctx context.Context, v view, m *Message, cf confirmation, who Actor) {
 	b.show(ctx, m, v.t("mt.apply.run"), nil)
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), applyWait) // see detachedAction
-	err := b.be.ApplyTest(cctx, cf.arg, cf.acks)
+	err := b.be.ApplyTest(cctx, who, cf.arg, cf.acks)
 	cancel()
 	if err != nil {
 		b.show(ctx, m, v.t("mt.apply.fail", esc(errorText(v, err))), v.maintBack())
 		return
 	}
-	b.show(ctx, m, v.t("mt.apply.done", esc(who)), v.maintBack())
+	b.show(ctx, m, v.t("mt.apply.done", esc(who.Name)), v.maintBack())
 }
 
 // switchRouting is the confirmed routing switch: off, or back on, without touching the configuration.
-func (b *Bot) switchRouting(ctx context.Context, v view, m *Message, on bool, who string) {
+func (b *Bot) switchRouting(ctx context.Context, v view, m *Message, on bool, who Actor) {
 	running, done := "rt.off.run", "rt.off.done"
 	if on {
 		running, done = "rt.on.run", "rt.on.done"
 	}
 	b.show(ctx, m, v.t(running), nil)
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), routingWait) // see detachedAction
-	err := b.be.SetRouting(cctx, on)
+	err := b.be.SetRouting(cctx, who, on)
 	cancel()
 	back := &Keyboard{Rows: [][]InlineButton{{btn(v.t("b.maint.back"), cbMaint), btn(v.t("b.status"), cbStatus)}}}
 	if err != nil {
 		b.show(ctx, m, v.t("rt.fail", esc(truncate(errorText(v, err), 600))), back)
 		return
 	}
-	text := v.t(done, esc(who))
+	text := v.t(done, esc(who.Name))
 	if !on {
 		if st := b.status(ctx); st.Routing.Off && st.Routing.KillSwitch {
 			text += "\n" + v.t("rt.ks.held")
@@ -468,27 +524,40 @@ func (b *Bot) switchRouting(ctx context.Context, v view, m *Message, on bool, wh
 }
 
 // backup sends the full backup to the chat as a file.
-func (b *Bot) backup(ctx context.Context, v view, m *Message) {
+func (b *Bot) backup(ctx context.Context, v view, m *Message, who Actor) {
 	cctx, cancel := context.WithTimeout(ctx, backendWait)
-	name, data, err := b.be.Backup(cctx)
+	name, data, err := b.be.Backup(cctx, who)
 	cancel()
+	done, lost := v.t("mt.backup.sent"), false
 	if err == nil {
 		sctx, scancel := context.WithTimeout(ctx, time.Minute)
-		_, err = b.api.SendDocument(sctx, m.Chat.ID, name, data, v.t("mt.backup.caption", v.clock(b.now())))
+		var sent Message
+		sent, err = b.api.SendDocument(sctx, m.Chat.ID, name, data, v.t("mt.backup.caption", v.clock(b.now())))
 		scancel()
+		if err == nil && b.expire(m.Chat.ID, sent.MessageID, b.now().Add(backupStays)) != nil {
+			done += "\n⚠️ " + v.t("mt.backup.kept")
+		}
+		var refused *APIError
+		lost = err != nil && !errors.As(err, &refused) // Telegram's answer did not come back: the file may have arrived
 	}
+	clear(data)
 	if err != nil {
-		b.show(ctx, m, v.t("mt.backup.fail", esc(errorText(v, err))), v.maintBack())
+		text := v.t("mt.backup.fail", esc(errorText(v, err)))
+		if lost {
+			text += "\n⚠️ " + v.t("mt.backup.maybe")
+		}
+		b.show(ctx, m, text, v.maintBack())
 		return
 	}
-	b.show(ctx, m, v.t("mt.backup.sent"), v.maintBack())
+	b.show(ctx, m, done, v.maintBack())
 }
 
-func (b *Bot) refreshLists(ctx context.Context, v view, m *Message) {
+func (b *Bot) refreshLists(ctx context.Context, v view, m *Message, who Actor) {
 	b.show(ctx, m, v.t("mt.lists.run"), nil)
 	cctx, cancel := context.WithTimeout(ctx, listsWait)
-	r, err := b.be.RefreshLists(cctx)
+	r, err := b.be.RefreshLists(cctx, who)
 	cancel()
+	b.journal(who, actLists, "", err)
 	if err != nil {
 		b.show(ctx, m, v.t("mt.lists.fail", esc(errorText(v, err))), v.maintBack())
 		return
@@ -519,11 +588,12 @@ func (b *Bot) refreshLists(ctx context.Context, v view, m *Message) {
 	b.show(ctx, m, text.String(), v.maintBack(extra...))
 }
 
-func (b *Bot) refreshSub(ctx context.Context, v view, m *Message) {
+func (b *Bot) refreshSub(ctx context.Context, v view, m *Message, who Actor) {
 	b.show(ctx, m, v.t("mt.sub.run"), nil)
 	cctx, cancel := context.WithTimeout(ctx, listsWait)
-	added, err := b.be.RefreshSubscription(cctx)
+	added, err := b.be.RefreshSubscription(cctx, who)
 	cancel()
+	b.journal(who, actSub, "", err)
 	var extra []InlineButton
 	if added > 0 {
 		extra = append(extra, btn(v.t("b.apply"), cbAsk+actApply))

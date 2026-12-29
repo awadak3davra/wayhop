@@ -326,14 +326,13 @@ func (s *Server) Start() error {
 	if s.started {
 		return errors.New("dnsfwd: server already started")
 	}
-	tcp, err := net.Listen("tcp", s.cfg.Listen)
-	if err != nil {
-		return fmt.Errorf("dnsfwd: listen TCP: %w", err)
+	tcp, udp, err := listenBoth(s.cfg.Listen)
+	// Asked for any port, the system picks one that is free for TCP; for UDP it may be taken.
+	for i := 0; err != nil && i < 20 && strings.HasSuffix(s.cfg.Listen, ":0"); i++ {
+		tcp, udp, err = listenBoth(s.cfg.Listen)
 	}
-	udp, err := net.ListenPacket("udp", tcp.Addr().String())
 	if err != nil {
-		_ = tcp.Close()
-		return fmt.Errorf("dnsfwd: listen UDP: %w", err)
+		return err
 	}
 	s.tcp = tcp
 	s.udp = udp
@@ -342,6 +341,20 @@ func (s *Server) Start() error {
 	go s.serveTCP()
 	go s.serveUDP()
 	return nil
+}
+
+// listenBoth binds one address for TCP and UDP.
+func listenBoth(addr string) (net.Listener, net.PacketConn, error) {
+	tcp, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, nil, fmt.Errorf("dnsfwd: listen TCP: %w", err)
+	}
+	udp, err := net.ListenPacket("udp", tcp.Addr().String())
+	if err != nil {
+		_ = tcp.Close()
+		return nil, nil, fmt.Errorf("dnsfwd: listen UDP: %w", err)
+	}
+	return tcp, udp, nil
 }
 
 // Addr returns the bound UDP and TCP addresses, or nil before Start.

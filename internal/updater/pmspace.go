@@ -107,7 +107,7 @@ func (u *Updater) pmSpace(ctx context.Context, pkg, path, installedVersion, targ
 // who can decide WHAT to free on a router whose overlay holds their own configuration, and they can
 // only decide it from figures — which is the same reason the GitHub install path's refusal was
 // rewritten to name the shortfall and the directory instead of printing two rounded numbers.
-func (u *Updater) planWrite(ctx context.Context, p *PMPlan, pkg, path, installedVersion, target string, direct, afterRemoval []string) {
+func (u *Updater) planWrite(ctx context.Context, p *PMPlan, pkg, path, installedVersion, target string, direct [][]string, afterRemoval []string) {
 	sp := u.pmSpace(ctx, pkg, path, installedVersion, target)
 	p.Space = &sp
 	if len(direct) == 0 || len(afterRemoval) == 0 {
@@ -135,7 +135,7 @@ func (u *Updater) planWrite(ctx context.Context, p *PMPlan, pkg, path, installed
 		}
 		p.Steps = [][]string{rm, afterRemoval}
 	default:
-		p.Steps = [][]string{direct}
+		p.Steps = direct
 	}
 	if len(p.Steps) > 0 {
 		p.Argv = p.Steps[0]

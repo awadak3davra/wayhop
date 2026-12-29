@@ -188,7 +188,7 @@ func chainVias(p *model.Profile, devices map[string]string) []chainVia {
 	for i := range p.Groups {
 		g := &p.Groups[i]
 		ifaces := []string{}
-		for _, id := range g.Members {
+		for _, id := range reachedMembers(p, g) {
 			if e := p.EndpointByID(id); e != nil && e.Enabled {
 				if iface := pbr.KernelDevice(e, devices); iface != "" {
 					ifaces = append(ifaces, iface)
@@ -291,8 +291,7 @@ func expandChainRows(p *model.Profile, reqs []chainRowReq, devices map[string]st
 			return nil, fmt.Errorf("upstream %d: %q is no longer in the profile", i+1, req.Via)
 		}
 		before := len(rows)
-		members, _ := model.GroupMembersHeld(p, g)
-		for _, id := range members {
+		for _, id := range reachedMembers(p, g) {
 			if id == model.OutboundDirect {
 				add(base) // the operator's own "then the provider"; never under a kill switch
 				continue

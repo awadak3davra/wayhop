@@ -56,7 +56,7 @@ func TestFeedFailuresAreCountedUntilARefreshWorks(t *testing.T) {
 	first := s.feedFailuresNow()["stream"].since
 	// The chat's refresh names the list, says it has nothing yet, and tells why without the feed's
 	// address in full. A minute later it is the same failure, not a second one.
-	r, err := (tgBackend{s}).RefreshLists(ctx)
+	r, err := (tgBackend{s}).RefreshLists(ctx, asOwner(s))
 	if err != nil || r.Lists != 1 || len(r.Failed) != 1 || r.Failed[0].List != "Streaming" || !r.Failed[0].Empty ||
 		r.Failed[0].Fails != 1 || strings.Contains(r.Failed[0].Err, "s3cret") || strings.Contains(r.Failed[0].Err, "alice") ||
 		strings.Contains(r.Failed[0].Err, "private") || strings.HasPrefix(r.Failed[0].Err, "refresh ") || !strings.Contains(r.Failed[0].Err, "502") {
@@ -141,7 +141,7 @@ func TestARefreshOutOfTimeCountsNoListItDidNotAsk(t *testing.T) {
 	if got := s.feedFailuresNow(); len(got) != 0 {
 		t.Fatalf("lists never asked were recorded as failed: %+v", got)
 	}
-	r, err := (tgBackend{s}).RefreshLists(ctx)
+	r, err := (tgBackend{s}).RefreshLists(ctx, asOwner(s))
 	if err != nil || r.Unreached != 2 || len(r.Failed) != 0 {
 		t.Fatalf("from the chat: %+v, %v", r, err)
 	}

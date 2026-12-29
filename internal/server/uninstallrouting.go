@@ -2,10 +2,14 @@ package server
 
 import (
 	"context"
+	_ "embed"
 	"errors"
 	"fmt"
 	"log"
+	"os/exec"
 	"path/filepath"
+	"strings"
+	"time"
 
 	"wayhop/internal/keenetic"
 	"wayhop/internal/platform"
@@ -20,11 +24,68 @@ import (
 // wayhop-policy.conf kept dnsmasq forwarding names to a resolver that no longer runs.
 //
 // This is the panel's own routing switch (routingOffLocked), recorded as switched off by uninstall,
-// followed by what the switch keeps on purpose and uninstall does not: the NDM interfaces WayHop
-// created (the applied plans' Interfaces blocks, its record of the slots it owns), then the save.
+// followed by what the switch keeps on purpose and uninstall does not: the tunnels WayHop made in the
+// router's own configuration. On KeeneticOS those are the NDM interfaces of the applied plans' Interfaces
+// blocks, its record of the slots it owns, then the save; on OpenWrt the interfaces, peers and firewall
+// zone entries of the applied plans, which stayed in /etc/config with their keys, up and connected, and
+// were nobody's to a WayHop installed again: it refused to touch them.
+//
+// A daemon that starts over such a record was installed again (resumeAfterUninstall).
 
-// routingByUninstall: the uninstaller switched routing off (`wayhop routing-off`).
-const routingByUninstall = "uninstall"
+// uninstallSweep removes by name what is left on OpenWrt after that: see the script's own comments.
+//
+//go:embed uninstallsweep.sh
+var uninstallSweep string
+
+// sweepRouter is sweepOpenWrt; a test puts its own in place, so no test run touches the machine it is on.
+var sweepRouter = sweepOpenWrt
+
+// sweepOpenWrt runs uninstallSweep. Its steps are independent and safe to repeat, so there is no
+// partial state to report beyond the shell itself not running.
+func sweepOpenWrt(ctx context.Context, env ...string) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/bin/sh", "-s")
+	cmd.Stdin = strings.NewReader(uninstallSweep)
+	if len(env) > 0 {
+		cmd.Env = append(cmd.Environ(), env...)
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("remove what is left on the router: %w: %s", err, outputTail(string(out), 300))
+	}
+	return nil
+}
+
+// routingByUninstall: the uninstaller switched routing off (`wayhop routing-off`). routingByInstall: WayHop
+// was installed again over the settings that uninstall kept, and switched it on.
+const (
+	routingByUninstall = "uninstall"
+	routingByInstall   = "reinstall"
+)
+
+// resumeAfterUninstall switches routing back on where only the uninstaller had switched it off: a WayHop
+// that starts was installed again, over settings kept for exactly that, and nobody asked for routing to
+// be off. A switch-off of the operator's own from before the uninstall keeps its name and stays. false
+// where it does not apply or did not work; routing is off then, with the reason on record.
+func (s *Server) resumeAfterUninstall(ctx context.Context) bool {
+	off := s.routingOffRecord()
+	if off == nil || off.By != routingByUninstall || s.config().Demo {
+		return false
+	}
+	for attempt := 1; attempt <= 2; attempt++ {
+		if _, err := s.setRouting(ctx, true, routingByInstall); err == nil {
+			return true
+		}
+		if attempt == 1 {
+			select {
+			case <-ctx.Done():
+				return false
+			case <-time.After(routingBootRetry):
+			}
+		}
+	}
+	return false
+}
 
 // UninstallRouting switches WayHop's routing off as the panel does and removes the router-native
 // interfaces WayHop created. startupConfigPath is the daemon's --config; the apply record lives
@@ -44,6 +105,10 @@ func (s *Server) UninstallRouting(ctx context.Context, startupConfigPath string)
 	if off := s.routingOffRecord(); off != nil {
 		revs = append(revs, off.Leftover)
 	}
+	openWrtHere := s.detectedPlatform() == platform.OpenWrt && !s.config().Demo
+	if openWrtHere {
+		revs = append(revs, s.unfinishedApply())
+	}
 	var errs []error
 	if _, err := s.setRouting(ctx, false, routingByUninstall); err != nil {
 		errs = append(errs, err)
@@ -55,6 +120,42 @@ func (s *Server) UninstallRouting(ctx context.Context, startupConfigPath string)
 	}
 	if err := s.removePanelDNSRecords(ctx, keeneticHere); err != nil {
 		errs = append(errs, err)
+	}
+	if openWrtHere {
+		if err := s.removeCreatedOpenWrtTunnels(ctx, revs...); err != nil {
+			errs = append(errs, err)
+		}
+		if err := sweepRouter(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// removeCreatedOpenWrtTunnels takes the tunnels the applied OpenWrt plans of revs made out of the router's
+// configuration, with their peers and firewall zone entries, and the devices they put into a zone. What is
+// gone already is no error, and an interface no plan made is never touched (nativeplan.UndoOpenWrt).
+func (s *Server) removeCreatedOpenWrtTunnels(ctx context.Context, revs ...*appliedRevision) error {
+	remove := s.productionExecOps().abortNative
+	if remove == nil {
+		return nil
+	}
+	if !s.lockApply(ctx) {
+		return errors.New("an Apply is still running")
+	}
+	defer s.applyMu.Unlock()
+	var errs []error
+	for _, rev := range revs {
+		if rev == nil {
+			continue
+		}
+		target := rev.Materialization.nativeTarget()
+		if target == nil || target.Platform != platform.OpenWrt {
+			continue
+		}
+		if err := remove(ctx, *target); err != nil {
+			errs = append(errs, fmt.Errorf("remove the tunnels WayHop created: %w", err))
+		}
 	}
 	return errors.Join(errs...)
 }

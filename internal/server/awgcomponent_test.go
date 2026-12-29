@@ -25,6 +25,16 @@ func openWrtAWGCapabilities() platform.CapabilitySet {
 	}, platform.RuntimeFacts{})
 }
 
+// openWrtWireGuardCapabilities is an OpenWrt router with the wireguard handler, looked at just now.
+func openWrtWireGuardCapabilities() platform.CapabilitySet {
+	set := platform.Evaluate(platform.Capabilities{
+		Platform: string(platform.OpenWrt), Native: map[string]bool{"wireguard": true},
+		NetifdProtos: map[string]bool{"wireguard": true}, Installable: map[string]string{},
+	}, platform.RuntimeFacts{})
+	set.ProbedAt = time.Now()
+	return set
+}
+
 func awgComponentServer(p platform.Platform, capset platform.CapabilitySet, probe awg.Probe, demo bool) *Server {
 	cfg := *config.Default()
 	cfg.Demo = demo

@@ -52,6 +52,11 @@ function CopyLF($src, $dst) {
   [System.IO.File]::WriteAllText($dst, $t)
 }
 
+# The panel, compressed, for -tags packed_ui. Built for this machine, so before the targets are set.
+$env:GOOS = ""; $env:GOARCH = ""; $env:GOMIPS = ""; $env:GOARM = ""
+Push-Location $root
+try { & $go run ./web/pack; if ($LASTEXITCODE -ne 0) { throw "packing the panel failed" } } finally { Pop-Location }
+
 foreach ($t in $targets) {
   $env:GOOS = "linux"; $env:GOARCH = $t.arch
   $env:GOMIPS = $(if ($t.mips) { $t.mips } else { "" })
@@ -62,7 +67,7 @@ foreach ($t in $targets) {
   New-Item -ItemType Directory -Force $stage | Out-Null
 
   $bin = Join-Path $stage "wayhop-$($t.n)"
-  & $go build -ldflags $ld -o $bin ./cmd/wayhop
+  & $go build -tags packed_ui -ldflags $ld -o $bin ./cmd/wayhop
   if ($LASTEXITCODE -ne 0) { throw "build $($t.n) failed" }
 
   # --- Entware tarball: binary + install/uninstall + sysvinit S99 script ---

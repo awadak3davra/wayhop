@@ -2,18 +2,22 @@ package updater
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"time"
 
 	"wayhop/internal/pm"
 )
 
 const (
-	PackageStateUnmanaged      = "unmanaged"
-	PackageStateUnknown        = "unknown"
-	PackageStateCatalogError   = "catalog_error"
+	PackageStateUnmanaged    = "unmanaged"
+	PackageStateUnknown      = "unknown"
+	PackageStateCatalogError = "catalog_error"
+	// PackageStateNoLists is a router without package lists: nothing failed, nobody fetched them since the boot.
+	PackageStateNoLists        = "no_lists"
 	PackageStateChannelMissing = "channel_missing"
 	PackageStateCurrent        = "current"
 	PackageStateBehind         = "behind"
@@ -49,7 +53,59 @@ func (u *Updater) RefreshPM(ctx context.Context) (string, error) {
 	if u == nil {
 		return "", fmt.Errorf("package updater unavailable")
 	}
-	return u.pm.Refresh(ctx)
+	out, err := u.pm.Refresh(ctx)
+	if err == nil {
+		u.ListsRefreshed()
+	}
+	return out, err
+}
+
+// ListsRefreshed notes that the package lists are new. RefreshPM does it for a run without an error; its
+// caller does for one that got some of them.
+func (u *Updater) ListsRefreshed() {
+	now := time.Now()
+	u.pmListsAt.Store(&now)
+}
+
+// ListsFresh says whether refreshing the package lists again would tell nothing new.
+func (u *Updater) ListsFresh() bool {
+	at := u.pmListsAt.Load()
+	return at != nil && time.Since(*at) < time.Hour
+}
+
+// InstallPackage installs one package the panel names itself, not one a request does.
+func (u *Updater) InstallPackage(ctx context.Context, pkg string) error {
+	if u == nil {
+		return fmt.Errorf("package updater unavailable")
+	}
+	_, err := u.pm.Install(ctx, pkg)
+	return err
+}
+
+// PackageOf names the package a file belongs to, "" when it is no package's. known is false when the package
+// manager did not say.
+func (u *Updater) PackageOf(ctx context.Context, file string) (pkg string, known bool) {
+	if u == nil || !u.pm.Available() {
+		return "", false
+	}
+	pkg, _, err := u.pm.Owner(ctx, file)
+	return u.pm.PackageName(pkg), err == nil
+}
+
+// ReplacePackage prepares putting one package in another's place (pm.Replacement); dir takes the downloads.
+func (u *Updater) ReplacePackage(dir, from, to string) (*pm.Replacement, error) {
+	if u == nil {
+		return nil, fmt.Errorf("package updater unavailable")
+	}
+	return u.pm.Replace(dir, from, to)
+}
+
+// PutPackageBack installs from out of file after a replacement by to that was cut off (pm.Manager.PutBack).
+func (u *Updater) PutPackageBack(ctx context.Context, from, to, file string) error {
+	if u == nil {
+		return fmt.Errorf("package updater unavailable")
+	}
+	return u.pm.PutBack(ctx, from, to, file)
 }
 
 // EnginePackageStatus resolves the same binary path as Installed/PlanPM and then asks the package
@@ -123,6 +179,9 @@ func (u *Updater) packageStatusForPath(ctx context.Context, path string) Package
 	candidates, err := u.pm.Candidates(ctx, status.Package)
 	if err != nil {
 		status.State = PackageStateCatalogError
+		if errors.Is(err, pm.ErrNoLists) {
+			status.State = PackageStateNoLists
+		}
 		// Package-manager output can include configured repository URLs, including private feed
 		// credentials. The status API needs an actionable category, not the raw command output.
 		status.Error = fmt.Sprintf("%s package catalog could not be read; refresh package lists and retry", u.pm.Kind)

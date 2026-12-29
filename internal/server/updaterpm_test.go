@@ -207,6 +207,12 @@ func TestPMRefreshOpkgPartialSuccessIsTruthfulAndSanitized(t *testing.T) {
 	if !got.Refreshed || !got.Partial || got.UpdatedSources != 1 {
 		t.Fatalf("partial refresh = %+v, want refreshed partial with one source", got)
 	}
+	// Some lists are new: what they do not name is not worth another refresh.
+	sc.answers["opkg list sing-box"], sc.answers["opkg whatprovides sing-box"] = "", "What provides sing-box\n"
+	sb := updater.Engine{ID: "sing-box", BinName: "sing-box-not-on-this-host", Packaged: true}
+	if p := up.PlanPM(t.Context(), sb, updater.PlanInstall, ""); p.RefreshFirst || p.Blocked == "" {
+		t.Fatalf("after a partial refresh: refresh_first=%v blocked=%q", p.RefreshFirst, p.Blocked)
+	}
 	if strings.Contains(w.Body.String(), "token@") || strings.Contains(w.Body.String(), "example.invalid") ||
 		strings.Contains(w.Body.String(), "bin.entware.net") {
 		t.Fatalf("package repository details leaked in response: %s", w.Body.String())

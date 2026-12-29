@@ -16,8 +16,10 @@ import (
 	"wayhop/internal/store"
 )
 
-// handleRoutingRefresh (POST /api/routing/refresh) re-fetches every routing list that has a
-// CIDRSource and updates its CIDRCache (last-good kept on a per-feed failure). It does not apply in
+// handleRoutingRefresh (POST /api/routing/refresh) re-fetches every routing list that has an address or
+// a name feed and updates its cache (last-good kept on a per-feed failure), then every rule-set WayHop
+// downloads itself (refreshRemoteLists); "asked" says how many lists that was and "failed", by list ID,
+// why the source of one gave nothing. It does not apply in
 // the request: the refreshed content waits in Review & Apply as a source update, which goes in with
 // the next Apply or alone with "Apply source updates only" (feedauto.go), and an auto-applying list's
 // update is decided right after, in the background (feedAutoSoon); "waits" says whether any list that
@@ -37,13 +39,33 @@ func (s *Server) handleRoutingRefresh(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = decodeJSONBody(r.Body, &body) // absent or empty: refresh all
 	s.forgetRoutingProbes()           // the dots painted after a refresh are asked again, not remembered
-	before := listCaches(s.store.Profile().RoutingLists)
+	before, start := listCaches(s.store.Profile().RoutingLists), time.Now()
 	var changed bool
 	var errs []error
 	if body.ID != "" {
 		changed, errs = s.refreshListByID(ctx, body.ID)
 	} else {
 		changed, errs = s.refreshAll(ctx)
+	}
+	asked := map[string]bool{}
+	for id := range before {
+		if body.ID == "" || id == body.ID {
+			asked[id] = true
+		}
+	}
+	failed := map[string]string{}
+	for id, f := range s.feedFailuresNow() {
+		if asked[id] && !f.seen.Before(start) {
+			failed[id] = f.err
+		}
+	}
+	for _, a := range s.refreshRemoteLists(ctx, body.ID) {
+		asked[a.list.ID] = true
+		changed = changed || a.changed
+		if a.err != nil {
+			errs = append(errs, a.err)
+			failed[a.list.ID] = feedReason(a.list.ID, a.err)
+		}
 	}
 	// waits: a list that changed waits for Review & Apply (it does not apply its updates by itself), so
 	// the panel says "click Apply" only then.
@@ -84,8 +106,10 @@ func (s *Server) handleRoutingRefresh(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"changed": changed,
+		"asked":   len(asked),
 		"waits":   waits,
 		"errors":  errStrs,
+		"failed":  failed,
 		"refused": refused,
 		"lists":   lists,
 		"note":    "CIDRs refreshed into each list's cache — click Apply to activate.",
@@ -379,20 +403,38 @@ func cidrIntervalHours(rl model.RoutingList) int {
 	return h
 }
 
+// feedRetryIn is how long a list waits for its next refresh after fails failed in a row: its interval
+// once one worked, else an hour, then two, four and so on up to the interval (as subAttempt.due does).
+// A source that was down for a minute left a weekly list a week older.
+func feedRetryIn(fails int, every time.Duration) time.Duration {
+	if fails > 0 && fails < 9 {
+		if soon := time.Hour << (fails - 1); soon < every {
+			return soon
+		}
+	}
+	return every
+}
+
+// cidrFirstTick is how long after the start the lists are looked at first: the tunnels a download may go
+// through are up by then and the clock is set. A router that is off at night, or restarted often, waited
+// a whole hour each time for lists long due. A variable for the test.
+var cidrFirstTick = 10 * time.Minute
+
 // CIDRRefreshLoop auto-refreshes every enabled routing list's CIDRSource on that list's own
-// RefreshHours cadence (0 → 24h default). It ticks hourly and re-reads config/profile each tick so a
+// RefreshHours cadence (0 → 24h default). It ticks ten minutes after the start, then hourly, and re-reads config/profile each tick so a
 // Settings or list change takes effect without a restart. FLASH SAFETY, in layers: (1) fetchOne's
 // dedup — an unchanged feed writes nothing; (2) a whole tick's changed lists are coalesced into ONE
 // store write via SetRoutingListCaches; (3) each list's cadence is clamped up to
 // model.MinCIDRRefreshHours even if a hand-edited profile set it lower (cidrIntervalHours), and the
-// hourly ticker is a hard sub-hourly floor at the mechanism level; (4) the first tick only SEEDS
-// per-list timers (refreshing nothing) so a reboot/crash-loop never makes all lists due at once.
+// hourly ticker is a hard sub-hourly floor at the mechanism level; (4) a list's first due time comes from
+// its last download, so a restart makes no list due that was not, and a daemon that dies within the
+// first ten minutes asks for nothing.
 // A changed feed is written into the SAVED profile only and waits in Review & Apply as a source
 // update; nothing here re-applies. A list with "Apply updates automatically" then has its update put
 // in by feedAutoPass, as a guarded, checked swap of the kernel set alone (feedauto.go), never
 // sweeping the user's other pending edits. No-op in demo mode. Cancels with ctx (the process signal context), like the sibling loops.
 func (s *Server) CIDRRefreshLoop(ctx context.Context) {
-	t := time.NewTicker(1 * time.Hour)
+	t := time.NewTicker(cidrFirstTick)
 	defer t.Stop()
 	due := map[string]time.Time{} // per-list next-ATTEMPT time (in-memory; seeded from CIDRRefreshed)
 	for {
@@ -401,6 +443,7 @@ func (s *Server) CIDRRefreshLoop(ctx context.Context) {
 			return
 		case <-t.C:
 		}
+		t.Reset(time.Hour)
 		s.cidrRefreshTick(ctx, due, time.Now())
 	}
 }
@@ -408,11 +451,11 @@ func (s *Server) CIDRRefreshLoop(ctx context.Context) {
 // cidrRefreshTick performs one auto-refresh tick (extracted from CIDRRefreshLoop so tests can drive
 // time). Scheduling: each eligible list's first due time seeds from its PERSISTED CIDRRefreshed
 // (+interval), so a router that restarts more often than a list's interval still refreshes on
-// schedule (a never-refreshed list is due immediately). After every ATTEMPT — success, unchanged,
-// or error — the in-memory due time advances a full interval, so an unchanged feed (which by design
-// writes no flash and thus never advances CIDRRefreshed) is refetched once per interval per daemon
-// life, not every tick. Deleted/disabled lists are dropped from the schedule; a shortened interval
-// takes effect by clamping. Fetches run serially under per-list 60s timeouts; all changed caches
+// schedule (a never-refreshed list is due immediately). After every attempt that worked, changed or not,
+// the in-memory due time advances a full interval, so an unchanged feed (which by design writes no
+// flash and thus never advances CIDRRefreshed) is refetched once per interval per daemon life, not
+// every tick; a failed one is asked again sooner (feedRetryIn). Deleted/disabled lists are dropped
+// from the schedule; a shortened interval takes effect by clamping. Fetches run serially under per-list 60s timeouts; all changed caches
 // coalesce into ONE source-guarded store write. Then feedAutoPass decides the pending updates of
 // the lists that apply theirs by themselves. No-op in demo mode.
 func (s *Server) cidrRefreshTick(ctx context.Context, due map[string]time.Time, now time.Time) {
@@ -451,7 +494,7 @@ func (s *Server) cidrRefreshTick(ctx context.Context, due map[string]time.Time, 
 			due[rl.ID] = nd
 		}
 		s.feedStateUpdate(rl.ID, func(st *feedListState) { st.Next = nd })
-		if !now.Before(nd) {
+		if !now.Before(nd.Add(-subTickSlack)) { // the next tick is an hour away
 			dueList = append(dueList, rl)
 		}
 	}
@@ -469,7 +512,7 @@ func (s *Server) cidrRefreshTick(ctx context.Context, due map[string]time.Time, 
 		return
 	}
 	// Fetch each due list under its OWN bounded timeout so a slow multi-ASN feed can't stall the loop
-	// goroutine for minutes; accumulate changed caches; reschedule each attempt regardless of outcome.
+	// goroutine for minutes; accumulate changed caches; reschedule each attempt by its outcome.
 	caches := map[string]store.CacheUpdate{}
 	ctx = withFeedPass(ctx)
 	for _, rl := range dueList {
@@ -480,7 +523,8 @@ func (s *Server) cidrRefreshTick(ctx context.Context, due map[string]time.Time, 
 		// list carrying both still costs one write. One failing does not discard the other's result.
 		domains, domainChanged, domainErr := s.fetchDomainsOne(fctx, rl)
 		cancel()
-		due[rl.ID] = now.Add(time.Duration(cidrIntervalHours(rl)) * time.Hour)
+		s.noteFeedRefresh(rl, now, errors.Join(cidrErr, domainErr))
+		due[rl.ID] = now.Add(feedRetryIn(s.feedFailuresNow()[rl.ID].fails, time.Duration(cidrIntervalHours(rl))*time.Hour))
 		// A download path that was down says nothing about the feed (see listfeedbind.go): ask again at
 		// the next tick rather than holding an old list for another whole interval.
 		if errors.Is(cidrErr, errFeedPathDown) || errors.Is(domainErr, errFeedPathDown) {
@@ -491,7 +535,6 @@ func (s *Server) cidrRefreshTick(ctx context.Context, due map[string]time.Time, 
 		if answered {
 			s.feedStateUpdate(rl.ID, func(st *feedListState) { st.Through = path.through() })
 		}
-		s.noteFeedRefresh(rl, now, errors.Join(cidrErr, domainErr))
 		for _, err := range []error{cidrErr, domainErr} {
 			if err != nil {
 				log.Printf("list auto-refresh: %s", redactSubscriptionError(err.Error()))

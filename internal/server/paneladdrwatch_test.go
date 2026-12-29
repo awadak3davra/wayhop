@@ -14,9 +14,12 @@ func TestPanelACMERoundFollowsTheLANAddress(t *testing.T) {
 	t.Cleanup(func() { systemPanelIfaces = old })
 	looks := 0
 	var seen []string // the address of each look, the last one repeated
+	enough := func() {}
 	systemPanelIfaces = func() []panelIface {
 		a := seen[min(looks, len(seen)-1)]
-		looks++
+		if looks++; looks == 6 {
+			enough()
+		}
 		return []panelIface{{name: "br0", up: true, addrs: []net.IP{net.ParseIP(a)}}}
 	}
 	p := &panelACME{kick: make(chan bool, 1)}
@@ -30,9 +33,10 @@ func TestPanelACMERoundFollowsTheLANAddress(t *testing.T) {
 		t.Fatalf("a new address: force=%v ok=%v after %d looks", force, ok, looks)
 	}
 	looks, seen = 0, []string{"10.77.0.1", "10.77.5.1", "10.77.0.1"}
-	short, stop := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	six, stop := context.WithCancel(ctx) // ended by the sixth look: a time to look for is too short on a busy machine
 	defer stop()
-	if _, ok := p.waitRound(short, at, time.Millisecond); ok || looks < 4 {
+	enough = stop
+	if _, ok := p.waitRound(six, at, time.Millisecond); ok || looks < 6 {
 		t.Fatalf("a blink started a round (ok=%v, %d looks)", ok, looks)
 	}
 	p.kick <- true

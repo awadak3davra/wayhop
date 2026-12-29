@@ -6,7 +6,7 @@ import (
 )
 
 // A provisioned sing-box logs warnings only: with no log block it logs at trace, and its info lines
-// alone are a journal of every user's destinations. Both unit writers drop the fragment in,
+// alone are a journal of every user's destinations. What writes the service's unit writes the fragment,
 // so it is there whichever protocol ran last.
 func TestScriptSingboxLogsWarningsOnly(t *testing.T) {
 	const frag = `cat > /etc/sing-box/conf.d/wr-log.json <<'WRLOG'
@@ -18,7 +18,7 @@ WRLOG`
 			t.Errorf("%s: the script does not write the warn-level log fragment", proto)
 		}
 	}
-	if n := strings.Count(scriptReality+singboxServiceUnit, frag); n != 2 {
-		t.Errorf("log fragment written by %d unit writers, want both", n)
+	if etc, _ := runInstaller(t, []string{ProtoReality}, "", "1.14.3"); !strings.Contains((&testServer{etc: etc}).read(t, "sing-box/conf.d/wr-log.json"), `"level":"warn"`) {
+		t.Error("no log fragment on a server with Reality alone")
 	}
 }

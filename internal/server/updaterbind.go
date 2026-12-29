@@ -56,7 +56,7 @@ func (s *Server) outboundIface(tag string) string {
 	// setting exists to avoid, and a group whose members are all down resolves to the ordinary path
 	// rather than to a link that cannot carry anything.
 	if g := profile.GroupByID(tag); g != nil {
-		if iface, ok := s.electHealthyMember(*g, kernelIfaceByEndpoint(&profile, s.appliedKernelDevices())); ok {
+		if iface, ok := s.electHealthyMember(openedGroup(&profile, g), kernelIfaceByEndpoint(&profile, s.appliedKernelDevices())); ok {
 			return iface
 		}
 	}

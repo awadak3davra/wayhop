@@ -330,6 +330,8 @@ func (s *Server) installPanelOwn(certPEM, keyPEM []byte, leaf *x509.Certificate)
 	if certPath == "" {
 		return http.StatusConflict, errors.New("this router keeps no settings on disk")
 	}
+	s.panelOwnMu.Lock()
+	defer s.panelOwnMu.Unlock()
 	if cur := s.config().PanelTLS; cur != nil && !panelIsOwn(cur, certPath, keyPath) {
 		if cur.ACME != nil {
 			return http.StatusConflict, panelOwnConflict("Switch off the certificate WayHop obtains first.")
@@ -345,12 +347,14 @@ func (s *Server) installPanelOwn(certPEM, keyPEM []byte, leaf *x509.Certificate)
 		pc, err = LoadPanelCert(certPath, keyPath)
 	}
 	if err != nil {
+		s.dropUnusedPanelOwn(certPath, keyPath)
 		return http.StatusInternalServerError, errors.New("the certificate could not be kept: " + err.Error())
 	}
 	s.cfgMu.Lock()
 	cur := s.cfg.PanelTLS
 	if cur != nil && !panelIsOwn(cur, certPath, keyPath) {
 		s.cfgMu.Unlock()
+		s.dropUnusedPanelOwn(certPath, keyPath)
 		return http.StatusConflict, errors.New("the panel's HTTPS setting changed meanwhile: reload the page")
 	}
 	next := &config.PanelTLS{Cert: certPath, Key: keyPath}
@@ -361,19 +365,41 @@ func (s *Server) installPanelOwn(certPEM, keyPEM []byte, leaf *x509.Certificate)
 	if err := s.cfg.Save(); err != nil {
 		s.cfg.PanelTLS = cur
 		s.cfgMu.Unlock()
+		s.dropUnusedPanelOwn(certPath, keyPath)
 		return http.StatusInternalServerError, errors.New("the setting could not be saved: " + err.Error())
 	}
 	s.panelCert = pc
 	s.cfgMu.Unlock()
 	log.Printf("panel HTTPS: own certificate in service (%s, valid until %s)",
 		strings.Join(panelCertAddrs(leaf), ", "), leaf.NotAfter.UTC().Format(time.DateOnly))
+	s.keepPanelPairLocked()
 	s.KickPanelACME(false) // wayhop.lan in the router's DNS, when the certificate carries it
 	return 0, nil
+}
+
+// dropUnusedPanelOwn removes the pair of an upload that was refused after it had been written (a full disk
+// had room for the files and none for the setting): Settings shows no certificate then, so the private key
+// would stay on the router with nothing to remove it. The pair in service stays.
+func (s *Server) dropUnusedPanelOwn(certPath, keyPath string) {
+	if !panelIsOwn(s.config().PanelTLS, certPath, keyPath) {
+		removePanelOwn(certPath, keyPath)
+	}
+}
+
+func removePanelOwn(certPath, keyPath string) {
+	for _, p := range []string{keyPath, certPath, keyPath + panelStaged, certPath + panelStaged,
+		keyPath + panelGood, certPath + panelGood} {
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			log.Printf("panel HTTPS: %v", err)
+		}
+	}
 }
 
 // handleDeletePanelOwnCert is DELETE /api/panel/tls/cert: back to plain HTTP.
 func (s *Server) handleDeletePanelOwnCert(w http.ResponseWriter, r *http.Request) {
 	certPath, keyPath := s.panelOwnPaths()
+	s.panelOwnMu.Lock()
+	defer s.panelOwnMu.Unlock()
 	s.cfgMu.Lock()
 	cur := s.cfg.PanelTLS
 	if !panelIsOwn(cur, certPath, keyPath) {
@@ -390,11 +416,7 @@ func (s *Server) handleDeletePanelOwnCert(w http.ResponseWriter, r *http.Request
 	}
 	s.panelCert = nil
 	s.cfgMu.Unlock()
-	for _, p := range []string{keyPath, certPath, keyPath + panelStaged, certPath + panelStaged} {
-		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
-			log.Printf("panel HTTPS: %v", err)
-		}
-	}
+	removePanelOwn(certPath, keyPath)
 	log.Printf("panel HTTPS: own certificate removed, the panel is on plain HTTP")
 	s.KickPanelACME(false)
 	s.handleGetPanelTLS(w, r)

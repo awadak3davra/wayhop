@@ -346,6 +346,9 @@ type Message struct {
 	Chat      Chat   `json:"chat"`
 	Date      int64  `json:"date"`
 	Text      string `json:"text,omitempty"`
+	// A file, or a photo in several sizes, the smallest first.
+	Document *Document   `json:"document,omitempty"`
+	Photo    []PhotoSize `json:"photo,omitempty"`
 	// recv is when the update carrying the message was sent, on the clock of the server that sent
 	// it (zero: not known, the router's clock stands in). Not part of the Bot API.
 	recv time.Time
@@ -353,6 +356,22 @@ type Message struct {
 	// the new one the old.
 	MigrateToChatID   int64 `json:"migrate_to_chat_id,omitempty"`
 	MigrateFromChatID int64 `json:"migrate_from_chat_id,omitempty"`
+}
+
+// Document is a file sent to the bot. Its name and size are the sender's word.
+type Document struct {
+	FileID   string `json:"file_id"`
+	FileName string `json:"file_name,omitempty"`
+	MimeType string `json:"mime_type,omitempty"`
+	FileSize int64  `json:"file_size,omitempty"`
+}
+
+// PhotoSize is one size of a photo.
+type PhotoSize struct {
+	FileID   string `json:"file_id"`
+	Width    int    `json:"width"`
+	Height   int    `json:"height"`
+	FileSize int64  `json:"file_size,omitempty"`
 }
 
 // CallbackQuery is an inline-button press.
@@ -378,6 +397,9 @@ type InlineButton struct {
 	Text         string `json:"text"`
 	CallbackData string `json:"callback_data,omitempty"`
 	URL          string `json:"url,omitempty"`
+	// Style colours the button: "danger" red, "success" green (Bot API 9.4; an older server or app
+	// shows an ordinary button).
+	Style string `json:"style,omitempty"`
 }
 
 // Keyboard is an inline keyboard: rows of buttons.
@@ -539,9 +561,57 @@ func (c *Client) AnswerCallback(ctx context.Context, id, text string, alert bool
 	return c.call(ctx, "answerCallbackQuery", req, nil)
 }
 
-// DeleteMessage deletes a message the bot sent.
+// DeleteMessage deletes a message: the bot's own, or in a private chat the person's, within 48 hours.
 func (c *Client) DeleteMessage(ctx context.Context, chat, msg int64) error {
 	return c.call(ctx, "deleteMessage", map[string]any{"chat_id": chat, "message_id": msg}, nil)
+}
+
+// File is where a file sent to the bot can be downloaded from.
+type File struct {
+	FilePath string `json:"file_path"`
+	FileSize int64  `json:"file_size,omitempty"`
+}
+
+// GetFile prepares a file for Download.
+func (c *Client) GetFile(ctx context.Context, id string) (File, error) {
+	var f File
+	err := c.call(ctx, "getFile", map[string]any{"file_id": id}, &f)
+	return f, err
+}
+
+// Download reads a file GetFile named, at most limit bytes of it. The address holds the token, so no
+// error names it.
+func (c *Client) Download(ctx context.Context, name string, limit int64) ([]byte, error) {
+	// A Bot API server in its local mode answers with a path on its own disk. That, and a path that
+	// climbs, is not something to put into an address.
+	if name == "" || strings.HasPrefix(name, "/") || strings.Contains(name, "..") || strings.ContainsAny(name, "\\?#%:") {
+		return nil, errors.New("telegram download: the server named no file that can be downloaded")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+"/file/bot"+c.token+"/"+name, nil)
+	if err != nil {
+		return nil, c.scrub(fmt.Errorf("telegram download: %w", withoutAddress(err)))
+	}
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return nil, c.scrub(fmt.Errorf("telegram download: %w", withoutAddress(err)))
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, &HTTPError{Method: "download", Status: resp.StatusCode, Summary: http.StatusText(resp.StatusCode)}
+	}
+	if resp.ContentLength > limit {
+		return nil, errTooBig
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		clear(data)
+		return nil, c.scrub(fmt.Errorf("telegram download: %w", withoutAddress(err)))
+	}
+	if int64(len(data)) > limit {
+		clear(data)
+		return nil, errTooBig
+	}
+	return data, nil
 }
 
 // Command is one entry of the bot's command menu.

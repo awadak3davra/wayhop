@@ -94,11 +94,11 @@ const scriptAmneziaWG = `
 # ---- AmneziaWG ----
 log "installing AmneziaWG..."
 if ! command -v awg >/dev/null 2>&1; then
-  apt-get update -y || true
-  apt-get install -y software-properties-common curl iptables || true
+  wr_apt update -y || true
+  wr_apt install -y software-properties-common curl iptables || true
   add-apt-repository -y ppa:amnezia/ppa || log "PPA add failed (blocked in RU?) — AWG may need a source build"
-  apt-get update -y || true
-  apt-get install -y amneziawg amneziawg-tools || apt-get install -y amneziawg-dkms amneziawg-tools || { log "amneziawg install failed"; exit 1; }
+  wr_apt update -y || true
+  wr_apt install -y amneziawg amneziawg-tools || wr_apt install -y amneziawg-dkms amneziawg-tools || { log "amneziawg install failed"; exit 1; }
 fi
 mkdir -p /etc/amnezia/amneziawg && cd /etc/amnezia/amneziawg
 [ -f server.key ] || awg genkey > server.key
@@ -114,11 +114,13 @@ JC=4; JMIN=40; JMAX=70; S1=0; S2=0
 HF=/etc/amnezia/amneziawg/wr-hparams
 [ -f "$HF" ] || awk 'BEGIN{srand();for(i=1;i<=4;i++)printf "H%d=%d\n",i,int(rand()*2000000000)+5}' > "$HF"
 . "$HF"
-cat > awg0.conf <<EOF
+wr_wg_name awg0 server.key 10.13.13.1/24
+cat > "$WR_IF.conf" <<EOF
 [Interface]
 PrivateKey = $SK
 Address = 10.13.13.1/24
 ListenPort = 51820
+$(wr_wg_hooks 10.13.13.0/24 51820)
 Jc = $JC
 Jmin = $JMIN
 Jmax = $JMAX
@@ -134,12 +136,10 @@ AllowedIPs = 10.13.13.2/32
 EOF
 sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
 grep -q '^net.ipv4.ip_forward=1' /etc/sysctl.conf 2>/dev/null || echo 'net.ipv4.ip_forward=1' >> /etc/sysctl.conf
-iptables -t nat -C POSTROUTING -s 10.13.13.0/24 -o "${WANIF:-eth0}" -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s 10.13.13.0/24 -o "${WANIF:-eth0}" -j MASQUERADE
-# AmneziaWG is UDP — open the port if a firewall is active (best-effort), mirroring WireGuard/Hy2/TUIC.
-iptables -C INPUT -p udp --dport 51820 -j ACCEPT 2>/dev/null || iptables -I INPUT -p udp --dport 51820 -j ACCEPT 2>/dev/null || true
-awg-quick down awg0 2>/dev/null || true
-awg-quick up awg0 || { log "awg-quick up failed (install issue?)"; exit 1; }
-systemctl enable awg-quick@awg0 2>/dev/null || true
+awg-quick down "$WR_IF" 2>/dev/null || true
+wr_port_free udp 51820 ""
+awg-quick up "$WR_IF" || { log "awg-quick up failed (install issue?)"; exit 1; }
+systemctl enable "awg-quick@$WR_IF" 2>/dev/null || true
 AWG_CONF="[Interface]
 PrivateKey = $CK
 Address = 10.13.13.2/32
@@ -173,8 +173,8 @@ const scriptWireGuard = `
 # ---- WireGuard ----
 log "installing WireGuard..."
 if ! command -v wg >/dev/null 2>&1; then
-  apt-get update -y || true
-  apt-get install -y wireguard wireguard-tools iptables || apt-get install -y wireguard-tools iptables || { log "wireguard install failed"; exit 1; }
+  wr_apt update -y || true
+  wr_apt install -y wireguard wireguard-tools iptables || wr_apt install -y wireguard-tools iptables || { log "wireguard install failed"; exit 1; }
 fi
 mkdir -p /etc/wireguard && cd /etc/wireguard
 # Persist the server + client keypairs so a re-run REUSES them (the [ -f ] || guard,
@@ -186,24 +186,24 @@ wg pubkey < wg-server.key > wg-server.pub
 wg pubkey < wg-client.key > wg-client.pub
 chmod 600 wg-server.key wg-client.key 2>/dev/null || true
 SK=$(cat wg-server.key); SP=$(cat wg-server.pub); CK=$(cat wg-client.key); CP=$(cat wg-client.pub)
-cat > wg0.conf <<EOF
+wr_wg_name wg0 wg-server.key 10.14.14.1/24
+cat > "$WR_IF.conf" <<EOF
 [Interface]
 PrivateKey = $SK
 Address = 10.14.14.1/24
 ListenPort = 51821
+$(wr_wg_hooks 10.14.14.0/24 51821)
 [Peer]
 PublicKey = $CP
 AllowedIPs = 10.14.14.2/32
 EOF
-chmod 600 wg0.conf 2>/dev/null || true
+chmod 600 "$WR_IF.conf" 2>/dev/null || true
 sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
 grep -q '^net.ipv4.ip_forward=1' /etc/sysctl.conf 2>/dev/null || echo 'net.ipv4.ip_forward=1' >> /etc/sysctl.conf
-iptables -t nat -C POSTROUTING -s 10.14.14.0/24 -o "${WANIF:-eth0}" -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s 10.14.14.0/24 -o "${WANIF:-eth0}" -j MASQUERADE
-# WireGuard is UDP — open the port if a firewall is active (best-effort).
-iptables -C INPUT -p udp --dport 51821 -j ACCEPT 2>/dev/null || iptables -I INPUT -p udp --dport 51821 -j ACCEPT 2>/dev/null || true
-wg-quick down wg0 2>/dev/null || true
-wg-quick up wg0 || { log "wg-quick up failed (install issue / no kernel module?)"; exit 1; }
-systemctl enable wg-quick@wg0 2>/dev/null || true
+wg-quick down "$WR_IF" 2>/dev/null || true
+wr_port_free udp 51821 ""
+wg-quick up "$WR_IF" || { log "wg-quick up failed (install issue / no kernel module?)"; exit 1; }
+systemctl enable "wg-quick@$WR_IF" 2>/dev/null || true
 WG_CONF="[Interface]
 PrivateKey = $CK
 Address = 10.14.14.2/32
@@ -226,6 +226,7 @@ echo "WR_CLIENT_CONFIG_B64=$(printf '%s' "$WG_CONF" | base64 -w0 2>/dev/null || 
 const scriptReality = `
 # ---- sing-box VLESS-Reality ----
 log "installing sing-box (VLESS-Reality)..."
+wr_sb_begin VLESS-Reality /etc/sing-box/config.json tcp 443
 if ! command -v sing-box >/dev/null 2>&1; then
   wr_sb_install || exit 1
 fi
@@ -243,32 +244,11 @@ PRIV=$(awk '/PrivateKey/{print $2}' "$SBD/wr-reality.key")
 PUB=$(awk '/PublicKey/{print $2}' "$SBD/wr-reality.key")
 SID=$(cat "$SBD/wr-reality-sid")
 SNI=www.microsoft.com
+wr_guard wr-reality-in
 cat > /etc/sing-box/config.json <<EOF
-{"inbounds":[{"type":"vless","listen":"::","listen_port":443,"users":[{"uuid":"$UUID","flow":"xtls-rprx-vision"}],"multiplex":{"enabled":true},"tls":{"enabled":true,"server_name":"$SNI","reality":{"enabled":true,"handshake":{"server":"$SNI","server_port":443},"private_key":"$PRIV","short_id":["$SID"]}}}],"outbounds":[{"type":"direct"}]}
+{"inbounds":[{"type":"vless","tag":"wr-reality-in","listen":"::","listen_port":443,"users":[{"uuid":"$UUID","flow":"xtls-rprx-vision"}],"multiplex":{"enabled":true},"tls":{"enabled":true,"server_name":"$SNI","reality":{"enabled":true,"handshake":{"server":"$SNI","server_port":443},"private_key":"$PRIV","short_id":["$SID"]}}}],"outbounds":[{"type":"direct"}]$WR_GUARD}
 EOF
-# conf.d-aware unit (mirrors singboxServiceUnit): -C keeps any other protocols' conf.d drop-ins
-# loaded ALONGSIDE this Reality config.json, so provisioning Reality does not clobber a prior
-# VMess/Trojan/… inbound (whichever fragment runs last installs this same superset unit). restart
-# (not just enable --now) so a re-provision actually reloads the new inbound.
-mkdir -p /etc/sing-box/conf.d
-# sing-box with no log block logs at trace, and its info lines alone name every client's destination
-# - on a server that is a journal of where each user went. WayHop's servers log warnings only.
-cat > /etc/sing-box/conf.d/wr-log.json <<'WRLOG'
-{"log":{"level":"warn","timestamp":true}}
-WRLOG
-cat > /etc/systemd/system/sing-box.service <<EOF
-[Unit]
-Description=sing-box
-After=network.target
-[Service]
-ExecStart=/usr/local/bin/sing-box run -c /etc/sing-box/config.json -C /etc/sing-box/conf.d
-Restart=always
-[Install]
-WantedBy=multi-user.target
-EOF
-systemctl daemon-reload 2>/dev/null || true
-systemctl enable --now sing-box 2>/dev/null || true
-systemctl restart sing-box 2>/dev/null || true
+wr_sb_serve
 echo "WR_PROTO=vless-reality"
 echo "WR_CLIENT_CONFIG=vless://$UUID@$PUBLIC_IP:443?security=reality&sni=$SNI&fp=chrome&pbk=$PUB&sid=$SID&flow=xtls-rprx-vision&type=tcp#wayhop-server"
 `
@@ -294,7 +274,7 @@ mkdir -p /etc/sing-box
 // openssl is installed if absent. The key/cert are persisted so a re-run reuses them (no
 // client churn).
 const scriptSelfSignedTLS = `
-command -v openssl >/dev/null 2>&1 || apt-get install -y openssl >/dev/null 2>&1 || true
+command -v openssl >/dev/null 2>&1 || wr_apt install -y openssl || { wr_apt update && wr_apt install -y openssl; } || true
 SBD=/etc/sing-box
 ` + scriptTLSCert + scriptTLSPins
 
@@ -368,41 +348,6 @@ wr_pubkey_line() {
 wr_tls_pins
 `
 
-// singboxServiceUnit installs/refreshes the sing-box systemd unit and (re)starts it.
-// Each fragment writes its own config drop-in into /etc/sing-box/conf.d and the unit
-// runs sing-box with -C (config directory) so multiple protocols coexist in one
-// process. It ALSO passes scriptReality's standalone /etc/sing-box/config.json via
-// -c when that file exists, so a mixed Reality + (VMess/Trojan/…) provision keeps
-// both inbounds live (Reality is untouched and still writes config.json + its own
-// unit; whichever fragment runs last installs this superset unit). Mirrors
-// scriptReality's unit, generalised to the conf.d directory.
-const singboxServiceUnit = `
-mkdir -p /etc/sing-box/conf.d
-# sing-box with no log block logs at trace, and its info lines alone name every client's destination
-# - on a server that is a journal of where each user went. WayHop's servers log warnings only.
-cat > /etc/sing-box/conf.d/wr-log.json <<'WRLOG'
-{"log":{"level":"warn","timestamp":true}}
-WRLOG
-if [ -f /etc/sing-box/config.json ]; then
-  SB_EXEC="/usr/local/bin/sing-box run -c /etc/sing-box/config.json -C /etc/sing-box/conf.d"
-else
-  SB_EXEC="/usr/local/bin/sing-box run -C /etc/sing-box/conf.d"
-fi
-cat > /etc/systemd/system/sing-box.service <<EOF
-[Unit]
-Description=sing-box
-After=network.target
-[Service]
-ExecStart=$SB_EXEC
-Restart=always
-[Install]
-WantedBy=multi-user.target
-EOF
-systemctl daemon-reload 2>/dev/null || true
-systemctl enable --now sing-box 2>/dev/null || true
-systemctl restart sing-box 2>/dev/null || true
-`
-
 // scriptVMess provisions a sing-box VMess inbound over WebSocket+TLS (self-signed).
 // VMess identity (uuid) is generated once and persisted. The client link is the
 // standard vmess://base64(json) form the importer's parseVMess reads (add/port/id/
@@ -410,16 +355,18 @@ systemctl restart sing-box 2>/dev/null || true
 const scriptVMess = `
 # ---- sing-box VMess (WebSocket + TLS) ----
 log "installing sing-box (VMess)..."
+wr_sb_begin VMess /etc/sing-box/conf.d/wr-vmess.json tcp 8443
 ` + scriptSingboxInstall + scriptSelfSignedTLS + `
 [ -f "$SBD/wr-vmess-uuid" ] || sing-box generate uuid > "$SBD/wr-vmess-uuid"
 chmod 600 "$SBD/wr-vmess-uuid" 2>/dev/null || true
 VMUUID=$(cat "$SBD/wr-vmess-uuid")
 VMPATH=/wayhop
 mkdir -p /etc/sing-box/conf.d
+wr_guard wr-vmess-in
 cat > /etc/sing-box/conf.d/wr-vmess.json <<EOF
-{"inbounds":[{"type":"vmess","tag":"wr-vmess-in","listen":"::","listen_port":8443,"users":[{"uuid":"$VMUUID","alterId":0}],"multiplex":{"enabled":true},"transport":{"type":"ws","path":"$VMPATH"},"tls":{"enabled":true,"server_name":"$WR_TLS_SNI","certificate_path":"$SBD/wr-tls.crt","key_path":"$SBD/wr-tls.key"}}],"outbounds":[{"type":"direct","tag":"wr-vmess-direct"}]}
+{"inbounds":[{"type":"vmess","tag":"wr-vmess-in","listen":"::","listen_port":8443,"users":[{"uuid":"$VMUUID","alterId":0}],"multiplex":{"enabled":true},"transport":{"type":"ws","path":"$VMPATH"},"tls":{"enabled":true,"server_name":"$WR_TLS_SNI","certificate_path":"$SBD/wr-tls.crt","key_path":"$SBD/wr-tls.key"}}],"outbounds":[{"type":"direct","tag":"wr-vmess-direct"}]$WR_GUARD}
 EOF
-` + singboxServiceUnit + `
+wr_sb_serve
 # vmess client config = base64(json). add/port/id/net/path/tls/sni/allowInsecure/pcs
 # are exactly the keys parseVMess reads. allowInsecure=1 because the cert is self-signed;
 # pcs is its whole-certificate pin (v2rayN's VMess JSON key), which WayHop checks instead.
@@ -437,15 +384,17 @@ echo "WR_CLIENT_CONFIG=vmess://$(printf '%s' "$VMJSON" | base64 -w0 2>/dev/null 
 const scriptTrojan = `
 # ---- sing-box Trojan (TLS) ----
 log "installing sing-box (Trojan)..."
+wr_sb_begin Trojan /etc/sing-box/conf.d/wr-trojan.json tcp 8444
 ` + scriptSingboxInstall + scriptSelfSignedTLS + `
 [ -f "$SBD/wr-trojan-pass" ] || sing-box generate rand --base64 18 > "$SBD/wr-trojan-pass"
 chmod 600 "$SBD/wr-trojan-pass" 2>/dev/null || true
 TJPASS=$(cat "$SBD/wr-trojan-pass")
 mkdir -p /etc/sing-box/conf.d
+wr_guard wr-trojan-in
 cat > /etc/sing-box/conf.d/wr-trojan.json <<EOF
-{"inbounds":[{"type":"trojan","tag":"wr-trojan-in","listen":"::","listen_port":8444,"users":[{"password":"$TJPASS"}],"multiplex":{"enabled":true},"tls":{"enabled":true,"server_name":"$WR_TLS_SNI","certificate_path":"$SBD/wr-tls.crt","key_path":"$SBD/wr-tls.key"}}],"outbounds":[{"type":"direct","tag":"wr-trojan-direct"}]}
+{"inbounds":[{"type":"trojan","tag":"wr-trojan-in","listen":"::","listen_port":8444,"users":[{"password":"$TJPASS"}],"multiplex":{"enabled":true},"tls":{"enabled":true,"server_name":"$WR_TLS_SNI","certificate_path":"$SBD/wr-tls.crt","key_path":"$SBD/wr-tls.key"}}],"outbounds":[{"type":"direct","tag":"wr-trojan-direct"}]$WR_GUARD}
 EOF
-` + singboxServiceUnit + `
+wr_sb_serve
 # trojan://<urlencoded-password>@host:port?security=tls&sni=...&insecure=1&pcs=...#name.
 # insecure=1 (skip-cert-verify) because the cert is self-signed, pcs= its pin; parseTrojan reads both.
 TJENC=$(printf '%s' "$TJPASS" | sed 's/+/%2B/g;s/\//%2F/g;s/=/%3D/g')
@@ -461,6 +410,7 @@ echo "WR_CLIENT_CONFIG=trojan://$TJENC@$PUBLIC_IP:8444?security=tls&sni=$WR_TLS_
 const scriptShadowsocks = `
 # ---- sing-box Shadowsocks (2022-blake3-aes-256-gcm) ----
 log "installing sing-box (Shadowsocks)..."
+wr_sb_begin Shadowsocks /etc/sing-box/conf.d/wr-shadowsocks.json tcp 8388 udp 8388
 ` + scriptSingboxInstall + `
 SBD=/etc/sing-box
 SSMETHOD=2022-blake3-aes-256-gcm
@@ -469,10 +419,11 @@ SSMETHOD=2022-blake3-aes-256-gcm
 chmod 600 "$SBD/wr-ss-psk" 2>/dev/null || true
 SSPSK=$(cat "$SBD/wr-ss-psk")
 mkdir -p /etc/sing-box/conf.d
+wr_guard wr-ss-in
 cat > /etc/sing-box/conf.d/wr-shadowsocks.json <<EOF
-{"inbounds":[{"type":"shadowsocks","tag":"wr-ss-in","listen":"::","listen_port":8388,"method":"$SSMETHOD","password":"$SSPSK","multiplex":{"enabled":true}}],"outbounds":[{"type":"direct","tag":"wr-ss-direct"}]}
+{"inbounds":[{"type":"shadowsocks","tag":"wr-ss-in","listen":"::","listen_port":8388,"method":"$SSMETHOD","password":"$SSPSK","multiplex":{"enabled":true}}],"outbounds":[{"type":"direct","tag":"wr-ss-direct"}]$WR_GUARD}
 EOF
-` + singboxServiceUnit + `
+wr_sb_serve
 # SIP002: ss://base64(method:password)@host:port#name. parseShadowsocks splits on the
 # last '@' (it does NOT url.Parse ss://), so std-base64 '+/=' in the userinfo survive;
 # it then base64-decodes method:password (decodeB64 accepts std AND url alphabets).
@@ -490,6 +441,7 @@ echo "WR_CLIENT_CONFIG=ss://$SSUI@$PUBLIC_IP:8388#wayhop-ss"
 const scriptHysteria2 = `
 # ---- sing-box Hysteria2 (QUIC + TLS) ----
 log "installing sing-box (Hysteria2)..."
+wr_sb_begin Hysteria2 /etc/sing-box/conf.d/wr-hysteria2.json udp 8445
 ` + scriptSingboxInstall + scriptSelfSignedTLS + `
 [ -f "$SBD/wr-hy2-pass" ] || sing-box generate rand --base64 18 > "$SBD/wr-hy2-pass"
 # Salamander obfs password (persisted, like the auth password) — both ends share it; WR bakes
@@ -499,12 +451,11 @@ chmod 600 "$SBD/wr-hy2-pass" "$SBD/wr-hy2-obfs" 2>/dev/null || true
 HY2PASS=$(cat "$SBD/wr-hy2-pass")
 HY2OBFS=$(cat "$SBD/wr-hy2-obfs")
 mkdir -p /etc/sing-box/conf.d
+wr_guard wr-hy2-in
 cat > /etc/sing-box/conf.d/wr-hysteria2.json <<EOF
-{"inbounds":[{"type":"hysteria2","tag":"wr-hy2-in","listen":"::","listen_port":8445,"users":[{"password":"$HY2PASS"}],"obfs":{"type":"salamander","password":"$HY2OBFS"},"tls":{"enabled":true,"server_name":"$WR_TLS_SNI","alpn":["h3"],"certificate_path":"$SBD/wr-tls.crt","key_path":"$SBD/wr-tls.key"}}],"outbounds":[{"type":"direct","tag":"wr-hy2-direct"}]}
+{"inbounds":[{"type":"hysteria2","tag":"wr-hy2-in","listen":"::","listen_port":8445,"users":[{"password":"$HY2PASS"}],"obfs":{"type":"salamander","password":"$HY2OBFS"},"tls":{"enabled":true,"server_name":"$WR_TLS_SNI","alpn":["h3"],"certificate_path":"$SBD/wr-tls.crt","key_path":"$SBD/wr-tls.key"}}],"outbounds":[{"type":"direct","tag":"wr-hy2-direct"}]$WR_GUARD}
 EOF
-# Hysteria2 is UDP/QUIC — open the port if a firewall is active (best-effort).
-iptables -C INPUT -p udp --dport 8445 -j ACCEPT 2>/dev/null || iptables -I INPUT -p udp --dport 8445 -j ACCEPT 2>/dev/null || true
-` + singboxServiceUnit + `
+wr_sb_serve
 # hysteria2://<urlencoded-password>@host:port?sni=...&insecure=1&pinSHA256=...#name (parseHysteria2).
 HY2ENC=$(printf '%s' "$HY2PASS" | sed 's/+/%2B/g;s/\//%2F/g;s/=/%3D/g')
 HY2OBFSENC=$(printf '%s' "$HY2OBFS" | sed 's/+/%2B/g;s/\//%2F/g;s/=/%3D/g')
@@ -520,6 +471,7 @@ echo "WR_CLIENT_CONFIG=hysteria2://$HY2ENC@$PUBLIC_IP:8445?sni=$WR_TLS_SNI&insec
 const scriptTUIC = `
 # ---- sing-box TUIC v5 (QUIC + TLS) ----
 log "installing sing-box (TUIC)..."
+wr_sb_begin TUIC /etc/sing-box/conf.d/wr-tuic.json udp 8446
 ` + scriptSingboxInstall + scriptSelfSignedTLS + `
 [ -f "$SBD/wr-tuic-uuid" ] || sing-box generate uuid > "$SBD/wr-tuic-uuid"
 [ -f "$SBD/wr-tuic-pass" ] || sing-box generate rand --base64 18 > "$SBD/wr-tuic-pass"
@@ -527,12 +479,11 @@ chmod 600 "$SBD/wr-tuic-uuid" "$SBD/wr-tuic-pass" 2>/dev/null || true
 TUUUID=$(cat "$SBD/wr-tuic-uuid")
 TUPASS=$(cat "$SBD/wr-tuic-pass")
 mkdir -p /etc/sing-box/conf.d
+wr_guard wr-tuic-in
 cat > /etc/sing-box/conf.d/wr-tuic.json <<EOF
-{"inbounds":[{"type":"tuic","tag":"wr-tuic-in","listen":"::","listen_port":8446,"users":[{"uuid":"$TUUUID","password":"$TUPASS"}],"congestion_control":"bbr","tls":{"enabled":true,"server_name":"$WR_TLS_SNI","alpn":["h3"],"certificate_path":"$SBD/wr-tls.crt","key_path":"$SBD/wr-tls.key"}}],"outbounds":[{"type":"direct","tag":"wr-tuic-direct"}]}
+{"inbounds":[{"type":"tuic","tag":"wr-tuic-in","listen":"::","listen_port":8446,"users":[{"uuid":"$TUUUID","password":"$TUPASS"}],"congestion_control":"bbr","tls":{"enabled":true,"server_name":"$WR_TLS_SNI","alpn":["h3"],"certificate_path":"$SBD/wr-tls.crt","key_path":"$SBD/wr-tls.key"}}],"outbounds":[{"type":"direct","tag":"wr-tuic-direct"}]$WR_GUARD}
 EOF
-# TUIC is UDP/QUIC — open the port if a firewall is active (best-effort).
-iptables -C INPUT -p udp --dport 8446 -j ACCEPT 2>/dev/null || iptables -I INPUT -p udp --dport 8446 -j ACCEPT 2>/dev/null || true
-` + singboxServiceUnit + `
+wr_sb_serve
 # tuic://uuid:<urlencoded-password>@host:port?sni=...&insecure=1&pcs=...&congestion_control=bbr#name (parseTUIC).
 TUENC=$(printf '%s' "$TUPASS" | sed 's/+/%2B/g;s/\//%2F/g;s/=/%3D/g')
 echo "WR_PROTO=tuic"
@@ -549,6 +500,7 @@ echo "WR_CLIENT_CONFIG=tuic://$TUUUID:$TUENC@$PUBLIC_IP:8446?sni=$WR_TLS_SNI&ins
 const scriptAnyTLS = `
 # ---- sing-box AnyTLS (TLS) ----
 log "installing sing-box (AnyTLS)..."
+wr_sb_begin AnyTLS /etc/sing-box/conf.d/wr-anytls.json tcp 8447
 ` + scriptSingboxInstall + scriptSelfSignedTLS + `
 SBMIN=$(sing-box version 2>/dev/null | head -n1 | awk '{split($3, v, "."); print v[1] * 1000 + v[2]}')
 if [ "${SBMIN:-0}" -lt 1012 ]; then
@@ -559,10 +511,11 @@ fi
 chmod 600 "$SBD/wr-anytls-pass" 2>/dev/null || true
 ATPASS=$(cat "$SBD/wr-anytls-pass")
 mkdir -p /etc/sing-box/conf.d
+wr_guard wr-anytls-in
 cat > /etc/sing-box/conf.d/wr-anytls.json <<EOF
-{"inbounds":[{"type":"anytls","tag":"wr-anytls-in","listen":"::","listen_port":8447,"users":[{"name":"wayhop","password":"$ATPASS"}],"tls":{"enabled":true,"server_name":"$WR_TLS_SNI","certificate_path":"$SBD/wr-tls.crt","key_path":"$SBD/wr-tls.key"}}],"outbounds":[{"type":"direct","tag":"wr-anytls-direct"}]}
+{"inbounds":[{"type":"anytls","tag":"wr-anytls-in","listen":"::","listen_port":8447,"users":[{"name":"wayhop","password":"$ATPASS"}],"tls":{"enabled":true,"server_name":"$WR_TLS_SNI","certificate_path":"$SBD/wr-tls.crt","key_path":"$SBD/wr-tls.key"}}],"outbounds":[{"type":"direct","tag":"wr-anytls-direct"}]$WR_GUARD}
 EOF
-` + singboxServiceUnit + `
+wr_sb_serve
 # anytls://<urlencoded-password>@host:port?sni=...&insecure=1&pcs=...#name (parseAnyTLS).
 ATENC=$(printf '%s' "$ATPASS" | sed 's/+/%2B/g;s/\//%2F/g;s/=/%3D/g')
 echo "WR_PROTO=anytls"
@@ -578,6 +531,7 @@ echo "WR_CLIENT_CONFIG=anytls://$ATENC@$PUBLIC_IP:8447?sni=$WR_TLS_SNI&insecure=
 const scriptSnell = `
 # ---- sing-box Snell v6 ----
 log "installing sing-box (Snell)..."
+wr_sb_begin Snell /etc/sing-box/conf.d/wr-snell.json tcp 8448
 ` + scriptSingboxInstall + `
 SBD=/etc/sing-box
 SBMIN=$(sing-box version 2>/dev/null | head -n1 | awk '{split($3, v, "."); print v[1] * 1000 + v[2]}')
@@ -589,10 +543,11 @@ fi
 chmod 600 "$SBD/wr-snell-psk" 2>/dev/null || true
 SNPSK=$(cat "$SBD/wr-snell-psk")
 mkdir -p /etc/sing-box/conf.d
+wr_guard wr-snell-in
 cat > /etc/sing-box/conf.d/wr-snell.json <<EOF
-{"inbounds":[{"type":"snell","tag":"wr-snell-in","listen":"::","listen_port":8448,"version":6,"psk":"$SNPSK"}],"outbounds":[{"type":"direct","tag":"wr-snell-direct"}]}
+{"inbounds":[{"type":"snell","tag":"wr-snell-in","listen":"::","listen_port":8448,"version":6,"psk":"$SNPSK"}],"outbounds":[{"type":"direct","tag":"wr-snell-direct"}]$WR_GUARD}
 EOF
-` + singboxServiceUnit + `
+wr_sb_serve
 # Surge [Proxy] line: name = snell, host, port, psk=..., version=6 (importer/surge.go).
 echo "WR_PROTO=snell"
 echo "WR_CLIENT_CONFIG=wayhop-snell = snell, $PUBLIC_IP, 8448, psk=$SNPSK, version=6"
@@ -617,9 +572,12 @@ func BuildScript(protocols []string, publicHost string, mirrors ...string) strin
 func BuildScriptPinned(protocols []string, publicHost string, pin *SingBoxPin, mirrors ...string) string {
 	var b strings.Builder
 	b.WriteString(scriptHeader)
+	b.WriteString(aptShell)                  // wr_apt
 	b.WriteString(mirrorFetchShell(mirrors)) // defines wr_fetch before any fragment uses it
 	b.WriteString(pin.shell())
 	b.WriteString(singBoxInstallShell) // wr_sb_install: checked install, used by every sing-box fragment
+	b.WriteString(serverGuardShell)    // wr_guard, wr_wg_hooks
+	b.WriteString(serverServiceShell)  // wr_sb_begin, wr_sb_serve, wr_wg_name, wr_port_free, wr_open
 	if publicHost != "" {
 		// prepend an override (placed after header sets the default; re-set it).
 		b.WriteString(fmt.Sprintf("PUBLIC_IP=%q\n", publicHost))
@@ -763,8 +721,12 @@ func OneLiner(c Creds) string {
 	if port == 0 {
 		port = 22
 	}
-	if c.Key != "" {
-		return fmt.Sprintf("ssh -i <your-key> -p %d %s@%s 'sh -s' < wayhop-install.sh", port, c.User, c.Host)
+	shell := "sh -s"
+	if c.User != "root" {
+		shell = "sudo sh -s"
 	}
-	return fmt.Sprintf("ssh -p %d %s@%s 'sh -s' < wayhop-install.sh   # (or: sshpass -p '<pass>' ssh ...)", port, c.User, c.Host)
+	if c.Key != "" {
+		return fmt.Sprintf("ssh -i <your-key> -p %d %s@%s '%s' < wayhop-install.sh", port, c.User, c.Host, shell)
+	}
+	return fmt.Sprintf("ssh -p %d %s@%s '%s' < wayhop-install.sh   # (or: sshpass -p '<pass>' ssh ...)", port, c.User, c.Host, shell)
 }

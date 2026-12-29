@@ -191,7 +191,9 @@ func TestInterceptEnforcedOnlyWhereSomethingInstallsIt(t *testing.T) {
 		{"keenetic mixed: no plane at all", on, executionKernelArtifactV1{}, true, yes, false},
 		{"openwrt, firewall redirects :53", on, executionKernelArtifactV1{}, false, yes, true},
 		{"openwrt, nothing redirects", on, executionKernelArtifactV1{}, false, no, false},
-		{"flag off", model.Profile{}, withRedirect, true, yes, false},
+		{"flag off, nothing installed", model.Profile{}, noRedirect, true, yes, false},
+		{"flag off, fast mode's own redirect", model.Profile{}, withRedirect, true, no, true},
+		{"openwrt, flag off", model.Profile{}, executionKernelArtifactV1{}, false, yes, false},
 	}
 	for _, c := range cases {
 		if got := interceptEnforced(c.p, c.k, c.keenetic, c.fw); got != c.want {

@@ -200,6 +200,12 @@ func (m *Monitor) sampleElection(ctx context.Context) {
 	if m.elected == nil {
 		m.elected = map[string]string{}
 	}
+	m.coreNow = map[string]string{}
+	for _, g := range groups {
+		if now := proxies[g.ID].Now; now != "" {
+			m.coreNow[g.ID] = now
+		}
+	}
 	seen := map[string]bool{}
 	for _, g := range groups {
 		if kernel[g.ID] {

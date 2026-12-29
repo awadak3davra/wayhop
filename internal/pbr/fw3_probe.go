@@ -1,6 +1,9 @@
 package pbr
 
-import "strings"
+import (
+	"strconv"
+	"strings"
+)
 
 // fw3_probe.go reads a host's ipset-datapath capabilities so Fw3Prerequisites has something real to
 // judge. Everything here is READ-ONLY: `iptables -C` asks whether a rule exists and installs
@@ -95,6 +98,17 @@ func probeConnmark(run Runner) bool {
 		return false
 	}
 	return strings.Contains(out, "No chain/target/match by that name")
+}
+
+// DnsmasqHasWildcards reads `dnsmasq --version` for a build that matches server=/*x/ (2.86); one whose version
+// cannot be read is taken for older.
+func DnsmasqHasWildcards(banner string) bool {
+	major, rest, _ := strings.Cut(dnsmasqVersion(banner), ".")
+	if len(rest) > 2 {
+		rest = rest[:2] // 2.91test3
+	}
+	minor, err := strconv.Atoi(rest)
+	return err == nil && major == "2" && minor >= 86
 }
 
 // dnsmasqVersion pulls "2.85" out of "Dnsmasq version 2.85  Copyright …", for the message only.

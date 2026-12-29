@@ -7,7 +7,7 @@
 [English](../README.md) · [Русский](../README.ru.md) · [Українська](README.uk.md) · [Беларуская](README.be.md) · [Deutsch](README.de.md) · [Español](README.es.md) · **Français** · [Português](README.pt.md) · [Türkçe](README.tr.md) · [فارسی](README.fa.md) · [简体中文](README.zh-CN.md)
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-22a06b?style=flat-square)](../LICENSE)
-[![Release](https://img.shields.io/badge/release-v0.6.7-0097dc?style=flat-square)](../../../releases/latest)
+[![Release](https://img.shields.io/badge/release-v0.6.8-0097dc?style=flat-square)](../../../releases/latest)
 [![Go](https://img.shields.io/badge/go-1.25+-00ADD8?style=flat-square&logo=go&logoColor=white)](../go.mod)
 [![Platforms](https://img.shields.io/badge/router-OpenWrt%20%C2%B7%20Keenetic%20%C2%B7%20Entware-151c28?style=flat-square)](#plateformes-et-processeurs-pris-en-charge)
 [![Arches](https://img.shields.io/badge/arch-mipsle%20%C2%B7%20mips%20%C2%B7%20arm%20%C2%B7%20arm64%20%C2%B7%20amd64-555?style=flat-square)](#plateformes-et-processeurs-pris-en-charge)
@@ -361,7 +361,7 @@ le service de WayHop est arrêté ; un `sing-box` étranger n'est jamais touch�
 La page **Composants** peut aussi mettre à jour WayHop lui-même depuis le panneau, avec une recherche
 automatique facultative. Elle n'installe une version que si elle porte la signature du mainteneur, sur
 tous les routeurs. Les installations faites depuis le dépôt de paquets peuvent utiliser à la place
-`opkg upgrade wayhop` (ou `apk add -u wayhop` sous OpenWrt 25.12+).
+`opkg upgrade wayhop` (ou `apk upgrade wayhop` sous OpenWrt 25.12+).
 
 Après une mise à jour, ouvrez **« Vérifier et appliquer »** et appliquez une fois : jusque-là, le
 routeur garde les règles créées par la version précédente. Ce qui a changé se trouve dans le
@@ -470,7 +470,7 @@ Quatre modes de routage arbitrent entre le débit et la finesse de la sélection
 
 | Mode | Trafic ordinaire du réseau local | Trafic mis à part | Nécessite |
 |---|---|---|---|
-| `mixed` *(par défaut)* | pas intercepté ; seulement les applications réglées sur le proxy SOCKS/HTTP local | aucun | rien |
+| `mixed` | pas intercepté ; seulement les applications réglées sur le proxy SOCKS/HTTP local | aucun | rien |
 | `tun` | tout par le TUN de sing-box | domaine ou IP | sing-box |
 | `hybrid` | par le TUN | IP/CIDR mis à part dans le noyau, plus les domaines reconnus par le TUN | sing-box + plan du noyau |
 | `fast` | reste sur la voie rapide du noyau | IP/CIDR mis à part dans le noyau, plus les domaines que résout le `dnsmasq` du routeur | plan du noyau |
@@ -478,8 +478,9 @@ Quatre modes de routage arbitrent entre le débit et la finesse de la sélection
 `fast` n'a pas de TUN qui capte tout : c'est exactement pour cela qu'il est rapide, et exactement ce
 qu'il coûte. Sans TUN pour lire le SNI, un nom est reconnu quand le `dnsmasq` du routeur le résout
 (`dnsmasq-full` sous OpenWrt, le `dnsmasq` d'Entware sous KeeneticOS) ; un nom qu'une application
-cherche par son propre DNS chiffré est donc manqué. Le mode se choisit dans Paramètres et prend
-effet à la prochaine application ; un mode que le routeur ne peut pas réaliser est refusé, pas
+cherche par son propre DNS chiffré est donc manqué. Sur un routeur neuf, la première
+vérification choisit `fast` ou `hybrid`, selon ce que le routeur permet ; un autre mode se choisit dans
+Paramètres et prend effet à la prochaine application ; un mode que le routeur ne peut pas réaliser est refusé, pas
 enregistré.
 
 Une liste peut aussi être limitée à des groupes d'appareils nommés, pour qu'une règle vaille pour
@@ -567,6 +568,17 @@ actualiser les listes de routage et l'abonnement, recevoir un fichier de sauvega
 et installer une mise à jour. Avant d'appliquer, de relancer, de mettre à jour ou d'envoyer une
 sauvegarde, le bot demande confirmation avec un bouton qui expire ; une actualisation ne fait que
 préparer le nouveau contenu jusqu'à la prochaine application.
+
+**Configurer WayHop depuis le chat.** Un propriétaire peut envoyer au bot un fichier `.conf`, un lien de
+connexion, l'adresse d'un abonnement ou la photo d'un code QR. Le bot montre ce qu'il contient sans les
+clés, supprime le message qui les portait et ajoute la connexion quand vous appuyez sur le bouton.
+`/setup` mène pas à pas d'un routeur vide à un routeur qui fonctionne ; `/settings` ouvre les connexions,
+les listes, les groupes, le DNS et les composants ; à « Pourquoi youtube.com ne s'ouvre pas ? », il
+nomme la cause et propose une correction. Les modifications attendent l'application, comme dans le
+panneau. Définissez dans le panneau un **code PIN pour les modifications** : supprimer, affaiblir la
+protection et envoyer une sauvegarde le demandent à chaque fois. Le mot de passe, HTTPS, le jeton du bot
+et ses chats ne se changent que dans le panneau. Pour ne laisser au bot que l'état et la maintenance,
+décochez **Les propriétaires peuvent modifier les réglages**.
 
 `/speed` compare la ligne du fournisseur au trajet que le site du test emprunte à travers WayHop, ou
 à un seul tunnel WireGuard ou AmneziaWG depuis sa carte ; la mesure est liée à ce tunnel, et le
@@ -664,7 +676,7 @@ Une seule architecture à la main :
 
 ```sh
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath \
-  -ldflags "-s -w -X wayhop/internal/version.Version=0.6.7" \
+  -ldflags "-s -w -X wayhop/internal/version.Version=0.6.8" \
   -o wayhop-arm64 ./cmd/wayhop
 ```
 
@@ -691,7 +703,11 @@ Les issues et les pull requests sont les bienvenues. Le cœur du code ne dépend
 ajouter un touche `model` → `importer` → `generator` → `exporter`, et la validation reste générique.
 
 **Signaler un problème.** Les bugs et les questions ont leur place dans les
-[issues](../../../issues). Pour tout ce qui touche à la sécurité (un moyen de passer l'écran de
+[issues](../../../issues).
+Joignez le fichier de **Diagnostics → Signaler un problème** : il contient le routeur et son
+micrologiciel, ce qui ne fonctionne pas et la fin du journal ; les clés, les liens, les adresses publiques
+et les noms de sites y sont remplacés.
+Pour tout ce qui touche à la sécurité (un moyen de passer l'écran de
 connexion, une fuite de trafic qui aurait dû passer par un tunnel, tout ce qui concerne les clés que
 garde le panneau), ouvrez un [avis de sécurité](../../../security/advisories/new) plutôt qu'une
 issue publique, pour que le problème soit corrigé avant d'être décrit.

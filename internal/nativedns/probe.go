@@ -23,8 +23,16 @@ const probeName = "www.example.com"
 // ProbeResolver asks the DNS server at addr for an answer, resending as a client would, until ctx ends.
 // NOERROR and NXDOMAIN both prove a working path. A SERVFAIL or REFUSED is what dnsmasq says when no
 // upstream answered, so it is kept for the error and asked again rather than taken as a result.
-func ProbeResolver(ctx context.Context, addr string) error {
-	query := buildQuery(probeName)
+func ProbeResolver(ctx context.Context, addr string) error { return probeWith(ctx, addr, probeName) }
+
+// ProbeUpstreams is ProbeResolver for a name nobody has asked before: a cache on the way answers the usual
+// one for as long as it keeps it, with every server behind it silent.
+func ProbeUpstreams(ctx context.Context, addr string) error {
+	return probeWith(ctx, addr, fmt.Sprintf("wh%d.example.org", time.Now().UnixNano()))
+}
+
+func probeWith(ctx context.Context, addr, name string) error {
+	query := buildQuery(name)
 	var last error
 	for ctx.Err() == nil {
 		if err := probeOnce(ctx, addr, query); err == nil {

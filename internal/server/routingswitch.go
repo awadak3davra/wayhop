@@ -145,6 +145,8 @@ type routingSwitchView struct {
 	// SuggestCore says SuggestMode sends all traffic through the proxy core, so it needs sing-box whatever
 	// the connections are. KeeneticOS's hybrid does not.
 	SuggestCore bool `json:"suggest_core,omitempty"`
+	// ModeUnset goes with ProxyOnly: nobody chose that mode, it is what WayHop does until somebody does.
+	ModeUnset bool `json:"mode_unset,omitempty"`
 	// MixedMisses says on KeeneticOS, in any mode: these lists would reach no device in mixed (or tun).
 	MixedMisses bool `json:"mixed_misses,omitempty"`
 }
@@ -169,21 +171,14 @@ func (s *Server) routingSwitchView() routingSwitchView {
 func (s *Server) routingSwitchViewLocked() routingSwitchView {
 	cfg := s.config()
 	var v routingSwitchView
-	switch mode, plat := desiredRoutingMode(cfg), s.detectedPlatform(); {
-	case cfg.Demo:
-	case plat == platform.OpenWrt && mode == "mixed":
-		v.ProxyOnly, v.SuggestMode, v.SuggestCore = true, "hybrid", true
-		if s.dnsmasqNftset(context.Background()) > 0 {
-			v.SuggestMode, v.SuggestCore = "fast", false
-		}
-	case plat == platform.Keenetic:
-		prof, routes := s.store.Profile(), mode == "mixed" || mode == "tun"
-		if !routes {
+	v.ProxyOnly, v.SuggestMode, v.SuggestCore = s.modeHint(cfg)
+	v.ModeUnset = v.ProxyOnly && cfg.RoutingMode == ""
+	if !cfg.Demo && s.detectedPlatform() == platform.Keenetic {
+		mode, prof := desiredRoutingMode(cfg), s.store.Profile()
+		if mode != "tun" {
 			mode = "mixed"
 		}
-		if v.MixedMisses = s.keeneticListsMiss(cfg, &prof, mode); v.MixedMisses && routes {
-			v.ProxyOnly, v.SuggestMode = true, "hybrid"
-		}
+		v.MixedMisses = v.ProxyOnly || s.keeneticListsMiss(cfg, &prof, mode)
 	}
 	s.applyState.mu.Lock()
 	defer s.applyState.mu.Unlock()

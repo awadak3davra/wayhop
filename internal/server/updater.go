@@ -7,12 +7,14 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 	"wayhop/internal/config"
 	"wayhop/internal/model"
 
 	"wayhop/internal/platform"
+	"wayhop/internal/pm"
 	"wayhop/internal/updater"
 	"wayhop/internal/updatetx"
 	"wayhop/internal/version"
@@ -27,6 +29,9 @@ func (s *Server) handleUpdaterEngines(w http.ResponseWriter, r *http.Request) {
 		Package       updater.PackageStatus `json:"package_status"`
 		NativeManaged bool                  `json:"native_managed,omitempty"` // owned by opkg/apk at its path -> update via the PM, not the panel
 		NativeOwner   string                `json:"native_owner,omitempty"`   // the owning package, for the UI hint ("apk upgrade <pkg>")
+		// FeedOnly: this WayHop installs programs only with the package manager (updater.FeedOnly), so
+		// the row offers no release of the engine.
+		FeedOnly bool `json:"feed_only,omitempty"`
 		// Ownership could not be determined (package manager busy or absent). NOT the same as
 		// "not owned": the install/remove path refuses in this state, so the UI must not offer
 		// controls that will be refused. Sent explicitly rather than omitted, so a client can tell
@@ -73,7 +78,7 @@ func (s *Server) handleUpdaterEngines(w http.ResponseWriter, r *http.Request) {
 		// with the package as its source - amneziawg-go's own --version is upstream's stale constant.
 		it := item{Engine: e, Installed: s.updater.InstalledFor(e, pkg), LastError: s.updErr(e.ID),
 			Package: pkg, NativeManaged: pkg.Managed, NativeOwner: pkg.Package, OwnershipUnknown: !pkg.OwnershipKnown,
-			CarriedByKernel: e.Provides != "" && caps.Native[e.Provides]}
+			CarriedByKernel: e.Provides != "" && caps.Native[e.Provides], FeedOnly: s.feedOnly()}
 		if e.Role == "core" {
 			it.UsedBy = coreUsers
 			if it.Installed.Present && s.coreVersion(s.config()) == "" {
@@ -106,6 +111,10 @@ func (s *Server) handleUpdaterVersions(w http.ResponseWriter, r *http.Request) {
 	e := updater.EngineByID(r.PathValue("id"))
 	if e == nil {
 		writeErr(w, http.StatusNotFound, "unknown engine")
+		return
+	}
+	if s.feedOnly() {
+		writeErr(w, http.StatusConflict, updater.ErrFeedOnly.Error())
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
@@ -440,6 +449,9 @@ func (s *Server) handleUpdaterInstall(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.compNoteManual(e.ID, tag)
+	if on := s.switchOnHeld(r.Context(), true); len(on) > 0 {
+		resp["switched_on"] = on
+	}
 	if reloadErr != "" {
 		// The install succeeded but the core didn't come back on this reload — surface it instead of
 		// reporting a bare success, and log it. Reload re-asserts desired=true, so the watchdog retries.
@@ -602,6 +614,10 @@ func (s *Server) selfStatus(parent context.Context) map[string]any {
 		"auto_update": c.Updater.ComponentAuto(compSelfID),
 	}
 	out["package_manager"] = string(s.updater.PMKind())
+	if s.feedOnly() {
+		out["feed_only"] = true
+		out["upgrade_command"] = selfFeedCommand(s.updater.PMKind())
+	}
 	s.selfUpdateReport(out)
 	if out["update_pending"] == true {
 		return out // the package manager may be at work itself, and what it says now is not the answer
@@ -621,8 +637,13 @@ func (s *Server) selfStatus(parent context.Context) map[string]any {
 			out["update_available"] = pkg.State == updater.PackageStateBehind
 			out["version_comparable"] = pkg.State == updater.PackageStateBehind ||
 				pkg.State == updater.PackageStateCurrent || pkg.State == updater.PackageStateAhead
+			out["runs_another"] = runsAnotherBuild(pkg.InstalledVersion, version.Version)
 			return out
 		}
+	}
+	if s.feedOnly() {
+		out["no_channel"], out["no_channel_words"] = true, updatetx.Words{{Tpl: noChannelFeed}}
+		return out
 	}
 	rel, err := s.updater.SelfLatest(ctx, repo)
 	if err != nil {
@@ -635,8 +656,8 @@ func (s *Server) selfStatus(parent context.Context) map[string]any {
 		if errors.As(err, &fe) {
 			out["error_summary"] = fe.Summary()
 			out["attempts"] = fe.Attempts
-			if hint := s.refusedHint(fe.Attempts); hint != "" {
-				out["error_hint"] = hint
+			if hint := s.refusedHint(fe.Attempts); len(hint) > 0 {
+				out["error_hint"], out["error_hint_words"] = hint.In(func(sentence string) string { return sentence }), hint
 			}
 			// A release endpoint that answers 404 is not a broken check — it is a build with nowhere to
 			// update FROM, which is what a private repository (this one, for now) and a repository with
@@ -645,8 +666,7 @@ func (s *Server) selfStatus(parent context.Context) map[string]any {
 			// which sends an operator hunting a network fault that does not exist.
 			if selfChannelMissing(fe.Attempts) {
 				out["no_channel"] = true
-				out["no_channel_reason"] = "the release list at " + repo + " answers 404 — a private repository, " +
-					"or one with no published releases, answers exactly this"
+				out["no_channel_words"] = updatetx.Words{{Tpl: noChannelMissing, Args: []string{repo}}}
 			}
 		}
 	} else {
@@ -690,10 +710,35 @@ func notAnUpdate(running, tag string) string {
 	return ""
 }
 
+// feedOnly reports a build from a distribution's own feed (version.Channel): see updater.FeedOnly.
+func (s *Server) feedOnly() bool { return s.updater != nil && s.updater.FeedOnly }
+
+var reRelease = regexp.MustCompile(`^\d+\.\d+\.\d+`)
+
+// runsAnotherBuild reports a program of another release than its package: after an update that was undone
+// the package manager's record goes on naming the version that did not stay. Versions without the usual
+// three numbers say nothing.
+func runsAnotherBuild(installed, running string) bool {
+	pkg, run := reRelease.FindString(installed), reRelease.FindString(running)
+	return pkg != "" && run != "" && pkg != run
+}
+
+// selfFeedCommand is what the operator runs to update a WayHop from the distribution's own feed. The
+// panel does not run it: the package's scripts restart the daemon that would be waiting for it.
+func selfFeedCommand(kind pm.Kind) string {
+	if kind == pm.Opkg {
+		return "opkg update && opkg upgrade wayhop"
+	}
+	return "apk update && apk upgrade wayhop"
+}
+
 // selfInstall is the self-update itself, for the Components page and the Telegram bot. An error
 // comes back as {"error": ...} with its status, like writeErr writes it.
 func (s *Server) selfInstall(parent context.Context, tag string) (int, map[string]any) {
 	fail := func(code int, msg string) (int, map[string]any) { return code, map[string]any{"error": msg} }
+	if s.feedOnly() {
+		return fail(http.StatusConflict, "this WayHop comes from the router's package feed; update it with "+selfFeedCommand(s.updater.PMKind()))
+	}
 	c := s.config()
 	repo := c.Updater.SelfRepo
 	if repo == "" {
@@ -701,6 +746,22 @@ func (s *Server) selfInstall(parent context.Context, tag string) (int, map[strin
 	}
 	ctx, cancel := context.WithTimeout(parent, 180*time.Second)
 	defer cancel()
+	exe, err := os.Executable()
+	if err != nil {
+		return fail(http.StatusInternalServerError, "cannot locate the running binary: "+err.Error())
+	}
+	// A package-owned WayHop is updated by its package manager (selfupdate_tx.go), which the panel
+	// now drives itself rather than sending the operator to SSH. GitHub is not asked: it has no say here,
+	// and where it does not answer it held back an update the feed had.
+	if st := s.updater.SelfPackageStatus(ctx, exe); st.Managed || !st.OwnershipKnown {
+		if st.State == updater.PackageStateNoLists {
+			if _, err := s.freshenLists(ctx); err != nil {
+				return fail(http.StatusBadGateway, err.Error())
+			}
+			st = s.updater.SelfPackageStatus(ctx, exe)
+		}
+		return s.selfInstallPM(ctx, exe, st)
+	}
 	latestChosen := tag == ""
 	if latestChosen {
 		rel, err := s.updater.SelfLatest(ctx, repo)
@@ -708,15 +769,6 @@ func (s *Server) selfInstall(parent context.Context, tag string) (int, map[strin
 			return fail(http.StatusBadGateway, err.Error())
 		}
 		tag = rel.Tag
-	}
-	exe, err := os.Executable()
-	if err != nil {
-		return fail(http.StatusInternalServerError, "cannot locate the running binary: "+err.Error())
-	}
-	// A package-owned WayHop is updated by its package manager (selfupdate_tx.go), which the panel
-	// now drives itself rather than sending the operator to SSH.
-	if st := s.updater.SelfPackageStatus(ctx, exe); st.Managed || !st.OwnershipKnown {
-		return s.selfInstallPM(ctx, exe, st)
 	}
 	// "Update" with no version named means the newest release, and is an update only if that release
 	// is newer than what runs. The release list may come through a mirror when GitHub is slow, and a
@@ -749,6 +801,9 @@ func (s *Server) selfInstall(parent context.Context, tag string) (int, map[strin
 // selfAutoRefusal says why WayHop may not update itself here (a package owns it, or ownership could
 // not be checked), as a status and a message; 0 when it may.
 func (s *Server) selfAutoRefusal(parent context.Context) (int, string) {
+	if s.feedOnly() {
+		return http.StatusConflict, "WayHop comes from the router's package feed and is updated with it"
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		return 0, ""
@@ -975,35 +1030,41 @@ func engineFirstStart(converge, rollback func() (bool, error), binarySuspect fun
 // WayHop the usual one is WayHop's own: a routing list that sends GitHub to an exit that is not
 // running. Seen on OpenWrt after sing-box was removed: the lists it carried kept being handed to it,
 // GitHub with them, and the panel said only "cannot connect".
-func (s *Server) refusedHint(attempts []updater.Attempt) string {
+func (s *Server) refusedHint(attempts []updater.Attempt) updatetx.Words {
 	if !directRefusedAtOnce(attempts) {
-		return ""
+		return nil
 	}
-	const base = "GitHub refused the connection at once, which a slow or blocked internet does not do: " +
-		"something on this router or its network rejected it."
+	base := updatetx.Phrase{Tpl: hintRefused}
 	coreDown := s.singbox == nil || !s.singbox.Running()
 	if coreDown && s.store != nil {
 		prof := s.store.Profile()
 		// The bot sends nothing GitHub-bound, so it is no explanation for a refused download.
 		var users []string
-		for _, u := range s.coreUsers(prof, platform.DetectCapabilities()) {
+		for _, u := range activeCoreDependents(s.coreUsers(prof, platform.DetectCapabilities())) {
 			if u != coreUserTelegram {
 				users = append(users, u)
 			}
 		}
 		if len(users) > 0 {
-			what := strings.Join(users, ", ")
 			if len(users) == 1 && users[0] == coreUserRouting {
-				what = "its routing"
+				return updatetx.Words{base, {Tpl: hintRoutingNeedsCore}}
 			}
-			return base + " This profile still needs sing-box (" + what + ") and sing-box is not running, so " +
-				"the traffic handed to it goes nowhere. Install sing-box, or move what needs it to another exit " +
-				"or switch it off, then Apply."
+			return updatetx.Words{base, {Tpl: hintNeedsCore, Args: []string{strings.Join(users, ", ")}}}
 		}
 	}
-	return base + " A routing list that sends GitHub through an exit that is down does exactly this: check " +
-		"Routing, or set \u201cDownload components through\u201d to the router's ordinary path."
+	return updatetx.Words{base, {Tpl: hintListOrExit}}
 }
+
+// What a failed look for a new WayHop is told with: keys of the panel's dictionary (UPDATER_CHECK_TEXTS
+// in page-updater.js).
+const (
+	hintRefused          = "GitHub refused the connection at once, which a slow or blocked internet does not do: something on this router or its network rejected it."
+	hintRoutingNeedsCore = "The routing here still needs sing-box, and sing-box is not running, so the traffic handed to it goes nowhere. Install sing-box, or change the routing mode, then Apply."
+	hintNeedsCore        = "Still needs sing-box: {0}. It is not running, so the traffic handed to it goes nowhere. Install sing-box, or switch off what needs it, then Apply."
+	hintListOrExit       = "A routing list that sends GitHub through a connection that is down does exactly this: check Routing, or set “Download components through” to the router's ordinary path."
+	noChannelFeed        = "it was built for the router's package feed, and no installed package owns it"
+	noChannelMissing     = "the release list at {0} answers 404, as a private repository or one without published releases does"
+)
 
 // directRefusedAtOnce: the direct attempt was refused (not timed out) within half a second.
 func directRefusedAtOnce(attempts []updater.Attempt) bool {

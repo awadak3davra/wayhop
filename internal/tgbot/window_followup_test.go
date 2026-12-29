@@ -27,11 +27,11 @@ func (r replacedMeanwhile) decide(window string, keep bool) error {
 	return nil
 }
 
-func (r replacedMeanwhile) ConfirmApply(_ context.Context, window string) error {
+func (r replacedMeanwhile) ConfirmApply(_ context.Context, _ Actor, window string) error {
 	return r.decide(window, true)
 }
 
-func (r replacedMeanwhile) RollbackApply(_ context.Context, window string) error {
+func (r replacedMeanwhile) RollbackApply(_ context.Context, _ Actor, window string) error {
 	return r.decide(window, false)
 }
 

@@ -50,6 +50,25 @@ func TestInfo_StringMarksDirty(t *testing.T) {
 	}
 }
 
+// A build from a distribution's own feed names it, so a report shows at once whose build it is.
+func TestInfo_StringNamesTheFeed(t *testing.T) {
+	in := Info{Version: "0.6.7", Commit: "unknown", Date: "unknown", Dirty: "unknown"}
+	if got := in.String(); got != "0.6.7 (unknown, unknown)" {
+		t.Errorf("without a feed: %q", got)
+	}
+	in.Channel = "openwrt"
+	if got := in.String(); got != "0.6.7 openwrt package" {
+		t.Errorf("from the feed: %q", got)
+	}
+	in.Commit, in.Date = "961103dc9d6c2cf9a2ab6b29ac3d0368deb4090b", "2026-12-27"
+	if got := in.String(); got != "0.6.7 (961103dc9d6c, 2026-12-27) openwrt package" {
+		t.Errorf("from the feed with a commit: %q", got)
+	}
+	if Get().Channel != "" {
+		t.Error("the project's own build names a feed")
+	}
+}
+
 func TestInfo_ShortCommit(t *testing.T) {
 	long := Info{Commit: "961103dc9d6c2cf9a2ab6b29ac3d0368deb4090b"}
 	if got := long.ShortCommit(); got != "961103dc9d6c" {

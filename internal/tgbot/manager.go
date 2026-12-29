@@ -72,7 +72,8 @@ func botKey(t config.Telegram) string {
 	if !t.Enabled || t.Token == "" {
 		return ""
 	}
-	return t.Token + "\x00" + t.APIBase + "\x00" + t.Via
+	// A new PIN ends what the old one opened.
+	return t.Token + "\x00" + t.APIBase + "\x00" + t.Via + "\x00" + t.PINHash
 }
 
 // Reload brings the running bot in line with the stored settings.

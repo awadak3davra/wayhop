@@ -26,6 +26,11 @@ for _OLD in velinx wakeroute; do
   rm -f "/opt/sbin/$_OLD" "/opt/sbin/$_OLD.bak"
 done
 
+# A settings file lost to a power cut comes back from WayHop's own copy, the panel's password with it.
+if [ ! -s "$ETC/config.json" ] && [ -s "$ETC/config.json.good" ]; then
+  cp -p "$ETC/config.json.good" "$ETC/config.json" && sync
+fi
+
 # Seed a minimal config when absent (mirrors install.sh). The package never SHIPS /opt/etc/wayhop
 # (protection-by-omission: opkg only touches files it owns, so upgrades/removes can't clobber user
 # config) — seeding here keeps that invariant while making first boot work.

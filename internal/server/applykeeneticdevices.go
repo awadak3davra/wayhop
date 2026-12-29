@@ -9,7 +9,7 @@ import (
 	"wayhop/internal/platform"
 )
 
-// keeneticKernelDevices maps each endpoint a KeeneticOS native plan has NDM create to the kernel device
+// nativeKernelDevices maps each endpoint a KeeneticOS native plan has NDM create to the kernel device
 // that carries it. NDM names the interface WireguardN and the kernel calls it nwgN; the wr_* name pbr
 // derives from the endpoint id is a device only WayHop's own AmneziaWG engine creates. Everything
 // that names the tunnel to the kernel needs the device: the kernel policy plane routes by it (`ip
@@ -19,13 +19,17 @@ import (
 //
 // Only NDM-created endpoints are listed. An adopted endpoint already carries its captured kernel link
 // in params["interface"], and an engine-plugin endpoint runs on exactly the wr_* device pbr derives, so
-// for both pbr's own answer is the device. Any other plan yields nil: OpenWrt names its native
-// interfaces wr_* on purpose, the same name pbr derives.
+// for both pbr's own answer is the device.
+//
+// OpenWrt's native interfaces carry the wr_* name pbr derives for an AmneziaWG connection. For a plain
+// WireGuard one (engine sing-box) pbr derives none and took it for a proxy: its lists got no zone, while
+// the core's config, made from the profile bound to that interface, left them to the kernel. Neither
+// carried them, and their traffic left by the provider.
 //
 // Read from the native plan, never from the router: Apply compiles that plan from the captured facts
 // it authenticates, so the device cannot drift from what was reviewed, and boot replays the same one.
-func keeneticKernelDevices(plan *nativeplan.Plan) (map[string]string, error) {
-	if plan == nil || plan.Platform != platform.Keenetic {
+func nativeKernelDevices(plan *nativeplan.Plan) (map[string]string, error) {
+	if plan == nil || (plan.Platform != platform.Keenetic && plan.Platform != platform.OpenWrt) {
 		return nil, nil
 	}
 	var devices map[string]string
@@ -35,9 +39,12 @@ func keeneticKernelDevices(plan *nativeplan.Plan) (map[string]string, error) {
 		default:
 			continue
 		}
-		device := keeneticKernelName(decision.Interface)
+		device := decision.Interface
+		if plan.Platform == platform.Keenetic {
+			device = keeneticKernelName(decision.Interface)
+		}
 		if device == "" {
-			return nil, fmt.Errorf("endpoint %q: NDM interface %q has no kernel device name", decision.EndpointID, decision.Interface)
+			return nil, fmt.Errorf("endpoint %q: native interface %q has no kernel device name", decision.EndpointID, decision.Interface)
 		}
 		if devices == nil {
 			devices = make(map[string]string)
@@ -47,8 +54,8 @@ func keeneticKernelDevices(plan *nativeplan.Plan) (map[string]string, error) {
 	return devices, nil
 }
 
-// appliedKernelDevices is keeneticKernelDevices for the native plan the router runs now: the open Test
-// window's, else the committed one. nil when no native plan is applied and on OpenWrt, which leaves
+// appliedKernelDevices is nativeKernelDevices for the native plan the router runs now: the open Test
+// window's, else the committed one. nil when no native plan is applied, which leaves
 // every device as pbr derives it. A recorded plan that cannot name a device names none: Apply refuses
 // to materialize such a plan, so only a damaged record can hold one.
 func (s *Server) appliedKernelDevices() map[string]string {
@@ -56,7 +63,7 @@ func (s *Server) appliedKernelDevices() map[string]string {
 	if base == nil {
 		return nil
 	}
-	devices, err := keeneticKernelDevices(base.Materialization.nativeTarget())
+	devices, err := nativeKernelDevices(base.Materialization.nativeTarget())
 	if err != nil {
 		return nil
 	}

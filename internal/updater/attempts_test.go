@@ -108,8 +108,8 @@ func TestApiGetAttempts_AllFailReportsEveryOne(t *testing.T) {
 	if !strings.Contains(err.Error(), "HTTP error status") {
 		t.Errorf("the error does not name the dominant category: %v", err)
 	}
-	if s := fe.Summary(); s != "Update check refused by the server" {
-		t.Errorf("Summary() = %q — the UI chip would show something else", s)
+	if s := fe.Summary(); s != "The update server answered with an error. Try again later." {
+		t.Errorf("Summary() = %q — the panel would say something else", s)
 	}
 }
 

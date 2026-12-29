@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -12,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -30,6 +32,7 @@ import (
 	"wayhop/internal/tgbot"
 	"wayhop/internal/updater"
 	"wayhop/internal/updatetx"
+	"wayhop/internal/util"
 	"wayhop/internal/version"
 )
 
@@ -274,8 +277,9 @@ func (b tgBackend) groups(ctx context.Context) []tgbot.Group {
 		} else if now := proxies[g.ID]; now != "" {
 			tg.Elected = now
 		} else if s.monitor != nil {
-			if iface, ok := s.electHealthyMember(g, ifaceOf); ok {
-				tg.Elected = memberOnLink(g, ifaceOf, iface)
+			flat := openedGroup(&profile, &g)
+			if iface, ok := s.electHealthyMember(flat, ifaceOf); ok {
+				tg.Elected = memberOnLink(flat, ifaceOf, iface)
 			}
 		}
 		out = append(out, tg)
@@ -294,6 +298,7 @@ func (s *Server) groupMemberInUse(g model.Group, prof *model.Profile, coreRunnin
 	if coreRunning {
 		return ""
 	}
+	g = openedGroup(prof, &g)
 	ifaceOf := kernelIfaceByEndpoint(prof, s.appliedKernelDevices())
 	if s.monitor != nil {
 		if iface, ok := s.electHealthyMember(g, ifaceOf); ok {
@@ -396,7 +401,7 @@ func exitFromView(v health.View, kinds map[string]exitKind) tgbot.Exit {
 	k := kinds[v.ID]
 	return tgbot.Exit{
 		ID: v.ID, Name: v.Name, Kind: k.label, State: v.State, LatencyMs: v.LatencyMs,
-		AvgLatency: v.AvgLatencyMs, SuccessRate: v.SuccessRate, UptimeS: v.UptimeS,
+		AvgLatency: v.AvgLatencyMs, SuccessRate: v.SuccessRate, UptimeS: v.UptimeS, SinceStartS: v.SinceStartS,
 		RateUp: v.RateUpBps, RateDown: v.RateDownBps, BytesUp: v.BytesUp, BytesDown: v.BytesDown,
 		Cause: v.Cause, Fix: v.CauseFix, CauseID: v.CauseID,
 		Group: k.group, Tunnel: k.tunnel,
@@ -452,6 +457,12 @@ type telegramView struct {
 	// path, the local proxy, or a choice that cannot carry the bot now (which then keeps it offline).
 	ViaPaths []downloadPath `json:"via_paths"`
 	ViaIface string         `json:"via_iface,omitempty"`
+	// Control is what the owner chats may do ("" everything, "basic" status and maintenance only). HasPIN:
+	// a change asks for the PIN. Untrusted: the Bot API server is reached in the clear outside this
+	// network, so the bot changes nothing whatever Control says.
+	Control   string `json:"control"`
+	HasPIN    bool   `json:"has_pin"`
+	Untrusted bool   `json:"untrusted,omitempty"`
 }
 
 func (s *Server) handleTelegramGet(w http.ResponseWriter, r *http.Request) {
@@ -460,6 +471,7 @@ func (s *Server) handleTelegramGet(w http.ResponseWriter, r *http.Request) {
 		Enabled: t.Enabled, HasToken: t.Token != "", APIBase: t.APIBase, Via: t.Via,
 		Chats: t.Chats, AlertsOff: t.AlertsOff, QuietFrom: t.QuietFrom, QuietTo: t.QuietTo, Digest: t.Digest,
 		Bot: s.telegram().Info(), Strangers: s.telegram().Gate().Strangers(),
+		Control: t.Control, HasPIN: t.PINHash != "", Untrusted: !trustedAPIBase(t.APIBase),
 	}
 	now := time.Now().In(localtz.Location())
 	v.Clock, v.Zone = now.Format("15:04"), localtz.Label(now)
@@ -494,12 +506,35 @@ type telegramSettingsBody struct {
 	QuietFrom  *string  `json:"quiet_from"`
 	QuietTo    *string  `json:"quiet_to"`
 	Digest     *string  `json:"digest"`
+	Control    *string  `json:"control"`
+	PIN        string   `json:"pin"` // a new one; "" keeps the saved one, clear_pin removes it
+	ClearPIN   bool     `json:"clear_pin"`
+}
+
+var botToken = regexp.MustCompile(`[0-9]{6,}:[A-Za-z0-9_-]{30,}`)
+
+// pastedToken finds the token in what was pasted: with "bot" before it as in the API's addresses, in
+// quotes, or the whole message @BotFather sent it in.
+func pastedToken(v string) string {
+	if t := botToken.FindString(v); t != "" {
+		return t
+	}
+	return v
+}
+
+// botServer drops what follows the address of a Bot API server: "/bot<token>/…" is added to its end, and
+// after a "?" or "#" it was not a path any more, so the bot never answered.
+func botServer(v string) string {
+	if i := strings.IndexAny(v, "?#"); i >= 0 {
+		return v[:i]
+	}
+	return v
 }
 
 func (b telegramSettingsBody) over(saved config.Telegram) telegramSettingsIn {
-	in := telegramSettingsIn{Enabled: sentOr(b.Enabled, saved.Enabled), Token: b.Token, ClearToken: b.ClearToken,
-		APIBase: sentOr(b.APIBase, saved.APIBase), Via: sentOr(b.Via, saved.Via), AlertsOff: b.AlertsOff,
-		QuietFrom: sentOr(b.QuietFrom, saved.QuietFrom), QuietTo: sentOr(b.QuietTo, saved.QuietTo), Digest: sentOr(b.Digest, saved.Digest)}
+	in := telegramSettingsIn{Enabled: sentOr(b.Enabled, saved.Enabled), Token: pastedToken(b.Token), ClearToken: b.ClearToken,
+		APIBase: botServer(sentOr(b.APIBase, saved.APIBase)), Via: sentOr(b.Via, saved.Via), AlertsOff: b.AlertsOff,
+		QuietFrom: sentOr(b.QuietFrom, saved.QuietFrom), QuietTo: sentOr(b.QuietTo, saved.QuietTo), Digest: sentOr(b.Digest, saved.Digest), Control: sentOr(b.Control, saved.Control)}
 	if in.AlertsOff == nil {
 		in.AlertsOff = saved.AlertsOff
 	}
@@ -521,6 +556,7 @@ type telegramSettingsIn struct {
 	APIBase, Via               string
 	AlertsOff                  []string
 	QuietFrom, QuietTo, Digest string
+	Control                    string
 }
 
 func (in telegramSettingsIn) apply(t *config.Telegram) {
@@ -536,6 +572,7 @@ func (in telegramSettingsIn) apply(t *config.Telegram) {
 	t.AlertsOff = in.AlertsOff
 	t.QuietFrom, t.QuietTo = strings.TrimSpace(in.QuietFrom), strings.TrimSpace(in.QuietTo)
 	t.Digest = strings.TrimSpace(in.Digest)
+	t.Control = strings.TrimSpace(in.Control)
 }
 
 // errQuietHoursEmpty refuses quiet hours that start when they end: the outbox reads that as no quiet
@@ -587,10 +624,35 @@ func changesBotAccess(old, next config.Telegram) bool {
 	return next.Token != "" && next.Token != old.Token || apiServer(next.APIBase) != apiServer(old.APIBase) || next.Enabled && !old.Enabled
 }
 
+var (
+	errPINShape       = errors.New("the PIN is 4 to 8 digits")
+	errTokenChangesDo = errors.New("an API token may not give the chats more rights or change their PIN: do it on the Telegram page, signed in")
+)
+
+// telegramPINRecord is the stored form of a new PIN, "" for none sent.
+func (s *Server) telegramPINRecord(pin string) (string, error) {
+	if pin = strings.TrimSpace(pin); pin == "" {
+		return "", nil
+	}
+	if len(pin) < 4 || len(pin) > 8 || strings.Trim(pin, "0123456789") != "" {
+		return "", errPINShape
+	}
+	return s.auth.hashPassword(pin)
+}
+
 func (s *Server) handleTelegramPut(w http.ResponseWriter, r *http.Request) {
 	var body telegramSettingsBody
 	if err := decodeJSONBody(r.Body, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if byAPIToken(r) && (body.PIN != "" || body.ClearPIN || body.Control != nil && *body.Control != config.TelegramBasic && *body.Control != s.Telegram().Control) {
+		writeAuthError(w, http.StatusForbidden, AuthCodeTokenScope, errTokenChangesDo.Error())
+		return
+	}
+	pin, err := s.telegramPINRecord(body.PIN) // before the settings are locked: the hash takes a moment
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if body.Via != nil {
@@ -609,6 +671,12 @@ func (s *Server) handleTelegramPut(w http.ResponseWriter, r *http.Request) {
 		}
 		old := *t
 		in.apply(t)
+		switch {
+		case pin != "":
+			t.PINHash = pin
+		case body.ClearPIN:
+			t.PINHash = ""
+		}
 		if byAPIToken(r) && changesBotAccess(old, *t) {
 			return errTokenChangesBot
 		}
@@ -1130,7 +1198,10 @@ func (b tgBackend) ClaimDigest(day string) bool {
 
 // ConfirmApply keeps the test Apply named window (applyWindow), and nothing else: a newer Test that
 // replaced it while the press waited for applyMu is refused as tgbot.ErrWindowChanged.
-func (b tgBackend) ConfirmApply(ctx context.Context, window string) error {
+func (b tgBackend) ConfirmApply(ctx context.Context, who tgbot.Actor, window string) error {
+	if err := b.mayMaintain(who); err != nil {
+		return err
+	}
 	code, resp := b.s.applyConfirm(ctx, window)
 	if code != http.StatusOK {
 		return applyRespErr(resp)
@@ -1139,7 +1210,10 @@ func (b tgBackend) ConfirmApply(ctx context.Context, window string) error {
 }
 
 // RollbackApply rolls back the test Apply named window, as ConfirmApply keeps it.
-func (b tgBackend) RollbackApply(ctx context.Context, window string) error {
+func (b tgBackend) RollbackApply(ctx context.Context, who tgbot.Actor, window string) error {
+	if err := b.mayMaintain(who); err != nil {
+		return err
+	}
 	code, resp := b.s.applyRollback(ctx, window)
 	if code != http.StatusOK {
 		return applyRespErr(resp)
@@ -1160,7 +1234,7 @@ func applyRespErr(resp map[string]any) error {
 			if d, _ := resp["detail"].(string); d != "" {
 				msg += ": " + d
 			}
-			return errors.New(msg)
+			return errors.New(chatWords(msg)) // the core's own words may quote the configuration it refused
 		}
 	}
 	return errors.New("the router refused the request")
@@ -1168,7 +1242,7 @@ func applyRespErr(resp map[string]any) error {
 
 // Trace is the Diagnostics page's per-domain trace, with list and rule ids turned into names.
 func (b tgBackend) Trace(ctx context.Context, target string) (tgbot.Trace, error) {
-	if !validTraceDomain(target) {
+	if target = util.DNSName(target); !validTraceDomain(target) {
 		return tgbot.Trace{}, tgbot.ErrBadTarget
 	}
 	res := b.s.traceDomain(ctx, target)
@@ -1579,7 +1653,10 @@ func demoSpeed(ctx context.Context, step func(string), now time.Time, rep tgbot.
 }
 
 // RestartDaemon restarts the service the way Settings → Service does.
-func (b tgBackend) RestartDaemon(ctx context.Context) error {
+func (b tgBackend) RestartDaemon(ctx context.Context, who tgbot.Actor) error {
+	if err := b.mayMaintain(who); err != nil {
+		return err
+	}
 	cmd := restartCommand()
 	if cmd == nil || b.s.config().Demo {
 		return tgbot.ErrUnavailable
@@ -1589,7 +1666,10 @@ func (b tgBackend) RestartDaemon(ctx context.Context) error {
 
 // SetRouting is the panel's routing switch (routingswitch.go), recorded as switched from Telegram.
 // The demo flips the switch and touches nothing, exactly as the panel's does.
-func (b tgBackend) SetRouting(ctx context.Context, on bool) error {
+func (b tgBackend) SetRouting(ctx context.Context, who tgbot.Actor, on bool) error {
+	if err := b.mayMaintain(who); err != nil {
+		return err
+	}
 	if _, err := b.s.setRouting(ctx, on, routingByTelegram); err != nil {
 		return applyRespErr(err.body())
 	}
@@ -1597,7 +1677,10 @@ func (b tgBackend) SetRouting(ctx context.Context, on bool) error {
 }
 
 // RefreshLists is the Routing page's "Refresh sources", counted per list.
-func (b tgBackend) RefreshLists(ctx context.Context) (tgbot.ListsRefresh, error) {
+func (b tgBackend) RefreshLists(ctx context.Context, who tgbot.Actor) (tgbot.ListsRefresh, error) {
+	if err := b.mayMaintain(who); err != nil {
+		return tgbot.ListsRefresh{}, err
+	}
 	s := b.s
 	if s.store == nil {
 		return tgbot.ListsRefresh{}, errors.New("no profile")
@@ -1612,6 +1695,16 @@ func (b tgBackend) RefreshLists(ctx context.Context) (tgbot.ListsRefresh, error)
 			out.Changed++
 		}
 	}
+	remote := s.refreshRemoteLists(ctx, "")
+	for _, a := range remote {
+		if _, both := after[a.list.ID]; !both {
+			out.Lists++
+			if a.changed {
+				out.Changed++
+			}
+		}
+		errs = append(errs, a.err)
+	}
 	for _, e := range errs {
 		if errors.Is(e, errFeedNotTried) {
 			out.Unreached++
@@ -1620,6 +1713,12 @@ func (b tgBackend) RefreshLists(ctx context.Context) (tgbot.ListsRefresh, error)
 	// The record of what failed just now names each list and keeps the feed's credentials out of the
 	// chat, which the raw errors did not.
 	out.Failed = b.feedIssuesSince(start)
+	for _, a := range remote {
+		if a.err != nil && !errors.Is(a.err, errFeedNotTried) {
+			out.Failed = append(out.Failed, tgbot.FeedIssue{List: cmp.Or(a.list.Name, a.list.ID), Fails: 1, Since: start,
+				Err: feedReason(a.list.ID, a.err), Empty: !s.holdsRemote(a.list)})
+		}
+	}
 	return out, nil
 }
 
@@ -1638,7 +1737,10 @@ func listCaches(lists []model.RoutingList) map[string]string {
 }
 
 // RefreshSubscription is Settings' "Refresh now" for the imported subscription.
-func (b tgBackend) RefreshSubscription(ctx context.Context) (int, error) {
+func (b tgBackend) RefreshSubscription(ctx context.Context, who tgbot.Actor) (int, error) {
+	if err := b.mayMaintain(who); err != nil {
+		return 0, err
+	}
 	// With nothing stored the refresh is a silent no-op; the chat asked for a refresh, so it hears
 	// that there is nothing to refresh rather than "0 new connections".
 	// Every subscription: the chat has one button for it. The first failure is said; the others still run.
@@ -1698,7 +1800,10 @@ func (b tgBackend) ApplyPreview(ctx context.Context) (tgbot.ApplyPreview, error)
 // are acknowledged, nothing else. The Apply pipeline refuses a revision that moved on since, and a
 // finding that appeared since. The findings used to be listed again here: one nobody had been shown was
 // acknowledged, and stayed so in the panel.
-func (b tgBackend) ApplyTest(ctx context.Context, rev string, acks []string) error {
+func (b tgBackend) ApplyTest(ctx context.Context, who tgbot.Actor, rev string, acks []string) error {
+	if err := b.mayMaintain(who); err != nil {
+		return err
+	}
 	_, aerr := b.s.runApply(ctx, applyRequest{Save: false, Rev: rev, Ack: acks})
 	switch {
 	case aerr == nil:
@@ -1712,9 +1817,15 @@ func (b tgBackend) ApplyTest(ctx context.Context, rev string, acks []string) err
 // Say is the panel's translation of one of the daemon's sentences.
 func (b tgBackend) Say(lang, sentence string) string { return panelWords(b.s.ui, lang, sentence) }
 
-// Backup is the full backup the panel downloads.
-func (b tgBackend) Backup(ctx context.Context) (string, []byte, error) {
-	data, err := json.MarshalIndent(b.s.buildBackupBundle(), "", "  ")
+// Backup is the full backup the panel downloads, without the panel's own certificate and its key: with
+// them whoever reads the chat could pass for the panel at home.
+func (b tgBackend) Backup(ctx context.Context, who tgbot.Actor) (string, []byte, error) {
+	if err := b.mayMaintain(who); err != nil {
+		return "", nil, err
+	}
+	bundle := b.s.buildBackupBundle()
+	bundle.PanelTLS = nil
+	data, err := json.MarshalIndent(bundle, "", "  ")
 	if err != nil {
 		return "", nil, err
 	}
@@ -1730,7 +1841,7 @@ func backupName(t time.Time, loc *time.Location) string {
 
 // UpdateCheck is the Components page's self row, as the bot reads it.
 func (b tgBackend) UpdateCheck(ctx context.Context) tgbot.UpdateInfo {
-	out := b.s.selfStatus(ctx)
+	out, lerr := b.s.selfStatusFresh(ctx)
 	str := func(k string) string { v, _ := out[k].(string); return v }
 	flag := func(k string) bool { v, _ := out[k].(bool); return v }
 	info := tgbot.UpdateInfo{
@@ -1753,13 +1864,18 @@ func (b tgBackend) UpdateCheck(ctx context.Context) tgbot.UpdateInfo {
 			info.Err = e
 		} else if e := str("error"); e != "" {
 			info.Err = e
+		} else if lerr != nil && !info.Available {
+			info.Err = lerr.Error()
 		}
 	}
 	return info
 }
 
 // UpdateInstall is the Components page's "Update WayHop".
-func (b tgBackend) UpdateInstall(ctx context.Context, version string) (tgbot.UpdateResult, error) {
+func (b tgBackend) UpdateInstall(ctx context.Context, who tgbot.Actor, version string) (tgbot.UpdateResult, error) {
+	if err := b.mayMaintain(who); err != nil {
+		return tgbot.UpdateResult{}, err
+	}
 	code, out := b.s.selfInstall(ctx, version)
 	if code != http.StatusOK {
 		msg, _ := out["error"].(string)

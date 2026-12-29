@@ -4,7 +4,6 @@
 package store
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +18,7 @@ import (
 
 	"wayhop/internal/atomicfile"
 	"wayhop/internal/model"
+	"wayhop/internal/salvage"
 	"wayhop/internal/writebehind"
 )
 
@@ -73,27 +73,12 @@ func OpenWith(path string, opt Options) (*Store, error) {
 	// endpoint keys included, that nothing else removes. No writer exists before Open returns.
 	atomicfile.RemoveStale(path)
 	data, err := os.ReadFile(path)
-	// Treat a missing OR empty/whitespace-only file identically: start from an empty
-	// profile and rewrite a valid file. An existing zero-length / whitespace-only file
-	// is the canonical power-loss / jffs2 / overlayfs artifact on a router; it reads as
-	// (nil, nil), would otherwise reach json.Unmarshal([]byte{}) → "unexpected end of
-	// JSON input" → the daemon refuses to boot. A genuinely-corrupt NON-empty file
-	// still falls through to the parse error below.
-	if errors.Is(err, os.ErrNotExist) || (err == nil && len(bytes.TrimSpace(data)) == 0) {
-		if err == nil {
-			log.Printf("wayhop: profile %s is empty; recreating empty profile", path)
-		}
-		empty := model.Profile{}
-		s.openListCache(&empty, opt)
-		s.cur.Store(&published{p: &empty, gen: startGen()})
-		return s, s.persist(&empty)
-	}
-	if err != nil {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("read profile %s: %w", path, err)
 	}
 	var p model.Profile
-	if err := json.Unmarshal(data, &p); err != nil {
-		return nil, fmt.Errorf("parse profile %s: %w", path, err)
+	if d := salvage.Parse(data, err, &p); d != nil {
+		return s.openHurt(d, opt)
 	}
 	s.openListCache(&p, opt)
 	model.SettleFirstPeers(&p) // an older version let the two copies part; the next write stores them
@@ -103,6 +88,44 @@ func OpenWith(path string, opt Options) (*Store, error) {
 		s.lastDigest, s.hasDigest = profileDigest(data), true
 	}
 	s.cur.Store(&published{p: &p, gen: startGen()})
+	return s, nil
+}
+
+// openHurt starts a store whose profile.json is missing, empty or damaged. What the router last applied
+// takes its place; on a new router there is nothing, and the profile starts empty. Refusing to start took
+// the panel away with it.
+func (s *Store) openHurt(d *salvage.Damage, opt Options) (*Store, error) {
+	var p model.Profile
+	var from int64
+	if opt.Applied != nil {
+		if was, at := opt.Applied(); was != nil {
+			p, from = *was, at
+		}
+	}
+	aside := ""
+	if d.Why == salvage.Damaged {
+		var err error
+		if aside, err = salvage.SetAside(s.path); err != nil { // the write below would destroy it
+			return nil, fmt.Errorf("parse profile %s: %w (and it could not be set aside: %v)", s.path, d.Err, err)
+		}
+		log.Printf("wayhop: profile %s: %s; it lies in %s now", s.path, d, aside)
+	}
+	switch {
+	case from != 0:
+		log.Printf("wayhop: profile %s: %s. The connections and lists applied on %s took its place; later changes are gone",
+			s.path, d, time.Unix(from, 0).Format("2006-01-02 15:04"))
+	case d.Why != salvage.Missing:
+		log.Printf("wayhop: profile %s: %s, and nothing to take its place; starting without connections", s.path, d)
+	}
+	s.openListCache(&p, opt)
+	model.SettleFirstPeers(&p)
+	s.cur.Store(&published{p: &p, gen: startGen()})
+	if err := s.persist(&p); err != nil {
+		return s, err
+	}
+	if from != 0 || d.Why != salvage.Missing {
+		salvage.Note(s.path, d, aside, from)
+	}
 	return s, nil
 }
 
@@ -236,19 +259,30 @@ func (s *Store) Restore(p model.Profile) error {
 	if err := p.ValidateStored(); err != nil {
 		return err
 	}
-	return s.replace(p)
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	cp := cloneIncoming(&p)
+	settle(cp)
+	// Not publish: it refuses the edit that leaves a reference to something switched off, and a backup
+	// that holds one was refused with it on every router whose own profile was in order.
+	return s.install(cp)
 }
 
 func (s *Store) replace(p model.Profile) error {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
-	// Clone before publishing: the caller may retain aliases to p's slices, and a published
-	// profile must be immutable, so no external writer may hold our backing arrays.
-	cp := cloneProfile(&p)
+	return s.publish(cloneIncoming(&p))
+}
+
+// cloneIncoming copies a profile that comes from outside before it is published: the caller may retain
+// aliases to p's slices, and a published profile must be immutable, so no external writer may hold our
+// backing arrays.
+func cloneIncoming(p *model.Profile) *model.Profile {
+	cp := cloneProfile(p)
 	for i := range cp.Endpoints {
 		cp.Endpoints[i].Import = "" // never stored (model.Endpoint.Import)
 	}
-	return s.publish(&cp)
+	return &cp
 }
 
 // PutBack publishes again a profile this store published before, as it was: the way back for a
@@ -261,19 +295,7 @@ func (s *Store) PutBack(p model.Profile) error {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
 	cp := cloneProfile(&p)
-	if err := s.persist(&cp); err != nil {
-		return err
-	}
-	var g uint64
-	prev := s.cur.Load()
-	if prev != nil {
-		g = prev.gen
-	}
-	s.cur.Store(&published{p: &cp, gen: g + 1})
-	if prev == nil || !sameListCaches(prev.p, &cp) {
-		s.markListCache()
-	}
-	return nil
+	return s.install(&cp)
 }
 
 // Reconcile runs fn on a mutable copy of the profile under the write lock and publishes the copy
@@ -817,6 +839,20 @@ func (s *Store) UpsertDeviceGroup(g model.DeviceGroup) error {
 	return s.publish(&p)
 }
 
+// UpdateDeviceGroups replaces the device groups with what change makes of them, unless it reports no
+// change: then nothing is written. change must not modify the groups it is given.
+func (s *Store) UpdateDeviceGroups(change func([]model.DeviceGroup) ([]model.DeviceGroup, bool)) (bool, error) {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	p := s.snapshot()
+	groups, changed := change(p.DeviceGroups)
+	if !changed {
+		return false, nil
+	}
+	p.DeviceGroups = groups
+	return true, s.publish(&p)
+}
+
 // DeleteDeviceGroup removes a device group and prunes its id from every RoutingList.ScopeGroups. A
 // list whose scope becomes empty under "only"/"except" is reset to all-clients (ScopeMode "") so the
 // profile stays valid — a scoped list can't reference zero groups. Atomic + persisted.
@@ -942,12 +978,30 @@ func (s *Store) persist(p *model.Profile) error {
 // vanishes on reboot is worse than a surfaced error. Callers must hold s.wmu, so the
 // snapshot()..Store() window is atomic with respect to other writers.
 func (s *Store) publish(p *model.Profile) error {
+	settle(p)
+	if err := s.refuseBreaking(p); err != nil {
+		return err
+	}
+	return s.install(p)
+}
+
+// settle puts right what follows from the rest of the profile, for every writer.
+func settle(p *model.Profile) {
 	// A fastest list's pin, exclusions and Outbound follow its tunnels, which every other write can
 	// change (a group member removed, an exit deleted). Validate refuses the mismatch, and a stored
 	// profile that fails Validate fails every later Apply, so it is restored here for every writer.
 	model.TidyListFastest(p)
 	// The same for a tunnel's first peer, which is stored twice (model.SettleFirstPeer).
 	model.SettleFirstPeers(p)
+}
+
+// RefusedError is a write refused for what it would store, not for a failure to store it.
+type RefusedError struct{ error }
+
+func (e *RefusedError) Unwrap() error { return e.error }
+
+// refuseBreaking refuses the write that would take the profile from sound to broken.
+func (s *Store) refuseBreaking(p *model.Profile) error {
 	// A write may not switch something off while live references still point at it, nor aim a new
 	// reference at something already off. The delete paths refuse exactly these references, but the
 	// same break is reachable by ordinary edits that strand nothing and are answered 200 — disabling
@@ -962,12 +1016,11 @@ func (s *Store) publish(p *model.Profile) error {
 	// Only a valid->invalid transition is refused. A profile that is ALREADY invalid keeps accepting
 	// writes, or an operator could not repair one — the edit that fixes rule A would be refused
 	// because rule B is still broken.
-	if err := p.Validate(); err != nil {
+	prev, err := s.cur.Load(), p.Validate()
+	if err != nil {
 		var dre *model.DisabledRefError
-		if errors.As(err, &dre) {
-			if prev := s.cur.Load(); prev != nil && prev.p.Validate() == nil {
-				return fmt.Errorf("this change would leave the profile unappliable: %w", err)
-			}
+		if errors.As(err, &dre) && prev != nil && prev.p.Validate() == nil {
+			return &RefusedError{fmt.Errorf("this change would leave the profile unappliable: %w", err)}
 		}
 	}
 	// A DNS server that asks a VPN connection's pushed resolvers is stranded by edits the check above
@@ -975,9 +1028,22 @@ func (s *Store) publish(p *model.Profile) error {
 	// error, and on a profile already invalid for an unrelated reason nothing above runs at all. So the
 	// newly stranded ones are found directly; one stranded before this write does not block the write
 	// that repairs something else.
-	if err := newlyStrandedResolvers(s.cur.Load(), p); err != nil {
-		return err
+	if serr := newlyStrandedResolvers(prev, p); serr != nil {
+		return serr
 	}
+	// What no later save completes (an id another object has, a port of 70000) is refused with the save
+	// that brings it: stored, it blocked every Apply, and no backup of it could be restored.
+	if err == nil || prev != nil && prev.p.ValidateStored() != nil {
+		return nil
+	}
+	if err := p.ValidateStored(); err != nil {
+		return &RefusedError{err}
+	}
+	return nil
+}
+
+// install writes p down and, only then, makes it the live profile. Callers hold s.wmu.
+func (s *Store) install(p *model.Profile) error {
 	if err := s.persist(p); err != nil {
 		return err
 	}

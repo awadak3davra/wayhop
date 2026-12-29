@@ -23,8 +23,10 @@ type ThroughputSample struct {
 // only when Alive. ThroughputKbps/ThroughputAt carry the optional throughput sample. Members are
 // passed to Decide in the group's configured (preference) order.
 type MemberHealth struct {
-	ID             string
-	Alive          bool
+	ID    string
+	Alive bool
+	// Down: judged dead. Neither Alive nor Down means nothing is known about it yet.
+	Down           bool
 	LatencyMs      int
 	ThroughputKbps int64
 	ThroughputAt   int64

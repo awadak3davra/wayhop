@@ -162,7 +162,7 @@ button { color:inherit; font-family:inherit; }
   max-width:100%; min-width:0; overflow-wrap:anywhere; word-break:break-word;
   transition:background var(--t) linear, color var(--t) linear; }
 /* Status indicator: a small 6px round dot ahead of the label. */
-.pill .dot { width:6px; height:6px; border-radius:50%; background:currentColor; }
+.pill .dot { flex:none; width:6px; height:6px; border-radius:50%; background:currentColor; }
 .pill.ok { color:var(--ok); background:var(--ok-tint); }
 .pill.err { color:var(--err); background:var(--err-tint); }
 .pill.warn { color:var(--warn); background:var(--warn-tint); }
@@ -207,7 +207,9 @@ a.btn { display:inline-block; }
 /* First-paint skeleton (route() inserts it while a page awaits its data) — fills the blank pane on
    a slow router link with a shimmering placeholder instead of the 'is it broken?' void. rgba so it
    reads on both themes without theme-specific vars. */
-.skeleton-page { padding:4px 0; }
+/* What a page has drawn already stands above the placeholder: it does not move when that goes. */
+.route-view:has(> .skeleton-page) { display:flex; flex-direction:column; }
+.skeleton-page { order:1; padding:4px 0; }
 .skel { border-radius:8px; margin:0 0 14px; background:linear-gradient(90deg, rgba(140,140,150,.09) 25%, rgba(140,140,150,.20) 37%, rgba(140,140,150,.09) 63%); background-size:400% 100%; animation:skelShimmer 1.4s ease infinite; }
 .skel-title { height:22px; width:190px; margin-bottom:20px; }
 .skel-line { height:12px; } .skel-line.short { width:55%; }
@@ -666,6 +668,8 @@ input[type=checkbox], input[type=radio] { accent-color:var(--accent); }
 .auth-form { display:grid; gap:14px; }
 .auth-form .field { margin:0; }
 .auth-form .btn { width:100%; min-height:42px; }
+.auth-form .reveal { width:auto; }
+.auth-form .hint:empty { display:none; }
 .auth-intro { margin:0 0 18px; }
 .auth-http-warning { padding:10px 12px; border:1px solid var(--warn); border-radius:var(--radius-sm);
   background:var(--warn-tint); color:var(--ink); font-size:13px; line-height:1.45; }
@@ -938,7 +942,7 @@ input[type=checkbox], input[type=radio] { accent-color:var(--accent); }
    gate against the OpenWrt to produce rows that disagreed. Source labels are config identifiers with
    no length bound, so the track is sized from the container and the label truncates (with the full
    text on the element's title) rather than being allowed to set the layout. */
-.dns-row { display:grid; grid-template-columns:96px minmax(0,1fr) minmax(120px,.24fr); gap:14px; align-items:center; padding:13px 0; border-bottom:1px solid var(--divider); }
+.dns-row { display:grid; grid-template-columns:96px minmax(0,1fr) minmax(180px,.24fr); gap:14px; align-items:center; padding:13px 0; border-bottom:1px solid var(--divider); }
 .dns-row .acts { min-width:0; }
 /* Scoped: .pill is flex:0 0 auto globally (AUD-112) so a chip keeps its natural width. Here it is the
    thing being bounded, so it may shrink — in this row only. */
@@ -1245,8 +1249,7 @@ input[type=checkbox], input[type=radio] { accent-color:var(--accent); }
 [dir="rtl"] .legend .dot { margin-right:0; margin-left:7px; }
 [dir="rtl"] .tag-ok { margin-left:0; margin-right:8px; }
 [dir="rtl"] .opt-details { padding-left:0; padding-right:16px; }
-[dir="rtl"] .toggle::after { left:auto; right:2px; }
-[dir="rtl"] .toggle.on::after { left:auto; right:16px; }
+[dir="rtl"] .toggle { transform:scaleX(-1); }
 /* Keep code/links/inputs that hold IPs, URLs, keys left-to-right inside RTL pages. */
 [dir="rtl"] input, [dir="rtl"] textarea, [dir="rtl"] .mono, [dir="rtl"] code, [dir="rtl"] pre,
 [dir="rtl"] .console, [dir="rtl"] .out { direction:ltr; text-align:left; }
@@ -1492,7 +1495,7 @@ input[type=checkbox], input[type=radio] { accent-color:var(--accent); }
 
 /* Page group heading — separates cards you ACT on from cards that REPORT, without hiding either.
    Used where a tab navigator would cost a click on the page's primary job (Diagnostics). */
-.page-group { margin:22px 0 -2px; }
+.page-group { margin:22px 0 14px; }
 .page-group:first-child { margin-top:4px; }
 .page-group-title { font-size:var(--fs-control); font-weight:700; color:var(--ink);
   letter-spacing:.01em; }
@@ -1869,9 +1872,10 @@ span.insp-pick { cursor:default; width:calc(var(--sp-3) + 16px); }
 /* The same defect the Routing table had, found here by the gate rather than by eye: .qp-brhead and
    .qp-br are separate grids and the last track was `auto` — empty in the header, the row actions in a
    branch — so the headings drifted right of their data by up to 188px. Every track definite, so both
-   resolve from the container width alone. */
+   resolve from the container width alone; the last one holds the row's five controls in the longest
+   language (they stood over "Leaves through" while it was 120px). */
 .qp-brhead, .qp-br { display:grid; grid-template-columns:22px minmax(0,1.4fr) minmax(84px,.7fr)
-  minmax(110px,.9fr) minmax(104px,.8fr) minmax(120px,.8fr); gap:var(--sp-3); align-items:center; }
+  minmax(110px,.9fr) minmax(104px,.8fr) 276px; gap:var(--sp-3); align-items:center; }
 .qp-brhead { padding-bottom:6px; border-bottom:1px solid var(--divider); font-size:var(--fs-caption);
   text-transform:uppercase; letter-spacing:var(--ls-caps); color:var(--ink-3); }
 .qp-br { padding:7px 0; border-bottom:1px solid var(--divider); font-size:var(--fs-control); }
@@ -1888,7 +1892,7 @@ span.insp-pick { cursor:default; width:calc(var(--sp-3) + 16px); }
 .qp-foot { margin-top:var(--sp-3); padding-top:var(--sp-3); border-top:1px solid var(--divider); }
 .qp-ok { color:var(--ok); } .qp-warn { color:var(--warn); } .qp-unknown { color:var(--ink-2); }
 
-@media (max-width:900px) {
+@media (max-width:1150px) {
   .qp-brhead { display:none; }
   /* minmax(0,1fr), not 1fr: a bare fr track's automatic minimum is min-content, and this rule stacks
      five cells into one column, so the track ends up as wide as the widest cell's longest unbreakable
@@ -2531,8 +2535,8 @@ svg.ico { display:block; }
 @keyframes dns-fast-progress { 0%,100% { transform:scaleX(.12); } 50% { transform:scaleX(1); } }
 .dns-fast-summary { margin-top:0; }
 .dns-fast-provider:empty { display:none; }
-.dns-fast-steps { display:flex; gap:var(--sp-3); margin:var(--sp-3) 0; padding:var(--sp-2) 0; border-top:1px solid var(--divider); border-bottom:1px solid var(--divider); }
-.dns-fast-step { display:grid; grid-template-columns:auto minmax(0,1fr) auto; align-items:center; gap:var(--sp-2); flex:1 1 0; min-width:0; }
+.dns-fast-steps { display:flex; flex-wrap:wrap; gap:var(--sp-3); margin:var(--sp-3) 0; padding:var(--sp-2) 0; border-top:1px solid var(--divider); border-bottom:1px solid var(--divider); }
+.dns-fast-step { display:grid; grid-template-columns:auto minmax(min-content,1fr) auto; align-items:center; gap:var(--sp-2); flex:1 1 265px; min-width:0; }
 .dns-fast-step-number { display:grid; place-items:center; width:22px; height:22px; border-radius:50%; background:var(--card-2); color:var(--ink-2); font-size:var(--fs-caption); }
 .dns-fast-step.done .dns-fast-step-number { background:var(--ok-tint); color:var(--ok); }
 .dns-fast-step-title { display:block; font-size:var(--fs-control); font-weight:650; }
@@ -2549,7 +2553,7 @@ svg.ico { display:block; }
 .dns-fast-count { color:var(--ink-3); font-variant-numeric:tabular-nums; }
 .dns-fast-host-note, .dns-fast-empty { margin-bottom:var(--sp-2); }
 .dns-fast-list { min-width:0; container:dnsfast / inline-size; }
-.dns-fast-row { display:grid; grid-template-columns:12px minmax(170px,1fr) 84px minmax(116px,.62fr) minmax(112px,.58fr) 62px;
+.dns-fast-row { display:grid; grid-template-columns:12px minmax(170px,1fr) 84px minmax(116px,.62fr) minmax(112px,.58fr) 90px;
   gap:var(--sp-2); align-items:center; padding:10px 0; border-bottom:1px solid var(--divider); min-width:0; }
 .dns-fast-row { cursor:pointer; }
 .dns-fast-row:hover .dns-fast-name { color:var(--accent); }
@@ -2621,7 +2625,6 @@ svg.ico { display:block; }
   .dns-fast-controls { width:100%; justify-content:flex-start; }
   .dns-fast-via { flex:1 1 220px; }
   .dns-fast-via select { flex:1 1 auto; width:auto; max-width:none; }
-  .dns-fast-steps { flex-direction:column; }
   .dns-fast-row { grid-template-columns:12px minmax(0,1fr) auto; gap:6px var(--sp-2); padding:12px 0; }
   .dns-fast-row > .dns-fast-dot { grid-column:1; grid-row:1; align-self:start; margin-top:12px; }
   .dns-fast-name-cell { grid-column:2 / -1; grid-row:1; }
@@ -2653,6 +2656,9 @@ svg.ico { display:block; }
 /* Fastest tunnel per routing list (page-routing.js): the active tunnel under a row's route select,
    the editor's tunnel checkboxes, and the list panel's matrix and journal. */
 .rl-fast:empty { display:none; }
+.rl-exit { margin-top:5px; overflow-wrap:anywhere; }
+.rl-exit .conn-link { display:inline; white-space:normal; }
+.rl-exit-more { display:flex; margin-top:6px; max-width:100%; white-space:normal; }
 .rl-fast { margin-top:5px; min-width:0; }
 .rl-fast-link { display:inline-flex; flex-wrap:wrap; align-items:center; gap:6px; max-width:100%; padding:2px 0;
   background:none; border:0; color:var(--ink); font:inherit; font-size:var(--fs-small); cursor:pointer; text-align:left; }
@@ -2846,12 +2852,12 @@ details.rl-how { margin-top:6px; }
 .insp-title .insp-tech { display:block; font:var(--fs-caption) var(--mono); color:var(--ink-3); font-weight:400; margin-top:2px; }
 .insp-tp { font-size:var(--fs-small); color:var(--ink-3); margin-top:4px; }
 details.rl-how > summary { cursor:pointer; }
-.fo-more-list { position:absolute; right:0; bottom:calc(100% + 4px); z-index:20; display:grid; gap:4px; min-width:200px;
+.fo-more-list { position:absolute; inset-inline-end:0; bottom:calc(100% + 4px); z-index:20; display:grid; gap:4px; min-width:200px;
   padding:6px; background:var(--card); border:1px solid var(--divider-strong); border-radius:var(--radius-sm); box-shadow:var(--shadow-elevated); }
-.fo-more-list .btn { justify-content:flex-start; text-align:left; width:100%; }
+.fo-more-list .btn { justify-content:flex-start; text-align:start; width:100%; }
 
 
-/* ---------- Shared components (app.js: statusPill, emptyBlock, addButton, foldList, asSwitch) ---------- */
+/* ---------- Shared components (app.js: statusPill, emptyBlock, addButton, foldList) ---------- */
 /* One title rule: a card or section title is sentence case at one size and weight; ALL CAPS stays
    only on small field labels and column headers. */
 .insp-deps-t, .fo-log-t, .sx-section { font-size:var(--fs-lg); font-weight:600; color:var(--ink);
@@ -2909,7 +2915,7 @@ details.diag-tech > summary { cursor:pointer; }
 .savebar-restart::before { content:"↻ "; color:var(--ink-3); }
 .savebar-restart[hidden] { display:none; }
 .savebar-hidden { font-size:var(--fs-small); color:var(--warn); display:inline-flex; align-items:center; gap:4px; }
-.sx-empty { display:flex; align-items:center; flex-wrap:wrap; gap:var(--sp-2); padding:var(--sp-4) 0; color:var(--ink-2); }
+.sx-empty { overflow-wrap:anywhere; display:flex; align-items:center; flex-wrap:wrap; gap:var(--sp-2); padding:var(--sp-4) 0; color:var(--ink-2); }
 /* Saved, waiting only for the restart: the bar is a notice, not an unsaved-changes warning. */
 .savebar.savebar-pending { border-top-color:var(--accent); }
 /* Room for the phone's fixed Apply bar under the sticky save bar, so at the end of the page the bar
@@ -2929,17 +2935,6 @@ details.sx-adv > summary.sx-section { cursor:pointer; display:list-item; }
 .danger-zone .btn-danger { border-color:var(--err); }
 /* "Show all N" fold. */
 .fold-more > summary { cursor:pointer; margin:6px 0; }
-/* On/off checkbox drawn as a switch (asSwitch). */
-input[type=checkbox].sw { appearance:none; -webkit-appearance:none; position:relative; flex:none; width:36px; height:20px;
-  margin:0; border-radius:var(--radius-pill); background:var(--divider-strong); cursor:pointer;
-  transition:background var(--t); vertical-align:middle; }
-input[type=checkbox].sw::before { content:""; position:absolute; top:2px; left:2px; width:16px; height:16px; border-radius:50%;
-  background:#fff; box-shadow:0 1px 2px rgba(0,0,0,.3); transition:transform var(--t); }
-input[type=checkbox].sw:checked { background:var(--accent); }
-input[type=checkbox].sw:checked::before { transform:translateX(16px); }
-input[type=checkbox].sw:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
-input[type=checkbox].sw:disabled { opacity:.5; cursor:default; }
-@media (prefers-reduced-motion: reduce) { input[type=checkbox].sw, input[type=checkbox].sw::before { transition:none; } }
 /* Numbers line up in columns everywhere; nothing renders below the caption size. */
 body { font-variant-numeric:tabular-nums; }
 small { font-size:max(var(--fs-caption), .8em); }
@@ -2983,15 +2978,12 @@ input.is-invalid, select.is-invalid, textarea.is-invalid { border-color:var(--er
     display:inline-flex; align-items:center; min-height:44px;
   }
   /* Checkboxes and radios: a 20px box, and the label row around it is the 44px target. */
-  input[type=checkbox]:not(.sw):not(.nav-toggle), input[type=radio] { width:20px; height:20px; flex:none; }
+  input[type=checkbox]:not(.nav-toggle), input[type=radio] { width:20px; height:20px; flex:none; }
   .check, label:has(> input[type=checkbox]:not(.nav-toggle)), label:has(> input[type=radio]) { min-height:44px; }
   /* Switches: 44x24, knob 20px. */
   .toggle { width:44px; height:24px; margin-top:0; }
   .toggle::after { width:20px; height:20px; }
   .toggle.on::after { left:22px; }
-  input[type=checkbox].sw { width:44px; height:24px; }
-  input[type=checkbox].sw::before { width:20px; height:20px; }
-  input[type=checkbox].sw:checked::before { transform:translateX(20px); }
   /* Wave 7, measured at 390px with touch emulation: the row pickers (Connections, Routing) were 32px
      and 20px wide, the routing "…" 36px, and a link-button inside a group card fell back to inline
      (38px tall). The pickers grow their hit area into the row's padding without moving the row. */

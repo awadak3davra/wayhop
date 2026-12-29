@@ -99,6 +99,11 @@ func TestDNSDetour_PrefersWANTerminal(t *testing.T) {
 	if got := dnsDetour(p); got != "graceful" {
 		t.Errorf("dnsDetour = %q, want graceful (the WAN-terminal group)", got)
 	}
+	p.Groups[1].KillSwitch = true // its "direct" is never used: no better than the default route
+	if got := dnsDetour(p); got != "ks" {
+		t.Errorf("dnsDetour = %q, want ks (the other group's way to the provider is held by its kill switch)", got)
+	}
+	p.Groups[1].KillSwitch = false
 	p.Rules[0].Outbound = "graceful" // default already WAN-terminal → keep it
 	if got := dnsDetour(p); got != "graceful" {
 		t.Errorf("dnsDetour = %q, want graceful (default already WAN-terminal)", got)

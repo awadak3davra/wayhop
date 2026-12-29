@@ -149,3 +149,13 @@ func TestFw3Era_FollowsTheNftBinary(t *testing.T) {
 		t.Error("a host with nftables was called fw3-era; the iptables datapath is the wrong plane there")
 	}
 }
+
+func TestDnsmasqHasWildcards(t *testing.T) {
+	for banner, want := range map[string]bool{"Dnsmasq version 2.85  Copyright": false, "Dnsmasq version 2.86  Copyright": true,
+		"Dnsmasq version 2.93  Copyright": true, "Dnsmasq version 2.91test3  Copyright": true, "Dnsmasq version 2.8  Copyright": false,
+		"Dnsmasq version UNKNOWN": false, "": false} {
+		if DnsmasqHasWildcards(banner) != want {
+			t.Errorf("%q: want %v", banner, want)
+		}
+	}
+}

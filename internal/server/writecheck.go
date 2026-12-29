@@ -65,6 +65,16 @@ func wgFieldProblem(stored *model.Endpoint, e model.Endpoint) string {
 	return ""
 }
 
+// importProblem names what keeps a connection that arrives with others (a file, a subscription) from
+// running, "" when nothing does: such a one is stored switched off, as switched on it would hold back
+// every Apply of the router.
+func importProblem(e *model.Endpoint) string {
+	if p := model.EndpointParamProblem(e); p != "" {
+		return p
+	}
+	return wgFieldProblem(nil, *e)
+}
+
 // realityKeyProblem refuses a connection set to TLS "reality" whose public key is missing or not
 // base64 of 32 bytes. The generator renders Reality only for a valid key and falls back to plain
 // TLS otherwise, so such a connection was saved and then spoke TLS to a Reality server, failing

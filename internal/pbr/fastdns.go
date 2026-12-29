@@ -98,6 +98,22 @@ func (pl *Plan) DlistSets() []string {
 	return out
 }
 
+// NameZones is every zone whose traffic is found by names the router's resolver puts in its sets.
+func (pl *Plan) NameZones() map[string]bool {
+	out := map[string]bool{}
+	if pl == nil {
+		return out
+	}
+	for _, zones := range [][]Zone{pl.Zones, pl.CoreZones} {
+		for _, z := range zones {
+			if zoneHasDomains(z) {
+				out[z.Name] = true
+			}
+		}
+	}
+	return out
+}
+
 // WANMark is the mark of the plan's WAN egress (0 if none).
 func (pl *Plan) WANMark() uint32 {
 	if pl == nil {

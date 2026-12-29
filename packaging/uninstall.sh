@@ -132,7 +132,7 @@ fi
 #     kernel side by name.
 # ===========================================================================
 hdr "Routing"
-if [ -x "$BINARY" ] && [ -f "$ETC/config.json" ]; then
+if [ -x "$BINARY" ] && { [ -f "$ETC/config.json" ] || [ -s "$ETC/config.json.good" ]; }; then
   say "switching WayHop's routing off"
   if _ro_out="$("$BINARY" --config "$ETC/config.json" routing-off 2>&1)"; then
     ok "routing switched off; the tunnels WayHop created were removed from the router's configuration"

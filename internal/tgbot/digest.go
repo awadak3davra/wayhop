@@ -476,9 +476,9 @@ func (v view) Digest(d digest) (string, *Keyboard) {
 	}
 	switch c := d.Status.Changes; {
 	case c.Known && c.Pending && c.Count > 0:
-		tail = append(tail, "📝 "+v.t("st.pending", c.Count))
+		tail = append(tail, "📝 "+v.t("st.pending", c.Count)+v.t("st.pending.panel"))
 	case c.Known && c.Pending:
-		tail = append(tail, "📝 "+v.t("st.pending.some"))
+		tail = append(tail, "📝 "+v.t("st.pending.some")+v.t("st.pending.panel"))
 	}
 	if feeds := d.Status.FailingFeeds(); len(feeds) > 0 {
 		tail = append(tail, v.feedsLine(feeds))

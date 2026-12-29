@@ -475,11 +475,21 @@ func (s *Server) coreStep(ctx context.Context, artifact executionCoreArtifactV1)
 	} else if err := s.singbox.Start(); err != nil {
 		return fmt.Errorf("start sing-box: %w", err)
 	}
-	if msg := s.verifySingboxLive(); msg != "" {
+	msg := s.verifySingboxLive()
+	if msg != "" && s.singbox.CacheBroken() {
+		// Not the configuration's fault: the next start goes without the damaged cache.db.
+		if _, err := s.singbox.StartIfDesiredDead(); err != nil {
+			return fmt.Errorf("start sing-box: %w", err)
+		}
+		msg = s.verifySingboxLive()
+	}
+	if msg != "" {
 		return errors.New(msg)
 	}
 	return nil
 }
+
+var errCoreNotFound = errors.New("sing-box binary not found")
 
 // checkCoreConfig runs `sing-box check` on the candidate staged next to the live config. It never
 // touches the live file or process.
@@ -493,7 +503,7 @@ func (s *Server) checkCoreConfig(ctx context.Context, artifact executionCoreArti
 		return errors.New("core manager unavailable")
 	}
 	if !s.singbox.Available() {
-		return fmt.Errorf("sing-box binary not found at %s", s.config().SingBox.Bin)
+		return fmt.Errorf("%w at %s", errCoreNotFound, s.config().SingBox.Bin)
 	}
 	dir := filepath.Dir(s.config().SingBox.Config)
 	if err := os.MkdirAll(dir, 0o755); err != nil {

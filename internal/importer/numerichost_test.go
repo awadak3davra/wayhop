@@ -125,3 +125,17 @@ func TestMisreadNumericServerIsReportedNotInfo(t *testing.T) {
 		}
 	}
 }
+
+// A server in Cyrillic is looked up, and named in the TLS hello, in its xn-- form.
+func TestImportWritesANonLatinServerAsDNSCarriesIt(t *testing.T) {
+	for _, link := range []string{"trojan://secret@Пример.рф:443?security=tls&sni=Кино.рф#n", "trojan://secret@%D0%9F%D1%80%D0%B8%D0%BC%D0%B5%D1%80.%D1%80%D1%84:443?security=tls&sni=%D0%9A%D0%B8%D0%BD%D0%BE.%D1%80%D1%84#n"} {
+		e, err := Parse(link)
+		if err != nil {
+			t.Errorf("%s: %v", link, err)
+			continue
+		}
+		if e.Server != "xn--e1afmkfd.xn--p1ai" || e.TLS == nil || e.TLS.SNI != "xn--h1adke.xn--p1ai" {
+			t.Errorf("%s: server %q, TLS %+v", link, e.Server, e.TLS)
+		}
+	}
+}

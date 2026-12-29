@@ -1,6 +1,8 @@
 package server
 
 import (
+	"os"
+	"regexp"
 	"sort"
 	"strings"
 	"testing"
@@ -60,5 +62,15 @@ func TestPreflight_KeeneticKillSwitchWithoutThePlaneIsRefused(t *testing.T) {
 	code, _, _, remedy := findingTemplate(PlanFinding{ID: findingKillSwitchNoPlane})
 	if code != "KILLSWITCH_NO_PLANE" || !strings.Contains(remedy, "hybrid") {
 		t.Errorf("explained as %q, %q", code, remedy)
+	}
+	// Settings renames hybrid on KeeneticOS; the advice named the OpenWrt words, which that list never shows.
+	page, err := os.ReadFile("../../web/dist/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, named, _ := strings.Cut(remedy, "«")
+	named, _, _ = strings.Cut(named, "»")
+	if named == "" || !regexp.MustCompile(`replace\(modeHybrid, t\("`+regexp.QuoteMeta(named)+`[^"]*\(hybrid\)"\)\)`).Match(page) {
+		t.Errorf("the advice names the mode %q, which Settings does not show on KeeneticOS", named)
 	}
 }

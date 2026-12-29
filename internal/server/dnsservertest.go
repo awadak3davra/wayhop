@@ -34,6 +34,7 @@ func (s *Server) handleDNSServerTest(w http.ResponseWriter, r *http.Request) {
 		writeErrNoStore(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
+	srv.Server, srv.SNI = model.DNSServerAddr(srv.Server), model.DNSServerAddr(srv.SNI) // as it would be saved
 	result := dnsServerUnknown
 	if s.dnsServerTestMu.TryLock() { // one at a time: it holds a socket for up to five seconds
 		defer s.dnsServerTestMu.Unlock()

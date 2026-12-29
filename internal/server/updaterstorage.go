@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"net/http"
 	"os"
 	"os/exec"
@@ -58,6 +59,8 @@ type updaterStorage struct {
 	// Roomier is attached storage with more space than the engine target, so "attach a USB disk" can
 	// name the disk that is already attached instead of telling an operator to do what they did.
 	Roomier []storageTarget `json:"roomier,omitempty"`
+	// NoUSB: the kernel has no USB at all, so "attach a USB disk" is advice nobody can follow here.
+	NoUSB bool `json:"no_usb,omitempty"`
 	// InstallFloorBytes is componentInstallFloor, sent so the page warns on the same number the
 	// battery scopes its verdict to instead of carrying its own copy.
 	InstallFloorBytes uint64 `json:"install_floor_bytes"`
@@ -106,6 +109,7 @@ func (s *Server) updaterStorageFacts() updaterStorage {
 	if b, err := os.ReadFile("/proc/self/mounts"); err == nil {
 		st.Roomier = roomElsewhere(parseMounts(string(b)), st.Engines, updater.AvailBytes)
 	}
+	st.NoUSB = noUSB("/sys/bus")
 	st.InstallFloorBytes = componentInstallFloor
 	st.EngineSetting = "sing-box binary"
 	switch s.detectedPlatform() {
@@ -169,7 +173,7 @@ func (s *Server) downloadPathChoices() []downloadPath {
 		}
 	}
 	for i := range profile.Groups {
-		g := &profile.Groups[i]
+		g := openedGroup(&profile, &profile.Groups[i])
 		// A group is offered when some member COULD be bound to, not when one happens to be healthy
 		// right now: health changes under a standing choice, engine kind does not. A group whose
 		// members are all carried by an engine can never resolve to a link, so offering it would be
@@ -184,7 +188,7 @@ func (s *Server) downloadPathChoices() []downloadPath {
 		if !bindable {
 			continue
 		}
-		iface, _ := s.electHealthyMember(*g, ifaceOf)
+		iface, _ := s.electHealthyMember(g, ifaceOf)
 		out = append(out, downloadPath{ID: g.ID, Name: nameOrID(g.Name, g.ID), Group: true, Iface: iface})
 	}
 	return out
@@ -406,4 +410,13 @@ func parseApkFeeds(data string) []string {
 		out = append(out, strings.Fields(line)[0])
 	}
 	return out
+}
+
+// noUSB reports a kernel without a USB bus. A bus directory that cannot be read says nothing.
+func noUSB(bus string) bool {
+	if _, err := os.Stat(bus); err != nil {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(bus, "usb"))
+	return errors.Is(err, os.ErrNotExist)
 }

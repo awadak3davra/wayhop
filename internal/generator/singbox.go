@@ -14,6 +14,7 @@ import (
 	"math"
 	"net"
 	"net/netip"
+	"net/url"
 	"path"
 	"slices"
 	"strconv"
@@ -518,7 +519,11 @@ func Generate(p *model.Profile, opts Options) (*Result, error) {
 			outbounds = append(outbounds, map[string]any{"type": "socks", "tag": g.ID, "server": "127.0.0.1", "server_port": 1})
 			continue
 		}
-		outbounds = append(outbounds, groupOutbound(&held))
+		if coreMeasures(p, &held) {
+			outbounds = append(outbounds, urltestOutbound(&held))
+		} else {
+			outbounds = append(outbounds, groupOutbound(&held))
+		}
 		groupsEmitted = true
 	}
 	policyOutbounds, err := ndmPolicyOutbounds(p, opts.NDMPolicies)
@@ -556,7 +561,7 @@ func Generate(p *model.Profile, opts Options) (*Result, error) {
 		}
 		addr := opts.TunAddr
 		if addr == "" {
-			addr = "172.31.3.1/30"
+			addr = DefaultTunAddr
 		}
 		addrs := []string{addr}
 		if !hybrid || opts.TunV6 {
@@ -572,6 +577,7 @@ func Generate(p *model.Profile, opts Options) (*Result, error) {
 			// core would carry a kill-switched name's AAAA to the provider. The kernel-routed IPv6
 			// prefixes stay out of the TUN through route_exclude_address, as the IPv4 ones do.
 			addrs = append(addrs, "fdfe:dcba:9876::1/126")
+			mtu = max(mtu, 1280) // the kernel puts no IPv6 address on a smaller one, and the core did not start
 		}
 		tun = map[string]any{
 			"type": "tun", "tag": "tun-in",
@@ -623,6 +629,9 @@ func Generate(p *model.Profile, opts Options) (*Result, error) {
 	}
 	res.Config["inbounds"] = inbounds
 
+	if d := opts.RuleSetDetour; d != "" && p.EndpointByID(d) == nil && p.GroupByID(d) == nil {
+		opts.RuleSetDetour = "" // a connection deleted since: the core does not start over a name it has not got
+	}
 	route, geoSets, blockDefault := routeFrom(p, hybrid)
 	// Routing lists ("Routing" page) become route.rule_set entries (remote URL or
 	// inline manual) plus referencing rules (reject lists first). Compose the final
@@ -750,6 +759,7 @@ func Generate(p *model.Profile, opts Options) (*Result, error) {
 	if len(exp) > 0 {
 		res.Config["experimental"] = exp
 	}
+	lookup := refuseRouterItself(res.Config, routeGuards, res.Plugins, blockDefault)
 	if modernCore(opts.CoreVersion) {
 		applyModernCoreSchema(res.Config)
 	}
@@ -760,6 +770,7 @@ func Generate(p *model.Profile, opts Options) (*Result, error) {
 		return nil, err
 	}
 	names.settle(res.Config)
+	settleRouterItself(res.Config, lookup)
 	wgNamesFromFile(res.Config, opts)
 	return res, nil
 }
@@ -907,7 +918,7 @@ func routingFromDir(p *model.Profile, hybrid, fastDNS bool, ruleSetDetour, ruleS
 			continue
 		}
 		rule := map[string]any{"rule_set": tags}
-		addIf(rule, "source_ip_cidr", scopeIPs) // "only"-scope IP members; nil/empty for unscoped/except → no-op
+		addIf(rule, "source_ip_cidr", coreAddrs(scopeIPs)) // "only"-scope IP members; nil/empty for unscoped/except → no-op
 		if isBlock(rl.Outbound) {
 			rule["action"] = "reject"
 			rejects = append(rejects, rule)
@@ -992,7 +1003,7 @@ func dnsFrom(p *model.Profile, opts Options, seen map[string]bool) (map[string]a
 				sv["inet6_range"] = r
 			}
 		default: // network resolver: https/tls/quic/h3/udp/tcp
-			sv["server"] = s.Server
+			sv["server"] = model.DNSServerAddr(s.Server)
 			if s.ServerPort > 0 {
 				sv["server_port"] = s.ServerPort
 			}
@@ -1001,10 +1012,10 @@ func dnsFrom(p *model.Profile, opts Options, seen map[string]bool) (map[string]a
 			// path, so sing-box queried the default path over HTTP/3 and a provider serving DoH at
 			// a custom path returned 404 for every lookup.
 			if (s.Type == "https" || s.Type == "h3") && strings.TrimSpace(s.Path) != "" {
-				sv["path"] = s.Path
+				sv["path"] = corePath(s.Path)
 			}
 			if (s.Type == "https" || s.Type == "tls" || s.Type == "quic" || s.Type == "h3") && strings.TrimSpace(s.SNI) != "" {
-				sv["tls"] = map[string]any{"server_name": strings.TrimSpace(s.SNI)}
+				sv["tls"] = map[string]any{"server_name": model.DNSServerAddr(s.SNI)}
 			}
 			if detour := canonicalOutbound(strings.TrimSpace(s.Detour)); detour != "" && detour != model.OutboundDirect {
 				// An empty detour already means the direct dial path. Emitting the builtin
@@ -1057,15 +1068,17 @@ func dnsFrom(p *model.Profile, opts Options, seen map[string]bool) (map[string]a
 			continue
 		}
 		for _, g := range r.GeoSite {
-			if g = strings.TrimSpace(g); g != "" {
+			if g = geoName(g); g != "" {
 				tag := "geosite-" + g
 				addGeoSet(tag, geositeSRSBase+g+".srs")
 				geoTags = append(geoTags, tag)
 			}
 		}
-		addIf(m, "domain_suffix", r.DomainSuffix)
-		addIf(m, "domain", r.Domain)
-		addIf(m, "query_type", r.QueryType)
+		addIf(m, "domain_suffix", dnsNames(r.DomainSuffix))
+		addIf(m, "domain", dnsNames(r.Domain))
+		if q := coreQueryTypes(r.QueryType); len(q) > 0 {
+			m["query_type"] = q
+		}
 		// RuleSets (routing lists) and GeoSite are distinct DNSRule fields and must AND
 		// (per the model doc: entries within a field OR, different fields AND). But two
 		// tags in ONE rule_set field are OR'd, so merging list tags and geosite tags into
@@ -1316,7 +1329,7 @@ func refreshInterval(hours int) string {
 	if hours <= 0 {
 		return "1d"
 	}
-	return strconv.Itoa(hours) + "h"
+	return strconv.Itoa(min(hours, 365*24)) + "h" // the core refuses its config over a number too large for it
 }
 
 // listEntries is what a routing list matches on the sing-box plane: its typed entries plus the
@@ -1430,7 +1443,9 @@ func CoreInlineEntries(p *model.Profile, hybrid bool) int {
 }
 
 // splitDomainsIPs partitions manual entries into domain_suffix vs ip_cidr,
-// skipping blanks/comments and normalising a bare IP to a /32 or /128 CIDR.
+// skipping blanks/comments and normalising a bare IP to a /32 or /128 CIDR. A name covers its
+// subdomains with or without a dot in front, as in the kernel plane (pbr normalizeDomains): to the core
+// ".example.com" is the subdomains alone, and the site itself went past the list.
 func splitDomainsIPs(entries []string) (domains, ips []string) {
 	for _, e := range entries {
 		e = strings.TrimSpace(e)
@@ -1438,7 +1453,7 @@ func splitDomainsIPs(entries []string) (domains, ips []string) {
 			continue
 		}
 		if strings.Contains(e, "/") {
-			if _, _, err := net.ParseCIDR(e); err == nil {
+			if _, err := netip.ParsePrefix(e); err == nil { // net.ParseCIDR takes "/08", the core does not
 				ips = append(ips, e)
 			}
 			// A "/" that is not a prefix ("10.0.0.0/99", a pasted URL) is not a name either: no name
@@ -1447,14 +1462,17 @@ func splitDomainsIPs(entries []string) (domains, ips []string) {
 			continue
 		}
 		if ip := net.ParseIP(e); ip != nil {
-			if ip.To4() != nil {
-				ips = append(ips, e+"/32")
+			if v4 := ip.To4(); v4 != nil { // "::ffff:192.0.2.1" is one too
+				ips = append(ips, v4.String()+"/32")
 			} else {
 				ips = append(ips, e+"/128")
 			}
 			continue
 		}
-		domains = append(domains, e)
+		// "*." is a list's of before it was read where it is typed (model.TypedEntries), or a feed's.
+		if e = util.DNSName(strings.TrimPrefix(strings.TrimPrefix(e, "*."), ".")); e != "" { // "" would match every name
+			domains = append(domains, e)
+		}
 	}
 	return domains, ips
 }
@@ -1496,6 +1514,81 @@ func endpointBypass(p *model.Profile) []string {
 	return out
 }
 
+// coreMeasures reports a "fastest" group the core has to choose for: its members' delays, as the daemon
+// has them, cannot be compared. A tunnel of the router is pinged, a proxy fetches a page through its
+// server, so next to a proxy a tunnel would win at two or three times the real distance; and "direct"
+// has no delay at all. Asked by the core, all of them fetch the same page.
+func coreMeasures(p *model.Profile, g *model.Group) bool {
+	if g.Type != model.GroupURLTest || g.Managed {
+		return false
+	}
+	tunnels, proxies, other := false, false, false
+	seen := map[string]bool{}
+	var walk func(ids []string)
+	walk = func(ids []string) {
+		for _, id := range ids {
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			if e := p.EndpointByID(id); e != nil {
+				if e.Engine == model.EngineExternal || e.IsWGFamily() {
+					tunnels = true
+				} else {
+					proxies = true
+				}
+			} else if sub := p.GroupByID(id); sub != nil {
+				walk(sub.Members)
+			} else {
+				other = true
+			}
+		}
+	}
+	walk(g.Members)
+	return other || tunnels && proxies
+}
+
+// urltestOutbound is a group the core measures and moves by itself (coreMeasures).
+func urltestOutbound(g *model.Group) map[string]any {
+	ob := map[string]any{"type": "urltest", "tag": g.ID, "outbounds": g.Members}
+	url, interval, tol := defaultHealthURL, "1m", 50
+	ivSec := 60 // effective interval in seconds, for the idle_timeout invariant below
+	if g.Test != nil {
+		if g.Test.URL != "" {
+			url = g.Test.URL
+		}
+		if iv := g.Test.Interval; iv > 0 {
+			// Floor the urltest interval: sub-5s probing re-handshakes the test URL
+			// through EVERY member that often — a CPU/socket/log storm on a weak router.
+			// A pathological value can arrive via the API, a hand-edited profile, or a
+			// subscription, so bound it here (mirrors the WG-MTU clamp). The 60s default
+			// and any deliberate >=5s choice are untouched.
+			if iv < 5 {
+				iv = 5
+			}
+			ivSec = iv
+			interval = fmt.Sprintf("%ds", iv)
+		}
+		if g.Test.Tolerance > 0 {
+			tol = g.Test.Tolerance
+		}
+	}
+	ob["url"], ob["interval"], ob["tolerance"] = url, interval, tol
+	// Emit idle_timeout explicitly. sing-box 1.12.x enforces interval <= idle_timeout (default
+	// 30m) at LOAD and rejects the WHOLE shared singbox.json if violated — so a single group with
+	// a pathological interval > 30m (reachable via a hand-edited profile or a subscription, since
+	// the interval is only floored, never capped) would take the entire datapath down.
+	idleSec := 1800
+	if ivSec > idleSec {
+		idleSec = ivSec
+	}
+	ob["idle_timeout"] = fmt.Sprintf("%ds", idleSec)
+	if g.InterruptOnSwitch {
+		ob["interrupt_exist_connections"] = true // see groupOutbound
+	}
+	return ob
+}
+
 func groupOutbound(g *model.Group) map[string]any {
 	ob := map[string]any{"tag": g.ID, "outbounds": g.Members}
 	// A MANAGED group is driven by the WayHop daemon control loop (internal/failover) via
@@ -1512,53 +1605,19 @@ func groupOutbound(g *model.Group) map[string]any {
 		return ob
 	}
 	switch g.Type {
-	case model.GroupFallback:
-		// "In order" is a selector the daemon moves (failover.CoreElector, server/coreorder.go): the
-		// first member that works, the next on failure, back to an earlier one after the group's
-		// failback time. sing-box has no strict-order outbound, and the urltest this used to be kept the
-		// fastest member within a tolerance instead. The members stay in the operator's order and the
+	case model.GroupFallback, model.GroupURLTest:
+		// Both are selectors the daemon moves (failover.CoreElector, server/coreorder.go). "In order": the
+		// first member that works, the next on failure, back to an earlier one after the group's failback
+		// time; sing-box has no strict-order outbound. "Fastest": the lowest delay that works. sing-box has
+		// a type for that, urltest, but it asks every member itself, every minute and ten at a time, beside
+		// the daemon's own checks, and stays on a dead one until a whole round is over: over a minute with
+		// a subscription of 75. A group it has to measure stays one (coreMeasures). The members stay in the operator's order and the
 		// first is the default, which is what a core with no cached selection starts on before the
 		// daemon's first tick; the cache_file below keeps the daemon's choice across a core restart.
 		ob["type"] = "selector"
 		if len(g.Members) > 0 {
 			ob["default"] = g.Members[0]
 		}
-	case model.GroupURLTest:
-		ob["type"] = "urltest"
-		url, interval, tol := defaultHealthURL, "1m", 50
-		ivSec := 60 // effective interval in seconds, for the idle_timeout invariant below
-		if g.Test != nil {
-			if g.Test.URL != "" {
-				url = g.Test.URL
-			}
-			if iv := g.Test.Interval; iv > 0 {
-				// Floor the urltest interval: sub-5s probing re-handshakes the test URL
-				// through EVERY member that often — a CPU/socket/log storm on a weak router.
-				// A pathological value can arrive via the API, a hand-edited profile, or a
-				// subscription, so bound it here (mirrors the WG-MTU clamp). The 60s default
-				// and any deliberate >=5s choice are untouched.
-				if iv < 5 {
-					iv = 5
-				}
-				ivSec = iv
-				interval = fmt.Sprintf("%ds", iv)
-			}
-			if g.Test.Tolerance > 0 {
-				tol = g.Test.Tolerance
-			}
-		}
-		ob["url"], ob["interval"], ob["tolerance"] = url, interval, tol
-		// Emit idle_timeout explicitly. sing-box 1.12.x enforces interval <= idle_timeout (default
-		// 30m) at LOAD and rejects the WHOLE shared singbox.json if violated — so a single group with
-		// a pathological interval > 30m (reachable via a hand-edited profile or a subscription, since
-		// the interval is only floored, never capped) would take the entire datapath down. Pinning
-		// idle_timeout >= interval makes that impossible; for every normal group this equals the
-		// sing-box default, so the datapath is byte-behaviour-identical.
-		idleSec := 1800
-		if ivSec > idleSec {
-			idleSec = ivSec
-		}
-		ob["idle_timeout"] = fmt.Sprintf("%ds", idleSec)
 	default:
 		ob["type"] = "selector"
 	}
@@ -1736,7 +1795,7 @@ func outboundFor(e *model.Endpoint) (map[string]any, error) {
 		// so it is dropped (degrades to plain SS) rather than bricking all routing.
 		if pl := safeEnum(str(e.Params, "plugin"), knownSSPlugins); pl != "" {
 			ob["plugin"] = pl
-			if po := str(e.Params, "plugin_opts"); po != "" {
+			if po, err := model.SSPluginOpts(pl, str(e.Params, "plugin_opts")); err == nil && po != "" {
 				ob["plugin_opts"] = po
 			}
 		}
@@ -2111,7 +2170,7 @@ func endpointFor(e *model.Endpoint) (map[string]any, error) {
 	}
 	// The endpoint interface address (was `local_address` on the outbound).
 	// sing-box requires it for a working tunnel; emit it when present.
-	if la, ok := e.Params["local_address"]; ok {
+	if la := corePrefixes(util.LocalAddrs(e.Params)); len(la) > 0 {
 		ep["address"] = la
 	}
 	// MTU caps the interface packet size; dropping it falls back to the kernel
@@ -2126,6 +2185,21 @@ func endpointFor(e *model.Endpoint) (map[string]any, error) {
 		ep["mtu"] = mtu
 	}
 	return ep, nil
+}
+
+// corePrefixes writes addresses the one way the core reads them, with a prefix length: a Clash
+// subscription gives a WireGuard tunnel's as bare IPs ("ip: 10.7.0.2"), as wg-quick may, and the core
+// refuses the whole config over one. What is no address at all is left out for the same reason.
+func corePrefixes(in []string) []string {
+	var out []string
+	for _, s := range in {
+		if a, err := netip.ParseAddr(s); err == nil && a.Zone() == "" {
+			out = append(out, netip.PrefixFrom(a, a.BitLen()).String())
+		} else if _, err := netip.ParsePrefix(s); err == nil {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // wgPeers builds the sing-box endpoint `peers` array from a multi-[Peer]
@@ -2175,7 +2249,7 @@ func wgPeers(params map[string]any) []map[string]any {
 		}
 		// Honor a per-peer AllowedIPs when the .conf scoped one (mesh peers usually
 		// carry distinct subnets); otherwise keep the catch-all default above.
-		if aips := anyToStrings(p["allowed_ips"]); len(aips) > 0 {
+		if aips := corePrefixes(anyToStrings(p["allowed_ips"])); len(aips) > 0 {
 			peer["allowed_ips"] = aips
 		}
 		if psk := str(p, "pre_shared_key"); psk != "" {
@@ -2271,7 +2345,7 @@ func transportJSON(t *model.Transport) map[string]any {
 		// server that matches the bare path rejects the upgrade with a 404.
 		path, med := splitEarlyDataHint(t.Path)
 		if path != "" {
-			out["path"] = path
+			out["path"] = corePath(path)
 		}
 		if med > 0 {
 			out["max_early_data"] = med
@@ -2289,7 +2363,7 @@ func transportJSON(t *model.Transport) map[string]any {
 		}
 	case "http":
 		if t.Path != "" {
-			out["path"] = t.Path
+			out["path"] = corePath(t.Path)
 		}
 		// The h2/http transport host is a string LIST: sing-box round-robins over it
 		// for domain-fronting, so a multi-host link ("host=a.com,b.com") must become
@@ -2309,13 +2383,31 @@ func transportJSON(t *model.Transport) map[string]any {
 		// the first-RTT early-data optimization, which httpupgrade can't do here).
 		path, _ := splitEarlyDataHint(t.Path)
 		if path != "" {
-			out["path"] = path
+			out["path"] = corePath(path)
 		}
 		if t.Host != "" {
 			out["host"] = t.Host // httpupgrade: host is a single string (NOT a list)
 		}
 	}
 	return out
+}
+
+// corePath is a transport's path as the core takes it. A "%" that starts no escape ("/50%") fails the
+// whole shared config at load ("invalid URL escape"), so it is written as the escape of itself.
+func corePath(p string) string {
+	if _, err := url.PathUnescape(p); err == nil {
+		return p
+	}
+	var b strings.Builder
+	for i := 0; i < len(p); i++ {
+		b.WriteByte(p[i])
+		if p[i] == '%' {
+			if _, err := url.PathUnescape(p[i:min(i+3, len(p))]); err != nil {
+				b.WriteString("25")
+			}
+		}
+	}
+	return b.String()
 }
 
 // splitHosts splits a comma-separated host list (h2/http domain-fronting can name
@@ -2592,16 +2684,28 @@ func geoRuleSets(r *model.Rule, sets *[]map[string]any, seen map[string]bool) (g
 		return tag
 	}
 	for _, g := range r.GeoSite {
-		if g = strings.TrimSpace(g); g != "" {
+		if g = geoName(g); g != "" {
 			gs = append(gs, add("geosite-"+g, geositeSRSBase+g+".srs"))
 		}
 	}
 	for _, c := range r.GeoIP {
-		if c = strings.TrimSpace(c); c != "" {
+		if c = geoName(c); c != "" {
 			gi = append(gi, add("geoip-"+c, geoipSRSBase+c+".srs"))
 		}
 	}
 	return gs, gi
+}
+
+// geoName is a category as its file is named: "Google", "geosite:google" and "geosite-google.srs" are
+// google. sing-box does not start without a file its config names, and there is none for the others.
+func geoName(s string) string {
+	s = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(s)), ".srs")
+	for _, kind := range []string{"geosite", "geoip"} {
+		if n, ok := strings.CutPrefix(s, kind); ok && len(n) > 1 && (n[0] == ':' || n[0] == '-') {
+			return n[1:]
+		}
+	}
+	return s
 }
 
 // blockAllRule is the terminal catch-all reject emitted for a block-by-default
@@ -2615,19 +2719,61 @@ func blockAllRule() map[string]any {
 // them into remote rule-set references instead.
 func ruleMatch(r *model.Rule) map[string]any {
 	rule := map[string]any{}
-	addIf(rule, "domain_suffix", r.DomainSuffix)
-	addIf(rule, "domain", r.Domain)
-	addIf(rule, "ip_cidr", r.IPCIDR)
+	addIf(rule, "domain_suffix", dnsNames(r.DomainSuffix))
+	addIf(rule, "domain", dnsNames(r.Domain))
+	addIf(rule, "ip_cidr", coreAddrs(r.IPCIDR))
 	if len(r.Port) > 0 {
 		rule["port"] = r.Port
 	}
 	// Source matchers (sing-box plane). source_mac / source_iface are KERNEL-ONLY (no
 	// sing-box matcher pre-1.14) — the pbr plane emits those, never here.
-	addIf(rule, "source_ip_cidr", r.SourceIPCIDR)
+	addIf(rule, "source_ip_cidr", coreAddrs(r.SourceIPCIDR))
 	if len(r.SourcePort) > 0 {
 		rule["source_port"] = r.SourcePort
 	}
 	return rule
+}
+
+// dnsNames are the names of a rule as the core has to be given them (util.DNSName).
+func dnsNames(in []string) []string {
+	out := make([]string, len(in))
+	for i, n := range in {
+		out[i] = util.DNSName(n)
+	}
+	return out
+}
+
+// coreAddrs are a rule's addresses as the core reads and matches them: no spaces around, which made it
+// refuse the config, and an IPv4 address in IPv6 form ("::ffff:192.0.2.1") as the IPv4 one it meets.
+func coreAddrs(in []string) []string {
+	out := make([]string, len(in))
+	for i, e := range in {
+		e = strings.TrimSpace(e)
+		if a, err := netip.ParseAddr(e); err == nil && a.Is4In6() {
+			e = a.Unmap().String()
+		} else if p, err := netip.ParsePrefix(e); err == nil && p.Addr().Is4In6() && p.Bits() >= 96 {
+			e = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96).String()
+		}
+		out[i] = e
+	}
+	return out
+}
+
+// coreQueryTypes are a DNS rule's record types as the core takes them: a name, or a number that is
+// one ("28" in quotes made it refuse the config).
+func coreQueryTypes(in []string) []any {
+	var out []any
+	for _, q := range in {
+		if q = strings.TrimSpace(q); q == "" {
+			continue
+		}
+		if n, err := strconv.ParseUint(q, 10, 16); err == nil {
+			out = append(out, n)
+		} else {
+			out = append(out, q)
+		}
+	}
+	return out
 }
 
 // addIf sets m[key] to the NON-BLANK entries of vals, omitting the key when none
@@ -2686,6 +2832,9 @@ const (
 )
 
 func redirectMark(m int) string { return fmt.Sprintf("0x%x", m) }
+
+// DefaultTunAddr is the TUN's own address when the caller names none.
+const DefaultTunAddr = "172.31.3.1/30"
 
 // CoreTunName is the device name WayHop gives the core's TUN on OpenWrt in hybrid mode. Not "tun0":
 // that is what an OpenVPN client on the same router takes, and a name that is taken stops the core.

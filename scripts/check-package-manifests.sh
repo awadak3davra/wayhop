@@ -135,6 +135,7 @@ want pack-apk.sh 'apk: refuses to pack files that would install owned by nobody'
 
 # --- post-install seeds only what is absent, at 0600 --------------------------------------------
 for p in postinst postinst.apk postinst.entware; do
+  want "$p" "$p: a lost config comes back from its copy" 'config.json.good'
   want "$p" "$p: seeds a config only when none exists" '\[ ! -s [^ ]*/config\.json'
   want "$p" "$p: the seeded config is 0600"            'chmod 0600'
 done

@@ -75,33 +75,31 @@ jobs:
       # core (loopback only, no TUN) because a refused rule-set download_detour fails at fetch time,
       # which `check` never reaches.
       - name: sing-box ${{ matrix.singbox }} check on all-protocols + transport + clash + WG-conf configs
-        run: go test -run 'TestAllProtocolsGenerate|TestGeneratorTransportMatrix|TestClashSubscriptionGenerate|TestWireGuardConfGenerate|TestSourceRuleSingBoxCheck|TestCoreVersionSingBoxCheck|TestRoutingListTLSFragmentSingBoxCheck|TestProbeInboundSingBoxCheck|TestCoreVersionRuleSetFetch|TestRealWorldLinksSingBoxCheck|TestOpenVPNSingBoxCheck|TestSnellSingBoxCheck|TestOpenConnectSingBoxCheck|TestHysteria2ExtrasSingBoxCheck|TestHysteria2RealmSingBoxCheck|TestNDMPolicySingBoxCheck|TestCoreOverrideSingBoxCheck|TestSSHSingBoxCheck|TestECHSingBoxCheck|TestMultiplexSingBoxCheck|TestQUICTuningSingBoxCheck|TestVPNDNSServerSingBoxCheck|TestFastDNSKeepsDNSRulesOnKernelLists|TestListDNSSingBoxCheck|TestListDNSNeverAsksForTheTunnelThroughItself|TestListDNSThroughAnAccessPolicy|TestListDNSSingBoxRuntime|TestWGNamesFromFileKeepsTheCoreUp|TestMultiplexSingBoxRuntime|TestCertificatePinSingBoxCheck|TestCertificatePinSingBoxRuntime|TestServerSetupPinSingBoxRuntime|TestWGKeyEncodingsSingBoxCheck|TestGenerateDNSSecureDefault|TestGenerateDNSH3Path|TestGenerateDNSDirectDetourIsOmitted|TestGenerateDNSDropsUnreferencedDisabledServer|TestGenerateDNSRuleSetGeoSiteAND|TestDNSRuleWithNoListLeftIsDropped|TestBlockQUICRules|TestBlockQUICAndXHTTPCheck|TestRuleSetDirSplitsTheFeedOut|TestRuleSetDirDNSReferences|TestADNSRuleNamesOnlyTheNamesOfAList|TestAFakeIPDefaultStarts|TestATunnelsOwnNameNeedsNoTunnel|TestATunnelsOwnNameWithAnOverride|TestATunnelsNameStaysWithADirectServerOfTheProfile' -count=1 ./internal/generator/
+        run: go test -run 'TestAllProtocolsGenerate|TestGeneratorTransportMatrix|TestClashSubscriptionGenerate|TestWireGuardConfGenerate|TestSourceRuleSingBoxCheck|TestCoreVersionSingBoxCheck|TestRoutingListTLSFragmentSingBoxCheck|TestProbeInboundSingBoxCheck|TestCoreVersionRuleSetFetch|TestRealWorldLinksSingBoxCheck|TestOpenVPNSingBoxCheck|TestSnellSingBoxCheck|TestOpenConnectSingBoxCheck|TestHysteria2ExtrasSingBoxCheck|TestHysteria2RealmSingBoxCheck|TestNDMPolicySingBoxCheck|TestCoreOverrideSingBoxCheck|TestSSHSingBoxCheck|TestECHSingBoxCheck|TestMultiplexSingBoxCheck|TestQUICTuningSingBoxCheck|TestVPNDNSServerSingBoxCheck|TestFastDNSKeepsDNSRulesOnKernelLists|TestListDNSSingBoxCheck|TestListDNSNeverAsksForTheTunnelThroughItself|TestListDNSThroughAnAccessPolicy|TestListDNSSingBoxRuntime|TestWGNamesFromFileKeepsTheCoreUp|TestMultiplexSingBoxRuntime|TestCertificatePinSingBoxCheck|TestCertificatePinSingBoxRuntime|TestServerSetupPinSingBoxRuntime|TestWGKeyEncodingsSingBoxCheck|TestGenerateDNSSecureDefault|TestGenerateDNSH3Path|TestGenerateDNSDirectDetourIsOmitted|TestGenerateDNSDropsUnreferencedDisabledServer|TestGenerateDNSRuleSetGeoSiteAND|TestDNSRuleWithNoListLeftIsDropped|TestBlockQUICRules|TestBlockQUICAndXHTTPCheck|TestRuleSetDirSplitsTheFeedOut|TestRuleSetDirDNSReferences|TestADNSRuleNamesOnlyTheNamesOfAList|TestAFakeIPDefaultStarts|TestATunnelsOwnNameNeedsNoTunnel|TestATunnelsOwnNameWithAnOverride|TestATunnelsNameStaysWithADirectServerOfTheProfile|TestFakeIPRouterItselfSingBoxRuntime' -count=1 ./internal/generator/
       - name: sing-box ${{ matrix.singbox }} fetches a list's feed through a connection
         run: go test -run 'TestFeedCoreSingBoxRuntime' -count=1 ./internal/server/
+      - name: sing-box ${{ matrix.singbox }} keeps a server's clients from the server itself
+        run: go test -run 'TestServerGuardSingBoxRuntime' -count=1 ./internal/initserver/
 
   # --- source-build the engine binaries WayHop orchestrates ---
   # Heavy (it clones and builds an external tree for five arches), so it is skipped
   # on PRs to keep them fast and runs on push / the weekly schedule / manual.
   engines:
     if: github.event_name != 'pull_request'
-    runs-on: [self-hosted, Linux, X64]
+    # Signs nothing, so it does not need the own runner that signing has. It waited there: the weekly run
+    # found no runner online and was cancelled a day later, every week.
+    runs-on: ubuntu-latest
     steps:
       # The amneziawg-go step runs this repository's own build script, so the job needs the commit it
-      # is testing. Without a checkout the persistent runner's workspace held whatever an earlier job
-      # left there, and the step failed with "cannot open scripts/build-amneziawg-go.sh".
+      # is testing.
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       # cache:false like every other job — this job builds an EXTERNAL clone (awg),
-      # so there is nothing in this repo for setup-go to cache, and a stale module-cache
-      # tarball on the self-hosted runner was failing the restore (tar exit 2).
+      # so there is nothing in this repo for setup-go to cache.
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with: { go-version: '1.27.5', cache: false }   # amneziawg-go builds on it; 1.26.9 closes the net/http advisories govulncheck reported on 1.26.6, 1.26.10 GO-2026-6809 (crypto/x509), 1.26.12 GO-2026-7049 / 7051 / 7052 (net/http)
       # The step clones into a FRESH directory under $RUNNER_TEMP and removes it on the way out.
-      # It used to clone into a fixed `awg` path in the workspace, which is fine exactly once:
-      # this is a persistent self-hosted runner, so the second run met its own leftovers and the job
-      # died on `destination path 'awg' already exists and is not an empty directory` — leaving main
-      # red for reasons that had nothing to do with the commit that triggered it.
       # The AmneziaWG 3 component, built exactly as it is shipped: pinned to a tag AND a full commit
       # (the script refuses a moved tag), every router arch WayHop supports, size-first flags. This
       # step used to clone upstream HEAD and build arm64 only - unreproducible, and not the binary a

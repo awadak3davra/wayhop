@@ -8,7 +8,13 @@ import (
 	"sync"
 )
 
-// coreorder.go drives the "in order" groups (model.GroupFallback) that the PROXY CORE carries. sing-box
+// coreorder.go drives the "in order" groups (model.GroupFallback) that the PROXY CORE carries, and the
+// "fastest" ones (model.GroupURLTest). The core has a type of its own for the second kind, but it looks
+// at its members once a minute, ten at a time, and does not leave a dead one between two rounds: with
+// 75 servers the sites stood still for over a minute. Their rule here is PolicyLatency: the lowest
+// delay that works, left when it dies or when another is faster by the group's tolerance for a while.
+//
+// The rest is about the first kind. sing-box
 // has no strict-order outbound: a fallback group used to be emitted as `urltest`, which keeps the
 // fastest member within a tolerance and never returns to the first one. The generator now emits such a
 // group as a `selector` (members in order, the first as default), and this elector moves it through
@@ -52,12 +58,20 @@ type CoreSelector interface {
 	Select(group, member string) error
 }
 
-// CoreGroup is one in-order group the core carries as a selector.
+// CoreGroup is one group the core carries as a selector and this elector moves.
 type CoreGroup struct {
 	ID      string
 	Name    string
+	Policy  Policy   // PolicyOrdered (also "") or PolicyLatency
 	Members []string // in the operator's order: the ones the core's selector holds
-	Cfg     Config   // FailCycles and FailbackHoldMS from the group's test settings
+	Cfg     Config   // FailCycles, FailbackHoldMS and ToleranceMs from the group's test settings
+}
+
+func (g CoreGroup) policy() Policy {
+	if g.Policy == PolicyLatency {
+		return PolicyLatency
+	}
+	return PolicyOrdered
 }
 
 // CoreEvent is one change the elector made to a selector.
@@ -159,16 +173,29 @@ func isMember(g CoreGroup, id string) bool {
 	return false
 }
 
+// probeAlive is the monitor's own verdict about one member.
+func probeAlive(probes []MemberProbe, id string) bool {
+	for _, p := range probes {
+		if p.ID == id {
+			return p.Known && p.Alive
+		}
+	}
+	return false
+}
+
 // coreHealth is the health the Runner decides over: the monitor's committed verdict for every member
 // except the incumbent, which is alive until FailCycles consecutive probes failed (the kernel path's
 // fall hysteresis; the monitor alone would drop it after two). ready=false while some member has no
-// verdict yet, inside the startup grace.
+// verdict yet, inside the startup grace: an order is not followed past members nobody has asked. A
+// "fastest" group is ready with the first member that works: any of those beats a dead one, and the
+// last of 75 may be asked a minute from now.
 func coreHealth(g CoreGroup, probes []MemberProbe, incumbent string, firstSeen, now int64) (out []MemberHealth, ready bool) {
 	by := make(map[string]MemberProbe, len(probes))
 	for _, p := range probes {
 		by[p.ID] = p
 	}
 	ready = true
+	works := false
 	out = make([]MemberHealth, 0, len(g.Members))
 	for _, id := range g.Members {
 		p := by[id]
@@ -179,9 +206,10 @@ func coreHealth(g CoreGroup, probes []MemberProbe, incumbent string, firstSeen, 
 		if id == incumbent && p.Known {
 			alive = p.ConsecFail < g.Cfg.failCycles()
 		}
+		works = works || alive
 		out = append(out, MemberHealth{ID: id, Alive: alive, LatencyMs: p.LatencyMs})
 	}
-	return out, ready
+	return out, ready || works && g.policy() == PolicyLatency
 }
 
 // Tick decides every group once and moves the selectors that should move. Groups absent from groups
@@ -242,8 +270,13 @@ func (e *CoreElector) Tick(groups []CoreGroup, hs CoreHealth, sel CoreSelector, 
 				if !alive {
 					continue
 				}
+				// The hysteresis below is for a member that carried the group and began to fail. The one a
+				// fresh core starts on may never have answered at all, and it has no delay to compare.
+				if g.policy() == PolicyLatency && !probeAlive(probes, cand) {
+					continue
+				}
 				if cand == cur && cand != e.memory[key] {
-					if want, _ := ideal(DecideInput{Policy: PolicyOrdered, Members: h, Current: cand, Now: now}); want != cand {
+					if want, _ := ideal(DecideInput{Policy: g.policy(), Members: h, Current: cand, Now: now, Cfg: g.Cfg}); want != cand {
 						continue
 					}
 				}
@@ -265,7 +298,7 @@ func (e *CoreElector) Tick(groups []CoreGroup, hs CoreHealth, sel CoreSelector, 
 			e.runners[g.ID] = r
 		}
 		cs := &coreSelect{sel: sel, group: g.ID, live: cur, incumbent: incumbent}
-		spec := GroupSpec{ID: g.ID, Policy: PolicyOrdered, Members: g.Members, Cfg: g.Cfg}
+		spec := GroupSpec{ID: g.ID, Policy: g.policy(), Members: g.Members, Cfg: g.Cfg}
 		switched := false
 		for _, sw := range r.Tick([]GroupSpec{spec}, staticHealth(health), cs, now) {
 			switched = true

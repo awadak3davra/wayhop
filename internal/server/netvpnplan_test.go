@@ -300,6 +300,7 @@ func storeWithAWG(t *testing.T) *store.Store {
 	}
 	e := importedAWG()
 	e.Enabled = true
+	e.Params["peer_public_key"] = "cHVibGlj" // as the importer writes it: a switched-on tunnel needs one
 	if err := st.UpsertEndpoint(e); err != nil {
 		t.Fatalf("UpsertEndpoint: %v", err)
 	}

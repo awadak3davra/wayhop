@@ -171,7 +171,7 @@ usable() { [ "${MOCK_SIG:-ok}" = ok ] && [ "${MOCK_LISTS:-ok}" = ok ] && [ -n "$
 # /etc/apk/world: what apk was asked for, written before the package is there. A name in it that no feed has
 # makes every later "apk add" fail.
 W="$ROOT/etc/apk/world"
-wish() { [ "$t" = apk ] || return 0; grep -qx "$1" "$W" || echo "$1" >> "$W"; }
+wish() { [ "$t" = apk ] || return 0; grep -v "^$1[=<>~]" "$W" > "$ST/world"; cat "$ST/world" > "$W"; grep -qx "$1" "$W" || echo "$1" >> "$W"; }
 unwish() { [ "$t" = apk ] || return 0; grep -vx "$1" "$W" > "$ST/world"; cat "$ST/world" > "$W"; }
 case "$1" in
   print-architecture) echo "arch all 1"; p=10; for a in $MOCK_ARCHS; do echo "arch $a $p"; p=$((p + 10)); done; exit 0 ;;
@@ -207,6 +207,9 @@ case "$1" in
         --*) ;;
         wayhop)
           [ "$verb" = upgrade ] && [ "$(ver wayhop)" = "$(cat "$ST/feedver")" ] && exit 0
+          # apk upgrades nothing that it was told to keep, and "add" leaves an installed build alone; both exit 0
+          [ "$t $verb" = "apk upgrade" ] && grep -q '^wayhop[=<>~]' "$W" && exit 0
+          [ "$t $verb" = "apk add" ] && [ -n "$(ver wayhop)" ] && usable && { wish wayhop; exit 0; }
           usable && wish wayhop
           [ "${MOCK_CUT:-}" = 1 ] && { echo "ERROR: wayhop: package file is truncated"; exit 1; }
           [ "${MOCK_INT:-}" = 1 ] && { kill -INT "$PPID"; exit 1; }
@@ -431,6 +434,16 @@ check "an old form of the feed line is replaced" not line_in /etc/apk/repositori
 check "the AmneziaWG module's feed line stays" line_in /etc/apk/repositories.d/customfeeds.list "$FEED/awg/openwrt/25.12.2/x/y/packages.adb"
 router openwrt-apk; MOCK_OTHER=bad; export MOCK_OTHER; run
 check "another feed being broken does not stop the install" rc 0
+for k in '><Q1cbaKRcyVfZzVWh5LPJhJOFEUZxw=' '=0.6.6-1'; do
+  router openwrt-apk; installed package 0.6.6; sed "s/^wayhop\$/wayhop$k/" "$ROOT/etc/apk/world" > "$ST/w"; cat "$ST/w" > "$ROOT/etc/apk/world"; run update
+  case "$k" in
+    '><'*) check "apk, added from a file: updated all the same" test "$(cat "$ST/pkgs" | awk '$1 == "wayhop" { print $2 }')" = "$(cat "$ST/feedver")"
+      check "apk, added from a file: follows the feed now" line_in /etc/apk/world wayhop ;;
+    *) check "apk, a version somebody fixed: kept" line_in /etc/apk/world "wayhop$k"
+      check "apk, a version somebody fixed: said so" said "fixed in the router's package settings"
+      check "apk, a version somebody fixed: not called the newest" not said "already have the newest" ;;
+  esac
+done
 router openwrt-apk; installed package 0.6.6; MOCK_OTHER=bad; export MOCK_OTHER; run update
 check "another feed being broken does not stop the update" said "0.6.6 -> 0.6.7"
 router openwrt-apk; installed package 0.6.6; MOCK_HUP=1; export MOCK_HUP; run update; unset MOCK_HUP

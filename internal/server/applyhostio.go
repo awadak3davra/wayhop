@@ -69,7 +69,7 @@ func runHostCommandBounded(
 	name string,
 	args ...string,
 ) (string, error) {
-	return runHostCommandKeeping(ctx, timeout, outputLimit, waitDelay, nil, name, args...)
+	return runHostCommandFed(ctx, timeout, outputLimit, waitDelay, "", nil, name, args...)
 }
 
 // runHostCommandKeeping is runHostCommandBounded that keeps only the output lines keep takes (nil:
@@ -79,6 +79,21 @@ func runHostCommandKeeping(
 	timeout time.Duration,
 	outputLimit int,
 	waitDelay time.Duration,
+	keep func([]byte) bool,
+	name string,
+	args ...string,
+) (string, error) {
+	return runHostCommandFed(ctx, timeout, outputLimit, waitDelay, "", keep, name, args...)
+}
+
+// runHostCommandFed is runHostCommandKeeping with stdin on the command's input: the place for what must
+// not stand among its arguments, which any process on the router may read.
+func runHostCommandFed(
+	ctx context.Context,
+	timeout time.Duration,
+	outputLimit int,
+	waitDelay time.Duration,
+	stdin string,
 	keep func([]byte) bool,
 	name string,
 	args ...string,
@@ -100,6 +115,9 @@ func runHostCommandKeeping(
 	defer cancel()
 	output := newApplyHostCommandOutput(outputLimit, cancel)
 	cmd := exec.CommandContext(runCtx, name, args...)
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
 	stdout := &lineKeeper{next: applyHostCommandWriter{output: output, retain: true}, keep: keep}
 	cmd.Stdout = stdout
 	cmd.Stderr = applyHostCommandWriter{output: output}

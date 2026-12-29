@@ -427,6 +427,7 @@ if (typeof document !== "undefined" && typeof document.addEventListener === "fun
   window.__whDnsPendTop = true;
   document.addEventListener("wh:pending-painted", () => {
     document.querySelectorAll("[data-dns-pending-top]").forEach(box => { if (box._whPendFill) box._whPendFill(true); });
+    dnsForwardLook();
   });
   window.addEventListener("wh:after-fix", () => {
     document.querySelectorAll("[data-dns-pending-top]").forEach(box => { if (box._whPendFill) box._whPendFill(true); });
@@ -496,7 +497,7 @@ function dnsCheckProgress(session, st) {
   const stage = dnsCheckText(DNS_CHECK_PROGRESS_TEXT, p.stage || "path");
   const detail = p.total > 1 ? stage + " · " + t("{0} of {1} checks", p.done || 0, p.total) : stage;
   return el("div", { class: "hint dns-check-progress", role: "status" },
-    el("span", { class: "spin", "aria-hidden": "true" }),
+    el("span", { class: "spin", "aria-hidden": "true" }), " ",
     el("span", {}, session.starting ? t("Starting the DNS check…") : t("Checking DNS: {0}", detail)));
 }
 
@@ -1631,13 +1632,17 @@ function dnsFastSteps(session) {
       devicesUse ? el("span", { class: "pill ok" }, t("Done")) : el("button", {
         class: "btn btn-sm", type: "button", onclick: event => dnsFastOpenChain(session, note, event.currentTarget),
       }, t("Add to resolver chain"))));
+  } else if (serve.configured && dnsOwnUpstream(nat) === 0) {
+    strip.appendChild(el("div", { class: "dns-fast-step done" },
+      el("span", { class: "dns-fast-step-number" }, "3"),
+      el("div", {}, el("span", { class: "dns-fast-step-title" }, t("Devices use it"))),
+      el("span", { class: "pill ok" }, t("Done"))));
   } else if (!serve.configured || !nat.answering || nat.answering.plane !== "core") {
     strip.appendChild(el("div", { class: "dns-fast-step" },
       el("span", { class: "dns-fast-step-number" }, "3"),
       el("div", {}, el("span", { class: "dns-fast-step-title" }, t("Devices use it")),
-        el("span", { class: "hint" }, !serve.configured
-          ? t("Turn on answering this home's devices to use this resolver.")
-          : t("This router's DNS program cannot be pointed here from the panel yet."))),
+        !serve.configured ? el("span", { class: "hint" }, t("Turn on answering this home's devices to use this resolver."))
+          : dnsForwardNote(nat) || el("span", { class: "hint" }, t("This router's DNS program cannot be pointed here from the panel yet."))),
       el("span", { class: "pill warn" }, t("Not yet"))));
   }
   return strip;
@@ -1726,6 +1731,7 @@ function dnsFastUse(session, entry, result) {
     next.enabled = true;
     next.final = tag;
     next.serve_clients = serve.checked;
+    if ((session.nat || {}).router_forward) next.forward_router = serve.checked;
     dnsState = next;
     const oldToasts = typeof document !== "undefined" && typeof document.querySelectorAll === "function"
       ? new Set([...document.querySelectorAll("#toasts .toast.err")]) : new Set();
@@ -1963,9 +1969,9 @@ function dnsQueryPath(nat, tun, lists) {
       t("No rules yet — every query takes the row above. Add one to send chosen names to a different resolver, or to block them at DNS level.")));
   }
   // With another program on :53 these rows are not the path a client's lookup takes (dnsPlaneNotice).
-  if (((nat || {}).answering || {}).plane === "native") {
+  if (((nat || {}).answering || {}).plane === "native" && dnsOwnUpstream(nat) !== 0) {
     wrap.appendChild(el("div", { class: "hint qp-warn" },
-      t("These rows are sing-box's own lookups, not your devices'. {0} answers devices, through the upstreams in the card below.", nat.answering.process)));
+      t("These rows are not the path of your devices' lookups. {0} answers devices, through the upstreams in the card below.", nat.answering.process)));
   }
   if (bulk) wrap.appendChild(bulk);
   wrap.appendChild(branches);
@@ -2191,6 +2197,26 @@ async function dnsDeleteResolver(s) {
   }, s.tag + " ✕", true);
 }
 
+// dnsFitAddress puts a resolver's address, pasted as its provider gives it, into the fields it is made
+// of, and chooses the bootstrap a host name needs. An address it cannot read stays as typed, for the daemon to name.
+const DNS_SCHEMES = { https: "https", doh: "https", h3: "h3", tls: "tls", dot: "tls", quic: "quic", doq: "quic", udp: "udp", dns: "udp", tcp: "tcp" };
+function dnsFitAddress(f, servers) {
+  const a = splitAddress(f.server.value), web = a && a.path.length > 1;
+  const type = !a ? "" : a.scheme ? DNS_SCHEMES[a.scheme] : web && !["https", "h3"].includes(f.type.value) ? "https" : f.type.value;
+  if (type) {
+    f.type.value = type;
+    f.server.value = a.host;
+    if (a.scheme || a.port) f.port.value = a.port;
+    if (a.scheme || web) f.path.value = web ? a.path : "";
+  }
+  f.path.value = f.path.value.replace(/\{\?dns\}\s*$/, ""); // the RFC 8484 template a provider documents
+  const host = f.server.value.trim();
+  if (host && !f.boot.value && DNS_ENC_TYPES.includes(f.type.value) && !/^[\d.]+$|:/.test(host)) {
+    const can = servers.filter(dnsBootable), by = can.find(x => /^[\d.]+$|:/.test(x.server)) || can[0];
+    if (by) f.boot.value = by.tag;
+  }
+}
+
 // dnsBootable says whether the daemon takes x as another resolver's bootstrap: enabled, and a network
 // resolver (not local, fakeip or a VPN's pushed resolvers).
 function dnsBootable(x) { return !!x && x.enabled && DNS_NET_TYPES.includes(x.type); }
@@ -2216,8 +2242,11 @@ function dnsIPv6Routes(gaps) {
 // buys: a tunnel detour hides the query but takes DNS down with the tunnel, while a failover group
 // ending in `direct` keeps resolving over the raw WAN (still encrypted, but the provider sees whom
 // you asked). Those are opposite trade-offs and they looked identical.
-function dnsPathNote(detour) {
+function dnsPathNote(detour, tag) {
   detour = (detour || "").trim();
+  if (tag && dnsWithoutTunnel.includes(tag)) {
+    return { cls: "hint", text: t("while the tunnel is down it is asked without it, still encrypted") };
+  }
   if (detour === "" || detour === "direct") {
     return { cls: "hint", text: t("leaves through the provider — never hidden") };
   }
@@ -2290,11 +2319,80 @@ function dnsFilterBox(view) {
 // nobody asked it to answer.
 // The field names GET /api/changeset gives each DNS switch (changeset.diffDNSPlane), so a row can show
 // "awaiting apply" for exactly its own change.
-const DNS_CHANGE_FIELD = { enabled: "DNS management", leak_proof: "Leak protection", serve_clients: "Answer clients",
+const DNS_CHANGE_FIELD = { enabled: "DNS management", leak_proof: "Leak protection", serve_clients: "Answer clients", forward_router: "Router's DNS",
   fakeip: "FakeIP", intercept: "Intercept DNS", intercept_reject_encrypted: "Reject encrypted DNS" };
 // A checkbox, not a switch: the click saves at once but the router changes only with the next Apply
 // (UI review cycle 2, B-D2), and the row says "awaiting apply" until then.
 let dnsCacheAddedByFakeIP = false; // true while the separate cache is on only because FakeIP turned it on here
+// saveDNSAfter runs mutate on dnsState only once every earlier save has landed, then saves. A delete
+// that spliced dnsState before queueing was undone by the earlier PUT's answer, which reassigns
+// dnsState: the record came back and the panel still said it was deleted (BW-03). mutate returns
+// false when there is nothing to change any more.
+function saveDNSAfter(mutate, msg, rerender) {
+  return dnsQueue(() => (mutate() === false ? false : saveDNSNow(msg, rerender)));
+}
+
+// dnsServeRows are the switch that answers the home's devices and, on a router whose dnsmasq WayHop can
+// point here, the one that has it do so.
+let dnsWithoutTunnel = []; // the tags the daemon asks past a tunnel that is down
+function dnsServeRows(nat) {
+  const own = !!(nat && nat.router_forward);
+  dnsWithoutTunnel = (own && nat.router_forward.without_tunnel) || [];
+  const serve = dnsToggleRow(t("Answer clients through these encrypted resolvers"), "serve_clients",
+    own ? t("Home devices get answers through these resolvers after Apply.")
+      : t("Home devices get answers through these resolvers after Apply. On a router with a chain, add WayHop's resolver to it, with the tunnel rows behind."));
+  serve.id = "dns-serve-clients";
+  if (!own) return [serve];
+  const fwd = dnsToggleRow(t("Send the router's DNS here"), "forward_router",
+    t("WayHop has the router's dnsmasq ask these resolvers, so nothing has to be typed in LuCI. With routing off or WayHop stopped, the router asks its own servers again."),
+    { key: "serve_clients", reason: t("Turn on answering this home's devices to use this resolver.") });
+  fwd.id = "dns-forward-router";
+  const at = dnsForwardStand(nat);
+  fwd.setAttribute("data-dns-fwd", at); // what dnsForwardLook compares with
+  if (at !== "on" && at !== "off") {
+    const again = () => { if (fwd.isConnected) { dnsForwardLook(); setTimeout(again, at === "error" ? 10000 : 2000); } };
+    setTimeout(again, 2000);
+  }
+  return [serve, fwd];
+}
+
+// dnsForwardNote says how far the router's DNS is from being connected here, with the button that does it;
+// null where WayHop cannot, or where it is done.
+function dnsForwardNote(nat) {
+  const rf = nat && nat.router_forward, serve = (nat && nat.serve_clients) || {};
+  if (!rf || rf.on || !serve.configured || dnsOwnUpstream(nat) >= 0) return null;
+  const at = dnsForwardStand(nat);
+  if (at === "off" && !(dnsState && dnsState.forward_router)) {
+    return el("button", { class: "btn btn-sm", type: "button", onclick: () => {
+      if (applyInFlight) { toast(t("Apply in progress — finish it first"), "err"); return; }
+      dnsState.forward_router = true;
+      saveDNS(t("{0}: on", t("Send the router's DNS here")), true);
+    } }, t("Let WayHop connect it"));
+  }
+  return el("span", { class: "hint full", role: "status" },
+    at === "off" ? t("WayHop connects the router's DNS after Apply.")
+      : at === "trying" ? t("Connecting…")
+        : [t("Not connected yet, WayHop tries again by itself:"), " ", errNode(rf.error)]);
+}
+
+function dnsForwardStand(nat) {
+  const rf = (nat && nat.router_forward) || {};
+  return rf.on ? (rf.wanted ? "on" : "leaving") : !rf.wanted ? "off" : rf.error ? "error" : "trying";
+}
+
+// dnsForwardLook redraws the page once the router's DNS stands otherwise than the page says: the
+// connection is made, and taken away, after an Apply, by the daemon. Not under an open window or a field being typed in.
+async function dnsForwardLook() {
+  const note = document.querySelector("[data-dns-fwd]");
+  if (!note || note._whAsking || document.hidden) return;
+  note._whAsking = true;
+  const nat = await api.get("/api/dns/native").catch(() => null);
+  note._whAsking = false;
+  if (!nat || !note.isConnected || dnsForwardStand(nat) === note.getAttribute("data-dns-fwd")) return;
+  if (document.querySelector(".modal") || (document.activeElement && document.activeElement.matches("input:not([type=checkbox]), textarea"))) return;
+  route();
+}
+
 function dnsToggleRow(label, key, hint, gate) {
   const blocked = gate && !dnsState[gate.key] ? gate.reason : "";
   const pendKey = "dns:dns:" + (DNS_CHANGE_FIELD[key] || key);
@@ -2310,6 +2408,8 @@ function dnsToggleRow(label, key, hint, gate) {
     // FakeIP brings the separate cache with it; switching FakeIP off puts the cache back to what it
     // was before, remembered here, so it works also before the first Apply when the change set has no
     // baseline to undo against (U-C8). dnsDropImpliedCache stays the fallback after a reload.
+    // Answering devices takes dnsmasq asking here, which WayHop sets up where it can.
+    if (key === "serve_clients" && want && document.getElementById("dns-forward-router")) dnsState.forward_router = true;
     if (key === "fakeip" && want) { if (!dnsState.independent_cache) dnsCacheAddedByFakeIP = true; dnsState.independent_cache = true; }
     if (key === "fakeip" && !want && dnsCacheAddedByFakeIP) { dnsState.independent_cache = false; dnsCacheAddedByFakeIP = false; }
     // Switching a gated row OFF closes the only door it had: it can no longer be turned back on while
@@ -2342,7 +2442,7 @@ async function dnsDropImpliedCache() {
     const row = cs && cs.baseline_available && (cs.changes || []).find(c => c.object_type === "dns" && c.field === "Independent cache" && !c.undo_blocked);
     if (!row) return;
     await api.post("/api/changeset/undo", { baseline_rev: cs.baseline_rev || "", scope: "field", object_type: "dns", id: "dns", field: "Independent cache" });
-    await loadProfile();
+    await reread();
     refreshApplyState();
     route();
   } catch (_) { /* the row stays in the review with its own Undo */ }
@@ -2356,7 +2456,8 @@ function setGateLook(sw, unavailable, reason) {
 }
 
 // The keys another row is gated on. Flipping one changes whether a different switch can act at all.
-const DNS_GATE_KEYS = new Set(["intercept"]);
+const DNS_GATE_KEYS = new Set(["intercept", "serve_clients", "forward_router"]);
+
 
 
 
@@ -2389,7 +2490,7 @@ function dnsServerRow(s, i) {
   const addr = net ? ((s.server_port ? hostPort(s.server, s.server_port) : s.server) + (s.path || "")) : vpn ? (nameOf(s.endpoint) || s.endpoint || "—") : (s.type === "fakeip" ? (s.inet4_range || "198.18.0.0/15") : t("device resolver"));
   const leakWarn = (net && !enc) ? el("span", { class: "pill err", title: t("plaintext DNS — the ISP can read your queries") }, t("⚠ plaintext")) : null;
   const via = net ? t("via {0}", nameOf(s.detour) || (s.detour ? s.detour : t("direct"))) : null;
-  const path = net ? dnsPathNote(s.detour) : vpn ? dnsPathNote(s.endpoint) : null;
+  const path = net ? dnsPathNote(s.detour, s.tag) : vpn ? dnsPathNote(s.endpoint) : null;
   return el("div", { class: "dns-row" },
     el("span", { class: "badge" }, t(DNS_TYPE_BADGE[s.type] || s.type)),
     el("div", { class: "main" },
@@ -2405,14 +2506,24 @@ function dnsServerRow(s, i) {
       el("button", { class: "btn btn-danger btn-sm", onclick: () => dnsDeleteResolver(s), "aria-label": t("Delete resolver {0}", s.tag) }, t("Delete"))));
 }
 
+// dnsOwnUpstream is the place of WayHop's own resolver (sing-box's, or the daemon's on a router without
+// it) among the upstreams the router's DNS program asks; -1 when it asks others only.
+function dnsOwnUpstream(nat) {
+  const port = Number(((nat || {}).serve_clients || {}).port);
+  return port ? (((nat || {}).native || {}).resolvers || [])
+    .findIndex(r => Number(r.port) === port && (r.address === "127.0.0.1" || r.address === "::1")) : -1;
+}
+
 // dnsPlaneNotice says which plane answers clients, as measured. The profile's resolvers and rules are
-// sing-box's: on a router where dnsmasq holds :53 they serve sing-box's own lookups and no device ever
-// reaches them, so a page that opens on "encrypted, split DNS" misleads about the one thing it is for.
-// The verdict names the first upstream too, because that is where a lookup actually goes.
+// sing-box's, or WayHop's own resolver's where no sing-box runs: a router where dnsmasq holds :53 and
+// asks others never takes a device to them, so a page that opens on "encrypted, split DNS" misleads
+// about the one thing it is for. The verdict names the first upstream too, because that is where a
+// lookup actually goes.
 function dnsPlaneNotice(nat) {
   const ans = nat && nat.available && nat.answering;
   if (!ans) return null;
   const first = ((nat.native || {}).resolvers || [])[0];
+  const own = dnsOwnUpstream(nat), serve = nat.serve_clients || {};
   const lines = [];
   let cls = "hint qp-ok";
   if (ans.plane === "unknown") {
@@ -2421,22 +2532,34 @@ function dnsPlaneNotice(nat) {
   } else if (ans.plane === "core") {
     lines.push(t("sing-box holds port 53, so the resolvers and rules on this page answer your devices."));
   } else {
-    lines.push(t("{0} on this router answers your devices. The resolvers and rules further down belong to sing-box and serve only its own lookups, including Secure defaults.", ans.process));
-    if (!first) {
+    lines.push(own >= 0 ? t("{0} on this router answers your devices and asks WayHop's resolver, which uses the resolvers and rules further down.", ans.process)
+      : !isNativeOnly(state.health) ? t("{0} on this router answers your devices. The resolvers and rules further down belong to sing-box and serve only its own lookups, including Secure defaults.", ans.process)
+      : serve.configured ? t("{0} on this router answers your devices. The resolvers and rules further down belong to WayHop's own resolver, and {0} does not ask it.", ans.process)
+      : t("{0} on this router answers your devices. The resolvers and rules further down are not used: sing-box does not run here, and answering clients is off.", ans.process));
+    if (own >= 0 && !serve.listening) {
+      cls = "hint qp-warn";
+      lines.push(t("⚠ WayHop's resolver does not answer now, so lookups that reach it fail."));
+    }
+    if (own === 0) {
+      // Where they go from there is the default resolver's own row.
+    } else if (!first) {
       cls = "hint qp-warn";
       lines.push(t("No upstream was read from its configuration."));
     } else if (first.via_tunnel) {
       lines.push(t("Their lookups go first to {0}, through a tunnel.", first.address));
     } else if (first.kind === "doh" || first.kind === "dot") {
       lines.push(t("Their lookups go first to {0}, encrypted.", first.address));
+    } else if (first.kind === "local") {
+      lines.push(t("Their lookups go first to another program on this router ({0}). Whether the provider can read them depends on its settings.", first.address + (first.port ? "#" + first.port : "")));
     } else {
       cls = "hint qp-warn";
       lines.push(t("⚠ Their lookups go first to {0} in plaintext, and your provider can read them.", first.address));
     }
   }
+  const note = ans.plane === "native" && dnsForwardNote(nat);
   return el("div", { class: "card", "data-dnsplane": ans.plane },
     el("div", { class: "card-head" }, el("div", { class: "card-title" }, t("Who answers your devices"))),
-    ...lines.map(x => el("div", { class: cls }, x)));
+    ...lines.map(x => el("div", { class: cls }, x)), note ? el("div", { class: "acts" }, note) : null);
 }
 
 // dnsPathSection is the one "Query path" section (UI review stage 3). "Who answers your devices",
@@ -2462,9 +2585,11 @@ function dnsPathSection(nat, plane, qp, nativeCard) {
     qp.classList.add("dns-path-sub");
     // The core answers devices when it holds port 53, or when no native stack was read at all.
     const core = !nativeCard || !!(nat && nat.answering && nat.answering.plane === "core");
+    const asked = dnsOwnUpstream(nat);
     const own = el("details", { class: "dns-path-own" },
-      el("summary", {}, core ? t("Rules and resolvers of sing-box, which answers your devices") : t("The router's own lookups (sing-box)")), qp);
-    if (core) own.open = true;
+      el("summary", {}, core ? t("Rules and resolvers of sing-box, which answers your devices")
+        : asked >= 0 || isNativeOnly(state.health) ? t("Rules and resolvers of WayHop's own resolver") : t("The router's own lookups (sing-box)")), qp);
+    if (core || asked === 0) own.open = true;
     card.appendChild(own);
   }
   return card;
@@ -2477,8 +2602,10 @@ function dnsPathSteps(nat) {
   let first = (((nat && nat.native) || {}).resolvers || [])[0] || null;
   // No native stack read (another platform, or the core answers devices): the chain is the proxy
   // core's own, so draw its default resolver instead of three "not read" steps.
+  // The same when the router's DNS program asks WayHop's resolver first.
   let exitName = "";
-  if (!first && (!ans || ans.plane === "core") && typeof dnsState === "object" && dnsState && (dnsState.servers || []).length) {
+  const asked = !!ans && ans.plane === "native" && dnsOwnUpstream(nat) === 0;
+  if ((asked || !first && (!ans || ans.plane === "core")) && typeof dnsState === "object" && dnsState && (dnsState.servers || []).length) {
     const sv = dnsState.servers.find(x => x.tag === dnsState.final) || dnsState.servers[0];
     const kind = DNS_ENC_TYPES.includes(sv.type) ? (sv.type === "tls" ? "dot" : "doh") : DNS_NET_TYPES.includes(sv.type) ? "plain" : "local";
     exitName = sv.detour && sv.detour !== "direct" ? (nameOf(sv.detour) || sv.detour) : "";
@@ -2486,9 +2613,9 @@ function dnsPathSteps(nat) {
     if (!ans) ans = { plane: "core" };
   }
   const enc = first && (first.kind === "doh" || first.kind === "dot");
-  const router = !ans ? t("not read") : ans.plane === "core" ? "sing-box" : ans.plane === "unknown" ? t("not read") : (ans.process || t("not read"));
+  const router = !ans ? t("not read") : ans.plane === "core" ? "sing-box" : ans.plane === "unknown" ? t("not read") : (ans.process || t("not read")) + (asked ? " → WayHop" : "");
   const resolver = !first ? t("not read") : (first.address || t("not read")) + " · " + (enc ? t("encrypted") : first.kind === "local" ? t("on this router") : t("plain"));
-  const exit = !first ? "—" : first.via_tunnel ? (exitName ? ufShort(exitName) : t("through a tunnel")) : t("the provider's line");
+  const exit = !first ? "—" : first.via_tunnel ? (exitName ? ufShort(exitName) : t("through a tunnel")) : first.kind === "local" ? t("not read") : t("the provider's line");
   const leak = first && !enc && !first.via_tunnel && first.kind !== "local";
   const step = (k, v, cls) => el("li", { class: "dns-step" + (cls ? " " + cls : "") },
     el("span", { class: "dns-step-k" }, k), el("span", { class: "dns-step-v" }, v));
@@ -2541,7 +2668,7 @@ function dnsNativeCard(nat) {
   card.appendChild(el("div", { class: "card-head" },
     el("div", { class: "card-title" }, t("Router's native DNS")),
     el("div", { class: "acts" },
-      rows.length && !chain ? el("button", { class: "btn btn-sm", title: t("Show the uci/dnsmasq commands that would write this back to the router (not run automatically)"), onclick: () => openNativePlan(nat) }, t("Preview write-back")) : null,
+      rows.length && !chain && !(nat.router_forward || {}).on ? el("button", { class: "btn btn-sm", title: t("Show the uci/dnsmasq commands that would write this back to the router (not run automatically)"), onclick: () => openNativePlan(nat) }, t("Preview write-back")) : null,
       nd.strict_order ? el("span", { class: "pill muted" }, t("strict-order")) : null,
       el("span", { class: "pill ok" }, t("adopted") + " · " + (nat.platform || "")))));
   // WayHop's own resolvers on a router without the proxy core: FakeIP for the lists that ask for it.
@@ -2573,8 +2700,9 @@ function dnsNativeCard(nat) {
   const tunnelled = rows.filter(rz => rz.via_tunnel).length;
   const bits = [
     rows.length === 1 ? t("1 upstream") : t("{0} upstreams", rows.length),
-    enc ? t("{0} encrypted", enc) : t("none encrypted"),
   ];
+  // What WayHop's own resolver asks is encrypted or not by its default resolver, drawn above.
+  if (enc) bits.push(t("{0} encrypted", enc)); else if (dnsOwnUpstream(nat) < 0) bits.push(t("none encrypted"));
   if (tunnelled) bits.push(t("{0} via a tunnel", tunnelled));
   card.appendChild(el("div", { class: "dns-native-sum" }, bits.join(" · ")));
   const det = el("details", { class: "dns-native-det" },
@@ -2818,6 +2946,11 @@ async function openDNSServer(idx) {
     }
   };
   typeSel.onchange = sync;
+  const fit = () => {
+    dnsFitAddress({ type: typeSel, server: serverIn, port: portIn, path: pathIn, boot: bootSel }, dnsState.servers.filter((x, j) => j !== idx));
+    sync();
+  };
+  serverIn.onchange = fit;
   presetSel.onchange = () => {
     if (!presetSel.value) return; // placeholder ("— choose a provider —") selected — guard the RAW string: +"" coerces to 0 and would silently load presets[0]
     const p = presets[+presetSel.value];
@@ -2849,6 +2982,7 @@ async function openDNSServer(idx) {
   let silent = editing ? asked(cur) : ""; // saved as it is without asking: unchanged, or "Save anyway"
   saveBtn.onclick = async () => {
     if (saveBtn.disabled) return; // in-flight guard: one resolver per Add
+    if (DNS_NET_TYPES.includes(typeSel.value)) fit();
     const ty = typeSel.value;
     const o = { tag: tagIn.value.trim(), type: ty, enabled: enChk.checked };
     const net = DNS_NET_TYPES.includes(ty), doh = ty === "https" || ty === "h3";
@@ -3068,7 +3202,7 @@ async function applyDNSSecureDefaults() {
   const kept = rules.filter(r => r.server === "reject" || tags.has(r.server));
   const dropped = rules.filter(r => !kept.includes(r));
   const words = { enabled: t("Enable DNS management"), leak_proof: t("Leak protection (encrypted-only)"),
-    serve_clients: t("Answer clients through these encrypted resolvers"), fakeip: t("FakeIP domain routing"),
+    serve_clients: t("Answer clients through these encrypted resolvers"), forward_router: t("Send the router's DNS here"), fakeip: t("FakeIP domain routing"),
     intercept: t("Intercept clients' DNS"), intercept_reject_encrypted: t("Break hardcoded encrypted resolvers"),
     strategy: t("IP strategy"), final: t("Default resolver (unmatched queries)"), disable_cache: t("DNS cache off"),
     independent_cache: t("Separate DNS cache"), client_subnet: t("Client subnet (ECS)"), reverse_mapping: t("Reverse mapping") };
@@ -3089,7 +3223,7 @@ async function applyDNSSecureDefaults() {
     // Assign dnsState INSIDE the save chain (like openDNSServer/openDNSRule) so a background saveDNS()
     // still in flight can't clobber this template — nor this reassignment clobber that chained save.
     const next = Object.assign({}, tpl, kept.length ? { rules: kept.map(r => Object.assign({}, r)) } : {});
-    await dnsQueue(() => { dnsAdopt(next); return saveDNSNow(t("Applied secure DNS defaults"), true); });
+    await dnsQueue(() => { dnsAdopt(next); return saveDNSNow(t("Secure DNS settings chosen"), true); });
   } catch (e) { toast(e.message, "err"); }
 }
 

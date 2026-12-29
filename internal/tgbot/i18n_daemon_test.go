@@ -52,6 +52,7 @@ func TestDaemonSentencesAreTheRoutersOwn(t *testing.T) {
 	if err != nil || len(files) == 0 {
 		t.Fatalf("the router's source: %v", err)
 	}
+	files = append(files, filepath.Join("..", "importer", "subscription.go"), filepath.Join("..", "importer", "importer.go"), filepath.Join("..", "importer", "applink.go")) // why a file is not read
 	var src strings.Builder
 	for _, f := range files {
 		if strings.HasSuffix(f, "_test.go") {

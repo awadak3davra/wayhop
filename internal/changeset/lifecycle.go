@@ -54,6 +54,9 @@ type LifecycleInputs struct {
 	// asks for no datapath. Effective is "unknown" in that case for the honest reason that there is
 	// no runtime to attribute, which must not be reported as a verification failure.
 	NothingConfigured bool
+	// NeverApplied: no Apply is on record and nothing of WayHop's runs. Effective is "unknown" then too,
+	// and there is nothing to verify: the first settings are saved and wait for their Apply.
+	NeverApplied bool
 }
 
 // Describe maps observed facts onto exactly one lifecycle state.
@@ -98,6 +101,13 @@ func Describe(in LifecycleInputs) Lifecycle {
 			Detail:    "Nothing is configured yet. Add a connection to get started.",
 			Actions:   []string{"review_changes"},
 			Attention: false,
+		}
+
+	case in.NeverApplied && in.PendingChanges > 0:
+		return Lifecycle{
+			State: StateSavedNotApplied, Label: "Saved — not applied yet",
+			Detail:  "nothing is applied yet: use Review & Apply",
+			Actions: []string{"review_changes", "test_changes", "apply_permanently"},
 		}
 
 	case in.Effective == "unknown":

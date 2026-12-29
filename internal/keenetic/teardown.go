@@ -22,7 +22,7 @@ import (
 //
 // A route the operator already had (Plan.AdoptedRoutes) is not WayHop's to remove and is left out.
 func TeardownCommands(plan *Plan) []string {
-	out := make([]string, 0, len(plan.Routes)+len(plan.Interfaces))
+	out := []string{}
 	for _, r := range OwnedRoutes(plan) {
 		out = append(out, "no "+routeKey(r))
 	}

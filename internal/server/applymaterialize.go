@@ -240,25 +240,23 @@ func materialize(in materializeInput) (executionMaterializationV1, []string, err
 	// The kernel plan routes each list into a table seeded with a device. Compiled from the desired
 	// profile, not the bound one: binding rewrites an NDM-created endpoint as an external interface,
 	// which would change its IPv6 posture along with its name. The native plan supplies only the
-	// device NDM put each of its tunnels on.
+	// device the router put each of its tunnels on.
 	var kernelPlan *pbr.Plan
 	var kernelHeld func(string) bool // the remote lists the kernel holds by itself (remoteHeld)
 	if in.kernelOptions != nil {
 		options := *in.kernelOptions
 		kernelHeld = remoteHeld(&desired.Profile, options.RemoteSets)
-		if keeneticNative {
-			devices, devicesErr := keeneticKernelDevices(nativeMaterialization.Delta.Reconcile.Target)
-			if devicesErr != nil {
-				return executionMaterializationV1{}, nil, newMaterializeError("kernel",
-					"the kernel routing plan cannot name the device of an interface NDM creates: "+devicesErr.Error(), "")
-			}
-			options.Devices = devices
+		devices, devicesErr := nativeKernelDevices(nativeTargetOf(nativeMaterialization))
+		if devicesErr != nil {
+			return executionMaterializationV1{}, nil, newMaterializeError("kernel",
+				"the kernel routing plan cannot name the device of an interface the router creates: "+devicesErr.Error(), "")
 		}
+		options.Devices = devices
 		compiled, _, compileErr := pbr.Compile(&desired.Profile, options)
 		if compileErr != nil {
 			return executionMaterializationV1{}, nil, newMaterializeError("kernel",
 				"the kernel routing plan could not be compiled: "+compileErr.Error(),
-				"Fix the routing lists named in the detail, or switch to tun or mixed mode.")
+				"Fix the routing lists named in the detail, or switch to tun mode.")
 		}
 		kernelPlan = compiled
 	}
@@ -350,7 +348,7 @@ func materialize(in materializeInput) (executionMaterializationV1, []string, err
 		if optionsErr != nil {
 			return executionMaterializationV1{}, nil, newMaterializeError("kernel",
 				"routing mode "+mode+" needs a kernel routing plan and none could be compiled",
-				"Add routing lists with IP/CIDR sources, or switch to tun or mixed mode.")
+				"Add routing lists with IP/CIDR sources, or switch to tun mode.")
 		}
 		opts.CoreVersion = executionCoreVersion(host.Host)
 		opts.NDMPolicies = in.ndmPolicies
@@ -453,7 +451,7 @@ func materialize(in materializeInput) (executionMaterializationV1, []string, err
 			!validExecutionToolIdentity(host.KernelIP, executionToolIP) {
 			return executionMaterializationV1{}, nil, newMaterializeError("kernel",
 				"the nft and ip tools this routing mode needs were not found on the router",
-				"Install nftables and iproute2, or switch to tun or mixed mode.")
+				"Install nftables and iproute2, or switch to tun mode.")
 		}
 		kernelArtifact.NFTTool = host.KernelNFT
 		kernelArtifact.IPTool = host.KernelIP

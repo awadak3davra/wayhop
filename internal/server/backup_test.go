@@ -113,7 +113,7 @@ func TestBackupExport(t *testing.T) {
 	if err := srv.servers.Upsert(serverstore.Server{ID: "s1", Name: "vps", Host: "1.2.3.4", Port: 22, User: "root"}); err != nil {
 		t.Fatalf("seed server: %v", err)
 	}
-	if err := srv.restoreConfig("hybrid", true, "", "", nil); err != nil {
+	if err := srv.restoreConfig("hybrid", true, "", "", nil, backupSwitches{}); err != nil {
 		t.Fatalf("seed config: %v", err)
 	}
 
@@ -167,7 +167,7 @@ func TestBackupRestoreRoundTrip(t *testing.T) {
 	if err := srvA.servers.Upsert(serverstore.Server{ID: "s1", Name: "vps", Host: "1.2.3.4", Port: 22, User: "root"}); err != nil {
 		t.Fatalf("seed A server: %v", err)
 	}
-	if err := srvA.restoreConfig("fast", false, "", "", nil); err != nil {
+	if err := srvA.restoreConfig("fast", false, "", "", nil, backupSwitches{}); err != nil {
 		t.Fatalf("seed A config: %v", err)
 	}
 	_, bundle, _ := backup_get(t, tsA, "/api/backup")
@@ -372,7 +372,7 @@ func TestRestoreConfig_RollbackOnSaveFailure(t *testing.T) {
 	}
 	newGW := !beforeGW
 
-	if err := s.restoreConfig(newMode, newGW, "", "", nil); err == nil {
+	if err := s.restoreConfig(newMode, newGW, "", "", nil, backupSwitches{}); err == nil {
 		t.Fatal("restoreConfig should have returned the Save error")
 	}
 	if s.cfg.RoutingMode != beforeMode || s.cfg.Gateway != beforeGW {
@@ -441,6 +441,15 @@ func TestBackupOfAnUnfinishedProfileIsRestored(t *testing.T) {
 	if err := s.store.UpsertGroup(model.Group{ID: "unfinished", Name: "U", Type: model.GroupURLTest, Members: []string{"deleted-elsewhere"}}); err != nil {
 		t.Fatal(err)
 	}
+	// Next to it a list whose exit was switched off since: the store takes that while the profile is
+	// unfinished anyway, and a router whose own profile is in order refused the whole backup over it.
+	id := s.store.Profile().Endpoints[0].ID
+	if err := s.store.UpsertRoutingList(model.RoutingList{ID: "l", Name: "L", Manual: []string{"a.example"}, Outbound: id, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.store.UpsertEndpoint(func() model.Endpoint { e := s.store.Profile().Endpoints[0]; e.Enabled = false; return e }()); err != nil {
+		t.Fatal(err)
+	}
 	body, _ := json.Marshal(s.buildBackupBundle())
 	whole, _ := json.Marshal(s.store.Profile())
 	for path, req := range map[string][]byte{"/api/backup/restore": body, "/api/profile": whole} {
@@ -451,7 +460,7 @@ func TestBackupOfAnUnfinishedProfileIsRestored(t *testing.T) {
 		}
 		w := opshandlers_post(h, path, string(req))
 		p := srvB.store.Profile()
-		if g := p.GroupByID("unfinished"); w.Code != http.StatusOK || g == nil || len(g.Members) != 1 || len(p.Endpoints) != 1 {
+		if g := p.GroupByID("unfinished"); w.Code != http.StatusOK || g == nil || len(g.Members) != 1 || len(p.Endpoints) != 1 || p.Endpoints[0].Enabled || len(p.RoutingLists) != 1 {
 			t.Errorf("%s = %d %s, group %+v, %d connections", path, w.Code, w.Body.String(), g, len(p.Endpoints))
 		}
 	}

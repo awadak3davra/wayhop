@@ -7,7 +7,7 @@
 [English](../README.md) · [Русский](../README.ru.md) · [Українська](README.uk.md) · [Беларуская](README.be.md) · [Deutsch](README.de.md) · **Español** · [Français](README.fr.md) · [Português](README.pt.md) · [Türkçe](README.tr.md) · [فارسی](README.fa.md) · [简体中文](README.zh-CN.md)
 
 [![Licencia: MIT](https://img.shields.io/badge/license-MIT-22a06b?style=flat-square)](../LICENSE)
-[![Versión](https://img.shields.io/badge/release-v0.6.7-0097dc?style=flat-square)](../../../releases/latest)
+[![Versión](https://img.shields.io/badge/release-v0.6.8-0097dc?style=flat-square)](../../../releases/latest)
 [![Go](https://img.shields.io/badge/go-1.25+-00ADD8?style=flat-square&logo=go&logoColor=white)](../go.mod)
 [![Plataformas](https://img.shields.io/badge/router-OpenWrt%20%C2%B7%20Keenetic%20%C2%B7%20Entware-151c28?style=flat-square)](#plataformas-y-cpu-compatibles)
 [![Arquitecturas](https://img.shields.io/badge/arch-mipsle%20%C2%B7%20mips%20%C2%B7%20arm%20%C2%B7%20arm64%20%C2%B7%20amd64-555?style=flat-square)](#plataformas-y-cpu-compatibles)
@@ -356,7 +356,7 @@ de WayHop; un `sing-box` ajeno no se toca nunca.
 La página **Componentes** también puede actualizar el propio WayHop desde el panel, con una
 comprobación automática opcional. Solo instala una versión si lleva la firma del responsable del
 proyecto, en cualquier router. Las instalaciones hechas desde el repositorio de paquetes pueden usar
-en su lugar `opkg upgrade wayhop` (o `apk add -u wayhop` en OpenWrt 25.12+).
+en su lugar `opkg upgrade wayhop` (o `apk upgrade wayhop` en OpenWrt 25.12+).
 
 Después de actualizar, abra **Revisar y aplicar** y aplique una vez: hasta entonces, el router
 conserva las reglas que creó la versión anterior. Lo que ha cambiado está en el [registro de
@@ -468,7 +468,7 @@ el tráfico:
 
 | Modo | Tráfico general de la LAN | Qué se separa | Necesita |
 |---|---|---|---|
-| `mixed` *(predeterminado)* | no se intercepta; solo las aplicaciones configuradas con el proxy SOCKS/HTTP local | nada | nada |
+| `mixed` | no se intercepta; solo las aplicaciones configuradas con el proxy SOCKS/HTTP local | nada | nada |
 | `tun` | todo a través del TUN de sing-box | dominio o IP | sing-box |
 | `hybrid` | a través del TUN | IP/CIDR separados en el kernel, más los dominios que el TUN detecta | sing-box + plano del kernel |
 | `fast` | permanece en la ruta rápida del kernel | IP/CIDR separados en el kernel, más los dominios que resuelve el `dnsmasq` del router | plano del kernel |
@@ -476,7 +476,8 @@ el tráfico:
 `fast` no tiene un TUN que lo capture todo: justo por eso es rápido, y justo ese es su precio. Sin
 un TUN que lea el SNI, un nombre se reconoce cuando lo resuelve el `dnsmasq` del router
 (`dnsmasq-full` en OpenWrt, el `dnsmasq` de Entware en KeeneticOS), así que se pasa por alto un
-nombre que una aplicación consulte por su propio DNS cifrado. El modo se elige en Ajustes y surte
+nombre que una aplicación consulte por su propio DNS cifrado. En un router nuevo la primera
+revisión elige `fast` o `hybrid`, según lo que admita el router; otro modo se elige en Ajustes y surte
 efecto la próxima vez que aplique; un modo que el router no puede llevar a cabo se rechaza en lugar
 de guardarse.
 
@@ -562,6 +563,16 @@ enrutamiento y la suscripción, recibir un archivo de copia de seguridad, reinic
 una actualización. Aplicar, reiniciar, actualizar y enviar una copia de seguridad piden antes
 confirmación, con un botón que caduca; actualizar las listas solo deja preparado el contenido nuevo
 hasta la próxima vez que aplique.
+
+**Configurar WayHop desde el chat.** Un propietario puede enviar al bot un archivo `.conf`, un enlace de
+conexión, la dirección de una suscripción o una foto de un código QR. El bot muestra lo que hay dentro sin
+las claves, borra el mensaje que las contenía y añade la conexión cuando pulsas el botón. `/setup` lleva
+paso a paso de un router vacío a uno que funciona; `/settings` abre las conexiones, listas, grupos, DNS y
+componentes; a «¿Por qué no se abre youtube.com?» responde con la causa y ofrece una solución. Los cambios
+esperan a que los apliques, como en el panel. Define en el panel un **PIN para los cambios**: borrar,
+debilitar la protección y enviar una copia de seguridad lo piden siempre. La contraseña, HTTPS, el token
+del bot y sus chats solo se cambian en el panel. Para dejar al bot solo el estado y el mantenimiento,
+desmarca **Los propietarios pueden cambiar los ajustes**.
 
 `/speed` compara la línea del proveedor con la ruta que el sitio de la prueba toma a través de
 WayHop, o con un túnel WireGuard o AmneziaWG concreto desde su tarjeta, vinculando la prueba a ese
@@ -659,7 +670,7 @@ Una sola arquitectura, a mano:
 
 ```sh
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath \
-  -ldflags "-s -w -X wayhop/internal/version.Version=0.6.7" \
+  -ldflags "-s -w -X wayhop/internal/version.Version=0.6.8" \
   -o wayhop-arm64 ./cmd/wayhop
 ```
 
@@ -687,6 +698,9 @@ Las incidencias y las pull requests son bienvenidas. La base no depende de ning�
 uno afecta a `model` → `importer` → `generator` → `exporter`, y la validación sigue siendo genérica.
 
 **Informar de problemas.** Los errores y las preguntas van en las [incidencias](../../../issues).
+Adjunte el archivo de **Diagnóstico → Informar de un problema**: contiene el router y su firmware, qué no
+funciona y el final del registro, con las claves, los enlaces, las direcciones públicas y los nombres de
+sitios sustituidos.
 Para todo lo que afecte a la seguridad (una forma de entrar sin pasar por el inicio de sesión, una
 fuga de tráfico que debía ir por un túnel, cualquier cosa relacionada con las claves que guarda el
 panel), abra un [aviso de seguridad](../../../security/advisories/new) en lugar de una incidencia

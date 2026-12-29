@@ -23,6 +23,7 @@ import (
 	"wayhop/internal/pbr"
 	"wayhop/internal/platform"
 	"wayhop/internal/store"
+	"wayhop/internal/util"
 	"wayhop/internal/writebehind"
 )
 
@@ -134,7 +135,7 @@ func autoFastestTargetPool(rl model.RoutingList) []string {
 				continue
 			}
 			if len(domains) < 2 {
-				d := strings.TrimPrefix(strings.TrimPrefix(v, "*."), ".")
+				d := strings.TrimPrefix(strings.TrimPrefix(util.DNSName(v), "*."), ".")
 				if strings.Contains(d, ".") && !strings.ContainsAny(d, ":/ *") {
 					domains = append(domains, d)
 				}
@@ -836,11 +837,11 @@ func (s *Server) fastestSupported() (bool, string) {
 	return true, ""
 }
 
-// fastestNamesNote says, for a plane that does not carry names (OpenWrt's nft plane: sets hold
-// addresses, and a list's names are matched by the proxy core), what the choice covers there. "" on
-// KeeneticOS, whose dnsmasq fills the list's own set from its names.
+// fastestNamesNote says, for a plane that does not carry names (OpenWrt's hybrid mode: sets hold
+// addresses, and a list's names are matched by the proxy core), what the choice covers there. "" where
+// dnsmasq fills the list's own set from its names: on KeeneticOS and in the fast mode.
 func (s *Server) fastestNamesNote() string {
-	if s.config().Demo || s.detectedPlatform() == platform.Keenetic {
+	if s.config().Demo || s.detectedPlatform() == platform.Keenetic || s.routingMode(s.config()) == "fast" {
 		return ""
 	}
 	return "On this router the choice steers the list's addresses (IP and CIDR entries). Names in the list are matched by the proxy core and keep the first tunnel."
@@ -851,8 +852,8 @@ func (s *Server) fastestNamesNote() string {
 // pointed at, and the rest, which live inside the proxy core and are never chosen between.
 func kernelLinkedCandidates(p *model.Profile, rl model.RoutingList, devices map[string]string) (linked, unlinked []string) {
 	for _, id := range model.ListCandidates(p, rl) {
-		// devices: the router's own (KeeneticOS), so a plain WireGuard NDM creates counts as the
-		// kernel link Apply routes through (pbr.KernelDevice); nil elsewhere.
+		// devices: the router's own, so a plain WireGuard it creates counts as the kernel link Apply
+		// routes through (pbr.KernelDevice).
 		if e := p.EndpointByID(id); e != nil && e.Enabled && pbr.KernelDevice(e, devices) != "" {
 			linked = append(linked, id)
 		} else {
@@ -1081,7 +1082,7 @@ func (s *Server) handleFastestLists(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"supported": supported, "reason": why, "max": model.MaxFastestLists, "lists": lists,
 		// note: what the choice covers on a plane that does not carry names; linked: the tunnels a
 		// list's table can be pointed at (the editor needs two of them among a list's tunnels).
-		"note": s.fastestNamesNote(), "linked": kernelLinkedEndpoints(&p, s.config().Demo, s.appliedKernelDevices())})
+		"note": s.fastestNamesNote(), "linked": kernelLinkedEndpoints(&p, s.config().Demo, s.reviewKernelDevices(s.config(), &p))})
 }
 
 // fastestDetail is GET /api/lists/{id}/fastest.
@@ -1309,11 +1310,7 @@ func (s *Server) fastestFindings(prof *model.Profile) []PlanFinding {
 				Detail: why,
 			})
 		}
-		var devices map[string]string
-		if s.detectedPlatform() == platform.Keenetic {
-			devices = s.reviewKeeneticDevices(prof)
-		}
-		linked, unlinked := kernelLinkedCandidates(prof, rl, devices)
+		linked, unlinked := kernelLinkedCandidates(prof, rl, s.reviewKernelDevices(s.config(), prof))
 		switch {
 		case !supported:
 		case len(linked) < 2:

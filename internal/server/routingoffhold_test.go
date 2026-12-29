@@ -241,6 +241,26 @@ func TestOpenWrtRoutingOffKeepsTheGuard(t *testing.T) {
 		t.Fatalf("the boot copy is not the off guard (%v):\n%s", err, boot)
 	}
 
+	// A Test undone with nothing to go back to: the kill switch that a lost record left closed stays closed,
+	// and a router nothing ran on is left as it was.
+	for _, lost := range []bool{true, false} {
+		runner.calls, runner.stdin = nil, nil
+		s.applyState.mu.Lock()
+		s.applyState.rec, s.applyState.loaded = applyStateRecord{RecordLost: lost}, true
+		s.applyState.mu.Unlock()
+		full := killSwitched.Materialization.Kernel.Plan.RenderNftGuard()
+		if err := os.WriteFile(ksBootGuardFile, []byte(full), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.rollbackTo(context.Background(), ops, nil, &killSwitched.Materialization); err != nil {
+			t.Fatal(err)
+		}
+		boot, _ := os.ReadFile(ksBootGuardFile)
+		if held := !slices.Contains(runner.calls, dropGuard); held != lost || strings.Contains(string(boot), "149.154.160.0/20") != lost || strings.Contains(string(boot), blocked) {
+			t.Fatalf("record lost %v: guard held %v, boot copy %q", lost, held, boot)
+		}
+	}
+
 	// No kill switch (an ordinary block list only): the guard and its boot copy go.
 	runner.calls, runner.stdin = nil, nil
 	held, err = removeRouting(context.Background(), ops, rev(false))

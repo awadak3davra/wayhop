@@ -32,7 +32,11 @@ type menus struct {
 // chatMenu is a role's menu in a language. The default menu, for every chat without its own, is a
 // viewer's; an alerts-only chat keeps it, since every command there gets the same answer.
 func chatMenu(lang, role string) []Command {
-	names := []string{"status", "exits", "events", "summary", "route", "devices"}
+	names := []string{"status"}
+	if role == roleOwner {
+		names = append(names, "settings", "add")
+	}
+	names = append(names, "exits", "events", "summary", "route", "fix", "devices")
 	if role == roleOwner {
 		names = append(names, "speed")
 	}
@@ -56,6 +60,7 @@ func (b *Bot) menuLoop(ctx context.Context) {
 	defer t.Stop()
 	for {
 		b.menuOnce(ctx)
+		b.guard("messages to delete", func() { b.expireOnce(ctx) })
 		select {
 		case <-ctx.Done():
 			return

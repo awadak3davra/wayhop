@@ -259,3 +259,17 @@ func TestInstallFloorReachesThePage(t *testing.T) {
 		t.Errorf("battery still says %q just under the floor the page warns at", summary)
 	}
 }
+
+// "Attach a USB disk" is said only where a disk could be attached.
+func TestStorageAdviceKnowsARouterWithoutUSB(t *testing.T) {
+	bus := t.TempDir()
+	if !noUSB(bus) {
+		t.Error("a kernel without a USB bus must say so")
+	}
+	if err := os.Mkdir(filepath.Join(bus, "usb"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if noUSB(bus) || noUSB(filepath.Join(bus, "gone")) {
+		t.Error("a USB bus, or a directory nobody can read, is not a router without USB")
+	}
+}

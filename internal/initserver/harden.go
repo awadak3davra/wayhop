@@ -26,10 +26,13 @@ mkdir -p "$HOME_DIR/.ssh"; chmod 700 "$HOME_DIR/.ssh"
 TMPD=$(mktemp -d); trap 'rm -rf "$TMPD"' EXIT INT TERM
 KF="$TMPD/key"
 ssh-keygen -t ed25519 -N '' -C 'wayhop-managed' -f "$KF" >/dev/null
-touch "$HOME_DIR/.ssh/authorized_keys"
-cat "$KF.pub" >> "$HOME_DIR/.ssh/authorized_keys"
-sort -u "$HOME_DIR/.ssh/authorized_keys" -o "$HOME_DIR/.ssh/authorized_keys"
-chmod 600 "$HOME_DIR/.ssh/authorized_keys"
+AK="$HOME_DIR/.ssh/authorized_keys"
+touch "$AK"
+# Only added to: the file is what lets everyone else in, and a rewrite a full disk cuts short would lock them
+# out. A last line without an end would take the new key into its comment.
+[ -z "$(tail -c 1 "$AK")" ] || echo >> "$AK"
+cat "$KF.pub" >> "$AK"
+chmod 600 "$AK"
 chown -R "$TARGET_USER" "$HOME_DIR/.ssh" 2>/dev/null || true
 echo "WR_SSH_PUB=$(cat "$KF.pub")"
 echo "WR_SSH_KEY_B64=$(base64 -w0 < "$KF" 2>/dev/null || base64 < "$KF" | tr -d '\n')"

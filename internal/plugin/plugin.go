@@ -177,7 +177,7 @@ func normalizeWGKey(s string) string {
 
 // awgConfig is e as its .conf states it, server names and all: Sync compares it to tell a changed connection.
 func awgConfig(e model.Endpoint) string {
-	return awgConfText(e, awgPeers(e), func(p awgPeer) string { return confLine(p.host) + ":" + strconv.Itoa(p.port) })
+	return awgConfText(e, awgPeers(e), func(p awgPeer) string { return net.JoinHostPort(confLine(p.host), strconv.Itoa(p.port)) })
 }
 
 func awgConfText(e model.Endpoint, peers []awgPeer, endpoint func(awgPeer) string) string {

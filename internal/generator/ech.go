@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"wayhop/internal/model"
+	"wayhop/internal/util"
 )
 
 // Encrypted Client Hello (sing-box outbound tls.ech).
@@ -319,7 +320,7 @@ func dnsRuleTakes(p *model.Profile, r *model.DNSRule, name, qtype, number string
 	}
 	name = strings.ToLower(strings.TrimSuffix(name, "."))
 	suffix := func(s string) bool {
-		s = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(s), "."))
+		s = util.DNSName(s)
 		if strings.HasPrefix(s, ".") {
 			return s != "." && strings.HasSuffix(name, s)
 		}
@@ -328,7 +329,7 @@ func dnsRuleTakes(p *model.Profile, r *model.DNSRule, name, qtype, number string
 	named := false // the rule has a name matcher at all
 	for _, s := range r.Domain {
 		named = named || strings.TrimSpace(s) != ""
-		if s = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(s), ".")); s != "" && s == name {
+		if s = util.DNSName(s); s != "" && s == name {
 			return true
 		}
 	}

@@ -27,6 +27,7 @@ import (
 	"wayhop/internal/core"
 	"wayhop/internal/health"
 	"wayhop/internal/logring"
+	"wayhop/internal/model"
 	"wayhop/internal/platform"
 	"wayhop/internal/ramdir"
 	"wayhop/internal/server"
@@ -243,7 +244,8 @@ func main() {
 		cacheEvery = 24 * time.Hour
 	}
 	profilePath := filepath.Join(filepath.Dir(*configPath), "profile.json")
-	st, err := store.OpenWith(profilePath, store.Options{CacheFlushEvery: cacheEvery, CacheDebounce: time.Minute})
+	st, err := store.OpenWith(profilePath, store.Options{CacheFlushEvery: cacheEvery, CacheDebounce: time.Minute,
+		Applied: func() (*model.Profile, int64) { return server.AppliedProfile(filepath.Dir(*configPath)) }})
 	if err != nil {
 		log.Fatalf("store: %v", err)
 	}
@@ -371,6 +373,9 @@ func main() {
 	// write a handler makes during the drain.
 	srv.SaveFastDNSCache(context.Background())
 	writebehind.FlushAll()
+	// Well within the 20 s the init script gives. Returns at once when dnsmasq is not being replaced.
+	srv.AwaitDNSSwap(12 * time.Second)
+	srv.StopRouterDNS()
 	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = httpSrv.Shutdown(shutCtx)
@@ -502,10 +507,11 @@ func runRecovered(ctx context.Context, name string, loop func(context.Context)) 
 // runClashTraffic keeps the Clash /traffic stream connected, retrying on failure.
 //
 // The Clash API only exists while sing-box is running, so a failure here is
-// normally just "no engine up yet" — the expected idle state, not a fault. We
-// log the first drop, then stay quiet while retrying so we don't flood the
-// router log (logread) every few seconds when nothing is applied. The next
-// drop is logged again only after a stream that actually stayed connected.
+// normally just "no engine up yet" — the expected idle state, not a fault, and
+// nothing is logged while the core is down: on a router that needs no sing-box the
+// line read as a broken one. With the core up we log the first drop, then stay quiet
+// while retrying so we don't flood the router log (logread) every few seconds. The
+// next drop is logged again only after a stream that actually stayed connected.
 // While the core is down (coreRunning false) the retries back off to trafficRetryMax, and the
 // first poll that sees the core up cuts the wait short.
 func runClashTraffic(ctx context.Context, cl *clash.Client, hub *traffic.Hub, coreRunning func() bool) {
@@ -526,9 +532,8 @@ func runClashTraffic(ctx context.Context, cl *clash.Client, hub *traffic.Hub, co
 		}
 		running := coreRunning()
 		delay = nextTrafficRetry(delay, running)
-		if !loggedDown {
-			log.Printf("clash traffic stream unavailable (%v); retrying every %s while the core runs, backing off to %s while it is down",
-				err, trafficRetryMin, trafficRetryMax)
+		if running && !loggedDown {
+			log.Printf("sing-box traffic stream unavailable (%v); retrying every %s", err, trafficRetryMin)
 			loggedDown = true
 		}
 		waitTrafficRetry(ctx, delay, running, coreRunning, trafficCorePoll)

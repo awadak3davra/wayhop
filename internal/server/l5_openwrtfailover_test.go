@@ -33,9 +33,9 @@ func TestListFailoverIsNotKeeneticShaped(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read listfailover.go: %v", err)
 	}
-	start := strings.Index(string(src), "func (s *Server) listFailoverTick(")
+	start := strings.Index(string(src), "func (s *Server) listFailoverPass(")
 	if start < 0 {
-		t.Fatal("listFailoverTick is gone — this gate is about its precondition")
+		t.Fatal("listFailoverPass is gone — this gate is about its precondition")
 	}
 	// The end marker is the closing brace at column 0. An earlier version looked for the next
 	// "newline + // listFailover" comment — which matches a comment INSIDE the function
@@ -45,7 +45,7 @@ func TestListFailoverIsNotKeeneticShaped(t *testing.T) {
 	rest := string(src)[start:]
 	end := strings.Index(rest, "\n}\n")
 	if end < 0 {
-		t.Fatal("listFailoverTick has no closing brace at column 0")
+		t.Fatal("listFailoverPass has no closing brace at column 0")
 	}
 	body := rest[:end]
 	if !strings.Contains(body, "iprouteAvailable()") {

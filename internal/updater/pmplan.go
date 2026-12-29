@@ -74,6 +74,9 @@ type PMPlan struct {
 	// block (the simulation that could not preview the effect) lands after the argv is built and does
 	// not clear it. Never read one field alone; Runnable() below is the only safe test.
 	Blocked string `json:"blocked,omitempty"`
+	// RefreshFirst: blocked only because the package lists do not name the package, and nobody has
+	// refreshed them lately. OpenWrt loses them with every boot. Refresh, then ask for the plan again.
+	RefreshFirst bool `json:"refresh_first,omitempty"`
 }
 
 // Runnable reports whether the plan may proceed.
@@ -176,6 +179,7 @@ func (u *Updater) PlanPM(ctx context.Context, e Engine, action PlanAction, versi
 		cands, cerr := u.pm.Candidates(ctx, pkg)
 		if !p.check("the feed could be listed", cerr == nil,
 			fmt.Sprintf("could not ask %s what it offers for %s", u.pm.Kind, pkg)) {
+			p.RefreshFirst = e.Packaged && errors.Is(cerr, pm.ErrNoLists)
 			return p
 		}
 		if len(cands) == 0 {
@@ -197,6 +201,7 @@ func (u *Updater) PlanPM(ctx context.Context, e Engine, action PlanAction, versi
 			// already call it plainly and then proceed.
 			p.check("the feed has this package", false,
 				fmt.Sprintf("%s has no package called %q and nothing provides it, so there is nothing to install under that name", u.pm.Kind, pkg))
+			p.RefreshFirst = e.Packaged && !u.ListsFresh()
 			return p
 		}
 	} else {
@@ -252,9 +257,14 @@ func (u *Updater) PlanPM(ctx context.Context, e Engine, action PlanAction, versi
 			// upgrade — has something to reclaim. A fresh install reclaims nothing, which is why it can
 			// never plan the two-command path however full the router is.
 			installedVer, _ := u.pm.InstalledPackageVersion(ctx, pkg)
-			u.planWrite(ctx, &p, pkg, path, installedVer, target, u.pm.UpgradeArgv(pkg), u.pm.InstallArgv(pkg))
+			up := u.pm.UpgradeSteps(pkg)
+			if len(up) > 1 {
+				p.noteOK("the package may move to a new build", fmt.Sprintf(
+					"%s keeps %s at the file or version it was installed as; the first command lifts that", u.pm.Kind, pkg))
+			}
+			u.planWrite(ctx, &p, pkg, path, installedVer, target, up, u.pm.InstallArgv(pkg))
 		} else {
-			u.planWrite(ctx, &p, pkg, path, "", target, u.pm.InstallArgv(pkg), u.pm.InstallArgv(pkg))
+			u.planWrite(ctx, &p, pkg, path, "", target, [][]string{u.pm.InstallArgv(pkg)}, u.pm.InstallArgv(pkg))
 		}
 	case PlanRemove:
 		if rm := u.pm.RemoveArgv(pkg); len(rm) > 0 {
@@ -292,7 +302,7 @@ func (u *Updater) PlanPM(ctx context.Context, e Engine, action PlanAction, versi
 		// magnitude as a newer one — so it gets the same assessment and the same two-step path when the
 		// only room for it is the room the current build occupies.
 		pinned := u.pm.InstallVersionArgv(pkg, version)
-		u.planWrite(ctx, &p, pkg, path, installedVer, version, pinned, pinned)
+		u.planWrite(ctx, &p, pkg, path, installedVer, version, [][]string{pinned}, pinned)
 	default:
 		p.check("action is known", false, fmt.Sprintf("unknown action %q", action))
 		return p
@@ -314,7 +324,10 @@ func (u *Updater) PlanPM(ctx context.Context, e Engine, action PlanAction, versi
 	// it could not run.
 	if p.Runnable() {
 		if out, serr := u.pm.Simulate(ctx, p.Argv); serr == nil {
-			p.Effect = strings.TrimSpace(out)
+			// Of a kept package the first command changes nothing yet, and "nothing" is not what the plan does.
+			if len(p.Steps) < 2 || p.DeletesInstalled() {
+				p.Effect = strings.TrimSpace(out)
+			}
 			p.Collateral = pm.CollateralPackages(u.pm.Kind, out, p.Package)
 		} else {
 			p.check("the effect could be previewed", false,

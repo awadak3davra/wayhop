@@ -57,6 +57,9 @@ type Options struct {
 	// CacheDebounce coalesces a burst of cache changes into one write (ignored when CacheFlushEvery
 	// is 0).
 	CacheDebounce time.Duration
+	// Applied returns the profile the router last applied and when, nil when there is none. It takes the
+	// place of a profile.json that is missing, empty or damaged.
+	Applied func() (*model.Profile, int64)
 }
 
 // hasFeedCache reports whether a list carries any system-managed feed state.

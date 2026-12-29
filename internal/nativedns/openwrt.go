@@ -2,6 +2,7 @@ package nativedns
 
 import (
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 )
@@ -134,9 +135,15 @@ func ReadUCI(httpsDNSProxy, dhcp string) NativeDNS {
 				if dohRefs[host+"#"+port] { // dnsmasq's ref to a DoH proxy already captured
 					continue
 				}
+				// A forward to a program on this router (WayHop's own resolver among them) leaves nothing on
+				// the provider's line by itself, as ReadDnsmasqD reads it on KeeneticOS.
+				kind := KindPlain
+				if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() && atoiSafe(port) > 0 {
+					kind = KindLocal
+				}
 				nd.Resolvers = append(nd.Resolvers, NativeResolver{
-					Kind: KindPlain, Address: host, Port: atoiSafe(port),
-					Tier: tierForKind(KindPlain), Source: "dnsmasq.server",
+					Kind: kind, Address: host, Port: atoiSafe(port),
+					Tier: tierForKind(kind), Source: "dnsmasq.server",
 				})
 			}
 		}

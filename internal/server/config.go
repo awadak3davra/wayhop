@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -20,6 +21,7 @@ import (
 	"wayhop/internal/binstore"
 	"wayhop/internal/config"
 	"wayhop/internal/generator"
+	"wayhop/internal/model"
 )
 
 // config returns a value snapshot of the live config taken under cfgMu. ALL
@@ -160,7 +162,7 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 // in the page's metadata) is still absent from a complete payload, so it still reports honestly that
 // it cannot be judged, instead of being silently compared against "".
 func (s *Server) handleConfigDefaults(w http.ResponseWriter, r *http.Request) {
-	d := config.Default()
+	d := config.DefaultAt(s.cfg.Path())
 	d.Clash.Secret = ""
 	d.Watchdog.NotifyURL = ""
 	w.Header().Set("Cache-Control", "no-store")
@@ -284,6 +286,22 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "this panel has no password: set one first, or anyone on the internet could control your router")
 		return
 	}
+	if in.Updater.SelfRepo != old.Updater.SelfRepo {
+		in.Updater.SelfRepo = githubRepo(in.Updater.SelfRepo)
+		if in.Updater.SelfRepo != "" && !repoName.MatchString(in.Updater.SelfRepo) {
+			writeErr(w, http.StatusBadRequest, "updater.self_repo: enter a GitHub repository as owner/name")
+			return
+		}
+	}
+	if in.RuleSetDetour != old.RuleSetDetour {
+		in.RuleSetDetour = strings.TrimSpace(in.RuleSetDetour)
+		if d := in.RuleSetDetour; d != "" && d != model.OutboundDirect && s.store != nil {
+			if p := s.store.Profile(); p.EndpointByID(d) == nil && p.GroupByID(d) == nil {
+				writeErr(w, http.StatusBadRequest, fmt.Sprintf("rule_set_detour: there is no connection or exit group %q", d))
+				return
+			}
+		}
+	}
 	if why := changedPathProblem(old, *in); why != "" {
 		writeErr(w, http.StatusBadRequest, why)
 		return
@@ -296,6 +314,10 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, why)
 		return
 	}
+	if in.GatewayAddr != old.GatewayAddr && !usableTunAddress(in.GatewayAddr, old.GatewayAddr) {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("gateway_address: %s cannot be the address of WayHop's own interface: use a private IPv4 address outside this router's networks with two free ones after it, such as %s", in.GatewayAddr, generator.DefaultTunAddr))
+		return
+	}
 	if why := s.takenListenProblem(old, *in); why != "" {
 		writeErr(w, http.StatusBadRequest, why)
 		return
@@ -303,7 +325,8 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 	// The fail-safe pings this after every Apply: a target that cannot be pinged ("exa mple") never
 	// answers, so every Apply was rolled back, and with auto-reboot on the router rebooted. Only a
 	// change is examined, as for the paths: a stored one never blocks other saves.
-	if t := in.FailSafe.Target; t != old.FailSafe.Target && t != "" && (!plausibleServer(t) || strings.ContainsRune(t, ':') && net.ParseIP(t) == nil) {
+	// Nor does the ping run for one it takes for an option of its own ("-c5"): no Apply was then guarded.
+	if t := in.FailSafe.Target; t != old.FailSafe.Target && t != "" && (!plausibleServer(t) || t[0] == '-' || strings.ContainsRune(t, ':') && net.ParseIP(t) == nil) {
 		writeErr(w, http.StatusBadRequest, "failsafe target: enter a valid host or IP address")
 		return
 	}
@@ -341,6 +364,9 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		writeErr(w, http.StatusInternalServerError, "save failed: "+err.Error())
 		return
+	}
+	if in.NativeFirewallZone != old.NativeFirewallZone || in.SingBox.Bin != old.SingBox.Bin {
+		s.switchOnHeld(r.Context(), true) // who runs the tunnels changed: what waited for that goes on
 	}
 	// rev is what the page's next save sends: its own save moved the revision on.
 	resp := map[string]any{"saved": true, "restart_needed": restartNeeded(old, *in), "rev": rev}
@@ -381,6 +407,18 @@ func choosesRootProgram(old, in config.Config) string {
 		return "core_override"
 	}
 	return ""
+}
+
+// repoName is GitHub's owner/name; it goes into the address the update is read from.
+var repoName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_-][A-Za-z0-9._-]*$`)
+
+// githubRepo reads owner/name out of a repository's address as the browser shows it.
+func githubRepo(v string) string {
+	v = strings.TrimSpace(v)
+	for _, p := range []string{"https://", "http://", "www.", "github.com/"} {
+		v = strings.TrimPrefix(v, p)
+	}
+	return strings.TrimSuffix(strings.TrimSuffix(v, "/"), ".git")
 }
 
 // changedPathProblem says why a path a Settings save CHANGES cannot be taken, or "". The daemon
@@ -838,6 +876,10 @@ func (s *Server) handleConfigImport(w http.ResponseWriter, r *http.Request) {
 	}
 	old := s.config()
 	secretsKept := unredactImport(&in, old)
+	subs := fileSubs{Subscription: in.Subscription, MoreSubscriptions: in.MoreSubscriptions}
+	if subs.linksMasked() {
+		secretsKept = append(secretsKept, "subscription.url")
+	}
 	// Subscription is never applied (see applyConfigFields), so its sentinel is moot - except the
 	// two HWIDs, which the provider knows this router by: a router restored after a reflash with a
 	// new one would take another device slot. Checked here, before anything is saved. Nor is the
@@ -863,11 +905,15 @@ func (s *Server) handleConfigImport(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.persistConfigThen(&in, func(live *config.Config) {
 		live.Subscription.HWID, live.Subscription.GeneratedHWID = hwid, genHWID
+		restoreSwitches(live, switchesOf(in))
 	}); err != nil {
 		writeErr(w, http.StatusInternalServerError, "save failed: "+err.Error())
 		return
 	}
 	out := map[string]any{"saved": true, "restart_needed": restartNeeded(old, in)}
+	if links := subs.offered(s.config()); len(links) > 0 {
+		out["subscriptions_available"] = links // asked about, not taken: subrestore.go
+	}
 	if len(secretsKept) > 0 {
 		// Said, not silent (U-F2): the restored state is not the file's for these fields.
 		out["secrets_kept"] = secretsKept
@@ -940,6 +986,10 @@ func keepThisRouters(in *config.Config, old config.Config) []string {
 	in.SingBox = old.SingBox
 	note("backup.dir", in.Backup.Dir != old.Backup.Dir)
 	in.Backup.Dir = old.Backup.Dir
+	if in.GatewayAddr != old.GatewayAddr && !usableTunAddress(in.GatewayAddr, old.GatewayAddr) {
+		note("gateway_address", true) // free on the other router, inside a network of this one
+		in.GatewayAddr = old.GatewayAddr
+	}
 	note("demo", in.Demo != old.Demo)
 	in.Demo = old.Demo
 	// Not in an import at all (keepSavedBlocks), and said when the file has one and this router none: a
@@ -965,7 +1015,7 @@ func keepThisRouters(in *config.Config, old config.Config) []string {
 // no way back into the panel. Most changes need a restart.
 func (s *Server) handleConfigReset(w http.ResponseWriter, r *http.Request) {
 	old := s.config()
-	def := config.Default()
+	def := config.DefaultAt(old.Path())
 	def.Listen = old.Listen
 	def.Ports.UI = old.Ports.UI
 	def.AllowedHosts = old.AllowedHosts
@@ -979,6 +1029,11 @@ func (s *Server) handleConfigReset(w http.ResponseWriter, r *http.Request) {
 	def.Gateway = old.Gateway
 	if probe := (config.Config{RoutingMode: old.RoutingMode}); probe.RoutingModeKnown() {
 		def.RoutingMode = old.RoutingMode
+	}
+	// So does the firewall zone the router's own tunnels are in: without it the next Apply hands them to
+	// sing-box, which such a router may not have.
+	if probe := (config.Config{NativeFirewallZone: old.NativeFirewallZone}); probe.NativeFirewallZoneValid() {
+		def.NativeFirewallZone = old.NativeFirewallZone
 	}
 	def.Subscription = old.Subscription // moot (Subscription not copied) but explicit
 	// A process started with -demo stays a demo: the reset turned demo off in memory, /api/config

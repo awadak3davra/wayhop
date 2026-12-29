@@ -10,6 +10,7 @@ import (
 	"wayhop/internal/model"
 	"wayhop/internal/server"
 	"wayhop/internal/updatetx"
+	"wayhop/internal/version"
 )
 
 // runTool handles non-daemon CLI subcommands used for quick testing:
@@ -41,6 +42,10 @@ func runTool(args []string) error {
 			return fmt.Errorf("usage: wayhop apply-state-v2 <path to apply-state.json>")
 		}
 		return server.WriteLegacyApplyState(args[1])
+
+	case "licenses":
+		fmt.Print(version.ThirdParty)
+		return nil
 
 	case "import":
 		if len(args) < 2 {

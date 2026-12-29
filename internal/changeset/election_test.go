@@ -52,9 +52,21 @@ func TestFastestElectionModeWordDiffAndUndo(t *testing.T) {
 		ID: "media", Name: "Media", Outbound: "a", Enabled: true,
 		Fastest: &model.FastestPolicy{Enabled: true, Mode: model.ElectionMixed},
 	}}}
-	// FastestWord has no RoutingList context: an unset mode is named as the list's own default.
-	if got := FastestWord(base.RoutingLists[0].Fastest); !strings.Contains(got, "mode auto") {
-		t.Fatalf("empty fastest mode missing from review word: %q", got)
+	// A policy left at its defaults is one word; what differs from them is named, and any edit shows.
+	if got := FastestWord(base.RoutingLists[0].Fastest); got != "on" {
+		t.Fatalf("a plain tick reads as %q", got)
+	}
+	for word, f := range map[string]model.FastestPolicy{
+		"on":                                    {Enabled: true, IntervalSec: 60, SwitchDeltaMs: 30, SwitchDeltaPct: 20, MinDwellSec: 120, OnAllDown: "wan"},
+		"on; every 90 s":                        {Enabled: true, IntervalSec: 90},
+		"on; switch when 30 ms and 50 % faster": {Enabled: true, SwitchDeltaPct: 50},
+		"on; at least 300 s on a tunnel":        {Enabled: true, MinDwellSec: 300},
+		"on; all down: block":                   {Enabled: true, OnAllDown: "block"},
+		"off; pinned to a":                      {Pinned: "a"},
+	} {
+		if got := FastestWord(&f); got != word {
+			t.Errorf("%+v reads as %q, want %q", f, got, word)
+		}
 	}
 	if got := FastestWord(desired.RoutingLists[0].Fastest); !strings.Contains(got, "mode mixed") {
 		t.Fatalf("raw fastest mode missing from review word: %q", got)

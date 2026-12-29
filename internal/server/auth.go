@@ -430,11 +430,7 @@ func (manager *authManager) newSessionFor(w http.ResponseWriter, r *http.Request
 		manager.revokeRemembered(remember)
 		return authSession{}, errors.New("this browser was forgotten")
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name: sessionCookieName(r), Value: token, Path: "/", HttpOnly: true,
-		Secure: requestHTTPS(r), SameSite: http.SameSiteStrictMode,
-		MaxAge: int(authSessionAbsolute.Seconds()),
-	})
+	setCookie(w, r, sessionCookieName(r), token, "/", int(authSessionAbsolute.Seconds()))
 	return session, nil
 }
 
@@ -497,20 +493,24 @@ func sessionCookieName(r *http.Request) string {
 	return authSessionCookie
 }
 
+// setCookie is the only place that writes a cookie: no script reads it, no other site sends it, and one
+// given over HTTPS never travels without. Over plain HTTP, how a panel at home starts out, the
+// browser would drop a cookie marked so and nobody could sign in. A maxAge below 0 takes the cookie away.
+func setCookie(w http.ResponseWriter, r *http.Request, name, value, path string, maxAge int) {
+	http.SetCookie(w, &http.Cookie{Name: name, Value: value, Path: path, MaxAge: maxAge,
+		HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: requestHTTPS(r)})
+}
+
 func clearSessionCookie(w http.ResponseWriter, r *http.Request) {
-	http.SetCookie(w, &http.Cookie{
-		Name: sessionCookieName(r), Value: "", Path: "/", HttpOnly: true,
-		Secure: requestHTTPS(r), SameSite: http.SameSiteStrictMode,
-		MaxAge: -1,
-	})
+	setCookie(w, r, sessionCookieName(r), "", "/", -1)
 }
 
 // clearPlainCookie takes away, over HTTPS, a cookie the plain page of this host left (cookies are
 // scoped by host, not by scheme). It was Clear-Site-Data: "cookies", which browsers apply to the whole
 // registered domain: signing out of a panel at router.example.com signed the owner out of everything
 // else under example.com.
-func clearPlainCookie(w http.ResponseWriter, name, path string) {
-	http.SetCookie(w, &http.Cookie{Name: name, Path: path, HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: -1})
+func clearPlainCookie(w http.ResponseWriter, r *http.Request, name, path string) {
+	setCookie(w, r, name, "", path, -1)
 }
 
 func (manager *authManager) hashPassword(password string) (string, error) {
@@ -571,6 +571,17 @@ func constantTextEqual(left, right string) bool {
 	leftHash := sha256.Sum256([]byte(left))
 	rightHash := sha256.Sum256([]byte(right))
 	return subtle.ConstantTimeCompare(leftHash[:], rightHash[:]) == 1
+}
+
+// typedPassword is a password as it was meant. No stored one begins or ends with a space
+// (validNewCredential), and a phone's keyboard adds one after a suggestion, a copied line its line break:
+// refused as they were typed, five tries locked the owner out.
+func typedPassword(typed string) string { return strings.TrimSpace(typed) }
+
+// sameUsername reports whether typed is the stored name but for letter case and the spaces around it: a
+// phone starts a field with a capital letter. The name is no secret; the password decides.
+func sameUsername(typed, stored string) bool {
+	return constantTextEqual(strings.ToLower(strings.TrimSpace(typed)), strings.ToLower(stored))
 }
 
 // authClientIP is the client a sign-in attempt counts against: the peer, or with TrustProxyHeaders
@@ -926,7 +937,7 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 	}
 	if err == nil && request.Skip {
 		if saveErr := s.auth.save(config.Auth{Disabled: true, Tokens: s.auth.credentials().Tokens}); saveErr != nil {
-			writeAuthError(w, http.StatusServiceUnavailable, AuthCodeUnavailable, "the choice could not be persisted")
+			writeAuthError(w, http.StatusServiceUnavailable, AuthCodeUnavailable, "the choice could not be persisted: "+saveCause(saveErr))
 			return
 		}
 		writeJSON(w, http.StatusCreated, map[string]any{
@@ -936,6 +947,15 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.completeAuthSetup(w, r, request, err)
+}
+
+// saveCause is why the configuration was not stored ("read-only file system"), without the file it was:
+// the panel words a full disk and a read-only one apart, and setup is answered before anyone signed in.
+func saveCause(err error) string {
+	for next := errors.Unwrap(err); next != nil; next = errors.Unwrap(err) {
+		err = next
+	}
+	return err.Error()
 }
 
 // completeAuthSetup stores the first credential and signs the caller in. handleAuthSetup has already
@@ -951,7 +971,7 @@ func (s *Server) completeAuthSetup(w http.ResponseWriter, r *http.Request, reque
 		return
 	}
 	if err := s.auth.save(config.Auth{Username: request.Username, PasswordHash: record, Tokens: s.auth.credentials().Tokens}); err != nil {
-		writeAuthError(w, http.StatusServiceUnavailable, AuthCodeUnavailable, "credentials could not be persisted")
+		writeAuthError(w, http.StatusServiceUnavailable, AuthCodeUnavailable, "credentials could not be persisted: "+saveCause(err))
 		return
 	}
 	session, err := s.signIn(w, r, request.Username, request.Remember)
@@ -984,8 +1004,8 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	if record == "" || record == config.RedactedMark {
 		record = dummyPasswordRecord()
 	}
-	passwordOK := verifyPasswordRecord(request.Password, record)
-	usernameOK := constantTextEqual(request.Username, credentials.Username)
+	passwordOK := verifyPasswordRecord(typedPassword(request.Password), record)
+	usernameOK := sameUsername(request.Username, credentials.Username)
 	success := decodeErr == nil && passwordOK && usernameOK && s.auth.configured()
 	s.auth.recordLogin(ip, success)
 	if !success {
@@ -1069,7 +1089,7 @@ func (s *Server) handleAuthPassword(w http.ResponseWriter, r *http.Request) {
 	}
 	// Verified against the stored record with the same constant-time comparison the login uses, and
 	// the outcome is recorded on the same per-IP counter.
-	ok := verifyPasswordRecord(request.CurrentPassword, record) && s.auth.configured()
+	ok := verifyPasswordRecord(typedPassword(request.CurrentPassword), record) && s.auth.configured()
 	s.auth.recordLogin(ip, ok)
 	if !ok {
 		writeAuthError(w, http.StatusUnauthorized, AuthCodeInvalidCredential, "the current password is not correct")
@@ -1082,7 +1102,7 @@ func (s *Server) handleAuthPassword(w http.ResponseWriter, r *http.Request) {
 	}
 	// The API tokens stay: each is listed in Settings and is revoked there, one by one.
 	if err := s.auth.save(config.Auth{Username: principal, PasswordHash: next, Tokens: credentials.Tokens}); err != nil {
-		writeAuthError(w, http.StatusServiceUnavailable, AuthCodeUnavailable, "credentials could not be persisted")
+		writeAuthError(w, http.StatusServiceUnavailable, AuthCodeUnavailable, "credentials could not be persisted: "+saveCause(err))
 		return
 	}
 	// The remembered browsers go with the password too; this one is remembered again if it was.
@@ -1116,7 +1136,7 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 	setRememberCookie(w, r, "")
 	clearSessionCookie(w, r)
 	if requestHTTPS(r) { // its remembered sign-in goes in handleForgetThisBrowser, which gets that cookie
-		clearPlainCookie(w, authSessionCookie, "/")
+		clearPlainCookie(w, r, authSessionCookie, "/")
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"authenticated": false})
 }

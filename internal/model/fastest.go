@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"reflect"
 	"strconv"
 	"strings"
 	"unicode"
@@ -303,6 +304,10 @@ func NormalizeRoutingList(p *Profile, rl *RoutingList) {
 	}
 	if rl.Fastest != nil && rl.Fastest.Enabled && rl.Fastest.AllDown() != OnAllDownBlock && len(ListCandidates(p, *rl)) < 2 {
 		rl.Fastest.Enabled = false
+	}
+	// Ticked, saved and unticked again it says nothing: kept, it was a change to apply from "off" to "off".
+	if f := rl.Fastest; f != nil && reflect.DeepEqual(*f, FastestPolicy{Targets: f.Targets, Excluded: f.Excluded}) && len(f.Targets)+len(f.Excluded) == 0 {
+		rl.Fastest = nil
 	}
 }
 

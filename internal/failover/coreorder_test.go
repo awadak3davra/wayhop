@@ -315,3 +315,96 @@ func TestCoreOrderReorderInProcess(t *testing.T) {
 		t.Fatalf("reordered: %+v now=%q", evs, core.now["ord"])
 	}
 }
+
+func fastGroup() CoreGroup {
+	return CoreGroup{ID: "ord", Name: "Fastest", Policy: PolicyLatency, Members: []string{"a", "b", "c"}}
+}
+
+func (f fakeCoreHealth) at(id string, ms int) {
+	f[id] = MemberProbe{Known: true, Alive: true, LatencyMs: ms}
+}
+
+// A "fastest" group goes to the lowest delay that works, does not wait for members nobody has asked
+// yet, and stays where it is within the tolerance.
+func TestFastestTakesTheLowestDelayThatWorks(t *testing.T) {
+	h := fakeCoreHealth{}
+	core := &fakeCore{now: map[string]string{"ord": "a"}}
+	e := NewCoreElector()
+	tick := func(at int64) []CoreEvent { return e.Tick([]CoreGroup{fastGroup()}, h, core, at*sec) }
+	if evs := tick(1000); len(evs) != 0 || len(core.selects) != 0 {
+		t.Fatalf("nobody asked yet: %v %v", evs, core.selects)
+	}
+	h.fail("a")
+	h.fail("a")
+	if evs := tick(1001); len(evs) != 0 {
+		t.Fatalf("nothing known to work: %v", evs)
+	}
+	h.at("c", 90) // b has not been asked
+	if evs := tick(1002); len(evs) != 1 || core.now["ord"] != "c" {
+		t.Fatalf("a dead first member and one that works: %v, on %s", evs, core.now["ord"])
+	}
+	h.at("b", 60) // 30 ms faster: within the default tolerance of 50
+	for at := int64(1010); at < 1100; at += 10 {
+		if evs := tick(at); len(evs) != 0 {
+			t.Fatalf("moved for %v within the tolerance", evs)
+		}
+	}
+	h.at("b", 30)
+	at := int64(1100)
+	for ; at < 1200 && core.now["ord"] == "c"; at += 10 {
+		tick(at)
+	}
+	if core.now["ord"] != "b" || at-1100 < 30 {
+		t.Fatalf("on %s after %d s: a member faster by 60 ms takes the group once it has been so for 30 s", core.now["ord"], at-1100)
+	}
+}
+
+// Its own tolerance, and leaving a member that dies: at the third failed check, for the fastest left.
+func TestFastestLeavesADeadMember(t *testing.T) {
+	h := fakeCoreHealth{}
+	h.at("a", 40)
+	h.at("b", 160)
+	h.at("c", 130)
+	core := &fakeCore{now: map[string]string{"ord": "b"}}
+	g := fastGroup()
+	g.Cfg.ToleranceMs = 150
+	e := NewCoreElector()
+	tick := func(at int64) []CoreEvent { return e.Tick([]CoreGroup{g}, h, core, at*sec) }
+	for at := int64(1000); at < 1200; at += 10 {
+		if evs := tick(at); len(evs) != 0 {
+			t.Fatalf("moved for 120 ms with a tolerance of 150: %v", evs)
+		}
+	}
+	h.fail("b")
+	h.fail("b")
+	if evs := tick(1200); len(evs) != 0 {
+		t.Fatalf("two failed checks: %v", evs)
+	}
+	h.fail("b")
+	evs := tick(1201)
+	if len(evs) != 1 || evs[0].To != "a" || evs[0].Reason != ReasonDead || !evs[0].Emergency {
+		t.Fatalf("three failed checks: %v", evs)
+	}
+}
+
+// The remembered member is kept over a daemon restart while it works; an order still waits for every
+// member to have been asked.
+func TestFastestKeepsItsMemberOverARestart(t *testing.T) {
+	h := fakeCoreHealth{}
+	h.at("a", 70)
+	h.at("b", 60)
+	core := &fakeCore{now: map[string]string{"ord": "a"}} // the core came back on its default
+	e := NewCoreElector()
+	e.SetMemory(map[string]string{memoryKey(fastGroup()): "b"}, nil)
+	if evs := e.Tick([]CoreGroup{fastGroup()}, h, core, 1000*sec); len(evs) != 1 || core.now["ord"] != "b" || !evs[0].Restore {
+		t.Fatalf("events %v, on %s", evs, core.now["ord"])
+	}
+	ord := NewCoreElector()
+	h.fail("a")
+	h.fail("a")
+	h.fail("a")
+	core.now["ord"] = "a"
+	if evs := ord.Tick([]CoreGroup{ordGroup()}, h, core, 1000*sec); len(evs) != 0 {
+		t.Fatalf("an order decided with c not asked: %v", evs)
+	}
+}

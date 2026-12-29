@@ -34,8 +34,14 @@ func TestNormalizeOneCandidateSwitchesFastestOff(t *testing.T) {
 	p := fastestProfile()
 	rl := RoutingList{ID: "l", Enabled: true, Candidates: []string{"a"}, Outbound: "x", Fastest: &FastestPolicy{Enabled: true}}
 	NormalizeRoutingList(p, &rl)
-	if rl.Outbound != "a" || rl.Fastest.Enabled {
-		t.Fatalf("one candidate: outbound=%q enabled=%v, want a/false", rl.Outbound, rl.Fastest.Enabled)
+	if rl.Outbound != "a" || rl.Fastest != nil {
+		t.Fatalf("one candidate: outbound=%q policy=%+v, want a and none", rl.Outbound, rl.Fastest)
+	}
+	// Off with settings of its own keeps them for the next time.
+	rl.Fastest = &FastestPolicy{Enabled: true, IntervalSec: 90}
+	NormalizeRoutingList(p, &rl)
+	if rl.Fastest == nil || rl.Fastest.Enabled || rl.Fastest.IntervalSec != 90 {
+		t.Fatalf("the settings were lost: %+v", rl.Fastest)
 	}
 	if FastestActive(p, rl) {
 		t.Fatal("one candidate must not be active")

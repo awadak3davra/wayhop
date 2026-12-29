@@ -11,9 +11,9 @@ import (
 )
 
 // openwrt_aside.go sets OpenWrt's dnsmasq forward to WayHop's own resolver aside while routing is
-// switched off, and puts it back when routing comes on. WayHop does not write dnsmasq on OpenWrt: the
-// DNS page's "not wired" remedy asks the operator to forward dnsmasq to 127.0.0.1#<ports.dns> and to
-// ignore the resolv file. With routing off nothing answers on that port (the core is stopped and the
+// switched off, and puts it back when routing comes on. This is a forward the operator typed in LuCI
+// (127.0.0.1#<ports.dns>, with the resolv file ignored); WayHop's own is a file in RAM that uci does not
+// show (server/routerdns.go). With routing off nothing answers on that port (the core is stopped and the
 // native resolver runs only with routing on), so every lookup of the household failed. Off now means
 // the router resolves on its own: the forward is removed and, when nothing else is left to forward to,
 // the resolv file is read again; the record keeps what was changed so switching on restores it.
@@ -204,6 +204,39 @@ func (f OpenWrtForward) PutBackCmds(current []string) ([][]string, error) {
 		cmds = append(cmds, []string{"uci", "set", "dhcp." + f.Section + ".noresolv=1"})
 	}
 	return append(cmds, []string{"uci", "commit", "dhcp"}, []string{"/etc/init.d/dnsmasq", "restart"}), nil
+}
+
+// WithOpenWrtForward is `uci show dhcp` as it would read with dnsmasq forwarding to 127.0.0.1#port and
+// ignoring the resolv file: what a file of WayHop's in dnsmasq's conf-dir does, which uci does not show.
+// alone, asked when dnsmasq has general servers of its own, says that they are not asked meanwhile.
+func WithOpenWrtForward(dhcp string, port int, alone func() bool) string {
+	section, _, _, _ := openWrtDnsmasq(dhcp)
+	pre := "dhcp." + section
+	ours := pre + ".server='127.0.0.1#" + strconv.Itoa(port) + "'\n" + pre + ".noresolv='1'"
+	var out []string
+	put := false
+	for _, ln := range strings.Split(dhcp, "\n") {
+		if strings.HasPrefix(ln, pre+".noresolv=") {
+			continue
+		}
+		if key, vals := parseUCILine(ln); key == pre+".server" {
+			scoped := slices.DeleteFunc(slices.Clone(vals), func(v string) bool { return !strings.HasPrefix(strings.TrimSpace(v), "/") })
+			if len(scoped) < len(vals) && alone() {
+				if len(scoped) == 0 {
+					continue
+				}
+				ln = key + "='" + strings.Join(scoped, "' '") + "'"
+			}
+		}
+		out = append(out, ln)
+		if !put && ln == pre+"=dnsmasq" {
+			out, put = append(out, ours), true
+		}
+	}
+	if !put {
+		out = append([]string{ours}, out...)
+	}
+	return strings.Join(out, "\n")
 }
 
 // OpenWrtServers is dnsmasq's server list now, for PutBackCmds.

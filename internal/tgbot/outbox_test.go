@@ -383,6 +383,9 @@ func TestManagerSendsTheBootAlertOnce(t *testing.T) {
 	if txt := api.callsTo("sendMessage")[0].Params["text"].(string); txt != "🔄 WayHop restarted (0.5.7)." {
 		t.Fatalf("boot alert %q", txt)
 	}
+	// The call is counted before its answer arrives. A restart in between sends the alert again, and
+	// should: the bot cannot know that it was delivered.
+	waitFor(t, "the alert to leave the queue", func() bool { return m.out.peek() == nil })
 	_ = st.UpdateTelegram(func(tg *config.Telegram) error { tg.Via = "nl"; return nil })
 	m.Reload()
 	time.Sleep(200 * time.Millisecond)

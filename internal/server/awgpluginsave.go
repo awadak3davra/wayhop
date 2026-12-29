@@ -47,7 +47,8 @@ func (s *Server) awgPluginCannotRun(e model.Endpoint) string {
 type enginePluginOffer struct {
 	// Carried: a save of it switched on is accepted, and the engine runs it.
 	Carried bool `json:"carried"`
-	// Core: sing-box runs it (a WireGuard connection on OpenWrt), not the AmneziaWG engine.
+	// Core: sing-box runs it (a WireGuard connection on OpenWrt), not the AmneziaWG engine. Not Carried
+	// then says sing-box is not there to run it.
 	Core bool `json:"core,omitempty"`
 	// Reason is why the router's own does not run it, and Remedy what would let it (the lane's words).
 	Reason string `json:"reason"`
@@ -59,6 +60,8 @@ type enginePluginOffer struct {
 	Installed bool `json:"installed"`
 	// Blocked is why the engine cannot run it here either, when Carried is false.
 	Blocked string `json:"blocked,omitempty"`
+	// Router: on OpenWrt, the router could run it itself and Settings does not say so (tunnelzone.go).
+	Router bool `json:"router,omitempty"`
 }
 
 // enginePluginOffers answers, against set, for a new AmneziaWG connection with the engine on
@@ -74,10 +77,7 @@ func (s *Server) enginePluginOffers(set platform.CapabilitySet) map[string]engin
 	if s.detectedPlatform() != platform.OpenWrt {
 		return s.amneziaWGOffer(set)
 	}
-	creatable := func(p model.Protocol) bool {
-		return set.Usable(platform.NativeOperationCapabilityID(string(p), platform.NativeCreate)) &&
-			set.Usable(platform.NativeOperationCapabilityID(string(p), platform.NativeRemove))
-	}
+	creatable := func(p model.Protocol) bool { return routerCouldRun(set, p) }
 	var offers map[string]enginePluginOffer
 	if !s.routerMakesTunnels() && !creatable(model.ProtoAmneziaWG) {
 		offers = s.amneziaWGOffer(set)
@@ -87,6 +87,11 @@ func (s *Server) enginePluginOffers(set platform.CapabilitySet) map[string]engin
 			offers = map[string]enginePluginOffer{}
 		}
 		offers[string(model.ProtoWireGuard)] = enginePluginOffer{Carried: true, Core: true, Installed: true}
+	} else if !s.routerMakesTunnels() {
+		if offers == nil {
+			offers = map[string]enginePluginOffer{}
+		}
+		offers[string(model.ProtoWireGuard)] = enginePluginOffer{Core: true, Router: s.letRouterRun(set) != ""}
 	}
 	return offers
 }

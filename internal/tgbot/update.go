@@ -62,7 +62,7 @@ func (v view) Update(info UpdateInfo) (string, *Keyboard) {
 	case info.NoChannel:
 		b.WriteString(v.t("up.nochannel"))
 	case info.Err != "":
-		b.WriteString(v.t("up.fail", esc(info.Err)))
+		b.WriteString(v.t("up.fail", esc(v.daemon(info.Err))))
 	case info.Available:
 		b.WriteString(v.t("up.available", esc(info.Latest), esc(info.Current)))
 		if info.Auto {
@@ -117,10 +117,10 @@ func (b *Bot) askInstall(ctx context.Context, v view, m *Message) {
 
 // install is the confirmed update. The process is replaced at the end of it, so the outcome is
 // written before the restart can take the bot down; the boot alert names the new version.
-func (b *Bot) install(ctx context.Context, v view, m *Message, version string) {
+func (b *Bot) install(ctx context.Context, v view, m *Message, who Actor, version string) {
 	b.show(ctx, m, v.t("up.installing", esc(version)), nil)
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), installWait) // see detachedAction
-	res, err := b.be.UpdateInstall(cctx, version)
+	res, err := b.be.UpdateInstall(cctx, who, version)
 	cancel()
 	switch {
 	case err != nil:

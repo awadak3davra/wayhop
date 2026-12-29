@@ -1,6 +1,7 @@
 package server
 
 import (
+	"math"
 	"net/http"
 	"os"
 	"runtime"
@@ -22,10 +23,12 @@ type systemInfo struct {
 	MemUsedPct float64 `json:"mem_used_pct"`
 	Load1      float64 `json:"load1"`
 	UptimeS    int64   `json:"uptime_s"`
+	UptimeMs   int64   `json:"uptime_ms"` // when the counters below were read: the page's rates are counted by it
 	Version    string  `json:"version,omitempty"`
 	Arch       string  `json:"arch,omitempty"`
 	TempC      float64 `json:"temp_c,omitempty"`     // CPU temperature, °C (0 = unavailable)
 	Interfaces []Iface `json:"interfaces,omitempty"` // real per-iface byte counters (rates computed UI-side)
+	WAN        string  `json:"wan,omitempty"`        // the uplink among them: the main table's default route
 }
 
 // handleSystem reports host CPU-load / RAM / uptime for the Dashboard. RAM is the #1
@@ -49,6 +52,7 @@ func readSystemInfo() systemInfo {
 	up, _ := os.ReadFile("/proc/uptime")
 	si := parseSystem(string(mem), string(load), string(up))
 	si.Interfaces = readInterfaces() // real per-iface throughput (incl. the kernel fast-path)
+	si.WAN, _ = probeWANInterface()  // "" without a default route: the page then goes by the names
 	si.TempC = readTempC()
 	return si
 }
@@ -70,7 +74,7 @@ func parseSystem(meminfo, loadavg, uptime string) systemInfo {
 	}
 	if f := strings.Fields(uptime); len(f) > 0 {
 		if v, err := strconv.ParseFloat(f[0], 64); err == nil {
-			si.UptimeS = int64(v)
+			si.UptimeS, si.UptimeMs = int64(v), int64(math.Round(v*1000))
 		}
 	}
 	return si

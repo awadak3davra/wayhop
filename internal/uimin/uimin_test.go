@@ -3,11 +3,10 @@ package uimin
 import (
 	"bytes"
 	"io/fs"
+	"os"
 	"regexp"
 	"strings"
 	"testing"
-
-	"wayhop/web"
 )
 
 func js(t *testing.T, src string) string {
@@ -91,7 +90,7 @@ func TestMinifyLeavesOtherFilesAlone(t *testing.T) {
 // and the payload budget is what would notice), line numbers are preserved, and the only lines that
 // differ are ones that held nothing but a comment.
 func TestEmbeddedPanel(t *testing.T) {
-	ui := web.FS()
+	ui := os.DirFS("../../web/dist") // the source: a packed build embeds the files already trimmed
 	lineComment := regexp.MustCompile(`^\s*//`)
 	var files, blanked int
 	err := fs.WalkDir(ui, ".", func(p string, d fs.DirEntry, err error) error {

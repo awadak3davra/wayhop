@@ -2,10 +2,12 @@ package server
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
 	"wayhop/internal/config"
+	"wayhop/internal/model"
 	"wayhop/internal/pbr"
 	"wayhop/internal/platform"
 )
@@ -52,6 +54,42 @@ func TestPBRKernelCheckDoesNotCallMixedTUN(t *testing.T) {
 		if row := s.pbrKernelCheck(context.Background()); row.Status != tc.status || row.Summary != tc.summary {
 			t.Errorf("%s mode produced %+v, want %s %q", tc.mode, row, tc.status, tc.summary)
 		}
+	}
+}
+
+// Off KeeneticOS mixed is a proxy port and routes nobody: it is no way out of a missing nftables, and a
+// list there is not helped by being rewritten as addresses.
+func TestHealthDoesNotSendAnOpenWrtRouterToMixed(t *testing.T) {
+	t.Setenv("PATH", t.TempDir()) // no nft
+	server := func(mode string) *Server {
+		s, _ := backup_newServer(t)
+		s.cfgMu.Lock()
+		s.cfg.Demo, s.cfg.RoutingMode = false, mode
+		s.cfgMu.Unlock()
+		s.platformOf = func() platform.Platform { return platform.OpenWrt }
+		return s
+	}
+	if row := server("fast").pbrKernelCheck(context.Background()); row.Status != "warn" ||
+		strings.Contains(row.Fix, "mixed") || !strings.Contains(row.Fix, "nftables") {
+		t.Errorf("without nft: %+v", row)
+	}
+	s := server("mixed")
+	if err := s.store.Replace(model.Profile{
+		Endpoints:    []model.Endpoint{{ID: "nl", Name: "nl", Engine: model.EngineSingBox, Protocol: model.ProtoVLESS, Enabled: true, Server: "192.0.2.1", Port: 443, Params: map[string]any{"uuid": "11111111-1111-4111-8111-111111111111"}}},
+		RoutingLists: []model.RoutingList{{ID: "tg", Name: "Telegram", Enabled: true, Outbound: "nl", Manual: []string{"198.51.100.0/24"}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	row := s.listsInForceCheck(context.Background())
+	if row.Status != "warn" || row.Summary != "1 of 1 configured lists match nothing on this router" ||
+		!strings.Contains(row.Detail, "devices at home") || !strings.Contains(row.Fix, "choose another routing mode") {
+		t.Errorf("lists in mixed: %+v", row)
+	}
+	// Mixed saved and not applied yet: the kernel still holds the list.
+	s.recordApplied(true, &appliedRevision{Rev: "r", Materialization: executionMaterializationV1{Kernel: executionKernelArtifactV1{
+		Action: ExecutionEnsurePresent, Plan: &pbr.Plan{Table: "wayhop_pbr", Zones: []pbr.Zone{{Name: pbr.ListZoneName("tg")}}}}}})
+	if row := s.listsInForceCheck(context.Background()); row.Status != "pass" {
+		t.Errorf("the applied plane still carries the list: %+v", row)
 	}
 }
 

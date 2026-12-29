@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -356,13 +357,15 @@ func TestListDNSSingBoxRuntime(t *testing.T) {
 		}
 		ports := [3]int{}
 		for i := range ports {
-			l, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
+			// Below the range outgoing connections take theirs from: one of those had the port by the time
+			// the core asked for it.
+			for ports[i] == 0 {
+				p := 10000 + rand.IntN(20000)
+				if l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", p)); err == nil {
+					_ = l.Close()
+					ports[i] = p
+				}
 			}
-			ports[i] = l.Addr().(*net.TCPAddr).Port
-			defer l.Close()
-			_ = l.Close()
 		}
 		dir := t.TempDir()
 		res, err := Generate(p, Options{MixedPort: ports[0], DNSPort: ports[1], CoreVersion: ver, CacheFile: filepath.Join(dir, "cache.db"),

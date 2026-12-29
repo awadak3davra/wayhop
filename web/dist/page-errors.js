@@ -17,6 +17,7 @@
 
 /* i18n:page-only */
 const REFUSALS = [
+  [L("WayHop is still working on this server. Wait until it is done."), "WayHop is still working on this server; wait until it is done"],
   // ── the Apply and the routing switch: the failure card (showApplyError) ──
   [L("Fix the connection or rule the details name, then apply again. The running configuration was not touched."),
     "Fix the connection or rule named in the output; the running configuration was not touched."],
@@ -26,7 +27,11 @@ const REFUSALS = [
   [L("Correct or switch off what the details name, then apply again."), "Correct or disable the object named in the detail.",
     "Check the router tools named in the detail and try again.", "Read the detail, fix the cause and apply again."],
   [L("The configuration is invalid"), "the configuration is invalid"],
-  // ── the notes of a routing list (/api/routing/status) ──
+  // ── the notes of a routing list (/api/routing/status), the first two also in the state's names_off ──
+  [L("The lists' sites go past their exits now: the router's dnsmasq cannot tell them. Install dnsmasq-full in its place (a firmware update puts the plain one back)."),
+    "The lists' sites go past their exits now: the router's dnsmasq cannot tell them. Install dnsmasq-full in its place (a firmware update puts the plain one back)."],
+  [L("The lists' sites go past their exits now: the router's resolver did not take their names. Diagnostics says more."),
+    "The lists' sites go past their exits now: the router's resolver did not take their names. Diagnostics says more."],
   [L("{0} now has the address {1}, but this list knows it at {2}. Enter the new address in the device group, then apply."),
     "{0} now has the address {1}, and this list knows it at {2}"],
   // ── the tick "Look up this list's names through its own exit" ──
@@ -71,6 +76,7 @@ const REFUSALS = [
   [L("The router's storage is full. Free some space (remove unused components on the Components page), then try again."),
     "Free space in the configuration directory, then switch routing off again.", "Free space in the configuration directory, then switch routing on again.",
     "Free some space on the router, then apply again; the running configuration was not touched."],
+  [L("The router's storage is read-only now, so nothing can be saved. A failing flash chip or USB drive usually causes this: restart the router, and if it happens again, replace the drive or the router."), "The router's storage is read-only: restart the router, then apply again; the running configuration was not touched."],
   // ── updating a connection from a file (Connections) ──
   [L("This connection comes from a subscription. Refresh the subscription to get the provider's new settings, or import the file as a new connection."),
     "this connection comes from the subscription…"],
@@ -86,9 +92,9 @@ const REFUSALS = [
   [L("A ByeDPI connection has no server or keys to update."), "a ByeDPI connection has no server or keys to update"],
   // ── on any page ──
   [L("The change could not be saved on the router. Check that its storage is not full, then try again."),
-    "save failed: ", "could not save the setting: ", "the setting could not be saved: ", "the change could not be saved",
-    "the token could not be saved", "the subscription could not be saved: ", "the choice could not be persisted",
-    "credentials could not be persisted", "the certificate could not be kept: ", "restore profile failed: ", "undo saved the profile but the settings write failed: ",
+    "save failed: ", "could not save the setting: ", "the setting could not be saved: ", "the change could not be saved: ",
+    "the token could not be saved: ", "the subscription could not be saved: ", "the choice could not be persisted: ",
+    "credentials could not be persisted: ", "the certificate could not be kept: ", "restore profile failed: ", "undo saved the profile but the settings write failed: ",
     "registered at Cloudflare, but the registration could not be saved: ", "deleted at Cloudflare, but the change could not be saved: "],
   [L("This is no longer on the router: it was changed or deleted in another tab or on another device. Reload the page."),
     "no such token", "no such group", "no such list", "no such subscription", "no such chat", "no such exit", "no connection with this id",
@@ -226,6 +232,11 @@ const REFUSALS = [
   [L("This router cannot run this connection now. Save it switched off, or install what is missing: the details name it."), "this host cannot activate this connection…",
     "XHTTP needs sing-box-extended…", "protocol {0} requires the sing-box compatibility add-on…", "ByeDPI is not available on KeeneticOS yet…"],
   [L("This kind of connection is no longer supported, so it cannot be switched on. Delete it, or keep it switched off."), "olcRTC is no longer supported…", "protocol {0} is not supported by this WayHop build…"],
+  [L("sing-box has no such transport: «{0}». Ask your provider for a link with WebSocket, gRPC, HTTP or HTTPUpgrade."), "sing-box cannot run the transport {0}; …"],
+  [L("sing-box cannot use the connection «{0}»."), "sing-box cannot use the connection {0}"],
+  [L("Switch that connection off or correct its settings, then apply again. The running configuration was not touched."),
+    "Switch that connection off or correct its settings, then apply again; the running configuration was not touched."],
+  [L("The settings of the Shadowsocks plugin cannot be used. Copy the link from your provider again."), "the settings of the Shadowsocks plugin cannot be used: …"],
   [L("{0}: this is not a WireGuard key. A key has 44 characters; copy it again from the provider's file."), "{0} is not a WireGuard key: it must be 44 characters of base64 (32 bytes), as wg genkey prints it."],
   [L("«{0}» is not an address. Enter it as 10.0.0.2/32 or fd00::2/128, several separated by commas."),
     "Local address {0} is not an IP address or prefix. Use a form such as 10.0.0.2/32 or fd00::2/128, several separated by commas."],
@@ -250,6 +261,8 @@ const REFUSALS = [
     "the subscription's servers take more than {0} MiB to store, so none was added"],
   [L("The answer holds no connections WayHop can read. Check the subscription's address with the provider."),
     "subscription returned nothing usable: {0} line(s) failed to parse, first: …", "subscription returned no connections ({0} bytes of unrecognised content)"],
+  [L("The provider answered with a web page instead of the list of servers. Try again later. If it stays so, ask the provider for a new subscription address."),
+    "the subscription address answered with a web page, not with servers"],
   [L("The provider's server answered with an error. Check the subscription's address, or try again later."), "subscription returned status "],
   [L("The subscription could not be downloaded. Check its address and the router's internet connection."),
     "fetch failed: ", "refresh failed: ", "the subscription download broke off before the end: "],
@@ -305,6 +318,11 @@ const REFUSALS = [
   [L("There is nothing to import here. Paste the text of HydraRoute's domain.conf or ip.list."), "nothing to import: paste HydraRoute's domain.conf or ip.list"],
 
   // ── DNS ──
+  [L("WayHop's resolver gets no answer from its DNS servers."), "WayHop's resolver does not answer: {0}"],
+  [L("Through WayHop's resolver the router could not look names up, so it went back to its own servers."), "names did not resolve through WayHop's resolver: {0}"],
+  [L("WayHop's resolver is not running."), "WayHop's resolver is not running"],
+  [L("The router's dnsmasq is not running."), "dnsmasq is not running"],
+  [L("Another program answers the home network on port 53: dnsmasq is set to port {0}."), "dnsmasq is set to port {0}, so another resolver answers the LAN on port 53"],
   [L("The tag \"reject\" means Block in the rules: choose another tag."), "dns server tag \"reject\" is reserved: it means Block in the rules"],
   [L("The DoH path starts with / and has no spaces, for example /dns-query."), "dns server {0}: the DoH path {1} must start with / and hold no spaces, such as /dns-query"],
   [L("Another resolver already has the tag {0}."), "dns: duplicate server tag {0}"],
@@ -379,7 +397,7 @@ const REFUSALS = [
     "the update supervisor could not be written: ", "the update could not be recorded: ", "the update supervisor did not start: ", "record the update before the swap: ", "swap binary: "],
   [L("The newest version is {0}, and this router runs {1}: nothing to update."), "the newest release is {0} and this is {1}: nothing to update"],
   [L("WayHop's release list was not found at {0}. If config.json names a source of its own (self_repo), check it there; otherwise try again later."), "this build has no release channel: the release list at {0} answers 404…"],
-  [L("Use “Refresh package lists” above, then check again."), "package catalog could not be read; refresh package lists and retry"],
+  [L("Press “Check updates” above: it fetches them too."), "package catalog could not be read; refresh package lists and retry"],
   [L("The package lists could not be refreshed. Check the router's internet connection and its package repositories."),
     "package lists could not be refreshed; check the router's internet connection and repository configuration"],
   [L("The last update is still being checked. Wait for its result, then try again."), "an update is still being judged…"],
@@ -388,10 +406,103 @@ const REFUSALS = [
   [L("sing-box did not stop, so nothing was removed. Try again, or reboot the router."), "could not stop sing-box first: …", "could not stop sing-box before removal: …"],
   [L("AmneziaWG cannot be installed from here: this router runs neither OpenWrt nor Entware."), "WayHop's AmneziaWG installer supports OpenWrt and Entware, and this router is neither"],
   [L("The router's network service did not restart. Reboot the router."), "could not restart the network service: "],
+  [L("dnsmasq-full is here already, or WayHop cannot install it on this router."), "dnsmasq-full is here already, or WayHop cannot install it on this router"],
 ];
+// stageWords says what a running Apply is doing (server/applyexec.go and the callers of setStage): "native
+// prepare" told nobody anything. A stage it does not know is shown as the daemon calls it.
+const STAGE_WORDS = [
+  [/^(check|capture|plan|materialize|postcheck)$/, L("checking")],
+  [/^native_(prepare|persist)$/, L("setting up the tunnels")],
+  [/^plugins$/, L("starting the helper programs")],
+  [/^core/, L("starting sing-box")],
+  [/^(kernel|converge|routing_on)$/, L("setting the routes")],
+  [/^(plugins_retire|native_commit|routing_off)$/, L("removing what is no longer needed")],
+  [/^dns_/, L("setting up DNS")],
+  [/^list_/, L("refreshing the lists")],
+  [/^rollback$/, L("going back to the previous configuration")],
+];
+function stageWords(stage) {
+  const w = STAGE_WORDS.find(x => x[0].test(stage));
+  return w ? t(w[1]) : stage;
+}
+
+// ── dnsmasq-full in dnsmasq's place, offered beside a list or a finding that needs it (fixButton in app.js) ──
+const DNSMASQ_FAILED = {
+  room: L("There is no room for it: dnsmasq-full needs about 3 MB of the router's storage."),
+  install: L("dnsmasq-full could not be downloaded, and nothing was changed. Check that the router has Internet access. If it has, its package source does not offer dnsmasq-full for this firmware."),
+  busy: L("Another Apply is running, and nothing was changed. Try again when it finishes."),
+  back: L("dnsmasq-full did not work on this router, so the former dnsmasq is back. For the lists' sites choose the routing mode hybrid in Settings."),
+  lost: L("The router's DNS does not answer: neither dnsmasq-full nor the former dnsmasq works. Reboot the router. If sites still do not open, install the package dnsmasq on the router's own page, under System, Software."),
+};
+async function dnsmasqFull() {
+  if (!await modalConfirm(t("WayHop will put dnsmasq-full in the place of the router's dnsmasq. It downloads the package first, so sites stop opening for a few seconds only. Your DNS and DHCP settings stay. If the new one does not answer, the former one is put back."),
+    { title: t("Install dnsmasq-full") + "?", okLabel: t("Install") })) return false;
+  let note = null;
+  try {
+    await api.post("/api/native/dnsmasq", {});
+    note = toast(t("Installing dnsmasq-full on the router. This takes up to a minute…"), "info", { keep: 8e5 });
+    for (let i = 0; i < 390; i++) {
+      await new Promise(r => setTimeout(r, 2000));
+      let now = null;
+      try { now = await api.get("/api/native/dnsmasq"); } catch (_) {} // without DNS the panel's own name does not open
+      if (!now || now.busy) continue;
+      // Still on offer and no reason given: the daemon was restarted half way.
+      if (now.failed || now.offer) { toast(t(DNSMASQ_FAILED[now.failed || "install"]), "err"); return false; }
+      toast(t("dnsmasq-full is installed."), "ok");
+      return true;
+    }
+    toast(t(DNSMASQ_FAILED.lost), "err");
+  } catch (e) { toast(errSaid(e.message), "err"); } finally { if (note) note.remove(); }
+  return false;
+}
+function dnsmasqButton(done) {
+  const b = el("button", { class: "btn btn-sm", type: "button" }, t("Install dnsmasq-full"));
+  b.addEventListener("click", async () => {
+    b.disabled = true;
+    try { if (await dnsmasqFull()) await done(); } finally { b.disabled = false; }
+  });
+  return b;
+}
 // The daemon's stage labels, which stand in "Not applied: {0}." as {0}.
 [L("router-native tunnels"), L("engine plugins"), L("sing-box core"), L("kernel routing plane"), L("post-apply verification")];
 /* /i18n:page-only */
+
+// cureButton is the one press a finding offers: the routing mode that takes every device along, or dnsmasq-full.
+function cureButton(done, fix) {
+  if (!fix || fix.action === "install_dnsmasq_full") return dnsmasqButton(done);
+  if (fix.action !== "set_routing_mode") return ""; // a newer daemon's: nothing here knows it
+  const b = el("button", { class: "btn btn-sm", type: "button" }, fix.label || t("Switch your lists on for all devices"));
+  b.addEventListener("click", async () => {
+    b.disabled = true;
+    try {
+      const cfg = await api.get("/api/config");
+      await api.put("/api/config", Object.assign(cfg, { routing_mode: fix.id }), { "If-Match": cfg.rev });
+      await refreshApplyState();
+      await done();
+    } catch (e) { toast(errSaid(e), "err"); }
+    b.disabled = false;
+  });
+  return b;
+}
+
+// settleMode saves the routing mode the daemon suggests, before the first Review reads its plan (modeSettles).
+async function settleMode() {
+  const cfg = await api.get("/api/config");
+  if (cfg.routing_mode) return;
+  await api.put("/api/config", Object.assign(cfg, { routing_mode: state.applyState.routing.suggest_mode }), { "If-Match": cfg.rev });
+  await refreshApplyState();
+}
+// modeLine says in the first Review what the mode does to the devices, whoever chose it: nothing has run yet,
+// so this is where it is learnt that the whole house follows the lists.
+async function modeLine(host, plan) {
+  if (noSitesChosen()) return;
+  const mode = (await api.get("/api/config")).routing_mode;
+  if (!/^(fast|hybrid|tun)$/.test(mode || "")) return;
+  const all = mode !== "fast" && (plan.platform || {}).name === "openwrt";
+  host.appendChild(el("div", {}, t("The router does this by itself: nothing needs to be set up on your devices."),
+    all ? " " + t("All their traffic passes through sing-box then, which can lower the speed on a weak router.") : "", " ",
+    el("a", { href: "#settings?q=" + encodeURIComponent(t("Routing mode")) }, t("Other modes"))));
+}
 
 // refusalKind makes an ERR_KINDS row of one daemon text. %q's quotation marks stay out of the value, and a value
 // holds none: past one, it ran into the daemon's next words ("rule "a": source interface "b" not found").
@@ -412,6 +523,8 @@ function refusalKind(words, text) {
 for (const [words, ...texts] of REFUSALS) {
   for (const text of texts) ERR_KINDS[/ $/.test(text) ? "push" : "unshift"](refusalKind(words, text));
 }
+// The gate puts this one together from the capability's own words, so it is no row above.
+ERR_KINDS.unshift([/engine\.singbox is unavailable: sing-box is not installed/, L("This connection needs sing-box, which is not installed. Install it on Components.")]);
 // A list's source that opened neither directly nor through the list's own connections: the daemon joins
 // one reason per way (bothWaysError). The connection's own reason is the one the reader can act on.
 ERR_KINDS.unshift([/; through "/, m => {

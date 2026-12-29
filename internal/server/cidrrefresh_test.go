@@ -271,6 +271,40 @@ func TestCIDRIntervalHours(t *testing.T) {
 	}
 }
 
+// TestCIDRRefreshLoopLooksSoonAfterAStart: the loop's first look comes after cidrFirstTick, not after the
+// hour between two looks, and the next one not before that hour.
+func TestCIDRRefreshLoopLooksSoonAfterAStart(t *testing.T) {
+	if cidrFirstTick < 5*time.Minute || cidrFirstTick > 20*time.Minute {
+		t.Errorf("the first look is %v after a start", cidrFirstTick)
+	}
+	s, _ := sharehandlers_server(t)
+	s.allowInternalFetch = true
+	asked := make(chan struct{}, 64)
+	feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		asked <- struct{}{}
+		w.WriteHeader(http.StatusNotFound) // never loads, so every look asks for it
+	}))
+	t.Cleanup(feed.Close)
+	if err := s.store.UpsertRoutingList(model.RoutingList{ID: "ru", Name: "RU", CIDRSource: feed.URL, Outbound: "direct", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	was := cidrFirstTick
+	cidrFirstTick = 20 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); s.CIDRRefreshLoop(ctx) }()
+	t.Cleanup(func() { cancel(); <-done; cidrFirstTick = was })
+	select {
+	case <-asked:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no look at the lists after the start")
+	}
+	time.Sleep(300 * time.Millisecond)
+	if n := len(asked); n > 0 {
+		t.Errorf("%d more looks within the hour", n)
+	}
+}
+
 // TestCIDRRefreshTick_NeverRefreshedIsDueNow: a list with no CIDRRefreshed history fetches on the
 // FIRST tick (sorted persist + timestamp recorded); after that it isn't due again until its
 // interval elapses, and a due re-fetch of an UNCHANGED feed writes nothing (dedup).

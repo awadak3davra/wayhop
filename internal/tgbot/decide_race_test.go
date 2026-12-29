@@ -61,8 +61,8 @@ func (r *raceBackend) decide(keep bool) error {
 	return nil
 }
 
-func (r *raceBackend) ConfirmApply(context.Context, string) error  { return r.decide(true) }
-func (r *raceBackend) RollbackApply(context.Context, string) error { return r.decide(false) }
+func (r *raceBackend) ConfirmApply(context.Context, Actor, string) error  { return r.decide(true) }
+func (r *raceBackend) RollbackApply(context.Context, Actor, string) error { return r.decide(false) }
 
 func raceHarness(t *testing.T) (*harness, *raceBackend) {
 	h := newHarness(t, owner)
@@ -150,7 +150,7 @@ func TestKeepRefusedBecauseTheWindowWasDecidedElsewhereIsQuiet(t *testing.T) {
 // decidedElsewhere is a daemon where the panel's Keep lands just before the bot's.
 type decidedElsewhere struct{ *fakeBackend }
 
-func (d decidedElsewhere) ConfirmApply(context.Context, string) error {
+func (d decidedElsewhere) ConfirmApply(context.Context, Actor, string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.pulse.FailSafe = FailSafePulse{Phase: "committed", Checked: true, CheckOK: true}

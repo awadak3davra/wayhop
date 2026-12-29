@@ -40,6 +40,30 @@ func TestDNSPortHolder(t *testing.T) {
 	}
 }
 
+// Another Clash client holds sing-box's own two ports, and the first sign was a failed Apply.
+func TestCorePortFindings(t *testing.T) {
+	s := bindTestServer(t, feedProfile(), "")
+	s.dnsRunnerOf = func(string, ...string) (string, error) {
+		return "tcp 0 0 127.0.0.1:7890 0.0.0.0:* LISTEN 12/mihomo\nudp 0 0 0.0.0.0:9090 0.0.0.0:* 13/other\n", nil
+	}
+	cfg := *config.Default()
+	got := s.corePortFindings(cfg)
+	if len(got) != 1 || got[0].ID != "core.port_busy.mixed" || got[0].Item != "mihomo :7890" || got[0].Blocks != platform.BlocksApply {
+		t.Fatalf("%+v, want the mixed port alone: nothing holds 9090 over TCP", got)
+	}
+	if code, title, detail, remedy := findingTemplate(got[0]); code != "CORE_PORT_BUSY" || title == "" || detail == "" || remedy == "" {
+		t.Errorf("template: %q %q %q %q", code, title, detail, remedy)
+	}
+	cfg.Ports.Mixed, cfg.Ports.Clash = 7891, 7890
+	if got = s.corePortFindings(cfg); len(got) != 1 || got[0].ID != "core.port_busy.clash" {
+		t.Errorf("clash port: %+v", got)
+	}
+	cfg.Demo = true
+	if got = s.corePortFindings(cfg); got != nil {
+		t.Errorf("demo: %+v", got)
+	}
+}
+
 func TestDNSPortFindings(t *testing.T) {
 	s := bindTestServer(t, feedProfile(), "")
 	s.dnsRunnerOf = func(string, ...string) (string, error) {

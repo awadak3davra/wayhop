@@ -2,7 +2,6 @@
 package config
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +9,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -19,6 +19,7 @@ import (
 
 	"wayhop/internal/atomicfile"
 	"wayhop/internal/generator"
+	"wayhop/internal/salvage"
 )
 
 // Ports is the reserved port block wayhop owns. Each is user-editable so the
@@ -410,6 +411,28 @@ type Telegram struct {
 	// and may still show the command menu the bot gave them. The bot takes each menu back and drops
 	// the chat from the list, whether the change was made while it ran or while it was off.
 	StaleMenus []int64 `json:"stale_menus,omitempty"`
+	// Control is what the owner chats may do: "" everything the bot offers, "basic" status and
+	// maintenance only, with no change of the configuration.
+	Control string `json:"control,omitempty"`
+	// PINHash is the argon2id record of the PIN an owner types before the bot changes the router. Set in
+	// the panel only; kept out of every answer and export like the token.
+	PINHash string `json:"pin_hash,omitempty"`
+	// Expire lists messages the bot sent and has to delete at a set time: a backup holds the router's
+	// keys. Stored, so that a restart in between does not leave it in the chat.
+	Expire []TelegramExpiry `json:"expire,omitempty"`
+}
+
+// TelegramBasic is Telegram.Control for status and maintenance only.
+const TelegramBasic = "basic"
+
+// MaxTelegramExpiry bounds Telegram.Expire.
+const MaxTelegramExpiry = 20
+
+// TelegramExpiry is a message to delete at a set time.
+type TelegramExpiry struct {
+	Chat    int64 `json:"chat"`
+	Message int64 `json:"message"`
+	At      int64 `json:"at"` // unix seconds
 }
 
 // TelegramChat is one paired chat.
@@ -460,6 +483,9 @@ func (t Telegram) Validate() error {
 		if v != "" && !validClock.MatchString(v) {
 			return fmt.Errorf("telegram: %q is not a time of day (HH:MM)", v)
 		}
+	}
+	if t.Control != "" && t.Control != TelegramBasic {
+		return fmt.Errorf("telegram: unknown control level %q", t.Control)
 	}
 	seen := map[int64]bool{}
 	for _, c := range t.Chats {
@@ -834,37 +860,42 @@ func Default() *Config {
 	}
 }
 
+// DefaultAt is Default with the paths of the system whose config.json is at path. Default names Entware's
+// (/opt), and OpenWrt has none of those: a config.json lost to a power cut came back naming a sing-box, a
+// core configuration and a data directory that router never had, and no Apply went through any more.
+func DefaultAt(path string) *Config {
+	c := Default()
+	if dir := filepath.ToSlash(filepath.Dir(path)); strings.HasPrefix(dir, "/etc/") {
+		c.DataDir = "/var/lib/wayhop"
+		c.SingBox = SingBox{Bin: "/usr/bin/sing-box", Config: dir + "/singbox.json"}
+	}
+	return c
+}
+
 // Load reads config from path, creating it with defaults if it does not exist.
 func Load(path string) (*Config, error) {
-	c := Default()
+	c := DefaultAt(path)
 	c.path = path
 	// A temp a crash left between Save's create and rename (panel credentials, the bot token) would
 	// otherwise stay for good; nothing saves the config before Load returns.
 	atomicfile.RemoveStale(path)
 
 	data, err := os.ReadFile(path)
-	// Treat a missing OR empty/whitespace-only file identically: create defaults and
-	// rewrite a valid file. An existing zero-length / whitespace-only file is the
-	// canonical power-loss / jffs2 / overlayfs artifact on a router; it reads as
-	// (nil, nil), would otherwise reach json.Unmarshal([]byte{}) → "unexpected end
-	// of JSON input" → the daemon refuses to boot (panel brick — see atomicfile.go).
-	// A genuinely-corrupt NON-empty file still falls through to the parse error below.
-	if errors.Is(err, os.ErrNotExist) || (err == nil && len(bytes.TrimSpace(data)) == 0) {
-		if err == nil {
-			log.Printf("wayhop: config %s is empty; recreating with defaults", path)
-		}
-		if err := c.Save(); err != nil {
-			return nil, fmt.Errorf("write default config: %w", err)
-		}
-		return c, nil
-	}
-	if err != nil {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("read config %s: %w", path, err)
 	}
-	if err := json.Unmarshal(data, c); err != nil {
-		return nil, fmt.Errorf("parse config %s: %w", path, err)
+	// Missing on a new router; missing, empty or damaged after a power cut or an edit by hand: the copy of
+	// the last good one takes its place, or the defaults where nothing is lost by them (keepgood.go).
+	if d := salvage.Parse(data, err, c); d != nil {
+		return loadHurt(path, d)
+	}
+	if d := unstartable(c, data); d != nil {
+		if good, _ := fromGood(path); good != nil && unstartable(good, nil) == nil {
+			return loadHurt(path, d)
+		}
 	}
 	c.path = path
+	c.keepGood(data)
 	c.takeBackPanelTLS()
 	// Warn (don't fail) on a config that looks unstartable: a tolerated-but-odd
 	// file must never brick boot, but surfacing the problem in the log lets the
@@ -951,8 +982,14 @@ func (c *Config) Save() error {
 	if err := atomicfile.Write(c.path, data, 0o600); err != nil {
 		return err
 	}
+	c.keepGood(data)
 	c.keepPanelTLS()
 	return nil
+}
+
+// NativeFirewallZoneValid reports a native_firewall_zone Validate accepts; empty is one.
+func (c *Config) NativeFirewallZoneValid() bool {
+	return c.NativeFirewallZone == "" || validZoneName.MatchString(c.NativeFirewallZone)
 }
 
 // RoutingModeKnown reports a routing_mode Validate accepts.
@@ -1016,7 +1053,7 @@ func (c *Config) Validate() error {
 	if !validOffloads[c.Offload] {
 		return fmt.Errorf("offload %q must be one of auto, off, sw, hw (or empty)", c.Offload)
 	}
-	if c.NativeFirewallZone != "" && !validZoneName.MatchString(c.NativeFirewallZone) {
+	if !c.NativeFirewallZoneValid() {
 		return fmt.Errorf("native_firewall_zone %q must contain only letters, digits, _ or - (1-32 chars)", c.NativeFirewallZone)
 	}
 	for _, d := range c.OffloadDevices {
@@ -1253,6 +1290,9 @@ func (t Telegram) Redacted() Telegram {
 	if t.Token != "" {
 		t.Token = RedactedMark
 	}
+	if t.PINHash != "" {
+		t.PINHash = RedactedMark
+	}
 	// A relay's sign-in in the Bot API server's address is a credential too, and so is a path only its
 	// users know: a no-secrets backup carried "https://user:password@relay.example/secret" while it
 	// masked the token beside it. The host stays, so the file still says which relay; an import never
@@ -1289,6 +1329,7 @@ func (t Telegram) Clone() Telegram {
 	}
 	t.AlertsOff = append([]string(nil), t.AlertsOff...)
 	t.StaleMenus = append([]int64(nil), t.StaleMenus...)
+	t.Expire = append([]TelegramExpiry(nil), t.Expire...)
 	return t
 }
 

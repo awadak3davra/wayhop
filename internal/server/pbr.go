@@ -38,6 +38,7 @@ func (s *Server) handlePBRStatus(w http.ResponseWriter, r *http.Request) {
 	opts.CollectDomainZones = s.detectedPlatform() == platform.Keenetic
 	opts.CoreTuns = opts.CollectDomainZones // the zones of the lists sent to a proxy
 	opts.ListEgresses = true
+	opts.Devices = s.appliedKernelDevices() // a list at a WireGuard connection the router runs has a zone
 	if installedPlan != nil {
 		opts.FastDNS = installedPlan.FastDNS
 		for _, ps := range installedPlan.NDMPolicySlots() {
@@ -92,6 +93,7 @@ func (s *Server) handlePBRPreview(w http.ResponseWriter, r *http.Request) {
 	// so the preview reflects what Apply would actually install — a bare Options{} omits it.
 	opts := s.pbrCompileOptions(c)
 	opts.NDMPolicies = s.reviewNDMPolicies(r.Context(), c, &p).marks
+	opts.Devices = s.reviewKernelDevices(c, &p)
 	plan, warns, err := pbr.Compile(&p, opts)
 	if err != nil || plan == nil {
 		msg := "no routing plan compiled (add routing lists with IP/CIDR sources)"

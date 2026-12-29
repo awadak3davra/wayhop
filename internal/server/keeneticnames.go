@@ -35,7 +35,8 @@ func (s *Server) keeneticModeReview(cfg config.Config, prof *model.Profile) []Pl
 		return nil
 	}
 	return []PlanFinding{{ID: findingKeeneticListsMiss, Setting: findingKeeneticListsMiss,
-		Severity: platform.SeverityDegraded, Reason: platform.ReasonPlatformUnsupported, Blocks: platform.BlocksNothing}}
+		Severity: platform.SeverityDegraded, Reason: platform.ReasonPlatformUnsupported, Blocks: platform.BlocksNothing,
+		Fix: &FindingFix{Action: fixRoutingMode, ID: "hybrid"}}}
 }
 
 // keeneticNamesReview names the lists whose site names nothing on this router can resolve into the

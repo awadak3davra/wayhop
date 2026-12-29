@@ -12,9 +12,9 @@ function el(tag, props, ...kids) {
   }
   for (const kid of kids.flat()) {
     if (kid == null || kid === false) continue;
-    n.appendChild(typeof kid === "string" ? document.createTextNode(kid) : kid);
+    n.append(kid);
   }
-  if (kids.length === 1 && typeof briefly === "function" && typeof kids[0] === "string" && kids[0].length > 45 && /^(?:hint|desc)\b(?!.*\b(?:full|qp-warn|qp-ok|err)\b)/.test((props || {}).class)) briefly(n, kids[0]);
+  if (kids.length === 1 && typeof briefly === "function" && typeof kids[0] === "string" && kids[0].length > 45 && /^(?:hint|desc)\b(?!.*\b(?:full|qp-warn|qp-ok|err)\b)/.test((props || {}).class)) briefly(n, t(kids[0])); // i18nApply knows the whole text, not its first sentence
   return n;
 }
 
@@ -51,9 +51,9 @@ function infoHide() {
 function infoShow(b, text, pinned) {
   if (infoAt && infoAt.b === b) { infoAt.pinned = infoAt.pinned || pinned; return; }
   infoHide();
-  const pop = el("div", { class: "info-pop" }, text), r = b.getBoundingClientRect(), w = Math.min(380, innerWidth - 24);
+  const pop = el("div", { class: "info-pop" }, text), r = b.getBoundingClientRect(), room = document.documentElement.clientWidth, w = Math.min(380, room - 24);
   pop.style.width = w + "px";
-  pop.style.left = Math.max(12, Math.min(r.left + r.width / 2 - w / 2, innerWidth - w - 12)) + "px";
+  pop.style.left = Math.max(12, Math.min(r.left + r.width / 2 - w / 2, room - w - 12)) + "px";
   document.body.appendChild(pop);
   const h = pop.offsetHeight, below = r.bottom + 6 + h <= innerHeight || r.top < h + 12;
   pop.style.setProperty("top", (below ? r.bottom + 6 : r.top - 6 - h) + "px");
@@ -142,7 +142,6 @@ function emptyState(title, hint, glyph, action) {
  * emptyBlock  an empty list or section: one sentence, optional one-line hint, optional one action
  * addButton   the page's "+ Add …" primary action, top right of the page header
  * foldList    a long list: the first N rows and "Show all N" for the rest
- * asSwitch    an on/off checkbox drawn as a switch (the input, its id and its label stay)
  * warnBlock   a warning sentence on the warn tint with the one action that fixes it
  * fmtDur / fmtAgo / fmtSize / fmtMs / fmtRate   numbers and time (below) */
 
@@ -187,13 +186,6 @@ function warnBlock(text, action, attrs, kind) {
   return el("div", Object.assign({ role: "status" }, attrs || {}, { class: "warn-block" + (kind === "err" ? " err" : "") }),
     el("div", { class: "warn-block-t" }, text),
     action ? el("button", { class: "btn btn-sm", type: "button", title: action.title || null, onclick: action.onclick }, action.label) : null);
-}
-
-// asSwitch turns an on/off checkbox into a switch in place: same element, id, name, checked state and
-// label, so forms, label wiring and tests are unchanged; role=switch tells assistive tech what it is.
-function asSwitch(input) {
-  if (input && input.type === "checkbox") { input.classList.add("sw"); input.setAttribute("role", "switch"); }
-  return input;
 }
 
 /* ---------- inline validation: the error sits under the field it is about ---------- */
@@ -382,6 +374,14 @@ function authErrorText(error, fallback) {
   return (error && error.message) || fallback;
 }
 
+// newPasswordProblem says what the daemon (validNewCredential) would refuse in a new password: 12 characters
+// to 256 bytes, no space at either end. "" when nothing.
+function newPasswordProblem(v) {
+  return !v ? t("Enter a new password.") : [...v].length < 12 ? t("Use at least 12 characters.")
+    : new TextEncoder().encode(v).length > 256 ? t("Use at most 256 characters.")
+      : v.trim() !== v ? t("No spaces at the start or end.") : "";
+}
+
 async function authStatus() {
   const response = await fetch("/api/auth/status", { cache: "no-store" });
   if (!response.ok) throw await apiErr(response);
@@ -399,10 +399,16 @@ function showAuthGate(status) {
       ? t("Create a password for this panel. Until then nothing can be changed on the router.")
       : t("Enter the operator credentials for this router.");
     // The browser refuses another name with its own words; the title is what it adds to say which names fit.
-    const username = el("input", { type: "text", autocomplete: "username", maxlength: "64", required: "required", pattern: setup ? "[A-Za-z0-9][A-Za-z0-9._\\-]*" : null,
+    const username = el("input", { type: "text", autocomplete: "username", autocapitalize: "none", spellcheck: "false", maxlength: "64", required: "required", pattern: setup ? "[A-Za-z0-9][A-Za-z0-9._\\-]*" : null,
       title: setup ? t("Letters, digits, dot, dash or underscore, up to 64, starting with a letter or digit.") : null });
     username.value = setup ? "admin" : authUser;
-    const password = el("input", { type: "password", autocomplete: setup ? "new-password" : "current-password", maxlength: "256", required: "required", minlength: setup ? "12" : null });
+    const { input: password, row: passwordRow } = secretInput("", "", t("Password"));
+    Object.entries({ autocomplete: setup ? "new-password" : "current-password", autocapitalize: "none", maxlength: "256", required: "", minlength: setup ? "12" : "0" })
+      .forEach(([k, v]) => password.setAttribute(k, v));
+    const caps = el("div", { class: "hint", role: "status" });
+    ["keydown", "keyup"].forEach(k => password.addEventListener(k, e => {
+      if (e.getModifierState) caps.textContent = e.getModifierState("CapsLock") ? t("Caps Lock is on.") : "";
+    }));
     const confirmPassword = setup
       ? el("input", { type: "password", autocomplete: "new-password", maxlength: "256", required: "required" })
       : null;
@@ -458,7 +464,7 @@ function showAuthGate(status) {
     }
     const form = el("form", { class: "auth-form" },
       el("div", { class: "field" }, el("label", null, t("Username")), username),
-      el("div", { class: "field" }, el("label", null, t("Password")), password),
+      el("div", { class: "field" }, el("label", null, t("Password")), passwordRow, caps),
       setup ? el("div", { class: "field" }, el("label", null, t("Confirm password")), confirmPassword) : null,
       setup ? el("div", { class: "hint" }, t("At least 12 characters.")) : null,
       el("div", { class: "auth-http-warning", role: "note" },
@@ -532,6 +538,8 @@ function showAuthGate(status) {
     form.addEventListener("submit", async event => {
       event.preventDefault();
       errorBox.textContent = "";
+      const why = setup && newPasswordProblem(password.value);
+      if (why) { errorBox.textContent = why; password.focus(); return; }
       if (setup && password.value !== confirmPassword.value) {
         errorBox.textContent = t("The passwords do not match.");
         confirmPassword.focus();
@@ -547,7 +555,7 @@ function showAuthGate(status) {
         const authenticated = await response.json();
         authCSRFToken = authenticated.csrf_token || "";
         if (!authCSRFToken) throw null;
-        authUser = username.value;
+        authUser = authenticated.principal || "";
         closeAuthGate();
       } catch (error) {
         errorBox.textContent = errSaid(authErrorText(error, t("Authentication failed.")));
@@ -584,6 +592,7 @@ async function ensureAuthenticated() {
       const back = await fetch("/api/auth/resume", { method: "POST" }).then(r => r.json()).catch(() => ({}));
       if (back.csrf_token) {
         authCSRFToken = back.csrf_token;
+        authUser = back.principal || "";
         return true;
       }
     }
@@ -599,6 +608,7 @@ async function waitForAuthentication() {
 }
 // fetchRead is fetch for what only reads: it asks again after a sign-in, however long that took.
 async function fetchRead(p, o) {
+  o = { ...o, headers: { "x-wayhop-page": "1" } }; // no other website can add it (ownPageOnly in the daemon)
   const r = await fetch(p, o);
   return await signedInAgain(r, Infinity) ? fetch(p, o) : r;
 }
@@ -787,14 +797,16 @@ function updateDirty() {
 // never falsely show "all applied" when saved edits were never pushed to the engine. It is polled
 // every 10 s while the tab is visible (init) so an edit made from another device shows up here too.
 state.applyState = { pending: false, applied_at: 0 };
-state.applyPhase = "";    // "" | "applying" | "applied" | "failed" | "failed-attention"
+state.applyPhase = "";    // "" | "applying" | "applied" | "failed" | "unrestored" | "failed-attention"
 state.applyStage = "";    // server-reported stage of a running Apply (GET /api/apply/status), shown in the banner
 state.applyProblems = []; // soft problems from a 200 ok:false Apply, listed by the failed-attention banner
 let _applyPhaseTimer = null;
 async function refreshApplyState() {
   try {
     const r = await api.get("/api/state");
+    const known = state.applyState.routing;
     state.applyState = (r && typeof r.pending === "boolean") ? r : { pending: false };
+    if (!known) paintCoreNotice(true);
     _backendPending = !!state.applyState.pending; // authoritative saved-vs-applied; survives a reload
     if (!_backendPending) _appliedSnapshot = profileSnapshot(); // backend confirms applied → re-baseline local edit tracking to clean
     recomputeDirty();
@@ -808,13 +820,15 @@ async function refreshApplyState() {
 function setApplyPhase(p, autoClearMs) {
   if (_applyPhaseTimer) { clearTimeout(_applyPhaseTimer); _applyPhaseTimer = null; }
   state.applyPhase = p;
+  if (p === "applying") errWords();
   if (p !== "applying") state.applyStage = "";
   renderApplyBanner();
   if (autoClearMs) _applyPhaseTimer = setTimeout(() => { if (state.applyPhase === p) { state.applyPhase = ""; renderApplyBanner(); } }, autoClearMs);
 }
 // applyStageText makes the server's stage token readable ("kernel_plane" → "kernel plane"). The
 // server names the plane it is working on; this never invents a phase it was not told about.
-function applyStageText(stage) { return String(stage || "").replace(/[_-]+/g, " ").trim(); }
+// page-errors.js, which setApplyPhase asks for, has plain words for the known ones.
+function applyStageText(stage) { return (window.stageWords || String)(stage || "").replace(/[_-]+/g, " ").trim(); }
 const routingIsOff = () => { const r = state.applyState && state.applyState.routing; return !!r && !r.enabled; };
 function renderApplyBanner() {
   const host = document.getElementById("apply-banner");
@@ -825,14 +839,18 @@ function renderApplyBanner() {
   // "Applied" is about the configuration; the person wants to know whether the site opens. Not while
   // something new waits already (the first Apply's notice stays until it is closed).
   else if (phase === "applied" && !profileDirty) {
-    const e = (state.profile || {}).endpoints || [], gap = e.some(x => x.enabled) ? routeGap() : null;
-    cls = "ab-ok"; acts = [gap || { href: "#diagnostics", hrefText: t("Check a site") }, "close"];
+    const p = state.profile || {};
+    let gap = (p.endpoints || []).some(x => x.enabled) ? routeGap() : null;
+    // With a server that does not answer the sites do not open, and this bar said in green that they do.
+    const bad = !gap && (p.routing_lists || []).find(dashListExitDead), id = bad && listExit(bad), to = nameOf(id) || id;
+    if (bad) gap = { id, href: "#connections", text: t("The list «{0}» goes through «{1}», which is not working", bad.name || bad.id, to), hrefText: t("Open «{0}»", to) };
+    cls = bad ? "ab-warn" : "ab-ok"; acts = [gap || { href: "#diagnostics", hrefText: t("Check a site") }, "close"];
     msg = gap ? t("Applied & saved") + ". " + gap.text : t("Saved and working on the router. Reopen the site to check it.");
     if (!host.hidden && host._said === msg) return; // the 10 s poll must not read it out again
     host._said = msg;
   }
   // With routing switched off nothing was active to keep: the failed Apply was a switch-on attempt.
-  else if (phase === "failed")         { cls = "ab-err"; role = "alert"; msg = routingIsOff() ? t("Apply failed") : t("Apply failed — the previous configuration is still active."); acts = ["review"]; }
+  else if (/^failed$|^unrestored$/.test(phase)) { cls = "ab-err"; role = "alert"; msg = phase !== "failed" || routingIsOff() ? t("Apply failed") : t("Apply failed — the previous configuration is still active."); acts = ["review"]; }
   else if (phase === "failed-attention"){ cls = "ab-err"; role = "alert"; msg = t("Applied, but a component needs attention:"); acts = ["diag", "review"]; }
   // Plain "unapplied changes" no longer gets a banner (UI review stage 3): the header pill and its
   // Review button already say it on every page, and the banner repeated it. Only the apply phases
@@ -861,7 +879,7 @@ function renderApplyBanner() {
       if (a === "review")      bx.appendChild(el("button", { class: "btn btn-ghost btn-sm", type: "button", onclick: () => openReviewChanges() }, t("Review changes")));
       else if (a === "diag")   bx.appendChild(el("button", { class: "btn btn-primary btn-sm", type: "button", onclick: () => { location.hash = "#diagnostics"; } }, t("Open Diagnostics")));
       else if (a === "close")  bx.appendChild(el("button", { class: "btn btn-ghost btn-sm", type: "button", onclick: () => setApplyPhase("") }, t("Close")));
-      else bx.appendChild(el("a", { class: "btn btn-sm", href: a.href }, a.hrefText));
+      else bx.appendChild(el("a", { class: "btn btn-sm", href: a.href, onclick: a.id ? ev => { ev.preventDefault(); dashOpenItem(a.id); } : null }, a.hrefText));
     });
     row.appendChild(bx);
   }
@@ -1067,7 +1085,7 @@ function toast(msg, kind = "info", action) {
   }
   // An error the daemon passed through raw (a Go error chain, a sing-box or ndmc message) is said as
   // a sentence in the panel's language with what to do; the raw text stays one click away for support.
-  const body = kind === "err" ? errNode(msg) : (typeof t === "function" ? t(msg) : msg);
+  const body = msg && msg.nodeType ? msg : kind === "err" ? errNode(msg) : (typeof t === "function" ? t(msg) : msg);
   const node = el("div", { class: "toast " + kind, role: kind === "err" ? "alert" : "status", "data-kind": kind }, body);
   if (action && action.label) {
     node.appendChild(el("button", { class: "btn btn-sm toast-act", type: "button",
@@ -1077,9 +1095,11 @@ function toast(msg, kind = "info", action) {
   // A toast with a "Technical details" fold lives longer, and not while the fold is open or hovered.
   const folded = node.querySelector("details");
   // A long one stays for as long as it takes to read: what a restore left out was gone in four seconds.
-  const ttl = Math.max(action || folded ? 10000 : 4200, Math.min(node.textContent.length * 60, 20000));
+  // keep: how long one that says what is under way may stay; its caller removes it.
+  const ttl = action && action.keep || Math.max(action || folded ? 10000 : 4200, Math.min(node.textContent.length * 60, 20000));
   const drop = () => { if (folded && (folded.open || node.matches(":hover"))) { setTimeout(drop, 3000); return; } node.remove(); };
   setTimeout(drop, ttl);
+  return node;
 }
 
 // errHuman maps a raw daemon error to one sentence in plain words with the next step, or null when
@@ -1096,6 +1116,7 @@ const ERR_KINDS = [
   [/refusing to fetch from internal address/i, L("WayHop does not download lists from an address inside the local network or on the router itself. Use the list's public address.")],
   [/Failed to fetch|NetworkError when attempting|Load failed/i, L("The panel could not reach WayHop. Check that the router is on and reachable, then reload the page.")],
   [/no space left on device/i, L("The router's storage is full. Free some space (remove unused components on the Components page), then try again.")],
+  [/read-only file system/i, L("The router's storage is read-only now, so nothing can be saved. A failing flash chip or USB drive usually causes this: restart the router, and if it happens again, replace the drive or the router.")],
   [/x509:|certificate (?:signed by unknown|has expired|is valid for|is not valid)|tls: failed to verify/i, L("The server's TLS certificate was not accepted: expired, self-signed or issued for another name. Check the address and the router's clock.")],
   [/no such host|server misbehaving|lookup [^ ]+ on [^ ]+: /i, L("The router could not resolve the server's name. Check the address, and that the router itself has working DNS.")],
   // Go's own words for a wrong scheme, a TLS handshake refused and a proxy that would not connect (U-F8).
@@ -1114,7 +1135,7 @@ const ERR_KINDS = [
   // Validator words reaching a form raw (U-D4, U-A10): the field in plain words, the raw text in details.
   [/\bport\b[^:\n]{0,30}\bout of range\b/i, L("A port is out of range: enter a number from 1 to 65535.")],
   [/^Entr(?:y|ies) (.+?) (?:is not a site name or an IP address|are not site names or IP addresses)\. /,
-    m => t("Not a site name or an IP address: {0}. Type a site as example.com (no spaces, * or address path; .example.com also matches its subdomains) or an address as 192.0.2.1 or 192.0.2.0/24.", m[1])],
+    m => t("Not a site name or an IP address: {0}. Type a site as example.com (its subdomains are included; no spaces or *) or an address as 192.0.2.1 or 192.0.2.0/24.", m[1])],
   [/(?:^|: )enter a valid host(?: or IP(?: address)?|, IP or http\(s\) URL)$/i,L("Enter a host name or an IP address, with no options or spaces.")],
   [/dns server "[^"]*": server "[^"]*" is not an IP address or a host name/i, L("The resolver's server must be an IP address or a host name, with no https://, port or path: a DoH path goes in «DoH path».")],
   [/^A group named (".*") already exists\. /, m => t("A group named {0} already exists: choose another name.", m[1])],
@@ -1527,9 +1548,18 @@ let graphHover = null; // pointer X (CSS px within the canvas) while hovering th
 // A distinct-hue palette for the per-interface lines (assigned by ifaceOrder index, wraps if needed).
 const IFACE_COLORS = ["#4f8cff", "#22c55e", "#f59e0b", "#ef4444", "#06b6d4", "#84cc16", "#eab308", "#14b8a6"];
 // isTunnelIface: only the TUNNEL interfaces get a graph line — each maps to an exit tile below, so the
-// line and the tile share a colour. The WAN's own throughput lives in the "WAN now" system tile, so
-// it's left out to avoid an unlabelled line with no tile. Shared by the live push + the load-time seed.
+// line and the tile share a colour. Shared by the live push + the load-time seed.
 const isTunnelIface = (name) => /^(awg|wg|nwg|tun|wr-|proton|nordlynx)/.test(name);
+// graphWan is the uplink: its counters are the router's whole internet traffic, the tunnels' packets
+// included. It has a tile and a line of its own, in a neutral colour behind the tunnels' lines.
+let graphWan = "";
+const WAN_COLOR = "#94a3b8";
+// wanIface picks it: the one the daemon names (the default route), else one called "wan", else the
+// busiest that is neither a tunnel nor the LAN bridge.
+function wanIface(ifaces, told) {
+  return (told && !isTunnelIface(told) && ifaces.find(f => f.name === told)) || ifaces.find(f => f.name === "wan") ||
+    ifaces.filter(f => !isTunnelIface(f.name) && !/^(br|lo$)/.test(f.name)).sort((a, b) => (b.rx_bytes + b.tx_bytes) - (a.rx_bytes + a.tx_bytes))[0];
+}
 // endpointBoundIfaces returns the kernel interfaces enabled endpoints egress through (e.g. an
 // "external" endpoint bound to eth1 or the WAN). These aren't tunnel-named but DO back an exit tile, so
 // they must be graphed too — otherwise that tile's rate would be stuck on "—" forever.
@@ -1538,12 +1568,12 @@ function endpointBoundIfaces() {
   ((state.profile && state.profile.endpoints) || []).forEach(e => { if (e.enabled && e.params && e.params.interface) set.add(e.params.interface); });
   return set;
 }
-// graphIface: an interface gets a line iff it's a tunnel OR it backs an enabled endpoint's exit tile.
-const graphIface = (name, bound) => isTunnelIface(name) || bound.has(name);
+// graphIface: an interface gets a line iff it's a tunnel, the uplink, or backs an enabled endpoint's exit tile.
+const graphIface = (name, bound) => isTunnelIface(name) || name === graphWan || bound.has(name);
 // pushIfaceRates appends one sample per interface to the rolling per-iface series (called on each
 // /api/system tick). rates is { name: {up, down} } (bytes/s). Only interfaces that carry traffic —
-// the tunnels + any endpoint-bound iface — are graphed; the LAN bridge / loopback are skipped as noise.
-function pushIfaceRates(rates, wanName) {
+// the tunnels, the uplink + any endpoint-bound iface — are graphed; the LAN bridge / loopback are noise.
+function pushIfaceRates(rates) {
   const now = Date.now() / 1000, bound = endpointBoundIfaces();
   for (const name of Object.keys(rates)) {
     if (!graphIface(name, bound)) continue;
@@ -1574,9 +1604,11 @@ function updateExitRates() {
 // snapshot times are rebased onto the client clock (anchoring the newest sample to now) so the seeded
 // history is contiguous with the live points that follow — no server/client clock-skew gap.
 async function seedIfaceSeries() {
-  let snaps;
-  try { snaps = await api.get("/api/system/recent"); } catch (_) { return; }
+  let snaps, si;
+  // The history does not say which interface is the uplink; the current sample does.
+  try { [snaps, si] = await Promise.all([api.get("/api/system/recent"), graphWan ? null : api.get("/api/system").catch(() => null)]); } catch (_) { return; }
   if (!Array.isArray(snaps) || snaps.length < 2) return;
+  if (!graphWan) graphWan = (wanIface((si && si.interfaces) || [], si && si.wan) || {}).name || "";
   // The seed now races the dashboard's live polls: a series that already holds a live sample is
   // left alone, since older history appended after it would run backwards.
   const live = new Set(Object.keys(ifaceSeries).filter(n => ifaceSeries[n].length));
@@ -1643,7 +1675,7 @@ function ifaceOfEndpoint(id) {
   return ep && ep.params && ep.params.interface ? ep.params.interface : "";
 }
 // ifaceColor returns the stable colour for an interface (by ifaceOrder position).
-function ifaceColor(name) { const i = ifaceOrder.indexOf(name); return IFACE_COLORS[(i < 0 ? 0 : i) % IFACE_COLORS.length]; }
+function ifaceColor(name) { if (name && name === graphWan) return WAN_COLOR; const i = ifaceOrder.filter(n => n !== graphWan).indexOf(name); return IFACE_COLORS[(i < 0 ? 0 : i) % IFACE_COLORS.length]; }
 // hex color (#rgb / #rrggbb) → "rgba(r,g,b,a)" for translucent graph fills.
 function rgba(hex, a) {
   let h = (hex || "").replace("#", "");
@@ -1729,7 +1761,8 @@ function drawGraph() {
   // Only series with an IN-WINDOW sample are drawn: a tunnel/endpoint that stopped reporting scrolls
   // off and is dropped — no frozen line, no stale hover row, no phantom peak from an old off-screen burst.
   const inWin = p => p.t >= tMin;
-  const names = ifaceOrder.filter(n => { const s = ifaceSeries[n]; return s && s.length && s[s.length - 1].t >= tMin; });
+  const names = ifaceOrder.filter(n => { const s = ifaceSeries[n]; return s && s.length && s[s.length - 1].t >= tMin; })
+    .sort((a, b) => (b === graphWan) - (a === graphWan)); // the uplink first: the others are drawn over it
   if (!names.length) { if (ymaxEl) ymaxEl.textContent = "—"; if (tip) tip.style.display = "none"; return; }
   // Peak over IN-WINDOW samples only — the fixed-window rework's whole point is that only visible
   // traffic sets the scale. Nice-stepped (1/2/5×10ⁿ) so it changes in clean steps, not every tick.
@@ -1775,7 +1808,7 @@ function drawGraph() {
     tip.appendChild(el("div", { class: "g-tip-t" }, fmtTime((rows[0] ? rows[0].t : tHov) * 1000)));
     rows.forEach(r => tip.appendChild(el("div", { class: "g-tip-r" },
       el("span", { class: "dot", style: "background:" + ifaceColor(r.nm) }),
-      el("span", { class: "g-tip-n" }, r.nm),
+      el("span", { class: "g-tip-n" }, r.nm === graphWan ? t("Router, all traffic") : r.nm),
       el("b", {}, fmtRate(r.r)))));
     tip.style.left = Math.max(64, Math.min(W - 64, hx)) + "px";
     tip.style.display = "";
@@ -1856,7 +1889,7 @@ function updateStatusPill() {
     if (meta) {
       pill.className = "pill st " + meta[0];
       text.textContent = t(meta[1]);
-      pill.title = t(life.detail || life.label || "");
+      pill.title = errSaid(life.detail || life.label);
       setPillAction(pill, life.state === "live_not_committed");
       return;
     }
@@ -1966,13 +1999,14 @@ function renderError(view, e) {
 // so it does NOT warn. Covers sidebar + mobile nav, browser Back/Forward, and internal links (all
 // change the hash), plus browser reload/close via the shared beforeunload hook below. Native
 // confirm() is synchronous, so it can block before the new page renders (an async dialog cannot). ---
-let _navGuardHash = location.hash || "#dashboard", _navAsking = false;
-// Registry: ANY page with unsaved-form state registers { check, discard } from its render —
-//   registerDirtyCheck("settings", () => _settingsDirty, () => { _settingsDirty = false; })
+let _navGuardHash = location.hash || "#dashboard", _navAsking = false, _navTo = "";
+// Registry: ANY page with unsaved-form state registers { check, discard, saving } from its render —
+//   registerDirtyCheck("settings", () => _settingsDirty, () => { _settingsDirty = false; }, () => _settingsSaving)
+// saving gives the promise of a save on its way, null when there is none.
 // The guard consults the checker of the page being LEFT; a re-render simply overwrites its
 // own entry, so registration is idempotent per page.
 const _dirtyChecks = {};
-function registerDirtyCheck(page, check, discard) { _dirtyChecks[page] = { check, discard }; }
+function registerDirtyCheck(page, check, discard, saving) { _dirtyChecks[page] = { check, discard, saving }; }
 function hasUnsavedPageEdits(hash) {
   const d = _dirtyChecks[(hash || "").slice(1)];
   try { return !!(d && d.check()); } catch (_) { return false; }
@@ -2011,9 +2045,14 @@ function onHashChange() {
     // QA-259: asked with the panel's own dialog, as a dialog's unsaved edits are. A native confirm()
     // answers Cancel at once in an in-app browser that shows no such dialogs: the page could not be
     // left and nothing said why. Leaving discards, then navigates (no longer dirty, so no second ask).
+    _navTo = to;
     if (_navAsking) return;
     _navAsking = true;
     const from = _navGuardHash;
+    // Save was pressed and the answer is on its way: the edits are not unsaved, and the question stayed up
+    // after "Saved". It is asked only when the save failed or something was edited meanwhile.
+    const d = _dirtyChecks[from.slice(1)], saving = d && d.saving && d.saving();
+    if (saving) { saving.then(() => { _navAsking = false; if (_navGuardHash === from) location.hash = _navTo; }); return; }
     modalConfirm(t("You have unsaved changes on this page. Leave without saving?"), { danger: true, okLabel: t("Close without saving"), cancelLabel: t("Keep editing") })
       .then(ok => { _navAsking = false; if (ok && _navGuardHash === from) { discardPageEdits(from); location.hash = to; } });
     return;
@@ -2165,8 +2204,7 @@ async function route() {
   pillGen++; // invalidate refreshPills' cached node lists — the page DOM is being rebuilt
   // Skeleton placeholder so the four core pages (which await loadProfile/loadHealth before appending
   // any DOM) don't flash a blank pane — the 'is it broken?' moment on a slow router link. Removed
-  // once render resolves; render's appends and this removal happen in the same tick, so the browser
-  // never paints skeleton+content together.
+  // once render resolves. A page that draws before it has everything is shown above it (styles.css).
   const skel = el("div", { class: "skeleton-page", "aria-hidden": "true" },
     el("div", { class: "skel skel-title" }),
     el("div", { class: "skel skel-line" }), el("div", { class: "skel skel-line short" }),
@@ -2224,8 +2262,9 @@ let coreDownPolls = 0;
 function paintCoreNotice(first) {
   const box = document.getElementById("core-notice"), hh = state.health || {}, sb = hh.singbox;
   if (!box || !state.profile) return;
-  // Until the first Apply the setup card says it, as its next step.
-  const down = coreMissed() && !setupLeft();
+  // Until the first Apply the setup card says it, as its next step; whether there was one the page reads after
+  // its first draw, which called a router just set up a stopped one.
+  const down = !!(state.applyState || {}).routing && coreMissed() && !setupLeft();
   coreDownPolls = down ? coreDownPolls + 1 : 0;
   if (down && box.hidden && !first && coreDownPolls < 2) return;
   // This IS a fault, so it keeps the alarming headline, and names which of three it is: not installed
@@ -2439,6 +2478,12 @@ function setupLeft() {
   const r = (state.applyState || {}).routing, h = state.health || {};
   return !!r && r.restorable === false && !state.testWindow && !h.demo && !(h.singbox && h.singbox.running);
 }
+// modeSettles: nothing of WayHop's ever ran here and nobody chose a routing mode, so the first Review takes the
+// one that brings every device along (settleMode). Left to a button, lists were applied and moved nobody.
+function modeSettles() {
+  const r = (state.applyState || {}).routing || {}, sb = (state.health || {}).singbox || {};
+  return !!(r.mode_unset && r.suggest_mode) && setupLeft() && !(r.suggest_core && sb.available === false);
+}
 function computeVerdict() {
   // Routing off (header switch) outranks every verdict below.
   const rs = state.applyState && state.applyState.routing;
@@ -2460,6 +2505,11 @@ function computeVerdict() {
   // A proxy-only mode routes no device that is not set to use the proxy.
   const gap = routeGap();
   if (rs && rs.proxy_only) return { ...gap, level: "unprotected", ico: "✕", word: "PROXY ONLY", verdict: gap.text, sub: "" };
+  // Every connection fell silent at once. The daemon keeps their last state then, and the hero was green
+  // over lists that carry nothing.
+  if (failoverState.local_fault && [...exitsInUse()].some(findEndpoint)) {
+    return { level: "degraded", ico: "⚠", word: "DEGRADED", verdict: t("No connection answers"), sub: noAnswerText() };
+  }
   const def = (state.profile.rules || []).find(r => r.default);
 
   // What the DEFAULT does and what happens to ALL traffic are different statements, and both of the
@@ -2479,23 +2529,18 @@ function computeVerdict() {
   // An exit the lists use is dead when its endpoint is down, or when it is a group whose elected member
   // is down, or every member health knows of is. "SELECTIVE" in green named the lists without reading
   // their exits, so a router whose tunnel was down read as routing them.
-  const usedExits = [...new Set([
-    ...(state.profile.routing_lists || []).filter(l => l.enabled !== false && tunnelledOut(l.outbound)).map(l => l.outbound),
-    ...(state.profile.rules || []).filter(r => !r.default && !r.disabled && tunnelledOut(r.outbound)).map(r => r.outbound),
-  ])];
-  const deadExits = usedExits.filter(dashExitDead);
   // Named, with the way to it: which list goes through which broken exit. "A tunnel the routing lists
   // use is down" left the reader to find both.
-  const brokenLists = (state.profile.routing_lists || []).filter(l => l.enabled !== false && tunnelledOut(l.outbound) && dashExitDead(l.outbound));
-  const selective = (fallback) => deadExits.length ? {
+  const broken = (state.profile.routing_lists || []).filter(dashListExitDead), bad = broken[0];
+  const dead = bad ? listExit(bad) : (state.profile.rules || []).filter(r => !r.default && !r.disabled && tunnelledOut(r.outbound)).map(r => r.outbound).find(dashExitDead);
+  const selective = (fallback) => dead ? {
     level: "degraded", ico: "⚠", word: "PARTLY",
-    verdict: brokenLists.length
-      ? (brokenLists.length === 1
-        ? t("The list «{0}» goes through «{1}», which is not working", brokenLists[0].name || brokenLists[0].id, nameOf(brokenLists[0].outbound) || brokenLists[0].outbound)
-        : t("Lists go through exits that are not working, «{0}» through «{1}» among them", brokenLists[0].name || brokenLists[0].id, nameOf(brokenLists[0].outbound) || brokenLists[0].outbound))
-      : t("{0} is not working", nameOf(deadExits[0]) || deadExits[0]), // the PARTLY pill says "partly" once (D4-02)
-    sub: dashExitReason(brokenLists.length ? brokenLists[0].outbound : deadExits[0]),
-    link: brokenLists.length ? brokenLists[0].outbound : deadExits[0],
+    verdict: bad
+      ? t(broken.length === 1 ? L("The list «{0}» goes through «{1}», which is not working") : L("Lists go through exits that are not working, «{0}» through «{1}» among them"),
+        bad.name || bad.id, nameOf(dead) || dead)
+      : t("{0} is not working", nameOf(dead) || dead), // the PARTLY pill says "partly" once (D4-02)
+    sub: bad ? listExitReason(bad) : dashExitReason(dead) + pastNote(dead),
+    link: dead,
   } : {
     level: "selective", ico: "◐", word: "SELECTIVE",
     verdict: fallback,
@@ -2546,7 +2591,7 @@ function computeVerdict() {
   if (ep) {
     const he = healthMap[ep.id];
     if (he && he.state === "alive") return { level: "protected", ico: "✓", word: "PROTECTED", verdict: t("via ") + (ep.name || ep.id), sub: (ep.protocol || ep.engine || "") + (he.latency_ms ? " · " + t("{0} ms", he.latency_ms) : "") };
-    if (he && he.state === "down") return { level: "degraded", ico: "⚠", word: "DEGRADED", verdict: t("via ") + (ep.name || ep.id) + t(" — down"), sub: he.cause || "" };
+    if (he && he.state === "down") return { level: "degraded", ico: "⚠", word: "DEGRADED", verdict: t("via ") + (ep.name || ep.id) + t(" — down"), sub: t(he.cause || "") + pastNote(ep.id) };
     return { level: "checking", ico: "…", word: "CHECKING", verdict: t("Checking") + " " + (ep.name || ep.id) + "…", sub: ep.protocol || "" };
   }
   return { level: "unprotected", ico: "✕", word: "UNPROTECTED", verdict: t("Default route unavailable"), sub: nameOf(def.outbound) || def.outbound };
@@ -2554,7 +2599,13 @@ function computeVerdict() {
 function paintHero() {
   const pill = document.getElementById("hero-pill");
   if (!pill) return;
-  const v = computeVerdict();
+  let v = computeVerdict();
+  // The exits work, and the lists' names do not reach them: the router's resolver takes none.
+  const off = (state.applyState || {}).names_off;
+  if (off && /^(selective|protected)$/.test(v.level)) {
+    v = { level: "degraded", ico: "⚠", word: "PARTLY", verdict: errSaid(off), sub: "" };
+    if (v.verdict === off) errWords(); // said in the reader's words from the next tick on
+  }
   // "selective" is not a warning — it is the configuration working as designed — so it takes the ok
   // colour rather than warn. The word and the sub-line carry the distinction from full-tunnel.
   const cls = { protected: "ok", selective: "ok", degraded: "warn", unprotected: "err", checking: "muted", offline: "muted" }[v.level] || "muted";
@@ -2580,6 +2631,24 @@ function paintHero() {
     sub.style.display = v.sub || link ? "" : "none";
   }
   paintDashHealth();
+}
+
+// redrawInto puts nodes into box, when they differ from the ones it was given last. The health tick draws
+// every 5 s: replacing equal links took the keyboard focus off them and lost a click that had begun. A
+// link that is still there after a real change gets the focus back.
+function redrawInto(box, nodes) {
+  const html = nodes.map(n => n.outerHTML).join("");
+  if (box._drawn === html) return;
+  box._drawn = html;
+  const had = box.contains(document.activeElement) ? document.activeElement : null;
+  const stops = () => [...box.querySelectorAll("a, button, summary")], at = stops().indexOf(had);
+  box.replaceChildren(...nodes);
+  if (!had) return;
+  // The same words, else what opens the same page, each nearest to the old place; else what stands there now.
+  const all = stops(), goes = n => (n.getAttribute("data-go") || "") + n.getAttribute("href");
+  const near = same => all.filter(same).sort((a, b) => Math.abs(all.indexOf(a) - at) - Math.abs(all.indexOf(b) - at))[0];
+  const again = near(n => n.textContent === had.textContent) || near(n => goes(n) === goes(had)) || all[Math.min(at, all.length - 1)];
+  if (again) again.focus({ preventScroll: true });
 }
 
 // dashHealth holds the two readings that come from their own requests (routing-list probes and the
@@ -2609,7 +2678,7 @@ function paintDashHealth() {
     const downEps = [];
     eps.forEach(e => { const k = exitState(e.id).kind; if (k === "ok") up++; else if (k === "down") downEps.push(e); });
     const down = downEps.length;
-    const kind = down ? (up ? "warn" : "err") : up === eps.length ? "ok" : "idle";
+    const kind = down ? (down < eps.length ? "warn" : "err") : up === eps.length ? "ok" : "idle";
     // One exit down opens it; several open Connections filtered to the ones not working (D3-03).
     if (failoverState.local_fault) item("#connections", "err", t("No connection answers"), noAnswerText());
     else item(down > 1 ? "#connections?st=down" : "#connections", kind, t("Connections: {0} of {1} working", up, eps.length),
@@ -2621,11 +2690,11 @@ function paintDashHealth() {
   if ((state.profile.routing_lists || []).length && !setup) {
     // A list takes its exit's health: a list whose source answers but whose exit cannot work is a
     // list with a problem, and the chip opens that exit.
-    const deadExit = (state.profile.routing_lists || []).find(l => l.enabled !== false && dashListExitDead(l));
+    const deadExit = (state.profile.routing_lists || []).find(dashListExitDead);
     // The chip is about a list, so it opens Routing found by that list's name, not the exit's page (D3-03).
     const listHref = name => "#routing" + (name ? "?q=" + encodeURIComponent(name) : "");
     if (!RL) item(listHref(deadExit && (deadExit.name || deadExit.id)), deadExit ? "err" : "idle", deadExit ? t("Lists: {0} with a problem", 1) : t("Lists: checking…"),
-      deadExit ? (deadExit.name || deadExit.id) + " · " + exitState(deadExit.outbound).text : null);
+      deadExit ? (deadExit.name || deadExit.id) + " · " + listExitReason(deadExit) : null);
     // Two or more open Routing whole: searched for the first, the chip that named both hid the second.
     else if (RL.down) item(listHref(RL.bad && RL.bad.length ? RL.bad.length === 1 && RL.bad[0] : deadExit && (deadExit.name || deadExit.id)), "err",
       t("Lists: {0} with a problem", RL.down) + (RL.ok ? ", " + t("{0} OK", RL.ok) : ""),
@@ -2637,11 +2706,15 @@ function paintDashHealth() {
     // A group that cannot carry traffic (a member needs the missing core) or whose every measured
     // member is down is a failure, and outranks "has a backup": the review saw "all with backup" in
     // green beside a group whose own card said "Not working".
-    const broken = groups.filter(dashGroupBroken);
-    const lone = groups.filter(g => !broken.includes(g) && (g.members || []).length < 2);
-    const head = tn("{0} failover group|{0} failover groups", groups.length) + ", ";
+    const broken = groups.filter(g => dashGroupBroken(g) || exitState(g.id).kind === "silent");
+    // A group nothing uses loses nothing without a backup, as its own card says. One that is switched off or
+    // does not answer is no backup.
+    const small = groups.filter(g => !broken.includes(g) && (g.members || []).filter(m => !/off|down/.test(exitState(m).kind)).length < 2), lone = small.filter(foUsed);
+    const count = tn("{0} failover group|{0} failover groups", groups.length), head = count + ", ";
     if (broken.length) {
       item("#failover", "err", head + t("{0} not working", broken.length), broken.map(g => g.name || g.id).join(", "), broken[0].id);
+    } else if (small.length && !lone.length) {
+      item("#failover", "idle", count);
     } else {
       item("#failover", lone.length ? "warn" : "ok",
         head + (lone.length ? t("{0} without backup", lone.length) : t("all with backup")),
@@ -2662,36 +2735,55 @@ function paintDashHealth() {
     else item("#diagnostics", P.down ? "err" : "warn", text, named.join("; "));
   }
   items.sort((a, b) => a.sev - b.sev); // stable: same-severity items keep their order
-  box.replaceChildren(...items.map(i => i.node), el("a", { class: "dash-h-item hint", href: "#diagnostics" }, t("A site does not open?")));
+  redrawInto(box, [...items.map(i => i.node), el("a", { class: "dash-h-item hint", href: "#diagnostics" }, t("A site does not open?"))]);
   box.hidden = !items.length;
 }
 
 // dashExitDead: an exit or group that cannot carry what is routed to it now (exitState down, a group
 // that cannot run or whose every measured member is down, or whose elected member is down).
 function dashExitDead(id) {
-  if (findEndpoint(id)) return exitState(id).kind === "down";
+  const kind = exitState(id).kind;
+  if (kind === "silent" || findEndpoint(id)) return kind === "silent" || kind === "down";
   const g = findGroup(id);
   if (!g) return false;
   if (dashGroupBroken(g)) return true;
   const elected = (failoverState.elected || {})[g.id];
-  return !!elected && !!findEndpoint(elected) && exitState(elected).kind === "down";
+  // While some were never asked, a group that moves by itself is still looking: right after the first Apply it
+  // sits on its first server, and a dead one read as "no member answers" beside seventy nobody had tried.
+  return !!findEndpoint(elected) && exitState(elected).kind === "down"
+    && (g.type === "selector" || !(g.members || []).some(m => exitState(m).kind === "checking"));
 }
+// listChoice is the choice of a list the router itself keeps on its fastest working tunnel; null for any other.
+function listChoice(l) {
+  const s = ((state.fastestInfo || {}).lists || []).find(x => x.id === l.id);
+  return s && s.active && s.applied ? s : null;
+}
+// listExit is the exit a list goes through now: the first of its tunnels may be dead and left long ago.
+function listExit(l) { return (listChoice(l) || {}).current || l.outbound; }
 // dashListExitDead: a routing list sending its traffic to an exit that cannot work (direct/block never do).
 function dashListExitDead(l) {
-  return !!l.outbound && l.outbound !== "direct" && l.outbound !== "block" && dashExitDead(l.outbound);
+  return l.enabled !== false && !!l.outbound && l.outbound !== "direct" && l.outbound !== "block"
+    && ((listChoice(l) || {}).mode === "all_down" || dashExitDead(listExit(l)));
+}
+function listExitReason(l) { return (dashExitReason(listExit(l)) || t("Not working: {0}", t("no member answers"))) + pastNote("list:" + l.id, l.outbound); }
+// pastNote says where the traffic of a dead exit goes meanwhile: past it, or nowhere. "" when the router's
+// own routes do not carry that exit and nothing is known.
+function pastNote(...tags) {
+  const p = failoverState.past || {}, k = tags.find(x => x in p);
+  return k ? ". " + (p[k] ? t("This traffic goes through your provider now.") : t("These sites do not open until it is back.")) : "";
 }
 // dashExitReason is the one line saying why an exit or group is not working.
 function dashExitReason(id) {
   const st = exitState(id);
-  if (st.kind === "down") return st.text;
+  if (st.kind === "down" || st.kind === "silent") return st.text;
   const g = findGroup(id);
-  return g ? t("Not working: {0}", t("no member answers")) : "";
+  return g ? t("Not working: {0}", dashGroupBroken(g) ? t("no member answers") : nameOf((failoverState.elected || {})[id])) : "";
 }
 // dashItemLink is a link chip to one exit or group: it opens that item's page with the item selected,
 // scrolled into view and highlighted (dashOpenItem), instead of the top of the page.
 function dashItemLink(id, label, content, title) {
   const isGroup = !findEndpoint(id) && !!findGroup(id);
-  return el("a", { class: "dash-h-item" + (label ? " dash-h-link" : ""), href: isGroup ? "#failover" : "#connections", title: title || null,
+  return el("a", { class: "dash-h-item" + (label ? " dash-h-link" : ""), href: isGroup ? "#failover" : "#connections", "data-go": id, title: title || null,
     onclick: ev => { ev.preventDefault(); dashOpenItem(id); } },
     content || label, el("span", { class: "dash-h-chev", "aria-hidden": "true" }, "›"));
 }
@@ -2728,13 +2820,13 @@ function flashFocusTarget(find) {
   setTimeout(() => node.classList.remove("flash-target"), 2600);
 }
 // dashGroupBroken: the group cannot carry traffic now. Either it cannot run at all (foRunNote's red
-// case: a member needs the proxy core and the core is missing), or every member health has measured
-// is down. Members switched off are left out; a group with nothing measured is not accused.
+// case: a member needs the proxy core and the core is missing), or every member is known to be
+// down. Members switched off are left out; a group with one that was never asked is not accused.
 function dashGroupBroken(g) {
   const run = foRunNote(g);
   if (run && run.cls === "err") return true;
-  const known = (g.members || []).filter(id => { const e = findEndpoint(id); return healthMap[id] && (!e || e.enabled); });
-  return known.length > 0 && known.every(id => healthMap[id].state === "down");
+  const on = (g.members || []).filter(id => { const e = findEndpoint(id); return !e || e.enabled; });
+  return on.length > 0 && on.every(id => (healthMap[id] || {}).state === "down");
 }
 // ufPathStateWord names a path state on the dashboard (the Connections chunk words them on its page).
 function ufPathStateWord(s) {
@@ -2769,6 +2861,14 @@ function loadDashPaths() {
 // flagOf maps an ISO-3166-1 alpha-2 country code to its flag emoji (two regional-indicator
 // symbols). Returns "" for anything that isn't a 2-letter code, so a missing/unknown geo shows
 // no flag rather than tofu.
+// splitAddress takes apart an address as it is copied ("https://dns.example/dns-query", "192.0.2.7:5353",
+// "[2001:db8::7]:853") into what a form asks for in fields of their own; null for a plain host.
+function splitAddress(v) {
+  const m = /^(?:([a-z][a-z0-9]*):\/\/)?(\[[0-9a-f:.]+\]|[^\s/:?#@[\]]+)(?::(\d{1,5}))?(\/\S*)?$/i.exec(v.trim());
+  return m && (m[1] || m[3] || m[4] || m[2][0] === "[")
+    ? { scheme: (m[1] || "").toLowerCase(), host: m[2].replace(/^\[|\]$/g, ""), port: m[3] || "", path: m[4] || "" } : null;
+}
+
 // countryName names a country in the panel's language from its ISO code (the GeoIP name the daemon
 // sends is English). Falls back to that name, then to the code, where Intl has no answer.
 // usedByText localizes one "used by" entry of a component (internal/server/updaterusage.go): a
@@ -2817,7 +2917,7 @@ function systemStrip() {
     sysTile("WAN now", "thru"));
   return strip; // painted by paintSystem() after it's in the DOM (see renderDashboard)
 }
-let prevIfaces = null; // {name:{rx,tx,t}} — previous /api/system iface counters, for rate calc
+let prevIfaces = {}; // {name:{rx,tx}, at} — the /api/system iface counters rates are counted from, and the router's uptime then
 // paintSystem repaints the system strip. When the 5 s health tick already fetched
 // /api/system as part of its parallel batch it passes the sample in (si !== undefined),
 // so the strip refreshes without a second, serial round-trip on the router link. Called
@@ -2874,7 +2974,7 @@ function paintSystem(si) {
       if (si.temp_c) tt.title = si.temp_c.toFixed(1) + " °C (CPU)";
     }
     const thru = strip.querySelector('[data-sys="thru"] .sys-v');
-    if (thru) paintThroughput(thru, si.interfaces || []);
+    if (thru) paintThroughput(thru, si.interfaces || [], si.wan, si.uptime_ms / 1000);
   };
   if (si !== undefined) { apply(si); return; } // real object supplied by the batched poll — no extra round-trip (available:false still removes = genuine non-Linux)
   api.get("/api/system").then(apply).catch(() => strip.remove());
@@ -2882,23 +2982,30 @@ function paintSystem(si) {
 // paintThroughput shows REAL WAN throughput (rate = Δbytes/Δt across successive /api/system
 // polls) and, on the tile's hover title, the per-interface breakdown (WAN + each tunnel +
 // LAN). Captures all traffic incl. the kernel fast-path — unlike the proxy-only graph.
-function paintThroughput(node, ifaces) {
-  const now = Date.now() / 1000;
-  const cur = {};
-  ifaces.forEach(f => { cur[f.name] = { rx: f.rx_bytes, tx: f.tx_bytes, t: now }; });
+//
+// `now` is when the ROUTER read the counters, not when the answer was painted. The poll paints after the
+// slowest of its answers, so by this page's clock two samples 5 s apart could look 1 s apart: five times
+// the speed. And two samples milliseconds apart (the page's own load asks twice) say nothing: 30 kB in
+// 10 ms was drawn as 24 Mbit/s on an idle line, so a rate is counted over a second at least.
+function paintThroughput(node, ifaces, told, now) {
+  const cur = { at: now }, dt = now - prevIfaces.at;
+  ifaces.forEach(f => { cur[f.name] = { rx: f.rx_bytes, tx: f.tx_bytes }; });
   const rate = (name) => {
-    const p = prevIfaces && prevIfaces[name], c = cur[name];
-    if (!p || !c) return null;
+    const p = prevIfaces[name], c = cur[name];
     // Guard against a stale prevIfaces from before the user navigated away: a gap far larger than the
     // poll interval (~5 s) means the two samples aren't consecutive, so the Δbytes/Δt rate would be wrong.
     // Treat it as a fresh first sample (null → "…") and let the next tick produce a correct rate.
-    const dt = c.t - p.t; if (dt <= 0 || dt > 30) return null;
+    if (!p || !c || !(dt >= 1 && dt <= 30)) return null;
     return { down: Math.max(0, (c.rx - p.rx) / dt), up: Math.max(0, (c.tx - p.tx) / dt) };
   };
-  // WAN iface: prefer one literally named "wan", else the busiest non-bridge/non-tunnel.
-  const wan = ifaces.find(f => f.name === "wan") ||
-    ifaces.filter(f => !/^(br-|lo$|awg|wg|tun)/.test(f.name)).sort((a, b) => (b.rx_bytes + b.tx_bytes) - (a.rx_bytes + a.tx_bytes))[0];
+  const wan = wanIface(ifaces, told);
+  graphWan = wan ? wan.name : "";
   const w = wan && rate(wan.name);
+  const own = document.getElementById("router-tile"); // page-dashboard.js: the same figures beside the connections'
+  if (own && wan) {
+    own.hidden = false; own.parentNode.style.display = "";
+    own.querySelector(".exit-rate-v").setAttribute("data-iface", wan.name);
+  }
   // The WAN tile and the per-tunnel rate list are independent: a momentarily-null WAN rate
   // (counter reset, WAN not yet identified) must not blank tunnel rates that ARE computable.
   if (!w) {
@@ -2922,6 +3029,7 @@ function paintThroughput(node, ifaces) {
     node.append(el("span", { class: "sv-r" }, "↓" + n(down)), " ",
       el("span", { class: "sv-r" }, "↑" + n(up)), " ",
       el("small", { class: "sv-r" }, t(unit)));
+    if (own) own.querySelector(".exit-ip").textContent = "↓" + n(down) + " ↑" + n(up) + " " + t(unit);
     const tile = node.closest(".sys-tile");
     if (tile) {
       const lines = ifaces.map(f => { const r = rate(f.name); return r ? f.name + ": ↓" + fmtRate(r.down) + " ↑" + fmtRate(r.up) : null; }).filter(Boolean);
@@ -2933,9 +3041,9 @@ function paintThroughput(node, ifaces) {
   // with no computable rate yet, e.g. the first sample after a navigation).
   const rmap = {};
   ifaces.forEach(f => { const r = rate(f.name); if (r) rmap[f.name] = r; });
-  pushIfaceRates(rmap, wan && wan.name);
+  pushIfaceRates(rmap);
   pushOutboundRates(); // proxy exits (no kernel iface) get their rate from the Clash-derived map
-  prevIfaces = cur;
+  if (!(dt >= 0 && dt < 1)) prevIfaces = cur;
 }
 
 // paintIfaceList paints each tunnel's live ↓download / ↑upload rate INLINE on its connection row
@@ -3248,7 +3356,7 @@ async function tryDisableWithDependents(e, data) {
   // The server moved or parked OTHER objects in the same revision — lists, rules, resolvers, group
   // membership — so the profile in hand is stale and the list must be rebuilt, in place where the
   // connections page is what's on screen and via route() from anywhere else.
-  await loadProfile();
+  await reread();
   if (!await refreshConnectionsInPlace()) route();
   const left = before.groups.map(g => g.name || g.id);
   toast(left.length ? t("{0} switched off and left {1}", e.name || e.id, left.join(", ")) : t("{0} switched off", e.name || e.id), "ok",
@@ -3309,11 +3417,11 @@ async function undoDisable(id, before) {
     forgetMemberships(id);
   } catch (err) {
     toast(t("Could not undo everything for {0}: {1}", name, err.message), "err");
-    await loadProfile(); route();
+    await reread(); route();
     return;
   }
   afterFix("connection");
-  await loadProfile();
+  await reread();
   if (!await refreshConnectionsInPlace()) route();
   toast(t("{0} is back as it was", name), "ok");
 }
@@ -3359,11 +3467,17 @@ function offerRestoreMemberships(e) {
         }
         forgetMemberships(e.id);
       } catch (err) { toast(err.message, "err"); }
-      await loadProfile();
+      await reread();
       if (!await refreshConnectionsInPlace()) route();
       toast(t("{0} is back in {1}", e.name || e.id, groups.map(x => x.g.name || x.g.id).join(", ")), "ok");
     } });
   return true;
+}
+
+// coreWay is the button beside a refusal for want of sing-box; its code comes with the Connections page.
+async function coreWay(msg, e) {
+  if (!/engine\.singbox is/.test(msg)) return null;
+  return loadChunk("page-connections").then(() => coreLack(msg, e), () => null);
 }
 
 async function toggleEndpoint(e, sw) {
@@ -3411,7 +3525,7 @@ async function toggleEndpoint(e, sw) {
     updateDirty();
     refreshEnabledTile();
     repaintExits();
-    toast(err.message, "err");
+    toast(err.message, "err", await coreWay(err.message, e));
   } finally { if (sw) sw._busy = false; }
 }
 
@@ -3555,7 +3669,8 @@ function dependentsOf(id) {
 async function refreshConnectionsInPlace() {
   const cur = document.querySelector("#view .conn-body");
   if (!cur) return false;
-  const next = await connectionsBody();
+  let next;
+  try { next = await connectionsBody(); } catch (_) { return false; } // the page, asked for again, says why
   cur.replaceWith(next);
   pillGen++;            // the panel's [data-*] nodes were just replaced — drop refreshPills' cache
   associateLabels(next);
@@ -3718,7 +3833,7 @@ async function loadFailoverState() {
   try {
     const fs = await api.get("/api/failover/state");
     failoverState = { elected: (fs && fs.elected) || {}, local_fault: !!(fs && fs.local_fault), known: true,
-      self_switching: (fs && fs.self_switching_groups) || [], kernel_members: (fs && fs.kernel_members) || {}, no_data: (fs && fs.no_data) || [] };
+      self_switching: (fs && fs.self_switching_groups) || [], kernel_members: (fs && fs.kernel_members) || {}, no_data: (fs && fs.no_data) || [], past: fs && fs.past };
   } catch (e) { failoverState = { elected: {}, local_fault: false, known: false, self_switching: [], kernel_members: {} }; }
 }
 
@@ -4009,9 +4124,10 @@ function listUpdateEventText(ev, name) {
 }
 
 // downEventText words an exit's "down" line. One that was never up in this daemon's life (from
-// "unknown": down at start, a core that is not installed) did not go down, it never ran (C5-04).
+// "unknown": down at start, a core that is not installed, a connection or a group just added) did not
+// go down, it never ran (C5-04).
 function downEventText(ev, name) {
-  return ev.from === "unknown" ? t("{0} was not working when WayHop started", name) : t("{0} went down", name);
+  return ev.from === "unknown" ? t("{0} did not work when it was first checked", name) : t("{0} went down", name);
 }
 
 // fmtStamp is a date and time in the panel's language (C5-06): the browser's locale put "Dec 7, 07:49
@@ -4067,7 +4183,7 @@ async function setDefault(g) {
     await api.post("/api/rules", cur ? { ...cur, outbound: g.id } : { id: "default", default: true, outbound: g.id });
     prevDefaultRoute = { outbound: cur ? cur.outbound : "" };
     // Saved, not applied: the toast says so with the button to apply, like every other staged save.
-    await loadProfile(); route(); toastSavedPendingApply(t("Default route → {0}", g.name));
+    await reread(); route(); toastSavedPendingApply(t("Default route → {0}", g.name));
   }
   catch (err) { toast(err.message, "err"); }
 }
@@ -4101,7 +4217,7 @@ async function unsetDefault(g, back) {
     if (to) await api.post("/api/rules", { ...cur, outbound: to });
     else await api.del("/api/rules/" + encodeURIComponent(cur.id));
     prevDefaultRoute = { outbound: g.id };
-    await loadProfile(); route();
+    await reread(); route();
     toastSavedPendingApply(to ? t("Default route → {0}", toName) : t("Default route removed"));
   } catch (err) { toast(err.message, "err"); }
 }
@@ -4158,9 +4274,9 @@ async function delGroup(g) {
   // that path names the group without Undo.
   const snap = snapshotPlain(g);
   const finish = async (canUndo) => {
-    await loadProfile(); route();
+    await reread(); route();
     toast(t("Group «{0}» deleted", name), "ok", canUndo ? { label: t("Undo"), onclick: async () => {
-      try { await api.post("/api/groups", snap); await loadProfile(); route(); toast(t("{0} is back as it was", name), "ok"); }
+      try { await api.post("/api/groups", snap); await reread(); route(); toast(t("{0} is back as it was", name), "ok"); }
       catch (e) { toast(t("Could not undo: {0}", (e && e.message) || ""), "err"); }
     } } : null);
   };
@@ -4337,9 +4453,10 @@ async function renderRouting(view) {
     // One "+ Add list" (ready-made, your own, import); the rarer page actions in a quiet "…" beside it.
     el("div", { class: "side" },
       // A plain button, shown only when some list has a source to fetch: a "…" menu opened to find its
-      // one item disabled was a dead end (C3B-R3, B-R4).
-      (state.profile.routing_lists || []).some(rl => rl.cidr_source || rl.domain_source)
-        ? el("button", { class: "btn btn-ghost", type: "button", title: t("Download every list's source again; an update then goes into service by itself or waits in Review & Apply, as the list is set"), onclick: (e) => refreshCidrSources(e.currentTarget) }, "↻ " + t("Refresh sources"))
+      // one item disabled was a dead end (C3B-R3, B-R4). With rule-sets only, paintRoutingStatus shows it
+      // where WayHop downloads them itself; elsewhere the proxy core does.
+      (state.profile.routing_lists || []).some(rl => rl.enabled !== false && (rl.source || rl.cidr_source || rl.domain_source))
+        ? el("button", { class: "btn btn-ghost", id: "rl-refresh", type: "button", hidden: (state.profile.routing_lists || []).some(rl => rl.enabled !== false && (rl.cidr_source || rl.domain_source)) ? null : "", title: t("Download every list's source again; an update then goes into service by itself or waits in Review & Apply, as the list is set"), onclick: (e) => refreshCidrSources(e.currentTarget) }, "↻ " + t("Refresh sources"))
         : null,
       // Out of the "…" menu: one click to the device groups, not two.
       el("button", { class: "btn btn-ghost", type: "button", title: t("Manage device groups, then scope a list to certain devices"), onclick: openDeviceGroups }, t("Device groups")),
@@ -4376,7 +4493,7 @@ async function renderRouting(view) {
     view.appendChild(el("div", { class: "card" }, el("div", { class: "hint" },
       state.profile.endpoints.length ? t("Turn your connection on first.") : t("Add a connection first."), " ", t("Lists send their sites through it."), " ",
       el("a", { class: "conn-link", href: "#connections" }, t("Open Connections")))));
-  } else if (disabledExternal.length) {
+  } else if (disabledExternal.length && !(state.profile.routing_lists || []).length) {
     view.appendChild(el("div", { class: "card" }, el("div", { class: "hint" },
       t("Adopted native tunnels are disabled by default. Enable them in Connections before adding routing rules."))));
   }
@@ -4458,9 +4575,15 @@ async function renderRouting(view) {
   if (lists.length) { paintRoutingStatus(); paintRoutingFeeds(); paintRoutingTraffic(); paintPendingMarks(); }
   // The live half of this page: the kernel plane's state, each list's source check, and the matched
   // counters. Registered rather than ticked here so it stops when the operator navigates away.
+  let seen = Date.now();
   onPageRepaint(() => {
     repaintRoutingStatus();
-    if ((state.profile.routing_lists || []).length) { paintRoutingStatus(); paintRoutingFeeds(); paintRoutingTraffic(); }
+    fastestTick().then(info => { if (info) paintFastestRows(info); });
+    paintRowStates();
+    if (!(state.profile.routing_lists || []).length || Date.now() - seen < PBR_STATUS_MIN_MS) return;
+    seen = Date.now();
+    paintRoutingTraffic();
+    if (!document.querySelector("[data-rlfeedline] [open]")) paintRoutingFeeds(); // not under an error being read
   });
 }
 
@@ -4493,7 +4616,7 @@ async function paintRoutingFeeds() {
     const parts = [];
     // Through its own connection: the source did not open directly (server fetchFeed).
     if (f.fetched_at) parts.push(f.through ? t("downloaded {0} through «{1}»", fmtWhen(f.fetched_at), nameOf(f.through) || f.through) : t("downloaded {0}", fmtWhen(f.fetched_at)));
-    if (f.next_at && f.next_at > Date.now()) parts.push(t("next download {0}", fmtIn(f.next_at)));
+    if (f.next_at) parts.push(f.next_at > Date.now() ? t("next download {0}", fmtIn(f.next_at)) : t("next download within an hour"));
     if (parts.length) line.appendChild(el("span", {}, parts.join(" · ")));
     if (f.error) {
       // The cause in words with the raw error behind "Technical details" (C5-05): "not answering" was
@@ -4572,6 +4695,7 @@ async function repaintRoutingStatus() {
 async function paintRoutingTraffic() {
   let d;
   try { d = await api.get("/api/routing/traffic"); } catch (_) { d = null; }
+  const idle = !!state.health && !(state.health.singbox || {}).running;
   document.querySelectorAll("[data-rltraffic]").forEach(cell => {
     const id = cell.getAttribute("data-rltraffic");
     cell.innerHTML = "";
@@ -4579,7 +4703,17 @@ async function paintRoutingTraffic() {
       cell.appendChild(el("span", { class: "rl-tr-none", title: t("The router did not answer, so nothing is claimed either way") }, t("not read")));
       return;
     }
-    if (d.visible_known && d.core_visible && d.core_visible[id] === false) {
+    const kn = ((d.lists || {})[id] || {}).kernel;
+    if (idle && !d.demo && !kn) {
+      // No core to count for any list, and the router's own rules read no counter for this one.
+      const by = (d.kernel || {})[id], rl = (state.profile.routing_lists || []).find(x => x.id === id);
+      cell.appendChild(rl && !rl.enabled ? el("span", { class: "rl-tr-none" }, t("switched off"))
+        : el("span", { class: "rl-tr-none",
+            title: by ? t("The router itself carries this list and does not count its traffic separately.") : t("No proxy core is running to attribute traffic") },
+            by ? t("kernel-routed") : t("not sampled")));
+      return;
+    }
+    if (!idle && d.visible_known && d.core_visible && d.core_visible[id] === false) {
       // "The core has no rule-set for this list" has two causes and they are not the same news.
       // A switched-off list was never emitted, so saying "kernel-routed" would invent a routing
       // plane for a rule that is not routing anything at all.
@@ -4612,16 +4746,18 @@ async function paintRoutingTraffic() {
 
 // paintRoutingStatus probes each list's rule-set source (GET /api/routing/status)
 // and colours its dot green/red, surfacing the HTTP/error code under the list.
-async function paintRoutingStatus() {
-  let st;
-  try { st = await api.get("/api/routing/status"); } catch (_) { return; }
-  const byId = {};
-  (st || []).forEach(s => { byId[s.id] = s; });
+let _rlSources = {};
+// paintRowStates colours each row's switch by what is known now: its source's last answer, and its exit's
+// health, which changes under an open page. No request, so it goes with every health tick.
+function paintRowStates() {
+  let moved = false;
   document.querySelectorAll("[data-rlstatus]").forEach(d => {
-    const s = byId[d.getAttribute("data-rlstatus")];
+    const s = _rlSources[d.getAttribute("data-rlstatus")];
     if (!s) return;
     const human = !s.ok && s.error ? errHuman(s.error) : null;
-    const label = s.ok ? (s.status ? t("source reachable (HTTP {0})", s.status) : t("OK")) : (human ? human.text : (s.error || t("error")));
+    // Green means "on and working": not beside an exit that is dead, whatever the source answers.
+    const rl = state.profile.routing_lists.find(l => l.id === s.id), dead = !!rl && dashListExitDead(rl);
+    const label = dead ? listExitReason(rl) : s.ok ? (s.status ? t("source reachable (HTTP {0})", s.status) : t("OK")) : (human ? human.text : (s.error || t("error")));
     d.title = label;
     d.setAttribute("role", "img");
     d.setAttribute("aria-label", label); // expose the pass/fail state to assistive tech, not color alone
@@ -4631,17 +4767,30 @@ async function paintRoutingStatus() {
     const id = d.getAttribute("data-rlstatus");
     const sw = document.querySelector('[data-rlswitch="' + CSS.escape(id) + '"]');
     if (sw) {
-      sw.classList.toggle("src-ok", !!s.ok);
-      sw.classList.toggle("src-err", !s.ok);
+      const was = sw.className;
+      sw.classList.toggle("src-ok", !!s.ok && !dead);
+      sw.classList.toggle("src-err", dead || !s.ok && !s.kept);
+      moved = moved || was !== sw.className;
       sw.setAttribute("aria-label", (sw.getAttribute("aria-label") || "").split(" — ")[0] + " — " + label);
     }
   });
+  if (moved && typeof rlFilterSync === "function") rlFilterSync();
+}
+async function paintRoutingStatus() {
+  let st;
+  try { st = await api.get("/api/routing/status"); } catch (_) { return; }
+  const byId = _rlSources = {};
+  (st || []).forEach(s => { byId[s.id] = s; });
+  const lists = {};
+  ((state.profile && state.profile.routing_lists) || []).forEach(l => { lists[l.id] = l; });
+  const again = $("#rl-refresh");
+  if (again && (st || []).some(s => s.own)) again.hidden = false;
+  let fix;
+  paintRowStates();
   // A "From URL" rule-set (.srs/.json) is not downloaded by WayHop: the core fetches it when it
   // starts (generator routingFrom), so a failing source is said together with what Apply does (U-F1).
   // Not where no core runs: WayHop holds the list itself there, and a copy of it survives the failure.
   const sbx = (state.health || {}).singbox || {};
-  const lists = {};
-  ((state.profile && state.profile.routing_lists) || []).forEach(l => { lists[l.id] = l; });
   const coreFetched = l => !!(l && l.source && l.enabled !== false &&
     (l.format === "binary" || l.format === "source" || /\.(srs|json)$/i.test(String(l.source).split(/[?#]/)[0])));
   document.querySelectorAll("[data-rlerr]").forEach(e => {
@@ -4653,45 +4802,25 @@ async function paintRoutingStatus() {
     if (say) {
       // Raw Go network text ("Get …: dial tcp …: i/o timeout") is said as a sentence; raw under details (U-F8).
       e.append("⚠ ", errNode(say));
+      e.style.color = s.kept ? "var(--ink-2)" : "var(--err)";
+      if (s.kept) e.appendChild(el("div", {}, t("The list keeps working with what it downloaded before. WayHop asks the source again by itself.")));
       if (err && sbx.running && coreFetched(lists[id])) {
         e.appendChild(el("div", { class: "muted" }, t("On Apply the proxy core downloads this list itself; if the source still fails then, the core does not start and the Apply rolls back. Fix the URL or switch the list off first.")));
       }
     }
+    if (s && s.fix && !fix) e.append(fix = fixButton(() => { repaintRoutingStatus(); paintRoutingStatus(); }));
     e.style.display = say ? "" : "none";
   });
   if (typeof rlFilterSync === "function") rlFilterSync(); // the "With an error" chip counts these
 }
-
-
-
-// moveRoutingList persists a new order through the endpoint that validates it. The visible order
-// is the ENABLED-list order the page renders, so the ids sent back are rebuilt from the full stored
-// list — sending only what is on screen would look like a request to drop the rest.
-async function moveRoutingList(from, to) {
-  const all = (state.profile.routing_lists || []).map(x => x.id);
-  const shown = renderedRoutingOrder();
-  if (shown.length !== all.length) {
-    // Defensive: the page currently renders every list. If that ever changes, refuse rather than
-    // submit an order that the store would read as "these are all the lists there are".
-    toast(t("Cannot reorder while the list is filtered — clear the filter and try again."), "err");
-    return;
-  }
-  const next = moveInArray(shown, from, to);
-  try {
-    await api.post("/api/routing/reorder", { ids: next });
-    await loadProfile();
-    route();
-  } catch (e) { toast(e.message, "err"); }
+// fixButton holds the button that cures a finding, by default dnsmasq-full; it comes with page-errors.js.
+function fixButton(done, fix) {
+  const at = el("div", { class: "cs-preflight-fix" });
+  loadChunk("page-errors").then(() => at.append(cureButton(done, fix)), () => {});
+  return at;
 }
 
-// renderedRoutingOrder is the order the user is actually looking at.
-// A row the search or a chip hides is left out, so moving while filtered is refused as the filter's
-// count line says.
-function renderedRoutingOrder() {
-  return [...document.querySelectorAll("[data-rlstatus]")]
-    .filter(n => { const row = n.closest("[data-rlframe]"); return !row || row.style.display !== "none"; })
-    .map(n => n.getAttribute("data-rlstatus"));
-}
+
 
 async function toggleRoutingList(rl, sw) {
   if (applyInFlight) { toast(t("Apply in progress — finish it first"), "err"); return; } // don't mutate staged config mid-Apply (checked before flipSwitch, so no visual desync)
@@ -4720,165 +4849,29 @@ async function toggleRoutingList(rl, sw) {
 
 
 
-// openDeviceGroups: manage the named device groups a routing list can scope to (apply/block a list
-// only for those devices).
-function openDeviceGroups() {
-  // One dialog: the list and the editor take turns in it. Edit and "+ Add" used to open a second
-  // dialog over this one (about 11 clicks to a first group, per the review); with no group yet the
-  // editor is what opens.
-  const host = el("div", {});
-  const showList = () => {
-    host.replaceChildren();
-    const listWrap = el("div", {});
-    const groups = deviceGroups();
-    if (!groups.length) listWrap.appendChild(el("div", { class: "hint", style: "margin:8px 0" }, t("No device groups yet. Create one, then scope a routing list to it.")));
-    groups.forEach(g => listWrap.appendChild(el("div", { class: "conn" },
-      el("div", { class: "body" },
-        el("div", { class: "name" }, g.name || g.id),
-        el("div", { class: "sub" }, el("span", { class: "addr" }, tn("{0} device|{0} devices", (g.members || []).length)))),
-      el("div", { class: "acts" },
-        el("button", { class: "btn btn-sm", onclick: () => edit(g) }, t("Edit")),
-        el("button", { class: "btn btn-danger btn-sm", "aria-label": t("Delete") + " " + (g.name || g.id), onclick: () => delDeviceGroup(g, showList) }, t("Delete"))))));
-    host.append(
-      el("div", { class: "hint", style: "margin-bottom:10px" }, t("Named sets of devices (by MAC or IP) that a routing list can apply to — or be blocked for.")),
-      listWrap,
-      el("div", { style: "margin-top:12px" }, addButton(t("+ Add device group"), () => edit(null))));
-  };
-  // The inline editor closes on Save (already stored) or Cancel (dropped on purpose): either way the
-  // dialog holds no unsaved edit after it, so closing it must not ask "Close without saving?" (U-B3).
-  let back = null;
-  const edit = (g) => openDeviceGroup(g, null, { host, close: () => { showList(); if (back) back.markClean(); } });
-  back = modal({ title: t("Device groups"), body: host });
-  if (deviceGroups().length) showList(); else edit(null);
-}
-
-
-
-// openDeviceGroup: create/edit one group — a name + members picked from the live device list or typed
-// as a MAC/IP. onSaved re-renders whatever opened it (the manager, or a routing-list scope picker).
-// inline = { host, close } draws it inside an element of an already-open dialog instead of opening a
-// dialog over that one; close() is called on Cancel and after a save.
-function openDeviceGroup(g, onSaved, inline) {
-  const editing = !!g;
-  g = g || { id: "", name: "", members: [] };
-  let members = (g.members || []).map(m => ({ mac: m.mac || "", ip: m.ip || "" }));
-  const name = el("input", { type: "text", value: g.name || "", placeholder: t("e.g. {0}", t("Kids")) });
-  const has = (mac, ip) => members.some(m => (mac && m.mac.toLowerCase() === mac.toLowerCase()) || (ip && m.ip === ip));
-  const memWrap = el("div", { style: "max-height:30vh;overflow:auto;margin:6px 0" });
-  // The members as a field, so the dialog sees ✕ and a picked device as edits: removing one changed
-  // no input, and Escape dropped it without "Close without saving?".
-  const memSig = el("input", { type: "hidden" });
-  const memEdited = () => memSig.dispatchEvent(new Event("input", { bubbles: true }));
-  const renderMembers = () => {
-    memWrap.innerHTML = "";
-    memSig.value = JSON.stringify(members); memWrap.appendChild(memSig);
-    if (!members.length) { memWrap.appendChild(el("div", { class: "hint" }, t("No devices yet — pick one below or add a MAC/IP."))); return; }
-    members.forEach((m, i) => memWrap.appendChild(el("div", { class: "conn" },
-      // QA-245: the line under the name repeated it ("aa:bb:… / aa:bb:…"); it holds only the IP beside a MAC.
-      el("div", { class: "body" }, el("div", { class: "name" }, m.mac || m.ip),
-        m.mac && m.ip ? el("div", { class: "sub" }, el("span", { class: "addr" }, m.ip)) : null),
-      el("div", { class: "acts" }, el("button", { class: "btn btn-sm btn-ghost", title: t("Remove"), "aria-label": t("Remove"), onclick: () => { members.splice(i, 1); renderMembers(); memEdited(); } }, "✕")))));
-  };
-  renderMembers();
-  const pickWrap = el("div", { style: "max-height:24vh;overflow:auto" }, el("div", { class: "hint" }, t("loading devices…")));
-  api.get("/api/devices").then(r => {
-    pickWrap.innerHTML = "";
-    const devs = (r && r.devices) || [];
-    if (!devs.length) { pickWrap.appendChild(el("div", { class: "hint" }, t("No devices seen on the LAN right now."))); return; }
-    devs.forEach(d => {
-      // Use the same visible primary label as the accessible name. A hostname is preferred;
-      // IP/MAC are fallbacks only when the device has no human name, avoiding gratuitous raw IDs.
-      const deviceLabel = d.hostname || d.ip || d.mac || t("Device");
-      pickWrap.appendChild(el("div", { class: "conn" },
-        el("div", { class: "body" }, el("div", { class: "name", translate: "no" }, deviceLabel),
-          el("div", { class: "sub" }, el("span", { class: "addr" }, [d.mac, d.ip].filter(Boolean).join(" · ")))),
-        el("div", { class: "acts" }, el("button", { class: "btn btn-sm", "aria-label": t("Add") + " " + deviceLabel, onclick: () => { if (has(d.mac, d.ip)) return toast(t("Already added"), "err"); members.push({ mac: (d.mac || "").toLowerCase(), ip: d.ip || "" }); renderMembers(); memEdited(); } }, "+"))));
-    });
-  }).catch(() => { pickWrap.innerHTML = ""; pickWrap.appendChild(el("div", { class: "hint" }, t("Couldn't load the device list."))); });
-  const manIn = el("input", { type: "text", placeholder: t("MAC (aa:bb:…) or IP") });
-  // Anything that is not a 6-byte MAC used to be filed as an IP, whatever it was: typing
-  // "not-a-device" added a chip and the field said nothing, and only Save came back with the server's
-  // "invalid IP/CIDR". The rule is checkable where it is typed, so it is checked there - the
-  // connection dialog marks a bad Reality key the same way rather than waiting for the save.
-  //
-  // Deliberately permissive about IPv6: any hex-and-colon form passes here. Rejecting a valid address
-  // the router would have accepted is the worse failure, and the server stays the authority either way.
-  const looksLikeAddress = (v) => {
-    const slash = v.indexOf("/");
-    const addr = slash < 0 ? v : v.slice(0, slash);
-    const len = slash < 0 ? "" : v.slice(slash + 1);
-    if (slash >= 0 && !/^[0-9]{1,3}$/.test(len)) return false;
-    if (/^[0-9]{1,3}(.[0-9]{1,3}){3}$/.test(addr)) {
-      return addr.split(".").every(o => Number(o) <= 255) && (len === "" || Number(len) <= 32);
-    }
-    if (addr.includes(":") && /^[0-9a-fA-F:]+$/.test(addr)) return len === "" || Number(len) <= 128;
-    return false;
-  };
-  const addManual = () => {
-    const v = manIn.value.trim(); if (!v) return;
-    const isMAC = /^[0-9a-fA-F]{2}([:-][0-9a-fA-F]{2}){5}$/.test(v);
-    // Said at the field it was typed in; a MAC is kept in the colon form the hint shows (a dash form
-    // was listed as typed, though the planes render it with colons: pbr.canonicalMACs).
-    if (!isMAC && !looksLikeAddress(v)) return fieldError(manIn, t("{0} is neither a MAC (aa:bb:cc:dd:ee:ff) nor an IP address", JSON.stringify(v)));
-    const m = isMAC ? { mac: v.toLowerCase().replace(/-/g, ":"), ip: "" } : { mac: "", ip: v };
-    if (has(m.mac, m.ip)) return fieldError(manIn, t("Already added"));
-    members.push(m); manIn.value = ""; renderMembers(); memEdited();
-  };
-  async function save(btn) {
-    // A second "Kids" could not be told apart in a list's device picker (the daemon refuses it too).
-    const nm = name.value.trim().toLowerCase();
-    const twin = nm && nm !== (g.name || "").trim().toLowerCase() && (state.profile.device_groups || []).find(x => x.id !== g.id && (x.name || "").trim().toLowerCase() === nm);
-    if (!checkFields([[name, !nm ? t("Name required") : twin ? t("Another device group is already named {0}.", twin.name.trim()) : ""], [manIn, members.length ? "" : t("Add at least one device")]])) return;
-    if (btn) { if (btn.disabled) return; btn.disabled = true; } // in-flight guard — no duplicate POST from a double-click (mirrors the group editors)
-    const dbody = { id: g.id || rlUniqueId(rlSlug(name.value)), name: name.value.trim(), members: members.map(m => { const o = {}; if (m.mac) o.mac = m.mac; if (m.ip) o.ip = m.ip; return o; }) };
-    try { await api.post("/api/device-groups", dbody); await loadProfile(); close(); if (onSaved) onSaved(); toastSavedPendingApply(editing ? dbody.name : t("Added {0}", dbody.name)); } // waits for Apply like a list
-    catch (e) {
-      if (btn) btn.disabled = false;
-      const dup = /^A device group named "(.*)" already exists/.exec(e.message);
-      if (dup) checkFields([[name, t("Another device group is already named {0}.", dup[1])]]); else toast(e.message, "err");
-    }
-  }
-  const body = el("div", {},
-    el("div", { class: "field" }, el("label", {}, t("Name")), name),
-    el("div", { class: "field" }, el("label", {}, t("Devices in this group")), memWrap),
-    el("div", { class: "field" }, el("label", {}, t("Add by MAC or IP")), el("div", { style: "display:flex;gap:8px" }, manIn, el("button", { class: "btn", type: "button", onclick: addManual }, t("Add"))),
-      el("div", { class: "hint", style: "margin-top:6px" }, t("MAC matches most reliably — but turn off the device's Private/Random Wi-Fi address for this network, or its MAC will change and drop out of the group."))),
-    el("div", { class: "field" }, el("label", {}, t("Pick from devices on the network")), pickWrap));
-  const cancelBtn = el("button", { class: "btn btn-ghost", type: "button", onclick: () => close() }, t("Cancel"));
-  const saveBtn = el("button", { class: "btn btn-primary", type: "button", onclick: (e) => save(e.currentTarget) }, editing ? t("Save") : t("Create"));
-  let back = null;
-  const close = () => { if (inline) inline.close(); else if (back) back.remove(); };
-  if (inline) {
-    inline.host.replaceChildren(
-      el("div", { class: "card-title", style: "margin-bottom:var(--sp-2)" }, editing ? t("Edit device group") : t("New device group")),
-      body, el("div", { class: "acts", style: "margin-top:var(--sp-3)" }, cancelBtn, saveBtn));
-    name.focus();
-    return;
-  }
-  back = modal({ title: editing ? t("Edit device group") : t("New device group"), body, footer: [cancelBtn, saveBtn] });
-}
-
-
-
-// refreshCidrSources re-fetches every routing list that has an auto-refresh CIDR source
-// (POST /api/routing/refresh) and reports the result. It updates each list's cached CIDRs;
-// a list that applies its updates by itself takes them in right after, the others wait for
-// Apply (r.waits says whether any changed list does). A no-op (friendly toast) when no list
-// has a CIDR source configured.
+// refreshCidrSources re-fetches every routing list that has a source WayHop downloads
+// (POST /api/routing/refresh) and reports the result; r.asked is how many that was. A list that
+// applies its updates by itself takes them in right after, the others wait for Apply (r.waits says
+// whether any changed list does).
 async function refreshCidrSources(btn) {
-  if (btn) { if (btn.disabled) return; btn.disabled = true; } // guard: the refresh is multi-second — no double-submit
+  // Up to a minute on a slow source: the button is off meanwhile and says what goes on.
+  const was = btn && [...btn.childNodes];
+  if (btn) { if (btn.disabled) return; btn.disabled = true; btn.replaceChildren(el("span", { class: "spin", "aria-hidden": "true" }), " ", t("Refreshing…")); }
   try {
     const r = await api.post("/api/routing/refresh", {});
-    await loadProfile(); route();
-    const srcN = (r.lists || []).length;
-    const errN = (r.errors || []).length, ref = refusedLines(r);
-    if (!srcN) { toast(t("No auto-refresh CIDR sources — set one on a list first."), "ok"); return; }
+    const why = Object.entries(r.failed || {});
+    if (why.length) await errWords();
+    await reread(); route();
+    const srcN = r.asked;
+    const errN = Math.max(why.length, (r.errors || []).length), ref = refusedLines(r);
+    const named = why.slice(0, 3).map(([id, e]) => " · " + (((state.profile.routing_lists || []).find(l => l.id === id) || {}).name || id) + ": " + redactSecrets(errSaid(e)));
+    if (!srcN) { toast(t("No list that is on has a source to download."), "ok"); return; }
     const msg = (r.changed ? t("Refreshed") : t("No changes")) + " · " + tn("{0} source|{0} sources", srcN) +
-      (errN ? " · " + t("{0} failed", errN) : "") + ref.map(m => " · " + m).join("") +
+      (errN ? " · " + t("{0} failed", errN) + named.join("") : "") + ref.map(m => " · " + m).join("") +
       (r.changed ? (r.waits === false ? t(" — the update goes in by itself.") : t(" — click Apply to activate.")) : "");
     toast(msg, errN ? "err" : ref.length ? "info" : "ok");
   } catch (e) { toast(e.message, "err"); }
-  finally { if (btn) btn.disabled = false; } // harmless if route() already replaced the button
+  finally { if (btn) { btn.disabled = false; btn.replaceChildren(...was); } } // harmless if route() already replaced the button
 }
 
 
@@ -4933,7 +4926,8 @@ function modalConfirm(msg, opts) {
       if (e.shiftKey && (active === first || !dlg.contains(active))) { e.preventDefault(); last.focus(); }
       else if (!e.shiftKey && (active === last || !dlg.contains(active))) { e.preventDefault(); first.focus(); }
     };
-    const back = el("div", { class: "modal-backdrop", onclick: e => { if (e.target === back) settle(false); } });
+    const back = el("div", { class: "modal-backdrop" });
+    dialogClicks(back, () => settle(false));
     // aria-label gives the dialog an accessible name (the confirmation question) so screen readers don't
     // announce an unnamed dialog.
     const deps = (o.dependents || []).filter(Boolean);
@@ -4960,6 +4954,19 @@ function modalConfirm(msg, opts) {
     // A destructive question starts on Cancel: Enter on an unread dialog must not delete anything.
     (o.danger || o.focusCancel ? cancel : ok).focus();
   });
+}
+// dialogClicks closes a dialog on a click beside it. A double click on the button that opened it is one
+// press to the person: the second click fell beside the dialog and closed it at once, or on "Delete" in a
+// question nobody had read. And a selection dragged out of a field ends beside the dialog too.
+function dialogClicks(back, close) {
+  const born = performance.now();
+  let pressed = back;
+  back.addEventListener("mousedown", e => { pressed = e.target; });
+  back.addEventListener("click", e => {
+    if (e.detail && performance.now() - born < (e.detail > 1 ? 900 : 250)) { e.stopPropagation(); e.preventDefault(); }
+    else if (e.target === back && pressed === back) close();
+    pressed = back;
+  }, true);
 }
 // Only the dialog in front answers keys: one Escape used to close every open dialog.
 function isTopDialog(back) {
@@ -5017,11 +5024,13 @@ function modal({ title, body, footer, fixed }) {
   // userClose: the person dismissed it (Escape, ×, backdrop). Unsaved edits are confirmed first.
   const userClose = async () => {
     if (closed || asking) return;
-    if (dirty && document.contains(back) && changedSinceOpen()) {
+    // back.whyStay: what closing loses besides typed fields (a key not downloaded yet), in the dialog's words.
+    const why = back.whyStay && back.whyStay();
+    if (why || dirty && document.contains(back) && changedSinceOpen()) {
       asking = true;
-      const drop = await modalConfirm(t("The changes you made in this dialog will be lost."),
+      const drop = await modalConfirm(why ? why.text : t("The changes you made in this dialog will be lost."),
         // Two outcomes that cannot both read as "cancel" (C3-15, A-13): keep editing, or close.
-        { title: t("Close without saving?"), okLabel: t("Close without saving"), cancelLabel: t("Keep editing"), danger: true });
+        { title: t("Close without saving?"), okLabel: t("Close without saving"), cancelLabel: t("Keep editing"), danger: true, ...why });
       asking = false;
       if (!drop) return;
     }
@@ -5029,6 +5038,7 @@ function modal({ title, body, footer, fixed }) {
     // sign-in, credsBlock: a password typed into a dialog the operator then discarded stayed in use).
     back.querySelectorAll("[data-on-discard]").forEach(n => { try { if (n._onDiscard) n._onDiscard(); } catch (_) { /* best effort */ } });
     close();
+    if (back.onDismiss) back.onDismiss();
   };
   const onKey = e => {
     if (!isTopDialog(back)) return;
@@ -5040,7 +5050,8 @@ function modal({ title, body, footer, fixed }) {
     if (e.shiftKey && (active === first || !m.contains(active))) { e.preventDefault(); last.focus(); }
     else if (!e.shiftKey && (active === last || !m.contains(active))) { e.preventDefault(); first.focus(); }
   };
-  const back = el("div", { class: "modal-backdrop", onclick: e => { if (e.target === back) userClose(); } });
+  const back = el("div", { class: "modal-backdrop" });
+  dialogClicks(back, userClose);
   const titleId = "modal-title-" + (++modalSeq);
   const m = el("div", { class: "modal" + (fixed ? " modal-fixed" : ""), tabindex: "-1", role: "dialog", "aria-modal": "true", "aria-labelledby": titleId },
     el("div", { class: "modal-head" }, el("div", { class: "card-title", id: titleId }, title || t("Dialog")),
@@ -5085,6 +5096,7 @@ function modal({ title, body, footer, fixed }) {
   // removal happens via domRemove inside close). back.close is an explicit alias.
   back.remove = close;
   back.close = close;
+  // back.onDismiss, set by whoever waits for an answer: the person closed the dialog without one.
   // back.dismiss is the user's close (asks about unsaved edits); back.markClean forgets edits that
   // were saved without closing the dialog.
   back.dismiss = userClose;
@@ -5488,9 +5500,9 @@ async function applyConfig(save, opts) {
       showApplyError({ title: t("Apply failed"), message: msg,
         detail: data.detail, note: errSaid(data.remedy), switchOn: true, save, review: true, diag: data.rolled_back !== true });
     } else if (code === "APPLY_FAILED") {
-      setApplyPhase("failed");
-      toast(t("Apply failed: {0}", msg), "err");
       const restored = data.rolled_back === true;
+      setApplyPhase(restored ? "failed" : "unrestored");
+      toast(t("Apply failed: {0}", msg), "err");
       showApplyError({ title: t("Apply failed"), message: msg,
         detail: data.detail,
         note: restored ? t("The previous configuration was restored.") : t("The previous configuration was NOT restored — check Diagnostics."),
@@ -5722,10 +5734,7 @@ async function renderDNS(view) {
   g.appendChild(togs);
   togs.appendChild(dnsToggleRow(t("Enable DNS management"), "enabled", t("On: the resolvers and rules below answer lookups. Off: the router's own resolver answers them.")));
   togs.appendChild(dnsToggleRow(t("Leak protection (encrypted-only)"), "leak_proof", t("Only encrypted resolvers are allowed, so the provider cannot read lookups even without a tunnel.")));
-  const serveClientsRow = dnsToggleRow(t("Answer clients through these encrypted resolvers"), "serve_clients",
-    t("Home devices get answers through these resolvers after Apply. On a router with a chain, add WayHop's resolver to it, with the tunnel rows behind."));
-  serveClientsRow.id = "dns-serve-clients";
-  togs.appendChild(serveClientsRow);
+  togs.append(...dnsServeRows(nat));
   togs.appendChild(dnsToggleRow(t("FakeIP domain routing"), "fakeip", t("Synthetic IPs so domain rules match reliably. Requires gateway/TUN mode; ignored in fast/mixed mode.") + " " +
     t("Turning it on also turns on the separate DNS cache it needs; turning it off puts that cache back.")));
   // The page states, at the top of the query path, that a device with its own resolver walks past
@@ -5801,13 +5810,6 @@ function dnsQueue(step) { return dnsSaveChain = dnsSaveChain.catch(() => {}).the
 // or `rules` out of its answer, and only a page load put them back: after a save that does not redraw
 // (strategy, default resolver, a switch) "Add rule" read dnsState.rules.slice() of undefined and threw.
 function dnsAdopt(d) { d.servers = d.servers || []; d.rules = d.rules || []; dnsState = d; }
-// saveDNSAfter runs mutate on dnsState only once every earlier save has landed, then saves. A delete
-// that spliced dnsState before queueing was undone by the earlier PUT's answer, which reassigns
-// dnsState: the record came back and the panel still said it was deleted (BW-03). mutate returns
-// false when there is nothing to change any more.
-function saveDNSAfter(mutate, msg, rerender) {
-  return dnsQueue(() => (mutate() === false ? false : saveDNSNow(msg, rerender)));
-}
 async function saveDNSNow(msg, rerender) {
   try {
     const r = await dnsPut();
@@ -5907,7 +5909,7 @@ function renderFailsafeBanner(st) {
   }
   if (st.last_error) detail += " · " + t("last error: {0}", st.last_error);
   // The daemon refuses Keep after a failed rollback: offer only Roll back.
-  if (st.rollback_failed) { title = t("Rollback failed: {0}", st.rollback_error || ""); detail = ""; clock = ""; }
+  if (st.rollback_failed) { title = t("The rollback did not finish. Press «Roll back now» again."); detail = st.rollback_error || ""; clock = ""; }
   const cls = "card fs-card" + (unwatched ? " fs-unverified" : degraded || rolling ? " fs-degraded" : unverified ? " fs-unverified" : " fs-armed");
   const canExtend = !!st.extendable && !st.rollback_failed;
   // The poll calls this every few seconds. Rebuilding the buttons each time replaced them under the
@@ -6161,16 +6163,17 @@ function subMeta(e) {
 // Connections list and detail, the group cards and their members, the member picker and the
 // Dashboard all read it, so one exit can no longer be "off" on one row, "Down" on the next and
 // "current" on a third. Four states and nothing else:
-//   off      "Switched off by you"   the user's choice, never a fault, never red;
+//   off      "Switched off"          by the user, or by an import this router cannot run; never red;
 //   down     "Not working: <reason>" anything that stops it: no answer, no engine, not on the router;
 //   checking "Checking…"             nothing measured yet;
+//   silent   "No connection answers" all of them at once: the daemon cannot tell whose fault it is;
 //   ok       "Working"               with the delay.
 // The daemon decides the fault and its precedence (an exit the missing core would carry is down
 // whatever its probe said, health/monitor.go applyCannotRun), so this only words it. fix is the one
 // action that clears the fault from here, when there is one (install the missing engine).
 function exitState(id) {
   const e = findEndpoint(id);
-  if (e && !e.enabled) return { kind: "off", cls: "muted", text: t("Switched off by you"), short: t("Switched off by you") };
+  if (e && !e.enabled) return { kind: "off", cls: "muted", text: t("Switched off"), short: t("Switched off") };
   if (e && afterFixProbing.has(id)) return { kind: "checking", cls: "muted", text: t("Checking…"), short: t("Checking…") };
   const g = e ? null : findGroup(id);
   if (g && typeof foRunNote === "function") {
@@ -6186,10 +6189,13 @@ function exitState(id) {
     let reason = h.cause ? t(h.cause) : t("no response");
     // "Not working: The engine…" reads as two sentences: the reason continues the first one.
     if (reason.length > 1 && reason[1] === reason[1].toLowerCase()) reason = reason[0].toLowerCase() + reason.slice(1);
-    const missing = h.cause_id === "engine-missing" || h.cause_id === "plugin-missing";
+    const missing = /-missing$/.test(h.cause_id), wg = h.cause_id === "wireguard-missing";
     return { kind: "down", cls: "err", reason, text: t("Not working: {0}", reason), short: t("not working"),
-      fix: missing ? { label: t("Install"), href: "#updater", title: t("Install it on Components"),
-        aria: t("Install the engine {0} needs", (e && e.name) || id) } : null };
+      fix: missing ? { label: t("Install"), href: wg ? "#settings?q=" + encodeURIComponent(t("Who runs WireGuard and AmneziaWG")) : "#updater",
+        title: wg ? null : t("Install it on Components"), aria: t("Install the engine {0} needs", (e || g || {}).name || id) } : null };
+  }
+  if (failoverState.local_fault && (e || g && !(g.members || []).includes("direct"))) {
+    return { kind: "silent", cls: "muted", text: t("No connection answers"), short: t("no response") };
   }
   if (h && h.state === "alive") {
     const ms = h.latency_ms || 0;
@@ -6245,7 +6251,8 @@ function paintPill(span, e) {
   // The remaining states (alive-fast / alive-slow / idle) are otherwise a bare colored dot —
   // convey them to assistive tech via role=img + aria-label, not colour alone (WCAG 1.4.1/1.1.1).
   let cls = "muted", label = t("not yet checked");
-  if (h && h.state === "alive") { cls = h.latency_ms >= 600 ? "warn" : "ok"; span.title = t("{0} ms", h.latency_ms); label = t("alive") + " · " + t("{0} ms", h.latency_ms); }
+  if (st.kind === "silent") label = span.title = st.text;
+  else if (h && h.state === "alive") { cls = h.latency_ms >= 600 ? "warn" : "ok"; span.title = t("{0} ms", h.latency_ms); label = t("alive") + " · " + t("{0} ms", h.latency_ms); }
   span.className = "pill " + cls + " pill--dot";
   span.setAttribute("role", "img");
   span.setAttribute("aria-label", label);
@@ -6297,7 +6304,7 @@ function paintStats(div, e) {
     // Only for an exit that ran and then stopped (C5-03): one that cannot run (engine missing, tunnel
     // not on the router) or whose stop time the monitor does not know carried nothing it could
     // vouch for, and its counter, read again after a reload, kept growing under "before <time>".
-    const cannotRun = h.cause_id === "engine-missing" || h.cause_id === "plugin-missing" || h.cause_id === "tunnel-not-running";
+    const cannotRun = /-missing$|^tunnel-not-running$/.test(h.cause_id);
     let fz = downBytesFrozen.get(e.id);
     if (!fz && (cannotRun || !h.down_since_ms)) fz = { bytes: 0, at: 0 };
     if (!fz) { fz = { bytes: (h.bytes_down || 0) + (h.bytes_up || 0), at: h.down_since_ms || Date.now() }; downBytesFrozen.set(e.id, fz); }
@@ -6315,7 +6322,12 @@ function paintStats(div, e) {
   if ((h.rate_down_bps || h.rate_up_bps) && e.engine !== "external") parts.push(part("", "↓ " + fmtRate(h.rate_down_bps) + "  ↑ " + fmtRate(h.rate_up_bps)));
   if (h.bytes_down || h.bytes_up) parts.push(part("", t("{0} transferred", fmtBytes((h.bytes_down || 0) + (h.bytes_up || 0)))));
   if (h.reconnects) parts.push(part("", tn("{0} restart|{0} restarts", h.reconnects)));
-  if (h.uptime_s) parts.push(part("up", fmtUptime(h.uptime_s)));
+  // Alive since before WayHop started: "up 1 min" after every update read as a tunnel that had dropped.
+  if (h.since_start_s) {
+    const p = part("", t("WayHop started {0} ago", fmtUptime(h.since_start_s)));
+    p.title = t("Traffic and time are counted from WayHop's own start. The tunnel itself may have been up for longer.");
+    parts.push(p);
+  } else if (h.uptime_s) parts.push(part("up", fmtUptime(h.uptime_s)));
   // Separator trails INSIDE each chip (except the last) so it stays glued to its
   // value and a wrapped line never begins with a dangling "·".
   parts.forEach((p, i) => {
@@ -6330,20 +6342,19 @@ function causeLine(e) {
   return d;
 }
 function paintCause(d, e) {
-  const h = healthMap[e.id];
-  d.innerHTML = "";
-  const st = exitState(e.id);
-  if (st.kind !== "down" || !h) return;
+  const h = healthMap[e.id], st = exitState(e.id);
+  if (st.kind !== "down" || !h) return redrawInto(d, []);
   // The same words as every other place that states this exit's health (exitState).
-  d.appendChild(el("div", { style: "color:var(--err)" }, "⚠ " + st.text + (h.handshake === "failed" ? " · " + t("handshake not received") : "")));
+  const out = [el("div", { style: "color:var(--err)" }, "⚠ " + st.text + (h.handshake === "failed" ? " · " + t("handshake not received") : ""))];
   // Show the suggested fix inline (it used to hide behind a "details" toast link) so a
   // down tunnel reads as a one-glance diagnostic with actionable guidance right there.
-  if (h.cause_fix) d.appendChild(el("div", { class: "cause-fix" }, "↳ " + t(h.cause_fix)));
+  if (h.cause_fix) out.push(el("div", { class: "cause-fix" }, "↳ " + t(h.cause_fix)));
   // While a just-added connection's next-step card is open it carries this fix as its primary, so the
   // cause line under it does not repeat the button (C4-03).
   const nextOpen = typeof connJustAdded !== "undefined" && connJustAdded === e.id;
   const fix = nextOpen ? null : exitFixLink(st);
-  if (fix) d.appendChild(el("div", { class: "insp-fix" }, fix));
+  if (fix) out.push(el("div", { class: "insp-fix" }, fix));
+  redrawInto(d, out);
 }
 // refreshPills repaints on every ~5 s health tick. The set of [data-*] elements only
 // changes when the page DOM is rebuilt (route() bumps pillGen), so the six full-tree
@@ -6439,12 +6450,17 @@ let afterFixTimer = 0;
 function afterFix(why) {
   try { window.dispatchEvent(new CustomEvent("wh:after-fix", { detail: { why } })); } catch (_) {}
   clearTimeout(afterFixTimer);
+  // "Checking" from now on, not from the probe: the old verdict is about what ran before.
+  const doubt = () => {
+    Object.keys(healthMap).forEach(id => { if (findEndpoint(id) && (healthMap[id] || {}).state === "down") afterFixProbing.add(id); });
+    if (afterFixProbing.size) refreshPills();
+    return [...afterFixProbing];
+  };
+  doubt();
   // A core that was just restarted needs a moment before a probe through it means anything.
   afterFixTimer = setTimeout(async () => {
-    const ids = Object.keys(healthMap).filter(id => findEndpoint(id) && (healthMap[id] || {}).state === "down");
+    const ids = doubt();
     if (!ids.length) { pollHealth(); return; }
-    ids.forEach(id => afterFixProbing.add(id));
-    refreshPills();
     await Promise.all(ids.map(id => api.post("/api/health/test/" + encodeURIComponent(id), {})
       .then(h => { if (h && h.id) healthMap[h.id] = h; }).catch(() => {})
       .finally(() => afterFixProbing.delete(id))));
@@ -6587,7 +6603,7 @@ async function renderUpdater(view) {
   view.appendChild(storage);
 
   view.appendChild(el("div", { class: "hint upd-foot" },
-    t("router arch: {0}", data.arch || "?") + " · " + (mirrorCount ? tn("{0} mirror|{0} mirrors", mirrorCount) : t("direct"))));
+    t("router arch: {0}", data.arch || "?") + ((data.engines || []).some(e => e.feed_only) ? "" : " · " + (mirrorCount ? tn("{0} mirror|{0} mirrors", mirrorCount) : t("direct")))));
 
   paintUpdVerdict();
 }
@@ -6874,7 +6890,14 @@ function fmtClock(ms) {
 
 // ── Fastest tunnel per list: what several pages share (the list panel is in page-routing.js) ──
 // loadFastestInfo reads GET /api/lists/fastest into state.fastestInfo; null when unreadable.
+let fastestAt = 0;
+// fastestTick reads it again while the page stays open: the router moves such a list by itself.
+function fastestTick() {
+  const due = Date.now() - fastestAt > 14000 && ((state.profile || {}).routing_lists || []).some(l => l.fastest && l.fastest.enabled);
+  return due ? loadFastestInfo() : Promise.resolve(null);
+}
 async function loadFastestInfo() {
+  fastestAt = Date.now();
   try { state.fastestInfo = await api.get("/api/lists/fastest"); } catch (_) { state.fastestInfo = null; }
   return state.fastestInfo;
 }
@@ -7121,101 +7144,6 @@ async function renderServer(view) {
 
 
 
-// usesSelfSignedTLS detects, from the option's own copy, whether the protocol
-// provisions with a self-signed certificate (and therefore needs a "bring your own
-// domain+cert" caveat). Data-driven — looks for the phrase the catalog Details use
-// ("self-signed") or the insecure=1 marker — so adding/removing such a protocol
-// server-side needs no UI change, and never hard-codes protocol ids.
-function usesSelfSignedTLS(o) {
-  const hay = [o.summary || ""].concat(o.details || []).join(" ").toLowerCase();
-  return hay.includes("self-signed") || hay.includes("insecure=1") || hay.includes("skip-cert-verify");
-}
-
-// protoCard builds one selectable protocol card (a <label> so the whole card toggles
-// its checkbox). Read-only, fully escaped via el(); reuses the existing install-grid
-// / proto-card / opt-details classes.
-// serverOptText localizes one line of the provisioning catalogue (internal/initserver/options.go).
-// The lines are fixed English sentences, listed for the i18n gate in page-server.js; the MTProto line
-// carries the telemt version, port and cover site, so it is matched and translated as a template.
-function serverOptText(d) {
-  const m = /^telemt (\S+) on TCP :(\d+), fake-TLS imitating (\S+); the static build is checked against its published sha256 before it is installed\.$/.exec(d || "");
-  if (m) return t("telemt {0} on TCP :{1}, fake-TLS imitating {2}; the static build is checked against its published sha256 before it is installed.", m[1], m[2], m[3]);
-  return t(d);
-}
-function protoCard(o, checked) {
-  const cb = el("input", { type: "checkbox" });
-  cb.checked = !!checked;
-  const selfSigned = usesSelfSignedTLS(o);
-  const card = el("label", { class: "proto-card" }, cb,
-    el("div", {},
-      el("div", { class: "pt" }, t(o.name),
-        o.recommended ? el("span", { class: "tag-ok" }, t("recommended")) : null,
-        selfSigned ? el("span", { class: "tag-ok", style: "color:var(--warn);background:var(--warn-tint)", title: t("Provisions with a self-signed TLS certificate") }, t("self-signed TLS")) : null,
-        o.port ? el("span", { class: "hint", style: "margin-left:8px;font-weight:400" }, (o.transport || "tcp") + " :" + o.port) : null),
-      el("div", { class: "pd" }, t(o.summary)),
-      // One line per protocol; its paragraphs open on "More" (S3-04, S-05). A button, not <details>, so
-      // a click on it does not also tick the card's checkbox through the label.
-      ...(() => {
-        const items = (o.details || []).map(d => el("li", {}, serverOptText(d)));
-        if (!items.length) return [];
-        const ul = el("ul", { class: "opt-details", hidden: "" }, ...items);
-        const more = el("button", { class: "btn-link proto-more", type: "button", "aria-expanded": "false",
-          onclick: ev => { ev.preventDefault(); ul.hidden = !ul.hidden; more.setAttribute("aria-expanded", ul.hidden ? "false" : "true"); more.textContent = ul.hidden ? t("More…") : t("Less"); } }, t("More…"));
-        return [more, ul];
-      })()));
-  return { cb, card };
-}
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-// openVersions — per-server binary version check + update (over SSH, creds not stored).
-// Reads sing-box (Reality core) + AmneziaWG versions, compares sing-box to its latest
-// GitHub release, and offers a gated per-binary update.
-async function openVersions(sv) {
-  const c = credsBlock(sv);
-  const con = smartConsole();
-  const results = el("div", { style: "margin-top:14px" });
-  const checkBtn = el("button", { class: "btn btn-primary" }, t("Check versions"));
-  modal({
-    title: t("Binary versions") + " — " + ((sv && (sv.name || sv.host)) || t("server")),
-    body: el("div", {}, c.node,
-      el("div", { class: "hint", style: "margin-top:6px" }, "Reads sing-box + AmneziaWG versions on the server over SSH and compares sing-box to its latest release. Updating restarts that service briefly and keeps a backup of the old binary on the server."),
-      con.node, results),
-    footer: checkBtn,
-  });
-  checkBtn.addEventListener("click", async () => {
-    if (!checkFields(c.checks(true))) return; // signs in over SSH: address, user and the password or key, under each field
-    checkBtn.disabled = true; checkBtn.textContent = t("Checking…"); results.innerHTML = "";
-    try {
-      const cr = await c.signIn();
-      if (!cr) { checkBtn.disabled = false; checkBtn.textContent = t("Check versions"); return; }
-      const r = await api.post("/api/server/check-versions", { server_id: sv && sv.id, ...cr });
-      con.run(r.job_id, v => {
-        checkBtn.disabled = false; checkBtn.textContent = t("Re-check");
-        if (v.ok) c.remember(); // signed in: the update buttons and the other dialogs reuse it
-        if (v.ok && v.result) renderVersionTable(results, v.result, sv, c, con);
-        else toast("Version check failed — see console", "err");
-      });
-    } catch (e) { checkBtn.disabled = false; checkBtn.textContent = t("Check versions"); toast(e.message, "err"); }
-  });
-}
-
-
-
-
-
 /* ---------- Settings (M10) ---------- */
 // restartNote is the quiet caption under a field that only takes effect after the daemon restarts.
 // It used to be an amber "↻ restart" pill beside the label: the same size and shape as the filter
@@ -7264,6 +7192,7 @@ function normalizeHostJS(h) {
 // Module-scoped so the nav-guard registry's checker (registered per render) always
 // reads the live dirty state.
 let _settingsDirty = false;
+let _settingsSaving = null; // the promise of a Settings save on its way
 // Names of saved settings that wait for a daemon restart (null = none). Module-scoped so leaving and
 // reopening Settings still shows the restart notice; a restart reloads the page, which clears it.
 let _settingsRestartPending = null;
@@ -7319,6 +7248,7 @@ const SETTING_META = {
   "Mixed (socks+http)": { cfg: "ports.mixed", restart: true },
   "Mode": { cfg: "routing_mode" },
   "Block QUIC for traffic that goes through tunnels": { cfg: "block_quic" },
+  "Who runs WireGuard and AmneziaWG": { cfg: "native_firewall_zone" },
   "Demo mode": { cfg: "demo", restart: true },
   // The paths are the daemon's own json names — `offload` / `offload_devices`, which is what the page
   // reads on load and sends on save. They were written here as `flow_offload…`, matching nothing, so
@@ -7541,6 +7471,9 @@ function settingsIndex(view, defaults, opts) {
     const q = search.value.trim().toLowerCase();
     let shown = 0;
     rows.forEach(r => {
+      // A card that fills itself later (HTTPS, tokens) is found by what it shows now, and stays found
+      // while its own answers change those words.
+      if (q && !r.hay.includes(q) && r.node.textContent.toLowerCase().includes(q)) r.hay += " " + q;
       let ok = !q || r.hay.includes(q);
       if (ok && active.has("changed")) ok = !r.ownSave && settingValueOf(r.node) !== r.initial; // as changedRows (U-C2)
       if (ok && active.has("nondefault")) ok = !!r.nondefault;
@@ -7634,6 +7567,7 @@ function settingsIndex(view, defaults, opts) {
   const hq = new URLSearchParams((location.hash.split("?")[1]) || "").get("q");
   if (hq) search.value = hq;
   apply();
+  new MutationObserver(() => { if (search.value) apply(); }).observe(list, { childList: true, subtree: true });
   const changedRows = () => rows.filter(r => !r.ownSave && settingValueOf(r.node) !== r.initial);
   // The save bar counts changed settings from these rows: the same source the "changed by you"
   // filter reads, so the two can never disagree (B-S1: the bar counted config leaves, and the panel
@@ -7669,7 +7603,7 @@ function telegramCard(bridge) {
   card.appendChild(el("div", { class: "card-title", style: "margin-bottom:8px" }, bridge ? t("Telegram bridge") : t("Telegram bot")));
   card.appendChild(el("div", { class: "hint", style: "margin-bottom:10px" }, bridge
     ? t("Telegram without a tunnel for phones and computers on this network: a proxy on the router's LAN address.")
-    : t("Status, alerts and Keep / Roll back from your phone. The router talks to Telegram itself, so no port has to be opened.")));
+    : t("Status, alerts and setup from your phone. The router talks to Telegram itself, so no port has to be opened.")));
   const slot = el("div", { class: "tg-card" }, el("span", { class: "hint" }, t("loading…")));
   card.appendChild(slot);
   loadChunk("page-telegram").then(() => (bridge ? tgBridgeCardFill : telegramCardFill)(slot)).catch(e => {
@@ -7719,7 +7653,9 @@ function accountCard(status) {
       body.appendChild(el("div", { class: "upd-target-warn" },
         el("strong", {}, t("This panel has no password.")),
         el("span", {}, t("Everyone who can reach it on this network can change routing, DNS and read every tunnel's keys. Other websites cannot drive it — cross-site requests are refused — but nobody here is asked who they are."))));
-      body.appendChild(setPasswordForm());
+      const hs = el("div", {});
+      body.append(setPasswordForm(), hs);
+      panelHTTPSFill(hs); // HTTPS needs no password: it keeps the tunnels' keys unread on the way
       return;
     }
     // --dev-no-auth or the loopback demo. The status reports configured/authenticated so the panel
@@ -7836,7 +7772,7 @@ function automationCard(cfg, onServerChange) {
       if (i && i.configured) subRows(i, x.name || x.source || x.id);
     }
   }).catch(() => { subRow.querySelector(".auto-state").textContent = t("Could not read the subscription."); });
-  const feeds = (p.routing_lists || []).filter(l => l.cidr_source || l.domain_source);
+  const feeds = (p.routing_lists || []).filter(l => l.enabled !== false && (l.source || l.cidr_source || l.domain_source));
   row(t("Routing list sources"), feeds.length ? tn("{0} list downloads updates from its source|{0} lists download updates from their sources", feeds.length) : t("No list has a source."),
     null, "#routing", t("Routing"));
   const upd = cfg.updater || (cfg.updater = {});
@@ -7846,7 +7782,8 @@ function automationCard(cfg, onServerChange) {
     try { await api.put("/api/updater/self/auto", { enabled: want }); flipSwitch(s, want); upd.auto_update = want; synced(); }
     catch (e) { toast(e.message, "err"); }
   }, t("WayHop updates itself"));
-  row(t("WayHop updates itself"), t("Checks daily and installs a new WayHop release inside the update window; restarts the panel."), updSw, "#updater", t("Components"));
+  // A build from the distribution's own feed is updated by its package manager, never by itself.
+  if (!((state.health || {}).build || {}).channel) row(t("WayHop updates itself"), t("Checks daily and installs a new WayHop release inside the update window; restarts the panel."), updSw, "#updater", t("Components"));
   // Component updates (C4B-U7): the daily check and the installs inside the window, per component.
   const compRow = row(t("Component updates"), t("loading…"), null, "#updater", t("Components"));
   Promise.all([api.get("/api/updater/auto"), api.get("/api/updater/engines").catch(() => null)]).then(([d, e]) => {
@@ -7878,7 +7815,7 @@ async function renderSettings(view) {
   // The config and the account state are independent reads, so they go out together. Awaiting them one
   // after the other cost a whole extra round trip on every Settings open — on a router where each one
   // takes a second or two, that is the difference between a page that appears and a page that arrives.
-  let cfg, authState = null;
+  let cfg, authState = null, zones = null;
   try {
     const [c, a] = await Promise.all([
       api.get("/api/config"),
@@ -7888,6 +7825,7 @@ async function renderSettings(view) {
       // Automation names groups and lists (C5-07): without the profile it said "No exit group" when
       // Settings was opened directly and the truth only after visiting Exit groups.
       loadProfile().catch(() => null),
+      api.get("/api/native/zones").then(z => { zones = z; }, () => {}),
     ]);
     cfg = c;
     authState = a;
@@ -8248,6 +8186,7 @@ async function renderSettings(view) {
   const routeMode = el("select", { id: "settings-routing-mode", "aria-describedby": "settings-routing-support" },
     ...ROUTE_MODES.map(m => el("option", { value: m[0], "data-capability": m[2], "data-base-label": m[1] }, m[1])));
   routeMode.value = cfg.routing_mode || "";
+  const tunnelZone = typeof tunnelZoneSel === "function" ? tunnelZoneSel(cfg, zones) : null;
   // Block QUIC through tunnels (config.BlockQUIC): a core route rule, so on a plan that runs no core
   // (KeeneticOS routing every tunnel itself) it is shown as not applicable rather than pretending.
   const blockQUIC = el("input", { type: "checkbox", id: "settings-block-quic", "aria-describedby": "settings-block-quic-hint" });
@@ -8290,17 +8229,25 @@ async function renderSettings(view) {
     if (!item) return t("Support was not reported by this router.");
     return [item.detail, item.remedy].filter(Boolean).join(" ");
   }
-  function setCapabilityOption(option, item, verified, platformName) {
+  // modeLacksCore: the mode fails for want of sing-box, not for what the router is (hybrid can also lack the kernel plane).
+  function modeLacksCore(items, id) {
+    const core = items && items["engine.singbox"], pbr = items && items["pbr.kernel"];
+    return !!core && core.reason_code === "MISSING_BINARY" && /^routing\.mode\.(tun|mixed|hybrid)$/.test(id) && (items[id] || {}).state !== "supported" &&
+      (!/hybrid$/.test(id) || !!pbr && pbr.state === "supported");
+  }
+  function setCapabilityOption(option, items, verified, platformName) {
+    const item = items && items[option.dataset.capability];
     const supported = verified && item && item.state === "supported";
     option.disabled = !supported;
+    const lacks = verified && !supported && modeLacksCore(items, option.dataset.capability);
     let platformSuffix = "", label = option.dataset.baseLabel;
     if (platformName === "keenetic") {
       label = label.replace(modeMixed, t("The router's own routes: only lists of addresses, for all devices (mixed)"))
         .replace(modeHybrid, t("Only my lists go through WayHop, the rest takes the router's normal path (hybrid)"));
-      if (option.value === "tun") platformSuffix = t(" — sing-box compatibility");
+      if (option.value === "tun" && !lacks) platformSuffix = t(" — sing-box compatibility");
     }
-    const stateSuffix = supported ? "" : (verified && item && item.state !== "unknown"
-      ? t(" — unavailable on this router") : t(" — support not verified"));
+    const stateSuffix = supported ? "" : lacks ? t(" — needs sing-box")
+      : verified && item && item.state !== "unknown" ? t(" — unavailable on this router") : t(" — support not verified");
     option.textContent = label + platformSuffix + stateSuffix;
     return supported;
   }
@@ -8314,13 +8261,13 @@ async function renderSettings(view) {
     [...routeMode.options].forEach(option => {
       const id = option.dataset.capability;
       if (!id) { option.disabled = false; option.textContent = option.dataset.baseLabel; return; }
-      if (setCapabilityOption(option, items && items[id], verified, set && set.platform)) routeSupported++;
+      if (setCapabilityOption(option, items, verified, set && set.platform)) routeSupported++;
     });
     let offloadSupported = 0;
     [...offloadSel.options].forEach(option => {
       const id = option.dataset.capability;
       if (!id) { option.disabled = false; option.textContent = option.dataset.baseLabel; return; }
-      if (setCapabilityOption(option, items && items[id], verified, set && set.platform)) offloadSupported++;
+      if (setCapabilityOption(option, items, verified, set && set.platform)) offloadSupported++;
     });
     offloadDevs.disabled = offloadSupported === 0;
 
@@ -8339,7 +8286,8 @@ async function renderSettings(view) {
       if (selected && selected.state === "supported") {
         routeModeSupportText.textContent = t("Supported by this router. Only modes proven usable are selectable.");
       } else {
-        routeModeSupportText.textContent = t("This saved mode is retained but cannot be activated on this router. Choose an available mode. ") + capabilityExplanation(selected);
+        routeModeSupportText.textContent = t("This saved mode is retained but cannot be activated on this router. Choose an available mode. ") +
+          (modeLacksCore(items, selectedID) ? t("Install sing-box on the Components page.") : capabilityExplanation(selected));
       }
       offloadSupport.textContent = offloadSupported
         ? t("Only flow-offload modes proven usable by this router are selectable.")
@@ -8405,6 +8353,7 @@ async function renderSettings(view) {
       demo: demo.checked,
       routing_mode: routeMode.value,
       block_quic: blockQUIC.checked,
+      native_firewall_zone: tunnelZone ? tunnelZone.value : cfg.native_firewall_zone,
       offload: offloadSel.value,
       offload_devices: offloadDevs.value.split(/[\s,]+/).map(s => s.trim()).filter(Boolean),
       ports: { ui: +pUI.value || 0, clash: +pClash.value || 0, dns: +pDNS.value || 0, mixed: +pMixed.value || 0 },
@@ -8465,7 +8414,7 @@ async function renderSettings(view) {
   view.addEventListener("change", markDirty);
   // Nav-guard registration: the SPA hash guard + the global beforeunload hook both
   // consult this (see registerDirtyCheck) — no page-local beforeunload needed.
-  registerDirtyCheck("settings", () => _settingsDirty, () => { _settingsDirty = false; });
+  registerDirtyCheck("settings", () => _settingsDirty, () => { _settingsDirty = false; }, () => _settingsSaving);
 
   // The primary saves and, when a changed setting needs it, restarts; "Save without restart" only saves.
   save.addEventListener("click", () => doSave(canRestart && changedRows().some(r => r.restart)));
@@ -8578,6 +8527,8 @@ async function renderSettings(view) {
     }
 
     save.disabled = true; saveOnly.disabled = true; status.textContent = t("saving…");
+    let answered;
+    _settingsSaving = new Promise(done => { answered = done; });
     try {
       const r = await api.put("/api/config", next, { "If-Match": cfg.rev });
       status.textContent = "";
@@ -8627,18 +8578,19 @@ async function renderSettings(view) {
         [/^the sing-box config|not a sing-box config is already at/, sbCfg], [/sing-box binary/, sbBin]])) toast(e.message, "err");
       else if (sx) sx.reveal();
     }
-    finally { save.disabled = false; saveOnly.disabled = false; }
+    finally { save.disabled = false; saveOnly.disabled = false; _settingsSaving = null; answered(); }
   }
 
   // The help and the support line live inside the Mode field: as card leftovers they became a row of
   // their own titled "Routing mode" that held only text (C3B-S5, B-S7). Offload is its own card.
-  const routeModeHelp = el("div", { class: "hint", style: "margin-top:6px" }, t("How LAN traffic is routed. «Fast» keeps your tunnels/carve-outs for IPs (calls, VoWiFi) but lets general traffic (downloads, games) take the kernel fast-path instead of the userspace proxy — much higher throughput. Takes effect on the next Apply."));
+  const routeModeHelp = el("div", { class: "hint", style: "margin-top:6px" }, t("How the traffic of your home devices is routed. When only the lists go through WayHop (fast), the rest runs at the router's full speed, and a site is known by its address: other sites on the same address go with it. Takes effect on the next Apply."));
   view.appendChild(el("div", { class: "card", "data-section": "Routing & core" },
     el("div", { class: "card-title", style: "margin-bottom:8px" }, t("Routing mode")),
     field(t("Mode"), el("div", {}, routeMode, homeLeftOut, routeModeSupport, routeModeHelp)),
     el("div", { class: "field", style: "margin-top:14px" },
       el("label", { class: "check", style: "display:inline-flex" }, blockQUIC, el("span", {}, t("Block QUIC for traffic that goes through tunnels"))),
-      blockQUICHint)));
+      blockQUICHint),
+    tunnelZone && field(t("Who runs WireGuard and AmneziaWG"), el("div", {}, tunnelZone, tunnelZoneHint(zones, st => loadChunk("page-connections").then(() => wgReady(st)))))));
   const offloadHelp = el("div", { class: "hint", style: "margin-top:6px" }, t("Flow offload accelerates general (non-tunnel) traffic via the kernel fast path in «Fast» mode. Your tunnel carve-outs (calls, VoWiFi, blocked sites) are mark-routed and automatically excluded, so they keep working. «Software» is recommended — it routes near line-rate on most routers without touching your tunnels. «Hardware» (PPE/WED) can be faster on some NICs, but on many routers it has a bug that stalls VPN tunnels (long-lived UDP) and is no faster than software — avoid it if you route any traffic through a tunnel. Leave devices blank to auto-detect the WAN + LAN interfaces. Takes effect on the next Apply."));
   view.appendChild(el("div", { class: "card", "data-section": "Routing & core" },
     el("div", { class: "card-title", style: "margin-bottom:8px" }, t("Kernel fast path")),
@@ -8763,11 +8715,13 @@ async function renderSettings(view) {
         // What the daemon keeps as this router's own, by the names the page shows them under, not config keys.
         telegram: t("Telegram bot"), panel_tls: t("Panel HTTPS"), listen: t("Listen host"), allowed_hosts: t("Addresses the panel opens by"), data_dir: t("Data folder"),
         singbox: t("sing-box binary"), demo: t("Demo mode"), "updater.self_repo": t("source of WayHop updates"),
-        "throughput.custom_url": t("Your own test file URL") };
+        "throughput.custom_url": t("Your own test file URL"), "throughput.sources": t("Your own test file URL"), "subscription.url": t("Subscription links"),
+        trust_proxy_headers: t("Allow access through a proxy on this router (KeenDNS)"), "backup.dir": t("Folder of scheduled backups"), gateway_address: t("Gateway address") };
       const sk = Array.isArray(r.secrets_kept) ? r.secrets_kept : [];
       const secretsLine = sk.length ? " " + t("{0} secret values are not in this file and were kept as they are: {1}.", sk.length,
         sk.map(k => secretNames[k] || k).join(", ")) : "";
       toast((r.restart_needed ? t("Restored — restart WayHop to apply.") : t("Restored.")) + (r.kept && r.kept.length ? " " + t("Left as on this router: {0}.", r.kept.map(k => secretNames[k] || k).join(", ")) : "") + secretsLine, "ok");
+      if (r.subscriptions_available) await loadChunk("page-api").then(() => subsRestoreAsk(parsed, r.subscriptions_available), () => {});
       route();
     } catch (e) { toast(e.message, "err"); }
     finally { fileInput.value = ""; }
@@ -8806,7 +8760,7 @@ async function renderSettings(view) {
         + (r.routing_mode_note ? " " + hcText(r.routing_mode_note) : "") + noTLS, "ok");
       if (r.panel_tls_available) await loadChunk("page-api").then(() => panelTLSRestoreAsk(parsed.panel_tls, r.panel_tls_available), () => {});
       if (r.unmatchable_entries && r.unmatchable_entries.length) unmatchableToast(r.unmatchable_entries);
-      await loadProfile();
+      await reread();
       route();
     } catch (e) { toast(e.message, "err"); }
     finally { fullFileInput.value = ""; }
@@ -8821,7 +8775,7 @@ async function renderSettings(view) {
 
   view.appendChild(el("div", { class: "card", "data-section": L("Backups") },
     el("div", { class: "card-title", style: "margin-bottom:8px" }, t("Settings file (only this page)")),
-    el("div", { class: "hint", style: "margin-bottom:12px" }, t("Connections, groups and lists are not in this file: the full backup above saves them. Secrets are left out unless you tick “Include secrets”.")),
+    el("div", { class: "hint", style: "margin-bottom:12px" }, t("Connections, groups and lists are not in this file: the full backup above saves them. Secrets and subscription links are left out unless you tick “Include secrets”.")),
     el("div", { style: "display:flex;gap:10px;flex-wrap:wrap;align-items:center" },
       downloadBtn,
       el("label", { class: "check", style: "display:inline-flex" }, includeSecrets, el("span", {}, t("Include secrets"))),
@@ -8896,6 +8850,10 @@ async function loadProfile() {
   updateDirty();
   refreshApplyState(); // authoritative pending from the backend — runs on load + after every mutation
 }
+// reread reads the profile again after a change the daemon took. A read that fails says nothing about
+// the change, yet it was reported as refused, without its Undo. The page drawn next reads the profile
+// itself and says why it cannot.
+async function reread() { try { await loadProfile(); } catch (_) { /* as said above */ } }
 async function loadHealth() { state.health = await api.get("/api/health"); uiBuildSeen(state.health); updateStatusPill(); paintCoreNotice(); }
 
 // Over plain HTTP, go to the panel HTTPS address when this browser can use it (panelupgrade.go). The
@@ -8920,8 +8878,15 @@ async function moveToHTTPS() {
   } catch { return false; }
 }
 
+// requestFailed is the last word on a failed request nobody waited for: a click used to end in silence.
+function requestFailed(ev) {
+  const e = ev.reason;
+  if (isNetworkError(e)) showReconnect(); else if (e && e.status) toast(e.message, "err");
+}
+
 /* ---------- init ---------- */
 async function init() {
+  window.addEventListener("unhandledrejection", requestFailed);
   $$(".nav-item").forEach(wireNavItem); // keyboard-operable nav (role/tabindex/Enter-Space); see wireNavItem
   // Mobile nav drawer: the burger is a real <button> (index.html) and nav.js owns its
   // click→checkbox toggle + aria-expanded sync (single owner — a second keydown handler
@@ -8937,7 +8902,12 @@ async function init() {
   translateChrome();
   $("#pagetitle").textContent = t((PAGES[(location.hash || "#dashboard").slice(1).split("?")[0]] || PAGES.dashboard).title);
   if (await moveToHTTPS()) return;
-  await ensureAuthenticated();
+  // A daemon that gave the page and then went away (an update, a restart) left it empty for good.
+  try { await ensureAuthenticated(); } catch (e) {
+    if (isNetworkError(e)) showReconnect();
+    else $("#view").appendChild(warnBlock(errNode(e.message), { label: t("Retry"), onclick: () => location.reload() }, null, "err"));
+    return;
+  }
   // Render first, prime beside it: awaiting the primers below in series kept #view empty, not even
   // the skeleton, for three round trips on every cold load. A page's own loads now overlap them, and
   // api.get coalesces the shared URLs. The graph seed is the dashboard's own (seedIfaceGraph).
@@ -8957,7 +8927,6 @@ async function init() {
   // Polling is gated to keep the router idle: nothing fires while the tab is hidden, and per-tunnel
   // health polls only where pills/stats are shown. The graph is redrawn by the 5s health tick (which
   // updates ifaceSeries) — there is no separate 1 Hz traffic poll.
-  const page = () => (location.hash || "#dashboard").slice(1);
   // Failover belongs here too: its cards read the SAME healthMap this poll fills — ping, uptime %,
   // bytes transferred, "up <age>" and each member's alive/down state — and the page's own repaint
   // only refreshes the daemon's election, so it faithfully re-rendered a snapshot taken when the
@@ -8965,7 +8934,8 @@ async function init() {
   // healthMap uptime_s = 13 against the API's 972, so the Exit capacity card read "up 13s" and
   // "12.2 MB transferred" while the tunnel had carried 943 MB. This is the page someone opens to
   // ask which exit is carrying traffic RIGHT NOW.
-  const onHealth = () => page() === "dashboard" || page() === "connections" || page() === "failover";
+  // The Routing page names a list's dead exit and Diagnostics counts them: they took the poll for granted.
+  const onHealth = () => ["dashboard", "connections", "failover", "routing", "diagnostics"].includes((location.hash || "#dashboard").slice(1).split("?")[0]);
   setInterval(() => { if (!document.hidden) { loadHealth().catch(e => { if (isNetworkError(e)) showReconnect(); }); checkFailsafe(); checkGraphStale(); } }, 5000);
   setInterval(() => { if (!document.hidden && onHealth()) pollHealth(); }, 5000);
   // /api/state every 10 s while the tab is visible: an edit made from another device (or another
@@ -9014,11 +8984,11 @@ const CS_ACTION_META = {
 // sees them; a text the daemon adds later falls back to English until it is listed.
 const CS_SERVER_TEXT = [
   // field labels
-  L("Answer clients"), L("Applies to"), L("Auto-update"), L("Block QUIC through tunnels"), L("Carrier"), L("Client subnet"),
+  L("Answer clients"), L("Router's DNS"), L("Applies to"), L("Auto-update"), L("Block QUIC through tunnels"), L("Carrier"), L("Client subnet"),
   L("Core API port"), L("Core API secret"), L("Core override"), L("DNS cache"), L("DNS management"), L("DNS port"),
   L("DNS rules"), L("Data folder"), L("Default resolver"), L("Download via"), L("Election mode"), L("Enabled"),
   L("Entries"), L("Fail-safe check target"), L("Fail-safe reboot"), L("FakeIP"), L("Fastest tunnel"), L("Feed format"),
-  L("Firewall zone"), L("Flow offload"), L("Gateway MTU"), L("Gateway address"), L("Health test"), L("IP feed"),
+  L("Flow offload"), L("Gateway MTU"), L("Gateway address"), L("Health test"), L("IP feed"),
   L("IP feed source"), L("Independent cache"), L("Intercept DNS"), L("Interrupt on switch"), L("Kill switch"),
   L("Leak protection"), L("Managed by WayHop"), L("Members"), L("Multiplex"), L("Name"), L("Name feed"),
   L("Name feed source"), L("Native DNS resolver"), L("Offload devices"), L("Outbound"), L("Position"), L("Proxy port"),
@@ -9493,6 +9463,8 @@ async function openReviewChanges(opts) {
   if (_reviewPanelOpening) return;
   _reviewPanelOpening = true;
   _reviewPanelEl = null;
+  const ok = $("#toasts .ok"); // "saved" lay over the Apply button; Undo is in the review too
+  if (ok) ok.remove();
   let needsRoute = false; // an undo changed the stored data: re-render the page behind once the panel closes
   const closeOnlyFooter = () => el("div", { class: "cs-footer" },
     el("button", { class: "btn", type: "button", onclick: () => back.close() }, t("Close")));
@@ -9525,7 +9497,7 @@ async function openReviewChanges(opts) {
     if (!dlg.contains(document.activeElement)) dlg.focus();
     return true;
   };
-  const refreshBehindReview = async () => { needsRoute = true; try { await loadProfile(); } catch (_) {} };
+  const refreshBehindReview = async () => { needsRoute = true; await reread(); };
 
   // What does not hold together in the configuration is the validator's own refusal: its words are with the others.
   const reviewDictReady = reviewWords();
@@ -9707,6 +9679,7 @@ async function openReviewChanges(opts) {
         });
         row.appendChild(el("div", { class: "cs-preflight-fix" }, btn));
       }
+      if (f.fix && /^(install|set)_/.test(f.fix.action)) row.append(fixButton(() => load(true), f.fix));
       if (f.id === "core.unavailable") row.appendChild(el("div", { class: "cs-preflight-fix" }, el("a", { class: "btn btn-sm", href: "#updater" }, t("Open Components"))));
       // The way on when a list's feed cannot be had now: everything else can still be applied.
       const unfetched = /^list\.(cidr|domain)_unfetched$/.test(f.id || "");
@@ -9800,7 +9773,7 @@ async function openReviewChanges(opts) {
       }
       hard.forEach(f => box.appendChild(findingRow(f, feedOnly ? "note" : "blocked")));
       acks.forEach(f => box.appendChild(findingRow(f, feedOnly ? "note" : "ack")));
-      if (notes.length) box.appendChild(el("details", { class: "cs-notes" },
+      if (notes.length) box.appendChild(el("details", { class: "cs-notes", open: notes.some(f => f.fix) ? "" : null },
         el("summary", {}, notes.length === 1 ? t("1 note") : t("{0} notes", notes.length)),
         ...notes.map(f => findingRow(f, "note"))));
       if (host) {
@@ -9822,7 +9795,11 @@ async function openReviewChanges(opts) {
       } catch (e) { toast((e && e.message) || t("Undo failed"), "err"); }
     };
     if (!baselineOK) {
-      if (pending) body.appendChild(firstApplyList());
+      if (pending) {
+        const first = firstApplyList();
+        body.appendChild(first);
+        loadChunk("page-errors").then(() => window.modeLine(first, plan)).catch(() => {});
+      }
     } else if (count) {
       csRememberNames(allRows);
       const feedRows = allRows.filter(isFeedRow);
@@ -9976,7 +9953,10 @@ async function openReviewChanges(opts) {
     if (opts.plan || opts.findings) await wordsFor(opts.findings || opts.plan.findings);
     if (opts.plan && typeof opts.plan === "object") renderPlan(opts.plan, Object.assign({ keepAcks: true }, opts));
     else if (Array.isArray(opts.findings) && reviewedPlan) renderPlan(Object.assign({}, reviewedPlan, { findings: opts.findings }), Object.assign({ keepAcks: true }, opts));
-    else await load(false);
+    else {
+      if (modeSettles() && !noSitesChosen()) await loadChunk("page-errors").then(() => window.settleMode()).catch(() => {}); // refused: the review says so
+      await load(false);
+    }
   } finally {
     // Always release the in-flight claim, including when the fetch failed — otherwise one failed
     // open would block every later attempt.
@@ -10072,7 +10052,7 @@ function foTraffic(id) {
 //
 // THREE things can do the moving, and the group has to be one of them:
 //
-//   • sing-box's own prober, for a group emitted as `urltest` (generator: types urltest and fallback);
+//   • the WayHop daemon (coreorder.go), or sing-box's own prober for a group emitted as `urltest`;
 //   • the WayHop daemon control loop, for a group marked MANAGED — it acts through clash.Select, so it
 //     needs the core too;
 //   • the ROUTER, for a group of native tunnels: Apply writes the members onto the `ip global` ladder
@@ -10224,11 +10204,14 @@ function foChainCard(g, defRule) {
     if (runFix) hasFix = true;
     exit = el("div", { class: "fo-g-exit fo-g-stopped " + run.cls, "data-failover-unknown": "1" },
       el("div", { class: "fo-g-exit-note" }, run.text), runFix);
+  } else if (!foUsed(g)) {
+    exit = el("div", { class: "fo-g-exit", "data-failover-unknown": "1" },
+      el("div", { class: "fo-g-exit-note" }, t("No list uses this group yet."), " ", el("a", { class: "conn-link", href: "#routing" }, t("Routing"))));
   } else if (electedId && !election.authoritative) {
     exit = el("div", { class: "fo-g-exit", "data-failover-unknown": "1" },
       el("div", { class: "fo-g-exit-note" }, failoverState.known
-        ? t("Ordered by latency. The router has not reported which member it is actually using.")
-        : t("Ordered by latency. WayHop could not read which member the router is actually using.")));
+        ? t("The router has not reported which member it is actually using.")
+        : t("WayHop could not read which member is carrying traffic right now.")));
   } else if (!electedId && !failoverState.known) {
     // Not "no live exit" — WayHop does not know which member is routed. Saying the group has no
     // healthy member here would be asserting a fact nothing established.
@@ -10279,7 +10262,8 @@ function foChainCard(g, defRule) {
       // page's reading of the group's rule is a separate fact, and it is already stated above the
       // chain (foRunNote) and carried by the row's colour — it does not need a second vocabulary.
       role = t("current");
-      cls = election.authoritative ? "now" : "now guess";
+      // A group nothing uses has no daemon answer to wait for: the warning colour stayed on it for good.
+      cls = election.authoritative && mst.kind !== "silent" ? "now" : foUsed(g) ? "now guess" : "spare";
     } else if (down) {
       role = mst.kind === "off" ? t("off") : t("not working"); cls = "dead";
     } else {
@@ -10313,8 +10297,8 @@ function foChainCard(g, defRule) {
       el("span", { class: "fo-hop-p", title: fastest ? null : t("Your position in the member list") }, fastest ? "" : "#" + (savedPos.get(id) || "?")),
       // "Current" is the healthy state, not a warning: ok when the daemon said so, neutral when it is
       // this page's reading of the group's rule.
-      statusPill(cls === "dead" ? (mst.kind === "off" ? "idle" : "err") : current ? (election.authoritative ? "ok" : "idle") : dotCls === "warn" ? "warn" : "idle",
-        current && !noData ? "✓ " + role : role, { class: "fo-hop-r" }),
+      statusPill(cls === "dead" ? (mst.kind === "off" ? "idle" : "err") : current ? (cls === "now" ? "ok" : "idle") : dotCls === "warn" ? "warn" : "idle",
+        current && !noData && mst.kind !== "silent" ? "✓ " + role : role, { class: "fo-hop-r" }),
       el("span", { class: "fo-hop-n", title: nameOf(id) }, ufShort(nameOf(id))),
       // The last measured speed rides after the delay, as on the Connections page. A member that
       // cannot run says why, with the fix (Install) where there is one.
@@ -10376,12 +10360,12 @@ function foChainCard(g, defRule) {
   const kernelIDs = (failoverState.kernel_members || {})[g.id];
   if (kernelIDs && kernelIDs.length < foReachedExits(g).length) {
     const kernelUp = kernelIDs.filter(id => (healthMap[id] || {}).state !== "down").length;
-    // What happens once those are gone is the part worth knowing: without a kill switch the table
-    // keeps a route through a dead link, the fwmark lookup finds nothing usable and falls through to
-    // the main table — the provider. With one, the same traffic is dropped instead.
+    // What happens once those are gone is the part worth knowing: the table keeps its route into the last
+    // tunnel (electMember picks nothing), which carries nothing. Only when the tunnel's device itself is
+    // gone does the lookup fall through to the provider, and a kill switch drops the traffic then.
     const exhausted = g.kill_switch
       ? t("once none is up, their traffic is dropped")
-      : t("once none is up, their traffic leaves through the provider");
+      : t("once none works, their traffic stops");
     track.appendChild(el("li", { class: "fo-hop end thin" },
       el("span", { class: "fo-hop-p" }, ""),
       el("span", { class: "fo-hop-dot-gap" }),
@@ -10463,7 +10447,7 @@ async function foUseMember(g, id, btn) {
     if (btn) btn.disabled = false;
     return toast(e.message, "err");
   }
-  await loadProfile(); route();
+  await reread(); route();
   toast(t("{0} now uses «{1}». Takes effect after «Review and apply».", g.name || g.id, nameOf(id)), "ok",
     { label: t("Undo"), onclick: () => foUndoUse(g.id, before) });
 }
@@ -10473,14 +10457,14 @@ async function foUndoUse(gid, before) {
   const cur = findGroup(gid);
   if (!cur) return;
   try { await api.post("/api/groups", Object.assign({}, cur, { members: before }), ifMatch(cur)); } catch (e) { return toast(e.message, "err"); }
-  await loadProfile(); route();
+  await reread(); route();
   toast(t("{0} is back as it was", cur.name || gid), "ok");
 }
 
 // foAllDownWord is what a group does when every member is down: its one saved choice, in the words
 // the group dialog offers it (page-failover.js allDownField).
 function foAllDownWord(g) {
-  return g.kill_switch ? t("block the traffic (kill switch)") : t("straight through the provider");
+  return g.kill_switch ? t("block the traffic (kill switch)") : (failoverState.past || {})[g.id] ? t("This traffic goes through your provider now.") : t("the traffic stops until one is back");
 }
 
 // foChecks holds the last "Check all" per group id: { text, cls } (busy, then the verdict).
@@ -10512,19 +10496,30 @@ function foModeWord(g) {
   return t("fastest");
 }
 
+// foUsed: something sends traffic through the group (a list, a rule, a resolver, another group).
+const foUsed = g => dependentsOf(g.id).length > 0;
+
 // foNowLine is the one line "Now: <member>, <why>", and what happens when there is no backup.
+// It called a dead member "the fastest of the working ones" when none worked.
 function foNowLine(g, electedId, members) {
-  if (!electedId) return null;
+  const kinds = members.map(id => exitState(id).kind);
+  if (kinds.includes("down") && kinds.every(k => k === "down" || k === "off")) {
+    return el("div", { class: "fo-g-now field-warn" }, g.kill_switch
+      ? t("None of these works now: what goes through this group is blocked (kill switch).")
+      : (failoverState.past || {})[g.id] ? t("None of these works now: what goes through this group goes through your provider.")
+      : t("None of these works now: what goes through this group stops until one is back."));
+  }
+  if (!electedId || g.type !== "selector" && /down|silent/.test(exitState(electedId).kind)) return null; // moving now
   const name = ufShort(nameOf(electedId));
   const why = g.type === "selector" ? t("chosen by you")
     : g.type === "fallback" ? t("the first working one in your order")
       : t("the fastest of the working ones");
   const now = el("div", { class: "fo-g-now" }, t("Now: {0}, {1}.", name, why));
-  if (members.length >= 2) return now;
+  if (members.length >= 2 || !foUsed(g)) return now;
   // No backup is the most important fact on the card: said as a warning, with the way out next to it.
   return el("div", {}, now, warnBlock(g.kill_switch
       ? t("No backup: if {0} goes down, this traffic is stopped (kill switch).", name)
-      : t("No backup: if {0} goes down, the traffic goes through the provider.", name),
+      : t("No backup: if {0} goes down, the sites sent through it stop opening.", name),
     { label: t("Add a backup exit"), title: t("Edit group settings"), onclick: () => openEditGroup(g) },
     { "data-fo-nobackup": g.id }));
 }
@@ -10533,7 +10528,7 @@ function foNowLine(g, electedId, members) {
 // what the delays are measured against) behind one "?" toggle.
 function foHelp(g, switchesItself) {
   const panel = el("div", { class: "fo-g-help", hidden: "" },
-    el("div", { class: "hint fo-g-order" }, foOrderNote(g)), foProbeNote(g, switchesItself));
+    el("div", { class: "hint fo-g-order" }, foOrderNote(g)), foProbeNote(g));
   const toggle = el("button", { class: "btn-icon fo-g-q", type: "button", "aria-expanded": "false",
     "aria-label": t("How {0} chooses", g.name || g.id), title: t("How this group chooses") }, "?");
   toggle.addEventListener("click", () => {
@@ -10586,7 +10581,15 @@ function menuButton(btn, items, cls) {
   // A disabled button is an item too (the keyboard walk skips it).
   list.querySelectorAll("button").forEach(n => n.setAttribute("role", "menuitem"));
   const box = el("div", { class: "fo-more" + (cls ? " " + cls : "") }, btn, list);
-  const set = open => { list.hidden = !open; btn.setAttribute("aria-expanded", open ? "true" : "false"); };
+  const set = open => {
+    list.hidden = !open;
+    btn.setAttribute("aria-expanded", open ? "true" : "false");
+    if (!open) return;
+    // It hangs from the button's far edge; one that would leave the screen is moved back into it.
+    list.style.translate = "";
+    const r = list.getBoundingClientRect(), w = document.documentElement.clientWidth, by = r.left < 8 ? 8 - r.left : Math.min(0, w - 8 - r.right);
+    if (by) list.style.translate = by + "px";
+  };
   const me = { box, btn, list, set };
   const open = () => {
     if (openMenuState && openMenuState !== me) closeMenus(false);
@@ -10595,7 +10598,8 @@ function menuButton(btn, items, cls) {
     const first = menuItems(list)[0];
     if (first) first.focus({ preventScroll: true });
   };
-  btn.addEventListener("click", () => { if (list.hidden) open(); else closeMenus(true); });
+  // The second click of a double click leaves open what the first one opened.
+  btn.addEventListener("click", ev => { if (list.hidden) open(); else if (!(ev.detail > 1)) closeMenus(true); });
   btn.addEventListener("keydown", ev => {
     if ((ev.key === "ArrowDown" || ev.key === "ArrowUp") && list.hidden) { ev.preventDefault(); open(); }
   });
@@ -10631,13 +10635,10 @@ function menuButton(btn, items, cls) {
 //
 // A selector is worded differently on purpose: nothing elects it, so its URL only colours the health
 // badge, which is what the edit dialog already tells whoever opens it.
-function foProbeNote(g, switchesItself) {
+function foProbeNote(g) {
   const url = ((g.test && g.test.url) || "").trim();
   if (!url) return null; // the daemon's default is not ours to name; say nothing rather than guess
-  const every = (g.test && g.test.interval) || 60;
-  return el("div", { class: "hint fo-g-probe" }, switchesItself
-    ? t("Elected by {0} every {1}s — the times below are to that target, not to the sites this group carries.", url, every)
-    : t("Health measured by {0} every {1}s — the times below are to that target, not to the sites this group carries.", url, every));
+  return el("div", { class: "hint fo-g-probe" }, t("The times below are to {0}, not to the sites this group carries.", url));
 }
 
 // foIdenticalNote: several groups holding the same members AND electing the same exit is redundancy

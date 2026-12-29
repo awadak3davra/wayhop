@@ -111,6 +111,10 @@ func opkgCandidates(out, pkg string) []Candidate {
 	return got
 }
 
+// ErrNoLists is Candidates' answer on a router that has no package lists: OpenWrt keeps them in RAM, so
+// after a boot there are none.
+var ErrNoLists = errors.New("package lists are unavailable; refresh them and retry")
+
 // Candidates lists the builds the feed offers for pkg, newest first.
 //
 // This is what a rollback picker needs and what nothing here could answer before: the updater knew
@@ -137,6 +141,9 @@ func (m Manager) Candidates(ctx context.Context, pkg string) ([]Candidate, error
 		// router whose installed build is the feed's current one.
 		out, err = m.run(ctx, "apk", "list", "--available", pkg)
 	case Opkg:
+		if m.HasLists != nil && !m.HasLists() {
+			return nil, ErrNoLists
+		}
 		out, err = m.run(ctx, "opkg", "list", pkg)
 	default:
 		return nil, fmt.Errorf("pm: no package manager detected")
@@ -160,7 +167,7 @@ func (m Manager) Candidates(ctx context.Context, pkg string) ([]Candidate, error
 	// not the installed one can only have come from a repository.
 	if m.Kind == Apk && strings.Contains(out, "WARNING: opening from cache") &&
 		strings.Contains(out, "No such file or directory") && (len(got) == 0 || got[0].Installed) {
-		return nil, fmt.Errorf("apk package indexes are unavailable; refresh package lists and retry")
+		return nil, ErrNoLists
 	}
 	return got, nil
 }

@@ -49,7 +49,7 @@ func TestListDNSOnSave(t *testing.T) {
 	if code, body := post(names + `,"own_dns":true`); code != http.StatusOK || !stored() {
 		t.Fatalf("a list that can have it = %d %s", code, body)
 	}
-	if code, body := post(names + `,"own_dns":true,"scope_mode":"only"`); code != http.StatusOK {
+	if code, body := post(names + `,"own_dns":true,"tls_fragment":"record"`); code != http.StatusOK {
 		t.Errorf("a list that has the tick must stay editable: %d %s", code, body)
 	}
 	// A client that does not know the field sends the whole list without it, as with FakeIP.

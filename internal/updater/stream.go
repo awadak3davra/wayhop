@@ -236,6 +236,9 @@ func (u *Updater) streamAssetPlaced(ctx context.Context, asset Asset, binName st
 }
 
 func (u *Updater) streamAssetVia(ctx context.Context, asset Asset, binName string, place placeFunc, requireDigest, verbatim bool) (string, error) {
+	if err := u.feedOnlyErr(ctx); err != nil {
+		return "", err
+	}
 	var lastErr error
 	var attempts []string
 	note := func(m string, err error) {

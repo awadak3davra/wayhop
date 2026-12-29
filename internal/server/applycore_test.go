@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -75,6 +76,35 @@ func TestCoreStep_ReplacesTheLiveConfigInsteadOfTruncatingIt(t *testing.T) {
 	}
 	if len(entries) != 2 {
 		t.Fatalf("the write left something beside the config: %v", entries)
+	}
+}
+
+// A core that ends over its damaged cache.db is started once more without it, inside the same Apply: the
+// boot after a power cut must not end as "the applied configuration does not run".
+func TestCoreStep_StartsAgainWithoutADamagedCache(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake core is a shell script")
+	}
+	for says, want := range map[string]bool{"github.com/sagernet/bbolt.(*DB).loadFreelist(0x1)": true, "main.run(0x1)": false} {
+		dir := t.TempDir()
+		bin, cfgPath, cache := filepath.Join(dir, "sing-box"), filepath.Join(dir, "singbox.json"), filepath.Join(dir, "cache.db")
+		script := fmt.Sprintf("#!/bin/sh\nif [ -e %q ]; then echo 'panic: invalid page'; echo '%s'; exit 2; fi\nexec sleep 60\n", cache, says)
+		if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cache, []byte("damaged"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		s := &Server{singbox: core.New(bin, cfgPath)}
+		err := s.coreStep(context.Background(), executionCoreArtifactV1{
+			Action: ExecutionEnsurePresent, BinaryPath: bin, ConfigPath: cfgPath,
+			Config: []byte(fmt.Sprintf(`{"experimental":{"cache_file":{"enabled":true,"path":%q}}}`, cache)),
+		})
+		alive := s.singbox.Alive()
+		_ = s.singbox.Shutdown()
+		if (err == nil) != want || alive != want {
+			t.Fatalf("after %q: %v, alive %v", says, err, alive)
+		}
 	}
 }
 

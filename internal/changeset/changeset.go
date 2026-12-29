@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -392,6 +393,9 @@ func diffDeviceGroups(base, desired []model.DeviceGroup) []Change {
 			c := mk(d.ID, nameOr(d.Name, d.ID), ActionModified)
 			c.Field = "Members"
 			c.Before, c.After = countWord(len(b.Members), "device", "devices"), countWord(len(d.Members), "device", "devices")
+			if was, is := memberDiff(b.Members, d.Members); c.Before == c.After && was != "" && is != "" {
+				c.Before, c.After = was, is
+			}
 			out = append(out, c)
 		}
 	}
@@ -401,6 +405,30 @@ func diffDeviceGroups(base, desired []model.DeviceGroup) []Change {
 		}
 	}
 	return out
+}
+
+// memberDiff is what tells two sets of as many devices apart, "" when that is more than a line holds:
+// a row "1 device -> 1 device" says nothing.
+func memberDiff(b, d []model.DeviceMember) (was, is string) {
+	only := func(a, other []model.DeviceMember) (out []model.DeviceMember) {
+		for _, m := range a {
+			if !slices.Contains(other, m) {
+				out = append(out, m)
+			}
+		}
+		return out
+	}
+	x, y := only(b, d), only(d, b)
+	if len(x) != 1 || len(y) != 1 {
+		return "", ""
+	}
+	word := func(m, o model.DeviceMember) string {
+		if m.MAC == "" || m.MAC == o.MAC && m.IP != "" {
+			return m.IP
+		}
+		return m.MAC
+	}
+	return word(x[0], y[0]), word(y[0], x[0])
 }
 
 // defaultResolver is the resolver d asks by default, and the one that looks up its host name.
@@ -475,6 +503,9 @@ func diffDNSPlane(base, desired *model.DNSSettings) []Change {
 	}
 	if base.ServeClients != desired.ServeClients {
 		out = append(out, mk("Answer clients", boolWord(base.ServeClients), boolWord(desired.ServeClients)))
+	}
+	if base.ForwardRouter != desired.ForwardRouter {
+		out = append(out, mk("Router's DNS", boolWord(base.ForwardRouter), boolWord(desired.ForwardRouter)))
 	}
 	if base.FakeIP != desired.FakeIP {
 		out = append(out, mk("FakeIP", boolWord(base.FakeIP), boolWord(desired.FakeIP)))
@@ -1105,7 +1136,9 @@ func diffRoutingLists(base, desired []model.RoutingList) []Change {
 			c.MayInterrupt = true
 			out = append(out, c)
 		}
-		if fb, fd := FastestWord(b.Fastest), FastestWord(d.Fastest); fb != fd {
+		// A policy that is off and one that was never there read alike and differ in the saved form: the row
+		// stays, for a pending change with nothing to show is worse.
+		if fb, fd := FastestWord(b.Fastest), FastestWord(d.Fastest); fb != fd || (b.Fastest == nil) != (d.Fastest == nil) {
 			c := mk("Fastest tunnel", fb, fd)
 			c.Impact = "changes which of the list's tunnels carries it, and when it switches"
 			c.MayInterrupt = true
@@ -1237,8 +1270,8 @@ var settingSpecs = []settingSpec{
 	{label: "Gateway address", sub: SubFirewallPBR, impact: "changes the address of the capture interface", interrupt: true, restart: true,
 		value: func(c config.Config) string { return c.GatewayAddr }, word: orWord("default"),
 		revert: func(o *config.Config, b config.Config) { o.GatewayAddr = b.GatewayAddr }},
-	{label: "Firewall zone", sub: SubFirewallPBR, impact: "changes the router firewall zone WayHop's own interfaces join", interrupt: true, restart: true,
-		value: func(c config.Config) string { return c.NativeFirewallZone }, word: orWord("default"),
+	{label: "Who runs WireGuard and AmneziaWG", sub: SubFirewallPBR, impact: "changes the router firewall zone WayHop's own interfaces join", interrupt: true, restart: true,
+		value: func(c config.Config) string { return c.NativeFirewallZone }, word: orWord("WayHop"),
 		revert: func(o *config.Config, b config.Config) { o.NativeFirewallZone = b.NativeFirewallZone }},
 	{label: "Proxy port", sub: SubGeneral, impact: "changes the port devices use for the local proxy", restart: true,
 		value: func(c config.Config) string { return strconv.Itoa(c.Ports.Mixed) }, word: intWord("off"),

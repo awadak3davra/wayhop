@@ -165,6 +165,11 @@ const SJ_FIXED = [L("Read client configs"), L("Verify key-based login"), L("Disa
   L("the server refused the sign-in"), L("Check the user name and the password or key. Many servers do not let root in with a password."),
   L("no SSH server answered"), L("no SSH server answered: check the address and the port"),
   L("the private key is protected with a passphrase"), L("WayHop cannot enter it. Use a key without a passphrase, or the password."),
+  L("this user may not act as root on the server"),
+  L("Sign in as root, or as a user who may use sudo. With a key, also enter the password sudo asks for."),
+  L("the server did not finish in time"),
+  L("the connection to the server broke off"),
+  L("What is already done stays on the server, so run it again."),
   L("the private key could not be read"), L("Paste the whole private key, from its -----BEGIN line to its -----END line."),
   L("Review the output above. Common causes: a blocked apt mirror/PPA, no outbound internet, or insufficient privileges (need root)."),
   L("The connections were imported and work; only the servers-list entry failed to write. Check free space on the router, then add the server again from Servers."),
@@ -189,6 +194,18 @@ const SJ_PATTERNS = [
   [/^(\d+) binary\(ies\) checked — (\d+) update\(s\) available$/, L("{0} binaries checked, updates available: {1}")],
   [/^(.+) updated → (.+)$/, L("{0} updated to {1}")], [/^(.+) updated$/, L("{0} updated")]];
 const SJ_HINT_KEY = L("The client was saved, but {0} did not respond. Give the server a moment, then Test it from Connections.");
+// What the installer said last before it stopped (initserver/service.go, mtproto.go).
+const SJ_STOPS = [
+  [/^port (\d+)\/(tcp|udp) on this server is taken by (.+), so nothing was set up on it;/, L("Port {0}/{1} on this server is taken: {2}. Free it and press Set up again.")],
+  [/^a sing-box not set up by WayHop .+ left alone \((.+)\); if nobody uses it, move/, L("This server already has a sing-box that WayHop did not set up, and it was left alone. If nobody uses it, move {0} away and press Set up again.")],
+  [/^a sing-box not set up by WayHop .+ if nobody uses it, switch/, L("This server already runs a sing-box that WayHop did not set up, and it was left alone. If nobody uses it, switch that service off and press Set up again.")],
+  [/^sing-box does not start with (.+) on this server, so that was taken back; the connections set up before work on\. Its reason: (.+)$/, L("sing-box does not start with {0} on this server, so that was taken back. What was set up before keeps working. The reason: {1}")],
+  [/^sing-box does not start with (.+) on this server, so that was taken back; it does not start without it either\. Its reason: (.+)$/, L("sing-box does not start with {0} on this server, so that was taken back, but it does not start without it either. The reason: {1}")],
+  [/^sing-box does not start with (.+) on this server, so that was taken back; nothing else .+?\. Its reason: (.+)$/, L("sing-box does not start with {0} on this server, so that was taken back. The reason: {1}")],
+  [/^another program is still installing packages /, L("Another program is still installing packages on this server. Wait until it is done and press Set up again.")],
+  [/^(amneziawg|wireguard) install failed$/, L("The server could not install the {0} packages. It has to run Ubuntu or Debian, and its package sources have to answer. The verbose log has the details.")],
+  [/^a telemt not installed by WayHop /, L("This server already has a telemt that WayHop did not install, and it was left alone. Remove it to set up WayHop's.")]];
+const SJ_ELSE = [L("another program"), L("none in its journal")];
 /* /i18n:page-only */
 // sjText: a step's name or result. " (simulated)" (the demo's) and " · ping N ms" are carried apart.
 function sjText(s) {
@@ -204,25 +221,53 @@ function sjText(s) {
 }
 // sjHint: a failed step's advice, a whole sentence (never matched by the step patterns: "Install ssh…").
 function sjHint(s) {
+  for (const [re, key] of SJ_STOPS) { const m = re.exec(s || ""); if (m) return t(key, ...m.slice(1).map(x => t(x))); }
   const m = /^The client was saved, but (.+) did not respond\. Give the server a moment, then Test it from Connections\.$/.exec(s);
   return m ? t(SJ_HINT_KEY, m[1]) : t(s);
 }
 
+// sshTyped reads what a provider's letter or a terminal gives ("ssh root@203.0.113.10 -p 2222",
+// "203.0.113.10:2222", "http://203.0.113.10/") as a host, a port and a user; the last two may be empty.
+// "203.0.113.10:2222" went to ssh as a host name, and the answer was that no such server exists.
+function sshTyped(v) {
+  const web = /^https?:\/\//i.test(v.trim()), out = { host: v.trim(), port: "", user: "" };
+  let s = out.host.replace(/^ssh\s+/i, "").replace(/^[a-z]+:\/\//i, "").replace(/[/?#].*$/, "");
+  s = s.replace(/(^|\s)-p\s*(\d+)(?=\s|$)/, (m, gap, p) => { out.port = p; return " "; }).trim();
+  const m = /^(?:([^@\s]+)@)?(\[[^\]\s]+\]|[^:\s]+|[0-9a-f:.]+)(?::(\d+))?$/i.exec(s);
+  if (!m) return { host: out.host, port: "", user: "" };
+  return { host: m[2].replace(/^\[|\]$/g, ""), port: web ? "" : out.port || m[3] || "", user: m[1] || "" };
+}
+
 // Reusable SSH-credentials block (host/port/user + password|key tabs). Never stored on the router.
+let credsForms = 0; // two of these can be on the page at once, and a tab names its panel by id
 function credsBlock(sv) {
+  const no = ++credsForms;
   const host = el("input", { type: "text", value: (sv && sv.host) || "", placeholder: t("{0} or {1}", "203.0.113.10", "vps.example.com") });
   const port = el("input", { type: "number", value: String((sv && sv.port) || 22) });
   const user = el("input", { type: "text", value: (sv && sv.user) || "root" });
   const pw = el("input", { type: "password", placeholder: t("SSH password") });
   const key = el("textarea", { placeholder: "-----BEGIN OPENSSH PRIVATE KEY-----", style: "min-height:80px" });
-  const pwWrap = el("div", { class: "field", id: "creds-panel-pw", role: "tabpanel", "aria-labelledby": "creds-tab-pw" }, el("label", {}, t("Password")), pw);
-  const keyWrap = el("div", { class: "field", id: "creds-panel-key", role: "tabpanel", "aria-labelledby": "creds-tab-key", style: "display:none" }, el("label", {}, t("SSH private key (paste)")), key);
+  // A user other than root acts through sudo, which may ask for that user's password: with a key it is typed here.
+  const sudoPw = el("input", { type: "password" });
+  const sudoWrap = el("div", { class: "field", style: "margin-top:12px" }, el("label", {}, t("Password for sudo")), sudoPw, el("div", { class: "hint" }, t("Only if sudo on the server asks for one.")));
+  const sudoShow = () => { sudoWrap.style.display = /^(root)?$/.test(user.value.trim()) ? "none" : ""; };
+  user.addEventListener("input", sudoShow); sudoShow();
+  // Each part goes to its own field, where it can be seen, as soon as the address is left.
+  const spread = () => {
+    const p = sshTyped(host.value);
+    if (p.host !== host.value) host.value = p.host;
+    if (p.port) port.value = p.port;
+    if (p.user) { user.value = p.user; sudoShow(); }
+  };
+  host.addEventListener("change", spread);
+  const pwWrap = el("div", { class: "field", id: "creds-panel-pw-" + no, role: "tabpanel", "aria-labelledby": "creds-tab-pw-" + no }, el("label", {}, t("Password")), pw);
+  const keyWrap = el("div", { class: "field", id: "creds-panel-key-" + no, role: "tabpanel", "aria-labelledby": "creds-tab-key-" + no, style: "display:none" }, el("label", {}, t("SSH private key (paste)")), key, sudoWrap);
   let mode = "password";
   // Proper ARIA tab pattern (role=tab/tablist + aria-selected + aria-controls + roving tabindex + arrow-key nav),
   // mirroring the Add-connection tabs — so a screen-reader user hears which credential method is selected and that
   // the panel changed, instead of two generic role=button controls.
-  const pwTab = el("div", { class: "tab active", id: "creds-tab-pw", role: "tab", "aria-selected": "true", "aria-controls": "creds-panel-pw", tabindex: "0" }, t("Password"));
-  const keyTab = el("div", { class: "tab", id: "creds-tab-key", role: "tab", "aria-selected": "false", "aria-controls": "creds-panel-key", tabindex: "-1" }, t("SSH key"));
+  const pwTab = el("div", { class: "tab active", id: "creds-tab-pw-" + no, role: "tab", "aria-selected": "true", "aria-controls": "creds-panel-pw-" + no, tabindex: "0" }, t("Password"));
+  const keyTab = el("div", { class: "tab", id: "creds-tab-key-" + no, role: "tab", "aria-selected": "false", "aria-controls": "creds-panel-key-" + no, tabindex: "-1" }, t("SSH key"));
   const showMode = (m) => {
     mode = m; const isPw = m === "password";
     pwTab.classList.toggle("active", isPw); keyTab.classList.toggle("active", !isPw);
@@ -251,21 +296,23 @@ function credsBlock(sv) {
     const secret = mode === "password" ? pw.value : key.value;
     const k = sshSessionKey(sv), prev = sshSession.get(k);
     if (!secret) { if (prev && !prev.verified) sshSession.delete(k); return; }
-    if (prev && prev.mode === mode && (mode === "password" ? prev.password : prev.key) === secret) return;
-    sshSession.set(k, { mode, password: mode === "password" ? secret : "", key: mode === "key" ? secret : "", verified: false });
+    const sudo = mode === "key" ? sudoPw.value : "";
+    if (prev && prev.mode === mode && (mode === "password" ? prev.password : prev.key) === secret) { sshSession.set(k, { ...prev, sudo }); return; }
+    sshSession.set(k, { mode, password: mode === "password" ? secret : "", key: mode === "key" ? secret : "", sudo, verified: false });
   };
   pw.addEventListener("input", keepTyped);
   key.addEventListener("input", keepTyped);
+  sudoPw.addEventListener("input", keepTyped);
   if (known) {
     showMode(known.mode);
-    if (known.mode === "key") key.value = known.key; else pw.value = known.password;
+    if (known.mode === "key") { key.value = known.key; sudoPw.value = known.sudo || ""; } else pw.value = known.password;
     sessionNote.append(known.verified === false
       ? (known.mode === "key" ? t("Using the SSH key entered earlier in this tab (not checked yet).") : t("Using the password entered earlier in this tab (not checked yet)."))
       : (known.mode === "key" ? t("Using the SSH key from earlier in this session.") : t("Using the password from earlier in this session.")));
   } else sessionNote.hidden = true;
   // One statement about the sign-in everywhere (S3-03), with the way to drop it at once.
   const forget = el("button", { class: "btn-link", type: "button", onclick: () => {
-    if (sv) sshSession.delete(sshSessionKey(sv)); pw.value = ""; key.value = ""; sessionNote.hidden = true; pw.focus();
+    if (sv) sshSession.delete(sshSessionKey(sv)); pw.value = ""; key.value = ""; sudoPw.value = ""; sessionNote.hidden = true; pw.focus();
   } }, t("Forget it"));
   if (sv) host.readOnly = true; // the saved server is this host; port and user are kept once they work
   const node = el("div", { "data-on-discard": "" },
@@ -287,6 +334,7 @@ function credsBlock(sv) {
   // checks: the address fields as [input, message] pairs for checkFields(); withSecret adds the
   // password or key the chosen sign-in needs (an action that logs in cannot run without it).
   const checks = (withSecret) => {
+    spread();
     const pv = port.value.trim(), pn = Number(pv);
     // The daemon's own shape for both (netdiag.ValidTarget): no leading "-", so neither reads as an
     // ssh option. A user it refused ("ro ot", "root@x") was its English words in a toast.
@@ -309,13 +357,13 @@ function credsBlock(sv) {
     if (withSecret) out.push(mode === "password" ? [pw, pw.value ? "" : t("Enter the SSH password.")] : [key, keyMsg]);
     return out;
   };
-  const get = () => ({ host: host.value.trim(), port: parseInt(port.value, 10) || 22, user: user.value.trim(), password: mode === "password" ? pw.value : "", key: mode === "key" ? key.value : "" });
+  const get = () => ({ host: host.value.trim(), port: parseInt(port.value, 10) || 22, user: user.value.trim(), password: mode === "password" ? pw.value : "", key: mode === "key" ? key.value : "", sudo_password: mode === "key" && sudoWrap.style.display !== "none" ? sudoPw.value : "" });
   // remember: the server accepted this sign-in (a job finished). override replaces it, e.g. with the
   // key a lockdown just made the only way in.
   const remember = (override) => {
     if (!sv) return;
     const cr = get();
-    sshSession.set(sshSessionKey(sv), Object.assign({ verified: true }, override || { mode, password: cr.password, key: cr.key }));
+    sshSession.set(sshSessionKey(sv), Object.assign({ verified: true }, override || { mode, password: cr.password, key: cr.key, sudo: cr.sudo_password }));
   };
   // signIn: what a job that signs in sends, with the host key the operator confirmed. null: they did not,
   // and nothing typed here has left for the server.
@@ -411,7 +459,8 @@ function smartConsole() {
   const steps = el("div", { class: "wr-steps" });
   const log = el("pre", { class: "wr-console" });
   const logBox = el("details", { class: "wr-logbox" }, el("summary", { class: "hint" }, t("verbose log")), log);
-  const node = el("div", { style: "margin-top:14px;display:none" }, steps, logBox);
+  const note = el("div", { class: "hint", role: "status" });
+  const node = el("div", { style: "margin-top:14px;display:none" }, steps, note, logBox);
   let timer = null, stopped = false;
   const ICON = { ok: "✓", error: "✗", skipped: "∅", running: "…" };
   const CLS = { ok: "ok", error: "err", skipped: "muted", running: "run" };
@@ -427,30 +476,38 @@ function smartConsole() {
     log.textContent = (v.console || []).join("\n");
     log.scrollTop = log.scrollHeight;
   }
-  async function run(jobId, onDone) {
+  // long: the work can take minutes, and the window may be closed meanwhile.
+  async function run(jobId, onDone, long) {
     if (timer !== null) { clearInterval(timer); timer = null; } // clear any leftover timer from a prior job
     stopped = false; // reset so a SECOND job (re-run / next step) resumes polling — else it froze on the first snapshot and onDone never fired
-    node.style.display = "";
-    let fails = 0;
+    node.style.display = ""; note.textContent = "";
+    // What was typed has been used: closing the window loses nothing of it.
+    const box = node.closest(".modal-backdrop");
+    if (box && box.markClean) box.markClean();
+    const began = Date.now();
+    let heard = began, asking = false;
+    // The work goes on in the daemon, whether this window is open or not and whether the router answers
+    // the page or not. It is over for the page when the daemon says so or no longer knows of it. It used to
+    // be called failed after three seconds without an answer, and forgotten when the window was closed.
     const poll = async () => {
-      if (!document.body.contains(node)) { stop(); return; } // modal closed
+      if (asking) return;
+      asking = true;
       try {
         const v = await api.get("/api/server/job/" + jobId);
-        fails = 0;
+        heard = Date.now();
         paint(v);
+        note.textContent = long && !v.done && heard - began > 15000 ? t("This can take ten minutes on a small server. You can close this window: the work goes on, and a notice will say how it ended.") : "";
         if (v.done) { stop(); if (onDone) onDone(v); }
-      } catch (_) {
-        // Tolerate transient fetch failures (flaky router link): only give up after several in a row —
-        // otherwise a single blip permanently freezes the console and onDone never fires.
-        if (++fails >= 5) {
+      } catch (e) {
+        const gone = e.status === 404, late = Date.now() - heard > 180000;
+        if (gone || late) {
           stop();
-          // Surface the give-up so the caller's onDone re-enables its action button (every caller
-          // keys off v.ok and re-enables in onDone) and toasts the failure — otherwise the button
-          // stays disabled forever and the console freezes on its last snapshot. A synthetic terminal
-          // value keeps the onDone contract (done + ok=false).
-          if (onDone) onDone({ ok: false, done: true });
-        }
-      }
+          note.textContent = gone ? t("WayHop was restarted while it worked on the server. What is done there stays, so run it again.")
+            : t("The router has not answered for 3 minutes. Check the connection to it, then open this page again.");
+          // Every caller frees its button in onDone and says that it failed.
+          if (onDone) onDone({ ok: false, done: true, lost: note.textContent });
+        } else if (Date.now() - heard > 3000) note.textContent = t("No answer from the router. The work on the server goes on, and this window keeps asking.");
+      } finally { asking = false; }
     };
     await poll();
     // stopped may be true if the job finished (or errored) during the first poll;
@@ -458,7 +515,24 @@ function smartConsole() {
     if (!stopped) timer = setInterval(poll, 600);
   }
   function stop() { if (timer !== null) { clearInterval(timer); timer = null; } stopped = true; }
-  return { node, run, stop };
+  // failed: how a run ended, for the notice: "see the console" helps nobody who closed the window.
+  const failed = (sv, v, msg) => {
+    if (document.body.contains(node)) return toast(msg, "err");
+    const st = (v.steps || []).find(x => x.state === "error");
+    toast([(sv && (sv.name || sv.host)) || t("server"), v.lost || (st ? sjText(st.detail || st.name) + (st.hint ? ". " + sjHint(st.hint) : "") : msg)].join(": "), "err");
+  };
+  return { node, run, stop, failed };
+}
+
+// startJob asks for work that changes a server and returns its id. When the same work is already under way
+// there (the window was closed, or the page was reloaded), that one is shown instead of a second one started.
+async function startJob(kind, body) {
+  try { return (await api.post({ provision: "/api/server/provision", "harden-keys": "/api/server/harden/keys", lockdown: "/api/server/harden/lockdown", "update-binary": "/api/server/update-binary" }[kind], body)).job_id; }
+  catch (e) {
+    if (e.status !== 409 || !e.data || e.data.kind !== kind || !e.data.job_id) throw e;
+    toast(t("WayHop is already working on this server. This is how far it is."), "info");
+    return e.data.job_id;
+  }
 }
 
 function downloadText(filename, text) {
@@ -654,8 +728,7 @@ async function openProvision(sv) {
     try {
       const cr = await c.signIn();
       if (!cr) { runBtn.disabled = false; runBtn.textContent = t("Set up"); return; }
-      const r = await api.post("/api/server/provision", { server_id: sv && sv.id, name: sv && sv.name, ...cr, protocols: opts });
-      con.run(r.job_id, v => {
+      con.run(await startJob("provision", { server_id: sv && sv.id, name: sv && sv.name, ...cr, protocols: opts }), v => {
         runBtn.disabled = false; runBtn.textContent = t("Set up again");
         // Signed in: Secure and Versions will not ask again in this tab. The card behind the dialog is
         // redrawn: it kept the old protocols and the old next step until the page was opened again.
@@ -667,9 +740,9 @@ async function openProvision(sv) {
         const got = (res.provisioned_protocols || []).length;
         const links = res.share_links || [];
         if (v.ok && res.partial) {
-          toast(t("Partly set up — {0} of {1} ready, the rest failed. See the console.", got, req), "err");
-        } else if (v.ok) toast(links.length && !(res.added_endpoints || []).length ? t("Done — the link is below") : t("Done — client added to Connections"), "ok");
-        else toast(t("Finished with errors — see console"), "err");
+          con.failed(sv, v, t("Partly set up — {0} of {1} ready, the rest failed. See the console.", got, req));
+        } else if (v.ok) toast(links.length && !back.isConnected ? t("{0}: the Telegram link is ready. Press Set up again to see it.", (sv && (sv.name || sv.host)) || t("server")) : links.length && !(res.added_endpoints || []).length ? t("Done — the link is below") : t("Done — client added to Connections"), "ok");
+        else con.failed(sv, v, t("Finished with errors — see console"));
         // A tg://proxy link is for a phone, not a connection: shown here, with its code, and nowhere else.
         linksOut.innerHTML = "";
         links.forEach(l => {
@@ -683,7 +756,7 @@ async function openProvision(sv) {
         });
         // Below the protocol list and the console: bring it into view, or "the link is below" points nowhere.
         if (links.length) linksOut.scrollIntoView({ block: "nearest" });
-      });
+      }, true);
     } catch (e) { runBtn.disabled = false; runBtn.textContent = t("Set up"); toast(e.message, "err"); }
   });
 }
@@ -691,7 +764,7 @@ async function openProvision(sv) {
 async function openHarden(sv) {
   const c = credsBlock(sv);
   const con = smartConsole();
-  let installedKey = null, keyFile = "wr-key";
+  let installedKey = null, keyFile = "wr-key", keyDue = false; // keyDue: a key is being made or was not downloaded yet
   const genBtn = el("button", { class: "btn btn-primary" }, t("Generate & install key"));
   const dlBtn = el("button", { class: "btn btn-sm", style: "display:none" }, "⤓ " + t("Download key"));
   const savedCb = el("input", { type: "checkbox" });
@@ -709,21 +782,26 @@ async function openHarden(sv) {
       lockBtn),
     footer: genBtn,
   });
+  back.whyStay = () => keyDue && { text: t("This window is the only place to download the new key. If you close it now, the key is lost and you will have to make another one."),
+    title: t("Close without the key?"), okLabel: t("Close without the key"), cancelLabel: t("Keep open") };
   genBtn.addEventListener("click", async () => {
     if (!checkFields(c.checks(true))) return; // signs in over SSH: the password or key is asked here
     genBtn.disabled = true; genBtn.textContent = t("Working…");
     try {
       const cr = await c.signIn();
       if (!cr) { genBtn.disabled = false; genBtn.textContent = t("Generate & install key"); return; }
-      const r = await api.post("/api/server/harden/keys", { server_id: sv && sv.id, ...cr });
-      con.run(r.job_id, v => {
+      const id = await startJob("harden-keys", { server_id: sv && sv.id, ...cr });
+      keyDue = true;
+      con.run(id, v => {
+        if (!back.isConnected) return; // closed without the key: said when it was closed
+        keyDue = !!(v.ok && v.result && v.result.private_key);
         genBtn.disabled = false; genBtn.textContent = t("Re-generate key");
         if (v.ok && v.result && v.result.private_key) {
           installedKey = v.result.private_key; keyFile = v.result.filename || "wr-key";
           c.remember(); serverCardRedraw(sv);
           dlBtn.style.display = ""; savedWrap.style.display = "inline-flex";
           keySaved(false);
-          dlBtn.onclick = () => { downloadText(keyFile, installedKey); keySaved(true); };
+          dlBtn.onclick = () => { downloadText(keyFile, installedKey); keySaved(true); keyDue = false; };
           toast(t("Key installed — download it now"), "ok");
         } else toast(t("Key install failed — see console"), "err");
       });
@@ -738,12 +816,12 @@ async function openHarden(sv) {
     try {
       const cr = c.get(), hostKey = await confirmHostKey(sv, cr);
       if (!hostKey) { lockBtn.disabled = false; lockBtn.textContent = t("Disable password login"); return; }
-      const r = await api.post("/api/server/harden/lockdown", { server_id: sv && sv.id, host: cr.host, port: cr.port, user: cr.user, key: installedKey, host_key: hostKey });
-      con.run(r.job_id, v => {
+      const sudo = cr.sudo_password || cr.password;
+      con.run(await startJob("lockdown", { server_id: sv && sv.id, host: cr.host, port: cr.port, user: cr.user, key: installedKey, sudo_password: sudo, host_key: hostKey }), v => {
         lockBtn.disabled = false; lockBtn.textContent = t("Disable password login");
         // From now on only the new key signs in, so that is what this tab remembers.
-        if (v.ok) { c.remember({ mode: "key", password: "", key: installedKey }); toast(t("Server hardened — key-only login"), "ok"); back.remove(); route(); }
-        else toast(t("Lockdown failed — password login unchanged"), "err");
+        if (v.ok) { c.remember({ mode: "key", password: "", key: installedKey, sudo }); toast(t("Server hardened — key-only login"), "ok"); if (back.isConnected) { back.remove(); route(); } else serverCardRedraw(sv); }
+        else con.failed(sv, v, t("Lockdown failed — password login unchanged"));
       });
     } catch (e) { lockBtn.disabled = false; lockBtn.textContent = t("Disable password login"); toast(e.message, "err"); }
   });
@@ -792,14 +870,90 @@ async function updateBinary(sv, c, con, b, version, btn) {
   try {
     const cr = await c.signIn();
     if (!cr) { if (btn) btn.disabled = false; return; }
-    const r = await api.post("/api/server/update-binary", { server_id: sv && sv.id, ...cr, binary: b.key, version: version || "", confirm: true });
-    con.run(r.job_id, v => {
+    con.run(await startJob("update-binary", { server_id: sv && sv.id, ...cr, binary: b.key, version: version || "", confirm: true }), v => {
       if (btn) btn.disabled = false;
       if (v.ok) c.remember();
       if (v.ok) toast(v.result && v.result.new_version ? t("{0} updated → {1}", b.name, v.result.new_version) : t("{0} updated", b.name), "ok");
-      else toast(t("Update failed — see console"), "err");
-    });
+      else con.failed(sv, v, t("Update failed — see console"));
+    }, true);
   } catch (e) { if (btn) btn.disabled = false; toast(e.message, "err"); }
+}
+
+// usesSelfSignedTLS detects, from the option's own copy, whether the protocol
+// provisions with a self-signed certificate (and therefore needs a "bring your own
+// domain+cert" caveat). Data-driven — looks for the phrase the catalog Details use
+// ("self-signed") or the insecure=1 marker — so adding/removing such a protocol
+// server-side needs no UI change, and never hard-codes protocol ids.
+function usesSelfSignedTLS(o) {
+  const hay = [o.summary || ""].concat(o.details || []).join(" ").toLowerCase();
+  return hay.includes("self-signed") || hay.includes("insecure=1") || hay.includes("skip-cert-verify");
+}
+
+// protoCard builds one selectable protocol card (a <label> so the whole card toggles
+// its checkbox). Read-only, fully escaped via el(); reuses the existing install-grid
+// / proto-card / opt-details classes.
+// serverOptText localizes one line of the provisioning catalogue (internal/initserver/options.go).
+// The lines are fixed English sentences, listed for the i18n gate in page-server.js; the MTProto line
+// carries the telemt version, port and cover site, so it is matched and translated as a template.
+function serverOptText(d) {
+  const m = /^telemt (\S+) on TCP :(\d+), fake-TLS imitating (\S+); the static build is checked against its published sha256 before it is installed\.$/.exec(d || "");
+  if (m) return t("telemt {0} on TCP :{1}, fake-TLS imitating {2}; the static build is checked against its published sha256 before it is installed.", m[1], m[2], m[3]);
+  return t(d);
+}
+function protoCard(o, checked) {
+  const cb = el("input", { type: "checkbox" });
+  cb.checked = !!checked;
+  const selfSigned = usesSelfSignedTLS(o);
+  const card = el("label", { class: "proto-card" }, cb,
+    el("div", {},
+      el("div", { class: "pt" }, t(o.name),
+        o.recommended ? el("span", { class: "tag-ok" }, t("recommended")) : null,
+        selfSigned ? el("span", { class: "tag-ok", style: "color:var(--warn);background:var(--warn-tint)", title: t("Provisions with a self-signed TLS certificate") }, t("self-signed TLS")) : null,
+        o.port ? el("span", { class: "hint", style: "margin-left:8px;font-weight:400" }, (o.transport || "tcp") + " :" + o.port) : null),
+      el("div", { class: "pd" }, t(o.summary)),
+      // One line per protocol; its paragraphs open on "More" (S3-04, S-05). A button, not <details>, so
+      // a click on it does not also tick the card's checkbox through the label.
+      ...(() => {
+        const items = (o.details || []).map(d => el("li", {}, serverOptText(d)));
+        if (!items.length) return [];
+        const ul = el("ul", { class: "opt-details", hidden: "" }, ...items);
+        const more = el("button", { class: "btn-link proto-more", type: "button", "aria-expanded": "false",
+          onclick: ev => { ev.preventDefault(); ul.hidden = !ul.hidden; more.setAttribute("aria-expanded", ul.hidden ? "false" : "true"); more.textContent = ul.hidden ? t("More…") : t("Less"); } }, t("More…"));
+        return [more, ul];
+      })()));
+  return { cb, card };
+}
+
+// openVersions — per-server binary version check + update (over SSH, creds not stored).
+// Reads sing-box (Reality core) + AmneziaWG versions, compares sing-box to its latest
+// GitHub release, and offers a gated per-binary update.
+async function openVersions(sv) {
+  const c = credsBlock(sv);
+  const con = smartConsole();
+  const results = el("div", { style: "margin-top:14px" });
+  const checkBtn = el("button", { class: "btn btn-primary" }, t("Check versions"));
+  modal({
+    title: t("Binary versions") + " — " + ((sv && (sv.name || sv.host)) || t("server")),
+    body: el("div", {}, c.node,
+      el("div", { class: "hint", style: "margin-top:6px" }, "Reads sing-box + AmneziaWG versions on the server over SSH and compares sing-box to its latest release. Updating restarts that service briefly and keeps a backup of the old binary on the server."),
+      con.node, results),
+    footer: checkBtn,
+  });
+  checkBtn.addEventListener("click", async () => {
+    if (!checkFields(c.checks(true))) return; // signs in over SSH: address, user and the password or key, under each field
+    checkBtn.disabled = true; checkBtn.textContent = t("Checking…"); results.innerHTML = "";
+    try {
+      const cr = await c.signIn();
+      if (!cr) { checkBtn.disabled = false; checkBtn.textContent = t("Check versions"); return; }
+      const r = await api.post("/api/server/check-versions", { server_id: sv && sv.id, ...cr });
+      con.run(r.job_id, v => {
+        checkBtn.disabled = false; checkBtn.textContent = t("Re-check");
+        if (v.ok) c.remember(); // signed in: the update buttons and the other dialogs reuse it
+        if (v.ok && v.result) renderVersionTable(results, v.result, sv, c, con);
+        else toast("Version check failed — see console", "err");
+      });
+    } catch (e) { checkBtn.disabled = false; checkBtn.textContent = t("Check versions"); toast(e.message, "err"); }
+  });
 }
 
 // The provisioning catalogue comes from the daemon (internal/initserver/options.go) in English and

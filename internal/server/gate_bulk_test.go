@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"wayhop/internal/importer"
 	"wayhop/internal/platform"
 )
 
@@ -143,6 +144,20 @@ func TestGateBulk_UnloadableArrivesDisabled(t *testing.T) {
 	}
 }
 
+// An entry no router could ever run is the sender's mistake, not a failure to save: 400 with its name and
+// the reason, and nothing of the batch is stored. No importer hands one out (fuzz_test.go of importer).
+func TestGateBulk_ImpossibleEntryIsNamed(t *testing.T) {
+	s := gateBulkServer(t, platform.CapSupported)
+	before := len(s.store.Profile().Endpoints)
+	w := profilehandlers_post(s.handleBulkEndpoints, strings.Replace(gateBulkBody, `"server":"198.51.100.11","port":443`, `"server":"198.51.100.11","port":70000`, 1))
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "nothing was imported") || !strings.Contains(w.Body.String(), "port 70000 out of range") {
+		t.Errorf("got %d %s", w.Code, w.Body.String())
+	}
+	if n := len(s.store.Profile().Endpoints); n != before {
+		t.Errorf("%d connections, want the %d there were", n, before)
+	}
+}
+
 // On the single save: enabled, the same entry is refused with the reason and the way to keep
 // it; disabled, it saves as a draft.
 func TestUpsertEndpoint_UnloadableEnabledIsRefused(t *testing.T) {
@@ -175,6 +190,63 @@ func TestGateBulk_SupportedBatchIsUntouched(t *testing.T) {
 	for _, e := range s.store.Profile().Endpoints {
 		if !e.Enabled {
 			t.Errorf("endpoint %s came back disabled on a host that supports it", e.ID)
+		}
+	}
+}
+
+// One entry sing-box cannot load, in a subscription of its own format: stored switched on, it held back
+// every Apply of the router, and the good one beside it with them.
+func TestAnEntryTheCoreCannotLoadIsStoredOff(t *testing.T) {
+	s := gateBulkServer(t, platform.CapSupported)
+	eps, _, _, err := importer.ParseFile(`{"outbounds":[
+		{"type":"trojan","tag":"Good","server":"good.example","server_port":443,"password":"x","tls":{"enabled":true,"server_name":"good.example"}},
+		{"type":"vless","tag":"Odd","server":"odd.example","server_port":443,"uuid":"11111111-2222-4333-8444-555555555555","transport":{"type":"kcp"}}]}`)
+	if err != nil || len(eps) != 2 {
+		t.Fatalf("%d connections, %v", len(eps), err)
+	}
+	body, _ := json.Marshal(map[string]any{"endpoints": eps})
+	w := profilehandlers_post(s.handleBulkEndpoints, string(body))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `sing-box cannot run the transport \"kcp\"`) {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	p := s.store.Profile()
+	on := map[string]bool{}
+	for _, e := range p.Endpoints {
+		on[e.Name] = e.Enabled
+	}
+	if !on["Good"] || on["Odd"] {
+		t.Errorf("switched on: %v", on)
+	}
+	if err := p.Validate(); err != nil {
+		t.Errorf("the profile: %v", err)
+	}
+}
+
+// A WireGuard entry with a cut-off key, or an address that is none, was stored switched on, and the next
+// Apply was refused over it. One with a bare address, as Clash writes them, is an ordinary one.
+func TestAClashWireGuardEntryIsCheckedBeforeItIsSwitchedOn(t *testing.T) {
+	s := gateBulkServer(t, platform.CapSupported)
+	s.caps.mu.Lock()
+	for _, id := range []string{platform.CapProtocolPrefix + "wireguard", "native.operation.wireguard.create", "native.operation.wireguard.update", "native.operation.wireguard.remove", "native.operation.wireguard.read"} {
+		s.caps.set.Items[id] = platform.Capability{ID: id, State: platform.CapSupported}
+	}
+	s.caps.mu.Unlock()
+	key := strings.Repeat("A", 43) + "="
+	row := func(name, ip, k string) string {
+		return fmt.Sprintf("  - {name: %s, type: wireguard, server: %s.example, port: 51820, ip: %q, private-key: %q, public-key: %q}\n", name, name, ip, k, key)
+	}
+	eps, errs := importer.ParseClash("proxies:\n" + row("good", "10.77.0.2", key) + row("cut", "10.77.0.2", key[:20]) + row("odd", "nowhere", key))
+	if len(eps) != 3 {
+		t.Fatalf("%d connections, %v", len(eps), errs)
+	}
+	body, _ := json.Marshal(map[string]any{"endpoints": eps})
+	w := profilehandlers_post(s.handleBulkEndpoints, string(body))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "Private key is not a WireGuard key") || !strings.Contains(w.Body.String(), "is not an IP address or prefix") {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	for _, e := range s.store.Profile().Endpoints {
+		if e.Name != "" && e.Enabled != (e.Name == "good") {
+			t.Errorf("%s: switched on %v", e.Name, e.Enabled)
 		}
 	}
 }

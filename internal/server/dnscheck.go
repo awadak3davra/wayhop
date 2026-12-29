@@ -124,7 +124,7 @@ func (s *Server) runDNSCheck(ctx context.Context, req dnscheck.Request) {
 		return
 	}
 
-	run := s.dnsRunner()
+	run := s.dnsReadRunner()
 	prof := s.store.Profile()
 	nd, adoptErr := nativedns.Adopt(run, s.dnsPlatform())
 	if adoptErr != nil {
@@ -139,6 +139,7 @@ func (s *Server) runDNSCheck(ctx context.Context, req dnscheck.Request) {
 
 	input := dnsCheckAdviseInput(s, &prof, eff)
 	input.Path = s.measureDNSCheckPath(ctx, run, eff, nd, tunnels, &prof)
+	input.Own = s.dnsCheckOwnServers(&prof, input.Path.Upstreams)
 	rep.Path = input.Path
 	rep.Level = dnscheck.LevelOf(input)
 	rep.Path.Exposure = dnsCheckExposure(rep.Level)
@@ -455,6 +456,19 @@ func dnsCheckProfileServes(p *model.Profile) bool {
 	return p.DNS != nil && p.DNS.Enabled && p.DNS.ServeClients
 }
 
+// dnsCheckOwnServers is whom WayHop's own resolver asks, when it is all the router asks.
+func (s *Server) dnsCheckOwnServers(prof *model.Profile, rows []dnscheck.Upstream) (own []dnscheck.Upstream) {
+	if len(rows) != 1 || rows[0].Port != s.config().Ports.DNS || !net.ParseIP(rows[0].Address).IsLoopback() || !dnsCheckProfileServes(prof) {
+		return nil
+	}
+	bindings := kernelIfaceByEndpoint(prof, s.appliedKernelDevices())
+	ups, _ := nativeResolverUpstreams(prof, bindings)
+	for _, u := range append(ups, houseFallback(prof, ups, bindings)...) {
+		own = append(own, dnscheck.Upstream{Address: u.Addr, Iface: u.Iface})
+	}
+	return own
+}
+
 func (s *Server) dnsCheckTunnelOrder(prof *model.Profile) []string {
 	seen := map[string]bool{}
 	var out []string
@@ -475,7 +489,7 @@ func (s *Server) dnsCheckTunnelOrder(prof *model.Profile) []string {
 	}
 	primary := primaryDetour(prof)
 	if group := prof.GroupByID(primary); group != nil {
-		for _, id := range group.Members {
+		for _, id := range reachedMembers(prof, group) {
 			add(id)
 		}
 	} else {

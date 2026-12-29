@@ -366,7 +366,7 @@ func TestServererrorpaths_BulkEndpointsEmptyBody400(t *testing.T) {
 // 400 before writing any config file.
 func TestServererrorpaths_ApplyInvalidProfile400(t *testing.T) {
 	s := servererrorpaths_server(t)
-	if err := s.store.UpsertRule(model.Rule{ID: "r1", Outbound: "does-not-exist"}); err != nil {
+	if err := s.store.UpsertRule(model.Rule{ID: "r1", Domain: []string{"a.example"}, Outbound: "does-not-exist"}); err != nil {
 		t.Fatalf("seed rule: %v", err)
 	}
 	w := servererrorpaths_post(s.handleApply, "/api/apply", `{"save":false}`)

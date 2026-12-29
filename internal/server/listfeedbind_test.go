@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -20,11 +21,18 @@ func feedProfile() model.Profile {
 			adopted("cyp", "nwg0", true),
 			adopted("off", "nwg9", false),
 			proxied("vless-de"),
+			adopted("held", "nwg2", true),
+			proxied("vless-held"),
 		},
 		Groups: []model.Group{
 			{ID: "main", Name: "Main", Type: model.GroupFallback, Members: []string{"fin", "cyp"}},
 			{ID: "main-wan", Name: "Main then WAN", Type: model.GroupFallback, Members: []string{"fin", "direct"}},
 			{ID: "proxies", Name: "Proxies", Type: model.GroupFallback, Members: []string{"vless-de"}},
+			{ID: "outer", Name: "Outer", Type: model.GroupFallback, Members: []string{"main"}},
+			{ID: "outer-wan", Name: "Outer then WAN", Type: model.GroupFallback, Members: []string{"main-wan", "cyp"}},
+			{ID: "held-wan", Name: "Held", Type: model.GroupFallback, KillSwitch: true, Members: []string{"held-in", "direct"}},
+			{ID: "held-in", Name: "Held inside", Type: model.GroupFallback, Members: []string{"held", "direct"}},
+			{ID: "held-proxies", Name: "Held proxies", Type: model.GroupFallback, KillSwitch: true, Members: []string{"vless-held"}},
 		},
 	}
 }
@@ -42,10 +50,16 @@ func TestFeedIfaceRule(t *testing.T) {
 		{via: "fin", iface: "nwg1"},
 		{via: "off", down: true},
 		{via: "gone", down: true},
-		{via: "vless-de"},         // no link to bind to
-		{via: "proxies"},          // nor has anything in this group
-		{via: "main", down: true}, // a monitor with nothing measured: no member known healthy
-		{via: "main-wan"},         // the same, but the operator wrote "then the provider"
+		{via: "vless-de"},          // no link to bind to
+		{via: "proxies"},           // nor has anything in this group
+		{via: "main", down: true},  // a monitor with nothing measured: no member known healthy
+		{via: "main-wan"},          // the same, but the operator wrote "then the provider"
+		{via: "outer", down: true}, // a group of groups has the links of the groups in it
+		{via: "outer-wan"},
+		{via: "held-wan", down: true}, // under a kill switch "then the provider" is no way out
+		{via: "held-in", down: true},
+		{via: "held-proxies", down: true}, // nor is the want of a link
+		{via: "vless-held", down: true},
 	} {
 		iface, err := s.feedIface(tc.via)
 		if iface != tc.iface || (err != nil) != tc.down {
@@ -72,6 +86,10 @@ func TestGroupFeedPathWalksTheOperatorsOrder(t *testing.T) {
 		{"all down", main, nil, "", true},
 		{"tunnel before direct", wan, map[string]bool{"fin": true}, "nwg1", false},
 		{"then the provider", wan, nil, "", false},
+		{"a group inside", p.GroupByID("outer"), map[string]bool{"cyp": true}, "nwg0", false},
+		{"nothing after the provider inside", p.GroupByID("outer-wan"), map[string]bool{"cyp": true}, "", false},
+		{"held, tunnel up", p.GroupByID("held-wan"), map[string]bool{"held": true}, "nwg2", false},
+		{"held, tunnel down", p.GroupByID("held-wan"), nil, "", true},
 	} {
 		iface, err := groupFeedPath(&p, tc.g, tc.alive, nil)
 		if iface != tc.iface || (err != nil) != tc.down {
@@ -278,5 +296,45 @@ func TestManualRefreshRecordsItsOwnPath(t *testing.T) {
 	}
 	if st := direct.feedState("l"); st.ViaWAN || st.Fetched.IsZero() {
 		t.Fatalf("a list that downloads directly was recorded as %+v", st)
+	}
+}
+
+// Every reader of a group's way out opens the groups in it, and takes "direct" only where no kill switch,
+// above or below, holds it.
+func TestAGroupOfGroupsReachesItsInnerLinks(t *testing.T) {
+	p := feedProfile()
+	for id, want := range map[string]string{"outer": "fin cyp", "outer-wan": "fin direct cyp", "held-wan": "held", "held-in": "held"} {
+		if got := strings.Join(reachedMembers(&p, p.GroupByID(id)), " "); got != want {
+			t.Errorf("%s reaches %q, want %q", id, got, want)
+		}
+	}
+	vias := map[string]string{}
+	for _, v := range chainVias(&p, nil) {
+		vias[v.ID] = strings.Join(v.Ifaces, " ")
+	}
+	if vias["outer"] != "nwg1 nwg0" || vias["held-wan"] != "nwg2" {
+		t.Errorf("offered to a DNS row: %v", vias)
+	}
+	ifaces := func(via string) (out []string) {
+		rows, err := expandChainRows(&p, []chainRowReq{{Address: "9.9.9.9", Via: via}}, nil)
+		if err != nil {
+			t.Errorf("a DNS row through %s: %v", via, err)
+		}
+		for _, r := range rows {
+			out = append(out, r.Iface)
+		}
+		return out
+	}
+	if got := ifaces("outer-wan"); !slices.Equal(got, []string{"nwg1", "", "nwg0"}) {
+		t.Errorf("a DNS row through outer-wan: %q", got)
+	}
+	if got := ifaces("held-wan"); !slices.Equal(got, []string{"nwg2"}) {
+		t.Errorf("a DNS row through held-wan: %q", got)
+	}
+	p.Rules = []model.Rule{{ID: "d", Default: true, Outbound: "held-wan"}}
+	s := bindTestServer(t, p, "")
+	s.dnsCheckIfaceExistsOf = func(string) bool { return true }
+	if got := s.dnsCheckTunnelOrder(&p); len(got) == 0 || got[0] != "held" {
+		t.Errorf("the DNS check asks through %q", got)
 	}
 }

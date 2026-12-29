@@ -15,6 +15,8 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
+
+	"wayhop/internal/util"
 )
 
 // RIPEstatBase is the announced-prefixes endpoint the asn: source queries; the ASN number
@@ -168,8 +170,13 @@ func fetchASNs(ctx context.Context, client *http.Client, list string) (cidrs []s
 	return cidrs, skipped, nil
 }
 
-// get performs a capped GET and returns the body, erroring on non-200.
 func get(ctx context.Context, client *http.Client, url string) ([]byte, error) {
+	return Body(ctx, client, url, maxFeedBytes)
+}
+
+// Body performs a GET capped at max bytes and returns the body, erroring on non-200. Its errors say
+// whether the path matters (PathMatters).
+func Body(ctx context.Context, client *http.Client, url string, max int64) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
@@ -192,16 +199,16 @@ func get(ctx context.Context, client *http.Client, url string) ([]byte, error) {
 	// LimitReader stops at the cap with no error; for a line-oriented CIDR feed that yields a
 	// non-empty-but-incomplete set the caller accepts as a complete refresh, dropping every CIDR past
 	// the cap from the carve-out (a routing leak). Fail CLOSED so the caller keeps its last-good set.
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxFeedBytes+1))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, max+1))
 	if err != nil {
 		return nil, &fetchError{error: err, silent: true} // cut off half way
 	}
-	if int64(len(body)) > maxFeedBytes {
-		return nil, fmt.Errorf("%s: feed exceeds %d bytes — refusing a truncated read", url, int64(maxFeedBytes))
+	if int64(len(body)) > max {
+		return nil, fmt.Errorf("%s: feed exceeds %d bytes — refusing a truncated read", url, max)
 	}
 	// A captive portal or a mirror's error page answers 200 with HTML. Parsed as a list it yields the
 	// odd address or name it happens to contain, and that one-entry "feed" replaced the last-good set.
-	if looksLikeHTML(resp.Header.Get("Content-Type"), body) {
+	if LooksLikeHTML(resp.Header.Get("Content-Type"), body) {
 		return nil, &fetchError{error: fmt.Errorf("%s: answered with an HTML page, not a list — keeping the last good one", url)}
 	}
 	return body, nil
@@ -233,8 +240,8 @@ func NoAnswer(err error) bool {
 	return errors.As(err, &e) && e.silent
 }
 
-// looksLikeHTML reports an HTML answer: by its declared type, or by a body that opens with a tag.
-func looksLikeHTML(contentType string, body []byte) bool {
+// LooksLikeHTML reports an HTML answer: by its declared type, or by a body that opens with a tag.
+func LooksLikeHTML(contentType string, body []byte) bool {
 	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(contentType)), "text/html") {
 		return true
 	}
@@ -355,7 +362,7 @@ var errTooManyCIDRs = fmt.Errorf("the feed has more than %d addresses, over what
 const MaxDomains = 100000
 
 // ParseDomains reads a plain-text domain feed: one name per line, `#`/`;`/`//` comments and blanks
-// ignored. A leading dot ("​.ua") is stripped — dnsmasq matches a name and its subdomains either way —
+// ignored. A name is read as DNS carries it (util.DNSName). A leading "*." or dot ("​.ua") is stripped — dnsmasq matches a name and its subdomains either way —
 // and everything that is not a plain domain (an address, a URL, a line with spaces) is skipped and
 // counted rather than passed through to the resolver config. It stops one past MaxDomains, which
 // FetchDomains refuses.
@@ -373,7 +380,7 @@ func ParseDomains(text string) (domains []string, skipped int) {
 		if s == "" {
 			continue
 		}
-		s = strings.ToLower(strings.TrimPrefix(strings.TrimSuffix(s, "."), "."))
+		s = strings.TrimPrefix(strings.TrimPrefix(util.DNSName(s), "*."), ".")
 		if !ValidDomain(s) {
 			skipped++
 			continue

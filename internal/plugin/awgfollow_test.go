@@ -40,9 +40,9 @@ func TestAWGFollowsAMovedServer(t *testing.T) {
 				}
 				u.mu.Lock()
 				u.snap = awg.Snapshot{Peers: [][]awg.KV{{{Key: "public_key", Value: fmt.Sprintf("%x", raw)}, {Key: "endpoint", Value: at},
-					{Key: "last_handshake_time_sec", Value: fmt.Sprint(sec)}}}}
+					{Key: "last_handshake_time_sec", Value: fmt.Sprint(sec)}, {Key: "rx_bytes", Value: "148"}}}}
 				u.mu.Unlock()
-				dump := "priv\tpub\t51820\toff\n" + strings.Join([]string{key, "(none)", at, "0.0.0.0/0", fmt.Sprint(sec), "0", "0", "20"}, "\t") + "\n"
+				dump := "priv\tpub\t51820\toff\n" + strings.Join([]string{key, "(none)", at, "0.0.0.0/0", fmt.Sprint(sec), "148", "0", "20"}, "\t") + "\n"
 				if err := os.WriteFile(m.binDir+"/dump", []byte(dump), 0o600); err != nil {
 					t.Fatal(err)
 				}
@@ -80,6 +80,16 @@ func TestAWGFollowsAMovedServer(t *testing.T) {
 			says("192.0.2.9:51820", time.Now().Add(-time.Minute))
 			if pass(); told() != 1 || asked != 1 {
 				t.Errorf("a server that answers: told %d times, asked %d times", told(), asked)
+			}
+			if at, rx, ok := m.LastHandshake(context.Background(), "home"); !ok || rx != 148 || time.Since(at).Round(time.Minute) != time.Minute {
+				t.Errorf("its last handshake reads %v, %d bytes, %v, want a minute ago and 148", at, rx, ok)
+			}
+			if _, _, ok := m.LastHandshake(context.Background(), "other"); ok {
+				t.Error("a tunnel WayHop does not run has a handshake")
+			}
+			says("192.0.2.9:51820", time.Time{})
+			if at, _, ok := m.LastHandshake(context.Background(), "home"); !ok || !at.IsZero() {
+				t.Errorf("a server that never answered reads %v %v", at, ok)
 			}
 			says("192.0.2.11:40000", time.Now().Add(-time.Hour))
 			if pass(); told() != 1 || asked != 2 {

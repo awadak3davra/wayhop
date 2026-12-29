@@ -3,10 +3,13 @@ package model
 import (
 	"net"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"wayhop/internal/util"
 )
 
 // The checks in this file are asked where a value is typed (the HTTP write handlers), for the values
@@ -67,6 +70,7 @@ func PlausibleName(s string, leadingDot bool) bool {
 	if leadingDot {
 		s = strings.TrimPrefix(s, ".")
 	}
+	s = util.DNSName(s) // the lengths are those of the xn-- form
 	if s == "" || len(s) > 253 {
 		return false
 	}
@@ -87,8 +91,8 @@ func PlausibleName(s string, leadingDot bool) bool {
 
 // BadManualEntry is the first of entries (a routing list's typed entries) that is neither an IP, an
 // IP prefix, a comment nor a plausible name, or "" when there is none. A dotted number that is not an
-// IPv4 address ("999.999.999.999") is refused rather than taken for a name, and so is a wildcard
-// ("*.example.com"): the core would take it literally and match nothing.
+// IPv4 address ("999.999.999.999") is refused rather than taken for a name, and so is a wildcard other
+// than the "*." TypedEntries takes off ("example.*"): no plane can match it.
 func BadManualEntry(entries []string) string {
 	for _, entry := range entries {
 		e := strings.TrimSpace(entry)
@@ -96,7 +100,7 @@ func BadManualEntry(entries []string) string {
 			continue
 		}
 		if strings.Contains(e, "/") {
-			if _, _, err := net.ParseCIDR(e); err != nil {
+			if !isPrefix(e) {
 				return entry
 			}
 			continue
@@ -110,6 +114,81 @@ func BadManualEntry(entries []string) string {
 	}
 	return ""
 }
+
+// TypedEntries reads one line typed into a routing list the way it was meant. A link copied from the
+// browser stands for its site ("https://www.example.com/watch?v=1" is example.com: the page's address opens
+// example.com first, and a tunnel for www alone would leave that step outside), a port and a path are
+// dropped, "*.example.com" is example.com with all under it, as every entry is, and names separated by commas are entries of their own. A line that does not come out whole is
+// returned as typed, for BadManualEntry to name it; so is the address of a file such as a ready list, which
+// is not a site to route.
+func TypedEntries(line string) []string {
+	e := strings.TrimSpace(line)
+	if e == "" || strings.HasPrefix(e, "#") {
+		return []string{line}
+	}
+	parts := []string{e}
+	if strings.Contains(e, "://") {
+		parts = strings.Fields(e) // a link may hold a comma, never a space
+	} else if strings.ContainsAny(e, ",;") {
+		parts = strings.FieldsFunc(e, func(r rune) bool { return r == ',' || r == ';' })
+	}
+	var out []string
+	for _, p := range parts {
+		if p = siteOf(strings.Trim(p, " \t,;")); p == "" {
+			continue
+		}
+		if BadManualEntry([]string{p}) != "" || len(parts) > 1 && !strings.ContainsAny(p, ".:") {
+			return []string{line}
+		}
+		out = append(out, p)
+	}
+	if len(out) == 0 {
+		return []string{line}
+	}
+	return out
+}
+
+// siteOf is the site or the address of a pasted link, or s itself when it is not one.
+func siteOf(s string) string {
+	if n, ok := strings.CutPrefix(s, "*."); ok && PlausibleName(n, false) {
+		return n
+	}
+	scheme, rest, link := strings.Cut(s, "://")
+	switch {
+	case !link:
+		rest = s
+	case !strings.EqualFold(scheme, "https") && !strings.EqualFold(scheme, "http"):
+		return s // a connection's link, not a site's
+	}
+	host, tail := rest, ""
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+		host, tail = rest[:i], rest[i:]
+	}
+	if file, _, _ := strings.Cut(tail, "?"); fileOfList[strings.ToLower(path.Ext(file))] {
+		return s
+	}
+	if link {
+		host = host[strings.LastIndexByte(host, '@')+1:]
+	}
+	if h, port, err := net.SplitHostPort(host); err == nil && strings.Trim(port, "0123456789") == "" {
+		host = h
+	}
+	if link && net.ParseIP(strings.Trim(host, "[]")) != nil {
+		return strings.Trim(host, "[]")
+	}
+	if host == s || !PlausibleName(host, false) {
+		return s // nothing to take off, or what is left is no name ("10.0.0.0/99")
+	}
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	if short, ok := strings.CutPrefix(host, "www."); ok && strings.Contains(short, ".") {
+		host = short
+	}
+	return host
+}
+
+// fileOfList are the endings of a file with a list of sites in it.
+var fileOfList = map[string]bool{".srs": true, ".json": true, ".txt": true, ".lst": true, ".list": true, ".mrs": true, ".dat": true,
+	".csv": true, ".conf": true, ".yaml": true, ".yml": true, ".gz": true, ".zip": true}
 
 // DedupManualEntries drops the entries that repeat an earlier one, compared trimmed and without case
 // ("Example.com" repeats "example.com"). Blank and comment lines are kept as they are.

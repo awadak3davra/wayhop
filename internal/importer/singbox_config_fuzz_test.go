@@ -41,11 +41,7 @@ func FuzzParseSingbox(f *testing.F) {
 		_ = looksLikeSingbox(data)
 		eps, errs := ParseSingbox(data)
 		_ = errs
-		for i := range eps {
-			_ = eps[i].ID
-			_ = eps[i].Engine
-			_ = eps[i].Protocol
-		}
+		fuzzimporter_storable(t, eps...)
 		// The real entry point dispatches through here; must also be panic-free.
 		_, _ = ParseSubscription(data)
 	})

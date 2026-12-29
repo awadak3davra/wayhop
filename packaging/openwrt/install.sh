@@ -736,6 +736,11 @@ fi
 hdr "Conflicts"
 UPGRADE=0
 [ -x "$INITD/wayhop" ] && { UPGRADE=1; ok "existing WayHop install detected -- upgrading in place"; }
+# A settings file lost to a power cut comes back from WayHop's own copy, the panel's password with it.
+if [ ! -s "$ETC/config.json" ] && [ -s "$ETC/config.json.good" ]; then
+  cp -p "$ETC/config.json.good" "$ETC/config.json" && sync && ok "config.json was lost; its copy took its place"
+fi
+
 # Port persistence: adopt the port the existing config already listens on UNLESS --port was passed.
 # Without this an upgrade run with no --port defaults to 8088 and would (a) health-check the WRONG
 # port -> a needless rollback of a good upgrade, and (b) offer to rewrite a relocated listen port

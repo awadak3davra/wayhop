@@ -14,6 +14,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 
 	"wayhop/internal/atomicfile"
@@ -36,8 +37,9 @@ import (
 //   - the record is replaced atomically, as before;
 //   - blobs no record names are deleted only AFTER the new record is durable, so a crash at any
 //     point leaves the previous record and all its blobs intact (at worst orphans, swept later);
-//   - a blob is verified against its name when loaded; a missing or corrupt one makes the record
-//     unreadable, which is the existing "starting with an empty record" path, never fatal.
+//   - a blob is verified against its name when loaded; a missing or corrupt one comes from its second
+//     copy (applystatekeep.go), and without one makes the record unreadable, which is the existing
+//     "starting with an empty record" path, never fatal.
 // What boot converge, rollback and the reconcile loop read is exactly what schema 2 stored; only
 // where the bytes sit changed.
 //
@@ -73,6 +75,7 @@ type applyStateDisk struct {
 	RollbackOutstanding *rollbackOutstanding `json:"rollback_outstanding,omitempty"`
 	LiveFromOff         *liveFromOff         `json:"live_from_off,omitempty"`
 	Previous            *previousRevision    `json:"previous,omitempty"`
+	RecordLost          bool                 `json:"record_lost,omitempty"`
 }
 
 // revBlobs memoizes the blob names of one published revision.
@@ -126,9 +129,20 @@ func putBlob(dir string, v any) (string, error) {
 // hash does not match). A blob whose bytes are intact but do not decode into this build's type, or one
 // an I/O error kept from being read, is kept and the error reported: another build may read it.
 func getBlob(dir, sum string, v any) error {
-	err := readBlob(dir, sum, v)
-	if errors.Is(err, errBlobDamaged) && isLowerHexRevision(sum, reviewSHA256HexLen) {
+	if !isLowerHexRevision(sum, reviewSHA256HexLen) {
+		return fmt.Errorf("malformed blob name %q", sum)
+	}
+	err := readBlobFile(blobPath(dir, sum), sum, v)
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, errBlobDamaged) {
 		_ = os.Remove(blobPath(dir, sum))
+	}
+	reflect.ValueOf(v).Elem().SetZero() // a damaged blob may have filled part of it
+	if blobFromCopy(dir, sum, v) == nil {
+		log.Printf("apply-state: %v. Its second copy took its place", err)
+		return nil
 	}
 	return err
 }
@@ -143,11 +157,9 @@ func gzipDamage(err error) bool {
 		errors.Is(err, io.EOF) || errors.As(err, &corrupt)
 }
 
-func readBlob(dir, sum string, v any) error {
-	if !isLowerHexRevision(sum, reviewSHA256HexLen) {
-		return fmt.Errorf("malformed blob name %q", sum)
-	}
-	f, err := os.Open(blobPath(dir, sum))
+// readBlobFile reads the blob sum from the file at path into v.
+func readBlobFile(path, sum string, v any) error {
+	f, err := os.Open(path)
 	if err != nil {
 		return err
 	}
@@ -251,7 +263,7 @@ func (s *Server) encodeApplyState() ([]byte, map[string]bool, error) {
 	disk := applyStateDisk{
 		Schema: applyStateSchema, Committed: committed, Live: live, InFlight: rec.InFlight,
 		Acks: rec.Acks, Last: rec.Last, RoutingOff: rec.RoutingOff, RollbackOutstanding: rec.RollbackOutstanding,
-		LiveFromOff: rec.LiveFromOff, Previous: rec.Previous,
+		LiveFromOff: rec.LiveFromOff, Previous: rec.Previous, RecordLost: rec.RecordLost,
 	}
 	b, err := json.Marshal(disk)
 	return b, keep, err
@@ -266,14 +278,14 @@ func (s *Server) sweepApplyBlobs(keep map[string]bool) {
 		return
 	}
 	for _, e := range entries {
-		name := e.Name()
+		name := strings.TrimSuffix(e.Name(), safeCopyExt)
 		if !e.Type().IsRegular() || !strings.HasSuffix(name, applyBlobExt) {
 			continue
 		}
 		if keep[strings.TrimSuffix(name, applyBlobExt)] {
 			continue
 		}
-		_ = os.Remove(filepath.Join(dir, name))
+		_ = os.Remove(filepath.Join(dir, e.Name()))
 	}
 }
 
@@ -324,7 +336,7 @@ func (s *Server) decodeApplyState(raw []byte) (applyStateRecord, error) {
 	rec := applyStateRecord{
 		Schema: applyStateSchema, InFlight: disk.InFlight, Acks: disk.Acks, Last: disk.Last,
 		RoutingOff: disk.RoutingOff, RollbackOutstanding: disk.RollbackOutstanding,
-		LiveFromOff: disk.LiveFromOff, Previous: disk.Previous,
+		LiveFromOff: disk.LiveFromOff, Previous: disk.Previous, RecordLost: disk.RecordLost,
 	}
 	var err error
 	if rec.Committed, err = load(disk.Committed); err != nil {

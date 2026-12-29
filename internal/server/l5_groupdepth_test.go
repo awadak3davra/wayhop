@@ -44,8 +44,8 @@ func TestShallowKernelGroups(t *testing.T) {
 	// The two outcomes are opposite in the way that matters, so the sentence must not average them.
 	leak := groupDepthConsequence(false)
 	drop := groupDepthConsequence(true)
-	if !strings.Contains(leak, "leaves through the provider") {
-		t.Errorf("without a kill switch the traffic leaks, and the row must say so: %q", leak)
+	if !strings.Contains(leak, "traffic stops") || !strings.Contains(leak, "leaves through the provider if the router drops the tunnel") {
+		t.Errorf("without a kill switch the traffic stops, and leaks once the tunnel itself is gone: %q", leak)
 	}
 	if !strings.Contains(drop, "dropped") || strings.Contains(drop, "provider") {
 		t.Errorf("with a kill switch it is dropped instead: %q", drop)

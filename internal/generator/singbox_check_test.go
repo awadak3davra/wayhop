@@ -110,6 +110,8 @@ func allProtocolProfile() *model.Profile {
 		Groups: []model.Group{
 			// urltest carries the opt-in interrupt-on-switch flag (emits interrupt_exist_connections).
 			{ID: "g", Name: "G", Type: model.GroupURLTest, Members: []string{"p-vless", "p-hy2"}, InterruptOnSwitch: true},
+			// a tunnel beside a proxy: the core measures this one itself (coreMeasures).
+			{ID: "mix", Name: "M", Type: model.GroupURLTest, Members: []string{"p-vless", "p-wg"}, Test: &model.Health{Interval: 7200}},
 			// a selector group covers the selector outbound (and interrupt_exist_connections on it too).
 			{ID: "sel", Name: "S", Type: model.GroupSelector, Members: []string{"p-trojan", "p-vmess"}, InterruptOnSwitch: true},
 			// an "in order" group is a daemon-driven selector with its first member as `default`.
@@ -152,7 +154,7 @@ func TestAllProtocolsGenerate(t *testing.T) {
 			}
 		}
 	}
-	for _, want := range []string{"vless", "vmess", "trojan", "shadowsocks", "hysteria2", "tuic", "ssh", "socks", "http", "urltest", "direct", "wireguard"} {
+	for _, want := range []string{"vless", "vmess", "trojan", "shadowsocks", "hysteria2", "tuic", "ssh", "socks", "http", "selector", "urltest", "direct", "wireguard"} {
 		if !got[want] {
 			t.Errorf("generated config is missing outbound/endpoint type %q", want)
 		}

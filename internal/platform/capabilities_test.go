@@ -402,12 +402,24 @@ func TestAHandlerNetifdHasNotLoadedIsNotUsed(t *testing.T) {
 		t.Fatalf("handlers = %v, want amneziawg alone", caps.NetifdProtos)
 	}
 	for name, answer := range map[string]map[string]bool{
-		"both loaded":          {"amneziawg": true, "wireguard": true},
-		"no answer":            parseProtoHandlers("Command failed"),
-		"neither known by now": {"static": true}, // the restart is offered for the pair (awgnetifd.go)
+		"both loaded": {"amneziawg": true, "wireguard": true},
+		"no answer":   parseProtoHandlers("Command failed"),
 	} {
-		if caps := decideOpenWrt(hostInputs{netifdProtos: files, netifdLoaded: answer}); !caps.NetifdProtos["wireguard"] {
-			t.Errorf("%s: wireguard is gone", name)
+		if caps := decideOpenWrt(hostInputs{netifdProtos: files, netifdLoaded: answer}); !caps.NetifdProtos["wireguard"] || caps.NetifdUnread != nil {
+			t.Errorf("%s: wireguard is gone, unread %v", name, caps.NetifdUnread)
 		}
+	}
+	// Neither read: the router cannot make a WireGuard tunnel until the network service restarts, and says so.
+	for _, files := range [][]string{files, {"wireguard.sh"}} {
+		caps := decideOpenWrt(hostInputs{netifdProtos: files, netifdLoaded: map[string]bool{"static": true}})
+		c := Evaluate(caps, RuntimeFacts{}).Get(NativeOperationCapabilityID("wireguard", NativeCreate))
+		if len(caps.NetifdUnread) != len(files) || c.State == CapSupported || c.Reason != ReasonServiceNotRestarted {
+			t.Errorf("%v, none read: unread %v, WireGuard %s for %q", files, caps.NetifdUnread, c.State, c.Reason)
+		}
+	}
+	c := Evaluate(decideOpenWrt(hostInputs{netifdProtos: []string{"static.sh"}, netifdLoaded: map[string]bool{"static": true}}), RuntimeFacts{}).
+		Get(NativeOperationCapabilityID("wireguard", NativeCreate))
+	if c.Reason != ReasonMissingService {
+		t.Errorf("no packages: %q", c.Reason)
 	}
 }

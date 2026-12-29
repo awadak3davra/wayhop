@@ -114,7 +114,7 @@ jobs:
             packaging/test/wayhop_sh_harness.sh \
             packaging/test/bootstrap_harness.sh packaging/test/s99wayhop_harness.sh \
             packaging/test/openwrt_upgrade_harness.sh packaging/test/openwrt_uninstall_harness.sh \
-            packaging/test/uninstall_harness.sh internal/updatetx/verify.sh
+            packaging/test/uninstall_harness.sh internal/updatetx/verify.sh internal/server/uninstallsweep.sh
           # AmneziaWG 3.1: the installer (root on routers), its tests, the netifd protocol handler the
           # amneziawg-tools package installs, the build/test scripts and the gates that drive them.
           # Globs, so a script added to these directories is linted without editing this list.
@@ -307,7 +307,8 @@ jobs:
       - name: Build and start the demo daemon
         run: |
           set -euo pipefail
-          go build -o /tmp/wayhop ./cmd/wayhop
+          go run ./web/pack
+          go build -tags packed_ui -o /tmp/wayhop ./cmd/wayhop  # as a release is built
           /tmp/wayhop --demo --listen 127.0.0.1:8097 > /tmp/wayhop-demo.log 2>&1 &
           for _ in $(seq 1 40); do
             if curl -fsS http://127.0.0.1:8097/api/health 2>/dev/null | grep -q '"demo":true'; then
@@ -317,6 +318,19 @@ jobs:
           done
           echo "the demo daemon never answered; the UI gates would have measured nothing"
           cat /tmp/wayhop-demo.log; exit 1
+      # A distribution's feed builds with cgo, position independent, through the C compiler's linker, and
+      # packs the panel with `go generate` on the command alone. No release is made that way, so nothing
+      # else here would notice that such a build broke.
+      - name: Build as a distribution's package feed does
+        run: |
+          set -euo pipefail
+          rm web/ui.zip
+          go generate ./cmd/wayhop
+          CGO_ENABLED=1 go build -trimpath -buildmode=pie -tags netgo,osusergo,packed_ui \
+            -ldflags "-linkmode external -X wayhop/internal/version.Channel=openwrt" -o /tmp/wayhop-feed ./cmd/wayhop
+          v=$(/tmp/wayhop-feed --version); echo "$v"
+          case "$v" in *'openwrt package') ;; *) echo "the channel is not in the version"; exit 1 ;; esac
+          /tmp/wayhop-feed licenses | grep -c 'Copyright 2009 The Go Authors'
       # --ui-only keeps exactly the gates that need a live instance, derived from scripts/verify.mjs
       # rather than copied into this file — a hand-written list here is how CI fell four gates behind
       # the runner in the first place. The suite's own first gate, `target is this build`, re-checks

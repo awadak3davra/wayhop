@@ -18,6 +18,7 @@ import (
 	"wayhop/internal/atomicfile"
 	"wayhop/internal/config"
 	"wayhop/internal/localtz"
+	"wayhop/internal/platform"
 	"wayhop/internal/updater"
 	"wayhop/internal/updatetx"
 	"wayhop/internal/version"
@@ -54,6 +55,7 @@ const (
 	compSelfID        = "self"
 	compStateFile     = "component-updates.json"
 	compCheckEvery    = 24 * time.Hour
+	compRetryAfter    = time.Hour // a check that failed; twice as long after every further one
 	compFirstDelay    = 15 * time.Minute
 	compTick          = 5 * time.Minute
 	compSettle        = 20 * time.Second
@@ -90,6 +92,24 @@ type compState struct {
 
 	Checked  time.Time `json:"-"`
 	CheckErr string    `json:"-"`
+	Fails    int       `json:"-"` // checks that failed in a row
+}
+
+// checkAgainIn is how long a check's result stands. One that failed is asked again sooner: a router whose
+// line was down at that minute heard of no update for a day. Each further failure doubles the wait, so a
+// source that never answers here is not asked every hour.
+func (st compState) checkAgainIn() time.Duration {
+	if st.Fails == 0 {
+		return compCheckEvery
+	}
+	again := compRetryAfter
+	for i := 1; i < st.Fails && again < compCheckEvery; i++ {
+		again *= 2
+	}
+	if again > compCheckEvery {
+		return compCheckEvery
+	}
+	return again
 }
 
 // compFile is the state file.
@@ -101,6 +121,8 @@ type compFile struct {
 	// SelfToldAt is the supervisor result (updatetx.Result.At) already told, so a restart does not
 	// tell it again.
 	SelfToldAt int64 `json:"self_told_at,omitempty"`
+	// ListsAt is when a check last fetched the package lists that lie on flash (freshenLists).
+	ListsAt int64 `json:"lists_at,omitempty"`
 }
 
 // compRunning is what ran before an install: the plugin connections and the Telegram bridge.
@@ -366,7 +388,7 @@ func (s *Server) compCheck(ctx context.Context, id string) (compState, error) {
 		return s.compAuto.check(ctx, id)
 	}
 	if id == compSelfID {
-		out := s.selfStatus(ctx)
+		out, lerr := s.selfStatusFresh(ctx)
 		st := compState{Current: version.Version}
 		st.Latest, _ = out["latest"].(string)
 		st.Available, _ = out["update_available"].(bool)
@@ -374,7 +396,10 @@ func (s *Server) compCheck(ctx context.Context, id string) (compState, error) {
 		if e, _ := out["error"].(string); e != "" {
 			return st, fmt.Errorf("%s", e)
 		}
-		return st, nil
+		if st.Available {
+			lerr = nil
+		}
+		return st, lerr
 	}
 	e := updater.EngineByID(id)
 	if e == nil {
@@ -390,12 +415,21 @@ func (s *Server) compCheck(ctx context.Context, id string) (compState, error) {
 		return st, nil
 	}
 	if pkg.Managed {
+		fetched, lerr := s.freshenLists(ctx)
+		if fetched {
+			pkg = s.updater.EnginePackageStatus(ctx, *e)
+		}
 		st.Latest = pkg.LatestVersion
-		st.Available = pkg.State == updater.PackageStateBehind
-		return st, nil
+		if st.Available = pkg.State == updater.PackageStateBehind; st.Available {
+			lerr = nil
+		}
+		return st, lerr
 	}
 	if !pkg.OwnershipKnown {
 		return st, fmt.Errorf("%s", compHoldUnknown)
+	}
+	if s.feedOnly() {
+		return st, nil // put there by hand: this build has no release list to compare it with
 	}
 	rels, err := s.updater.List(ctx, updater.LineEngine(*e, inst.Variant), 15)
 	if err != nil {
@@ -420,6 +454,52 @@ func (s *Server) compCheck(ctx context.Context, id string) (compState, error) {
 	return st, nil
 }
 
+// listsKeep is how old the package lists may get for the daily check where they lie on flash (Entware).
+const listsKeep = 7 * 24 * time.Hour
+
+// freshenLists fetches the package lists for a check of what a package owns. Nobody else does: OpenWrt keeps
+// them in RAM, so after a boot there are none, and an update of a package was never told. fetched says that
+// what the package manager offers may have changed.
+func (s *Server) freshenLists(ctx context.Context) (fetched bool, err error) {
+	if s.updater.ListsFresh() {
+		return false, nil
+	}
+	onFlash := s.detectedPlatform() == platform.Keenetic
+	if onFlash {
+		s.compAuto.mu.Lock()
+		s.compLoadLocked()
+		at := time.Unix(s.compAuto.file.ListsAt, 0)
+		s.compAuto.mu.Unlock()
+		if age := s.compNow().Sub(at); age >= 0 && age < listsKeep {
+			return false, nil
+		}
+	}
+	if _, err := s.refreshLists(ctx); err != nil {
+		return false, err
+	}
+	if onFlash {
+		s.compAuto.mu.Lock()
+		s.compAuto.file.ListsAt = s.compNow().Unix()
+		s.compSaveLocked()
+		s.compAuto.mu.Unlock()
+	}
+	return true, nil
+}
+
+// selfStatusFresh is selfStatus for a check nobody watches: a packaged WayHop is compared with lists
+// fetched for it. err says that they could not be.
+func (s *Server) selfStatusFresh(ctx context.Context) (map[string]any, error) {
+	out := s.selfStatus(ctx)
+	if managed, _ := out["native_managed"].(bool); !managed {
+		return out, nil
+	}
+	fetched, err := s.freshenLists(ctx)
+	if fetched {
+		out = s.selfStatus(ctx)
+	}
+	return out, err
+}
+
 // compRunCheck runs one component's check and records what it found. A newly seen update is told
 // once (WayHop's own release is told by the bot's update check, so not here).
 func (s *Server) compRunCheck(ctx context.Context, id string) {
@@ -433,8 +513,9 @@ func (s *Server) compRunCheck(ctx context.Context, id string) {
 	st.Checked = now
 	if err != nil {
 		st.CheckErr = err.Error()
+		st.Fails++
 	} else {
-		st.CheckErr = ""
+		st.CheckErr, st.Fails = "", 0
 		news = got.Available && (!st.Available || st.Latest != got.Latest)
 		st.Current, st.Latest, st.Available, st.Managed = got.Current, got.Latest, got.Available, got.Managed
 		from, to = got.Current, got.Latest
@@ -626,7 +707,7 @@ func (s *Server) compAutoStep(ctx context.Context) {
 		}
 		hold := ""
 		switch {
-		case st.Managed:
+		case st.Managed || s.feedOnly():
 			hold = compHoldManaged
 		case st.Current == "":
 			hold = compHoldNoInstall
@@ -659,7 +740,7 @@ func (s *Server) compAutoStep(ctx context.Context) {
 	}
 	hold := ""
 	switch {
-	case st.Managed:
+	case st.Managed || s.feedOnly():
 		hold = compHoldManaged
 	default:
 		hold = s.compBusy()
@@ -890,10 +971,10 @@ func (s *Server) compStep(ctx context.Context) {
 		if !c.Updater.ComponentCheck(id) && !c.Updater.ComponentAuto(id) {
 			continue
 		}
-		if st := s.compGet(id); !st.Checked.IsZero() && now.Sub(st.Checked) < compCheckEvery {
+		if st := s.compGet(id); !st.Checked.IsZero() && now.Sub(st.Checked) < st.checkAgainIn() {
 			continue
 		}
-		cctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		cctx, cancel := context.WithTimeout(ctx, 4*time.Minute) // the package lists come over a slow line too
 		s.compRunCheck(cctx, id)
 		cancel()
 	}

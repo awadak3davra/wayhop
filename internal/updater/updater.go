@@ -27,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -89,6 +90,9 @@ type Engine struct {
 	// SumsAsset names the release's own checksum list (a sha256sum file). Install then also
 	// requires the list's line for the asset to equal the digest it verifies the bytes against.
 	SumsAsset string `json:"-"`
+	// Packaged: the routers' own feeds carry this engine, under its ID. One that no feed has is not worth
+	// refreshing the package lists for.
+	Packaged bool `json:"-"`
 }
 
 // member is the archive member that holds the engine's binary.
@@ -104,11 +108,11 @@ func (e Engine) RouterUsed() bool { return e.Role != "" && e.Role != "standalone
 
 // Engines is the registry of cores wayhop can manage.
 var Engines = []Engine{
-	{ID: "sing-box", Name: "sing-box", Repo: "SagerNet/sing-box", BinName: "sing-box", Role: "core", VersionArgs: []string{"version"}},
+	{ID: "sing-box", Name: "sing-box", Repo: "SagerNet/sing-box", BinName: "sing-box", Role: "core", VersionArgs: []string{"version"}, Packaged: true},
 	{ID: "mihomo", Name: "Mihomo (Clash.Meta)", Repo: "MetaCubeX/mihomo", BinName: "mihomo", Role: "standalone", VersionArgs: []string{"-v"}},
 	{ID: "xray", Name: "Xray-core", Repo: "XTLS/Xray-core", BinName: "xray", Role: "standalone", VersionArgs: []string{"version"}},
 	{ID: "hysteria", Name: "Hysteria 2", Repo: "apernet/hysteria", BinName: "hysteria", Role: "standalone", VersionArgs: []string{"version"}},
-	{ID: "dnscrypt-proxy", Name: "dnscrypt-proxy", Repo: "DNSCrypt/dnscrypt-proxy", BinName: "dnscrypt-proxy", Role: "standalone", VersionArgs: []string{"-version"}},
+	{ID: "dnscrypt-proxy", Name: "dnscrypt-proxy", Repo: "DNSCrypt/dnscrypt-proxy", BinName: "dnscrypt-proxy", Role: "standalone", VersionArgs: []string{"-version"}, Packaged: true},
 	// Upstream publishes source tags only, so WayHop builds it at a pinned commit and attaches it to its
 	// own releases (scripts/build-amneziawg-go.sh, companion.go). --version proves the downloaded binary
 	// executes here before it replaces anything; the version it prints is upstream's stale constant,
@@ -163,7 +167,9 @@ type Updater struct {
 	// network. Set for the demo daemon so clicking through the panel — and the verification suite
 	// that drives it — never depends on GitHub being reachable. See offline.go for why the seam is
 	// here rather than in the handlers.
-	Offline   bool
+	Offline bool
+	// FeedOnly is set in a build made by a distribution's own feed: see feedonly.go.
+	FeedOnly  bool
 	hc        *http.Client
 	bindIface func() string // names the interface downloads leave through; "" = the ordinary path
 	pm        pm.Manager    // native package manager (opkg/apk); zero value None = no recognition
@@ -199,6 +205,8 @@ type Updater struct {
 	// opkg process is inspecting its database. A single failed Owner call made a packaged sing-box
 	// look unowned and removed every usable package-manager action from the page.
 	pmStatusMu sync.Mutex
+	// pmListsAt is when this process last refreshed the package lists (ListsRefreshed).
+	pmListsAt atomic.Pointer[time.Time]
 	// awgRun runs WayHop's AmneziaWG installer (awginstall.go), as a seam: nil runs it for real.
 	awgRun AWGRunFunc
 	// zone is the zone times are shown to the owner in, as a seam: nil is the router's
@@ -621,6 +629,9 @@ func (u *Updater) apiGet(ctx context.Context, path string, v any) error {
 
 // apiGetAttempts is apiGet with the attempt list, for callers that show it (the self-update check).
 func (u *Updater) apiGetAttempts(ctx context.Context, path string, v any) ([]Attempt, error) {
+	if err := u.feedOnlyErr(ctx); err != nil {
+		return nil, err
+	}
 	base := "https://api.github.com" + path
 	fe := &FetchError{What: "release metadata"}
 	for _, m := range u.Mirrors {
@@ -686,6 +697,9 @@ func (u *Updater) apiGetOnce(ctx context.Context, url string, v any) (int, error
 // is unreachable (e.g. censored), the self-update fails closed rather than trust a mirror-supplied
 // digest for a binary that will run as root — update over SSH / the bootstrap installer instead.
 func (u *Updater) apiGetDirect(ctx context.Context, path string, v any) error {
+	if err := u.feedOnlyErr(ctx); err != nil {
+		return err
+	}
 	if body, ok := u.ghCached(path); ok {
 		return json.Unmarshal(body, v)
 	}
@@ -1053,6 +1067,9 @@ func (u *Updater) InstallWith(ctx context.Context, e Engine, tag string, opts In
 	if e.SourceOnly {
 		return "", fmt.Errorf("%s has no prebuilt releases: %s", e.ID, e.Note)
 	}
+	if err := u.feedOnlyErr(ctx); err != nil {
+		return "", err
+	}
 	u.mu.Lock() // serialize with any other Install/SelfUpdate (fixed staging paths) — see Updater.mu
 	defer u.mu.Unlock()
 	// If this engine's binary is OWNED by the native package manager, do NOT direct-download over it
@@ -1324,6 +1341,9 @@ func dlCap(size int64) int64 {
 }
 
 func (u *Updater) download(ctx context.Context, rawURL string, maxBytes int64) ([]byte, error) {
+	if err := u.feedOnlyErr(ctx); err != nil {
+		return nil, err
+	}
 	// Every path is remembered, not just the last one.
 	//
 	// Reporting only lastErr would hide the interesting failure: when the last mirror in the list
@@ -1737,6 +1757,9 @@ func (u *Updater) SelfUpdate(ctx context.Context, repo, tag, exePath string) (st
 // server records the update for the supervisor that judges it from outside the daemon there, so that
 // the record exists before the moment there is anything to judge.
 func (u *Updater) SelfUpdateWith(ctx context.Context, repo, tag, exePath string, beforeSwap func(versionLine string) error) (string, error) {
+	if err := u.feedOnlyErr(ctx); err != nil {
+		return "", err
+	}
 	u.mu.Lock() // serialize with any other Install/SelfUpdate (fixed staging paths) — see Updater.mu
 	defer u.mu.Unlock()
 	// If wayhop itself was installed from the wayhop-feed (opkg/apk owns exePath), do NOT self-swap

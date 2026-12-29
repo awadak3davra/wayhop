@@ -107,6 +107,8 @@ func TestPanelPairOnDiskStaysWholeWhenOneFileFails(t *testing.T) {
 	if err := os.Mkdir(certPath+panelStaged, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	later := time.Now().Add(panelManualRenewMinAge + time.Hour) // a certificate only days old is not ordered again
+	s.panelACMEState().now = func() time.Time { return later }
 	s.panelACMETick(context.Background(), true)
 	if s.panelACMEStatus().LastError == "" {
 		t.Fatal("the failed write is not reported")

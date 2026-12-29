@@ -146,7 +146,7 @@ function testTuningFields(test, opts) {
   let tolField = null; // shown only for a fastest group, the one type that compares delays (G3-05)
   // The tuning note rides along as data-note instead of a paragraph under the fields: the dialog's
   // footer shows it while these inputs are in use (see dialogNotes).
-  const node = el("div", { "data-note": t("Higher tolerance = stickier exit on a jittery/DPI link (try 100–150 ms); lower interval = faster failover (floored to 5 s). Tunes urltest/fallback auto-failover; a selector group only uses the URL for its health badge.") },
+  const node = el("div", { "data-note": t("A higher tolerance keeps the group on its connection longer on an unsteady line (try 100–150 ms). The connection in use is checked every 10 seconds in any case: the interval is for the ones in reserve, and each check costs a few kilobytes.") },
     el("div", { class: "field" }, el("label", {}, t("Health check URL")), url),
     el("div", { class: "field" }, el("label", {}, t("Backup check addresses (one per line)")), backup,
       el("small", { class: "hint" }, t("Asked when the address above does not answer: a connection works if any of them answers. Empty: the standard address has two built-in backups, your own address has none."))),
@@ -221,7 +221,7 @@ function allDownField(killSwitch, type) {
     if ((value === "block") === !!killSwitch) r.setAttribute("checked", "true");
     return { r, node: el("label", { class: "check" }, r, el("span", {}, label, el("small", { class: "hint", style: "display:block" }, hint))) };
   };
-  const direct = mk("direct", t("straight through the provider"), t("Traffic leaves through the router's own internet, unprotected, until a member is back."));
+  const direct = mk("direct", t("stay on the last connection"), t("Its sites do not open until a member is back. If the router drops the tunnel itself, the traffic leaves through the provider, unprotected."));
   const block = mk("block", t("block the traffic (kill switch)"), t("Nothing leaks to the open internet: the traffic stops until a member is back."));
   const node = el("fieldset", { class: "field fo-alldown", style: "border:0;padding:0;margin:0 0 12px" },
     el("legend", { style: "font-weight:600;margin-bottom:6px" }, t("If every member fails")), direct.node, block.node);
@@ -443,7 +443,7 @@ function groupDialog(g) {
       if (!(typeof fieldFromServer === "function" && fieldFromServer(e.message, [[/^A group named /, name], [/^the probe URL /, tuning.url], [/^the probe interval /, tuning.interval]]))) toast(e.message, "err");
       return;
     }
-    back.remove(); await loadProfile(); route();
+    back.remove(); await reread(); route();
     // Saved, not applied, as the lists and device groups say it.
     toastSavedPendingApply(edit ? out.name : t("Created {0}", out.name));
     // The default route is a separate, confirmed step (setDefault / unsetDefault name the risk and

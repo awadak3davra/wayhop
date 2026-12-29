@@ -203,6 +203,8 @@ type Reach struct {
 	Reachable bool   `json:"reachable"`
 	LatencyMs int    `json:"latency_ms"`
 	Err       string `json:"err,omitempty"`
+	// Status is what the site answered with, 0 when the path does not tell (a probe through the core).
+	Status int `json:"-"`
 }
 
 // HostOf reduces a target (bare host, host:port, or http(s) URL) to its hostname,
@@ -406,7 +408,7 @@ func ReachViaIface(ctx context.Context, iface, target string, timeoutMS int) Rea
 		return r
 	}
 	resp.Body.Close()
-	r.Reachable = true
+	r.Reachable, r.Status = true, resp.StatusCode
 	r.LatencyMs = int(time.Since(started).Milliseconds())
 	return r
 }
@@ -430,14 +432,19 @@ func resolvePublic(ctx context.Context, host string) (string, error) {
 	return pickPublic(ips)
 }
 
+// OwnNetwork reports a public address that is the router's own or of a device beside it: a probe from
+// inside would reach it past the firewall. The daemon sets it, as it knows the interfaces.
+var OwnNetwork func(net.IP) bool
+
 // pickPublic returns the first PUBLIC IP, PREFERRING IPv4: the router and its tunnels
 // are v4-only, so pinning a v6 literal (which resolvers often list first — telegram
 // does) gives curl a target it cannot connect to, making EVERY exit falsely read
 // "unreachable". Falls back to a public v6 only when there is no public v4.
 func pickPublic(ips []net.IP) (string, error) {
+	own := func(ip net.IP) bool { return OwnNetwork != nil && OwnNetwork(ip) }
 	var v6 string
 	for _, ip := range ips {
-		if isInternalAddr(ip) {
+		if isInternalAddr(ip) || own(ip) {
 			continue
 		}
 		if ip.To4() != nil {

@@ -27,6 +27,9 @@ HC_LABEL.services = L("Services through each exit");
 // through t() at render, so they are listed here to be seen by the translation gate.
 const HC_SERVER_TITLES = [L("Router clock is off"), L("Router clock"), L("Some VPN servers are unreachable"), L("VPN servers are unreachable"), L("VPN servers"),
   L("Connection-tracking table is filling up"), L("Connection-tracking table"), L("Router storage is low"), L("Router storage"),
+  L("the router's DNS is not connected to WayHop's resolver"), L("WayHop's resolver gets no answer from its DNS servers"),
+  L("Check the tunnel these servers are asked through, or choose other servers on the DNS page."),
+  L("WayHop tries again by itself. Until then the router asks its own DNS servers, and the provider can read the names."),
   L("Some LAN clients bypass the router's DNS"), L("LAN clients and the router's DNS"),
   L("Failover groups are shallower than they look"), L("Failover group depth"),
   L("IPv6 does not work where it is routed"), L("IPv6 where it is routed"),
@@ -749,7 +752,8 @@ async function renderDiagnostics(view) {
         el("button", { class: "btn btn-sm", type: "button", onclick: loadLog }, t("Refresh now")),
         el("button", { class: "btn btn-sm", type: "button", onclick: downloadLog }, t("Download")))),
     el("div", { class: "hint full", style: "margin-bottom:8px" },
-      t("What WayHop and sing-box printed since they started, kept in memory only. Lines can name devices, addresses and servers: read them before you share them.")),
+      t("What WayHop and sing-box printed since they started, kept in memory only. Lines can name devices, addresses and servers: read them before you share them.") + " "
+        + t("To send them to somebody, take “Report a problem” at the top of the page: they are replaced there.")),
     el("div", { class: "log-filters" }, logSrc, logLevel, logFind),
     logBody));
 
@@ -887,7 +891,7 @@ async function loadNativeCaps() {
     if (stale()) return;
     const b = body(); if (!b) return;
     b.innerHTML = "";
-    b.appendChild(el("div", { class: "card-title", style: "margin-bottom:var(--sp-2)" }, "Native support"));
+    b.appendChild(el("div", { class: "card-title", style: "margin-bottom:var(--sp-2)" }, t("Native support")));
     b.appendChild(el("div", { class: "hint", style: "color:var(--ink-2)" }, t("Unavailable") + " — ", errNode(e.message)));
     return;
   }
@@ -897,9 +901,11 @@ async function loadNativeCaps() {
   const native = d.native || {}, installable = d.installable || {};
   const sbReq = d.singbox_required || [];
   const sbSet = new Set(sbReq);
+  // Where no sing-box is installed nothing goes "via" it: these protocols would need it.
+  const noCore = isNativeOnly(state.health) && !state.health.singbox.available;
   // Title carries the detected platform so support reports show what we measured on.
   const title = el("div", { class: "row-between", style: "align-items:flex-start;margin-bottom:var(--sp-3)" },
-    el("div", { class: "card-title" }, "Native support"),
+    el("div", { class: "card-title" }, t("Native support")),
     d.platform ? el("span", { class: "badge proto" }, d.platform) : null);
   b.appendChild(title);
 
@@ -928,7 +934,8 @@ async function loadNativeCaps() {
           el("span", { class: "dot" }), t("install") + ": " + installable[proto]);
       } else if (sbSet.has(proto)) {
         // only reachable via the sing-box core.
-        pill = el("span", { class: "pill st muted", title: t("Carried by the sing-box core") }, t("via sing-box"));
+        pill = noCore ? el("span", { class: "pill st muted" }, t("needs sing-box"))
+          : el("span", { class: "pill st muted", title: t("Carried by the sing-box core") }, t("via sing-box"));
       } else {
         pill = el("span", { class: "pill st muted" }, "—");
       }
@@ -945,7 +952,7 @@ async function loadNativeCaps() {
     const nVia = all.filter(p => !native[p] && !installable[p] && sbSet.has(p)).length;
     const bits = [t("{0} of {1} carried natively", nNative, all.length)];
     if (nInst) bits.push(t("{0} native once installed", nInst));
-    if (nVia) bits.push(t("{0} via sing-box", nVia));
+    if (nVia) bits.push(noCore ? t("need sing-box: {0}", nVia) : t("{0} via sing-box", nVia));
     b.appendChild(el("div", { class: "ns-sum" }, bits.join(" · ")));
     const det = el("details", { class: "ns-det" }, el("summary", { class: "hint" }, t("Show each protocol")));
     det.appendChild(rows);
@@ -1052,7 +1059,7 @@ async function loadNativeCaps() {
               onclick: async () => {
                 try {
                   await api.post("/api/vpn/adopt", { iface: v.iface });
-                  try { await loadProfile(); } catch (_) {}
+                  await reread();
                   toast(t("Repaired adoption metadata for {0}", v.iface), "ok");
                   loadNativeCaps();
                 } catch (err) { toast(err.message, "err"); }
@@ -1065,7 +1072,7 @@ async function loadNativeCaps() {
                   await api.post("/api/vpn/adopt", { iface: v.iface });
                   // Keep the profile fresh so the Connections page + the re-rendered
                   // card both see the new external endpoint, then refresh the card.
-                  try { await loadProfile(); } catch (_) {}
+                  await reread();
                   toast(t("Adopted {0} — enable it in Connections to route through it", v.iface), "ok");
                   loadNativeCaps();
                 } catch (err) { toast(err.message, "err"); }
@@ -1104,7 +1111,7 @@ async function loadNativeCaps() {
 // everything working?" was the same answer twice. Hidden until a full check has run.
 function healthBatteryCard() {
   const card = el("div", { class: "card", id: "hbat", hidden: state.hbat ? null : "" });
-  card.appendChild(el("div", { class: "card-title" }, t("Full check results")));
+  card.appendChild(el("div", { class: "row-between" }, el("div", { class: "card-title" }, t("Full check results")), diagCopyControls()));
   card.appendChild(el("div", { id: "hbat-verdict", class: "hint", style: "margin-top:4px" }));
   card.appendChild(el("div", { id: "hbat-rows", class: "health-rows", style: "margin-top:12px" }));
   return card;
@@ -1116,11 +1123,62 @@ function diagCopyOff(btn, off) {
   btn.disabled = off;
   btn.title = off ? t("The report is ready once the full check has run.") : "";
 }
-// diagRunControls: run the full check, copy its report (IPs masked by default). Built once with the
-// verdict card; paintBattery and paintDiagVerdict only change their state.
+// diagRunControls: run the full check, or collect the file for somebody who helps. Built once with the
+// verdict card; paintDiagVerdict only changes their state.
 function diagRunControls() {
   const runBtn = el("button", { class: "btn btn-primary btn-sm", id: "hbat-run", type: "button",
     onclick: () => { runHealthBattery(); diagOpenCheck(""); } }, t("Run the full check"));
+  return el("div", { class: "diag-v-ctl" }, runBtn,
+    el("button", { class: "btn btn-sm", id: "diag-report", type: "button", onclick: () => reportProblem() }, t("Report a problem")));
+}
+
+// reportProblem collects what a person who helps asks for first: the router, what is broken, why changes
+// were not applied, the last log lines. The daemon replaces the keys and the addresses (supportscrub.go).
+// What is saved is the very text on the screen, so its owner can read it before passing it on.
+function reportProblem() {
+  let text = "";
+  const say = el("div", { class: "hint", role: "status", style: "margin-top:12px" });
+  const pre = el("pre", { class: "log-view", tabindex: "0" });
+  const look = el("details", { hidden: "", style: "margin-top:12px" }, el("summary", {}, t("See what is in the file")), pre);
+  const save = el("button", { class: "btn btn-primary", type: "button", disabled: "", onclick: () => {
+    const a = el("a", { href: URL.createObjectURL(new Blob([text], { type: "application/json" })),
+      // Not named after the router like a backup: the panel may be open by a name of its owner's.
+      download: "wayhop-report-" + new Date().toISOString().slice(0, 10) + ".json" });
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  } }, t("Save the file"));
+  const copy = el("button", { class: "btn", type: "button", disabled: "", onclick: () => copyText(text) }, t("Copy"));
+  const load = async () => {
+    say.replaceChildren(el("span", { class: "spin" }), " ", t("Checking the router and collecting the file. It takes up to 20 seconds."));
+    try {
+      await waitForAuthentication();
+      const r = await fetchRead("/api/support-bundle");
+      if (!r.ok) throw handleAuthAPIError(await apiErr(r));
+      text = await r.text();
+    } catch (e) {
+      say.replaceChildren(errNode(e.message), " ", el("button", { class: "btn btn-sm", type: "button", onclick: load }, t("Retry")));
+      return;
+    }
+    say.textContent = t("The file is ready: {0}. Nothing is sent by itself: save it and attach it to your message.", fmtBytes(new Blob([text]).size));
+    pre.textContent = text;
+    look.hidden = false;
+    save.disabled = copy.disabled = false;
+    if (save.isConnected) save.focus();
+  };
+  modal({
+    title: t("Report a problem"),
+    body: el("div", {},
+      el("div", {}, t("One file for the person who helps you: the router and its firmware, what does not work, why changes were not applied and the last lines of the log.")),
+      el("div", { class: "hint full", style: "margin-top:8px" }, t("Passwords, keys, links, the addresses of your servers, your own address and the names of sites are already replaced in it. The names you gave to connections, groups and lists stay, and so do addresses inside the home network.")),
+      say, look),
+    footer: [el("a", { class: "btn btn-ghost", target: "_blank", rel: "noopener noreferrer", href: "https://github.com/awadak3davra/wayhop/issues/new",
+      title: t("Everyone can read what is written there.") }, t("Write on GitHub")), copy, save],
+  });
+  load();
+}
+
+// diagCopyControls copies the full check's own report (IPs masked by default); it stands with the results.
+function diagCopyControls() {
   const copyBtn = el("button", { class: "btn btn-sm", id: "hbat-copy", type: "button", onclick: () => copyReport() }, "Copy report");
   loadFastestInfo(); // the report's fastest-list summary, read ahead so the copy stays synchronous
   diagCopyOff(copyBtn, !(state.hbat && !state.hbat.running));
@@ -1130,7 +1188,7 @@ function diagRunControls() {
   maskCb.checked = localStorage.getItem("wr_mask_report") !== "0";
   maskCb.onchange = () => localStorage.setItem("wr_mask_report", maskCb.checked ? "1" : "0");
   const maskLbl = el("label", { class: "hint", style: "display:flex;gap:5px;align-items:center;cursor:pointer;user-select:none", title: "Hide public IPs, keys and tokens in the copied report" }, maskCb, t("Mask IPs"));
-  return el("div", { class: "diag-v-ctl" }, runBtn, copyBtn, maskLbl);
+  return el("div", { class: "diag-v-ctl" }, copyBtn, maskLbl);
 }
 
 async function runHealthBattery() {
@@ -1484,12 +1542,14 @@ function diagProblems() {
   if (!h.demo && eps.length && !(h.singbox && h.singbox.running) && !isNativeOnly(h)) {
     out.push({ kind: "err", text: t("The proxy engine is not running"), row: "core", cause: "core" });
   }
+  if (failoverState.local_fault) out.push({ kind: "err", text: t("No connection answers"), href: "#connections" });
   eps.filter(e => (healthMap[e.id] || {}).state === "down").forEach(e =>
     out.push({ kind: "err", text: t("{0} does not answer", ufShort(e.name || e.id)), href: "#connections", item: diagExitSel(e.id),
       cause: diagNeedsCore(e) ? "core" : "" }));
   (Array.isArray(L.lists) ? L.lists : []).forEach(s => {
     const rl = (prof.routing_lists || []).find(x => x.id === s.id);
-    if (rl && rl.enabled !== false && !s.ok) out.push({ kind: "err", text: t("List {0} cannot reach its sites", rl.name || rl.id), href: "#routing", item: diagListSel(rl.id) });
+    // Kept: the source fails and the list still routes by the copy it has; its row on Routing says so.
+    if (rl && rl.enabled !== false && !s.ok && !s.kept) out.push({ kind: "err", text: t("The source of list {0} does not work", rl.name || rl.id), href: "#routing", item: diagListSel(rl.id) });
   });
   ((L.under && L.under.tunnels) || []).forEach(u => {
     const n = ufShort(u.name || u.id);
@@ -1570,13 +1630,15 @@ function paintDiagVerdict() {
   // audit that reads innerText saw "-> #connections" with no name (C4B-G2).
   const probLink = p => p.href ? el("a", { href: p.href, class: "diag-v-link", "aria-label": p.text, onclick: p.item ? (ev) => { ev.preventDefault(); diagGoTo(p.href, p.item); } : null }, p.text)
     : el("button", { type: "button", class: "linkbtn diag-v-link", "aria-label": p.text, onclick: () => diagOpenCheck(p.row) }, p.text);
-  const word = !P.length ? "✓ " + t("Everything's working")
+  const empty = !P.length && !!(state.applyState || {}).nothing_configured;
+  const word = empty ? t("NOT SET UP") : !P.length ? "✓ " + t("Everything's working")
     : errs ? tn("{0} problem|{0} problems", errs) + (warns ? " · " + tn("{0} thing to look at|{0} things to look at", warns) : "")
       : tn("{0} thing to look at|{0} things to look at", warns);
   head.replaceChildren(
-    el("div", { class: "hero-pill " + (errs ? "hero-err" : warns ? "hero-warn" : "hero-ok") }, word),
-    el("div", { class: "hint" }, state.hbat && !state.hbat.running
+    el("div", { class: "hero-pill " + (errs ? "hero-err" : warns ? "hero-warn" : empty ? "hero-muted" : "hero-ok") }, word),
+    el("div", { class: "hint" }, empty ? t("Nothing is configured yet — add a connection or a routing list first.") : state.hbat && !state.hbat.running
       ? t("From what the router reports right now and the last full check.") : t("From what the router reports right now.")));
+  const wasOpen = fold => list.querySelector("details." + fold + "[open]") ? "" : null;
   // Broken first; the first five shown, the rest under "Show all N".
   P.sort((a, b) => (a.kind === "err" ? 0 : 1) - (b.kind === "err" ? 0 : 1));
   const items = P.map(p => p.group
@@ -1586,18 +1648,18 @@ function paintDiagVerdict() {
       el("span", { class: "diag-v-link" }, p.text),
       el("span", { class: "hint" }, " · " + p.sub),
       el("a", { class: "btn btn-primary btn-sm", href: p.action.href, "aria-label": p.action.label }, p.action.label),
-      el("details", { class: "diag-v-caused" }, el("summary", { class: "hint" }, t("Show the checks")),
+      el("details", { class: "diag-v-caused", open: wasOpen("diag-v-caused") }, el("summary", { class: "hint" }, t("Show the checks")),
         el("ul", { class: "diag-v-list" }, ...p.group.map(c => el("li", {}, probLink(c))))))
     : el("li", {},
       statusPill(p.kind, p.kind === "err" ? t("fail") : t("warning")),
       probLink(p)));
-  const wasOpen = !!list.querySelector("details[open]");
-  list.replaceChildren(...items.slice(0, 5));
+  const shown = items.slice(0, 5);
   if (items.length > 5) {
-    const more = el("details", { class: "fold-more", open: wasOpen ? "" : null },
+    const more = el("details", { class: "fold-more", open: wasOpen("fold-more") },
       el("summary", { class: "hint" }, t("Show all {0}", items.length)), el("ul", { class: "diag-v-list" }, ...items.slice(5)));
-    list.appendChild(el("li", { class: "diag-v-more" }, more));
+    shown.push(el("li", { class: "diag-v-more" }, more));
   }
+  redrawInto(list, shown); // with every health tick: only what changed, so an open fold and the focus stay
   list.hidden = !P.length;
   const hb = state.hbat;
   const go = document.getElementById("hbat-run");
@@ -1871,11 +1933,13 @@ function diagNowCard() {
     // 1. Which plane carries traffic. The one fact every other line depends on.
     // An answer that did not come is not "should be running but is not".
     const sb = (health && health.singbox) || {};
+    // Nor is it on a router where nothing is set up: there is nothing for it to carry.
+    const empty = !!(st && st.nothing_configured) && !sb.running;
     if (!health) rows.appendChild(row(t("How traffic is carried"), t("unknown")));
     else rows.appendChild(row(t("How traffic is carried"),
-      sb.native_only ? t("by the router's own tunnels") : (sb.running ? t("by the router's tunnels and sing-box") : t("sing-box should be running but is not")),
+      sb.native_only ? t("by the router's own tunnels") : (sb.running ? t("by the router's tunnels and sing-box") : empty ? t("WayHop does not route anything yet") : t("sing-box should be running but is not")),
       sb.native_only ? (sb.available ? t("sing-box is installed but not needed here") : t("sing-box is not installed and is not needed here")) : ""));
-    if (health) tech.push([t("Datapath"), sb.native_only ? t("kernel plane only") : (sb.running ? t("kernel plane + sing-box") : t("sing-box expected but not running"))]);
+    if (health && !empty) tech.push([t("Datapath"), sb.native_only ? t("kernel plane only") : (sb.running ? t("kernel plane + sing-box") : t("sing-box expected but not running"))]);
 
     // 2. Where unmatched traffic goes — the question behind "why is this site slow/blocked".
     const def = (state.profile.rules || []).find(r => r.default && !r.disabled);
@@ -1886,7 +1950,7 @@ function diagNowCard() {
 
     // 3. The kernel policy plane, and what it has actually matched since it was installed. Counters,
     // not presence: a zone that has matched nothing is a rule nobody is using.
-    if (pbrSt) {
+    if (pbrSt && !empty) {
       rows.appendChild(row(t("Routing lists in the router"),
         pbrSt.installed && !pbrSt.stale ? t("in force") : (pbrSt.installed ? t("out of date, press Apply") : t("not in force yet, press Apply")),
         pbrSt.verified ? t("checked against the router") : t("not checked since the last Apply")));
@@ -1902,10 +1966,12 @@ function diagNowCard() {
       const s = lists[id], k = s.kernel && s.kernel.packets ? s.kernel : null;
       return { id: id, k: k, n: k ? k.packets : s.conns || 0, b: (k || s).bytes || 0 };
     }).filter(x => x.n > 0).sort((a, b) => b.b - a.b || b.n - a.n).slice(0, 3);
+    // Without a core, and with rules that read no counter, nobody counted: that is not "none".
+    const uncounted = sb.running === false && !Object.values(lists).some(s => s.kernel);
     if (Object.keys(lists).length) {
       rows.appendChild(row(t("Lists matching traffic"),
         // A list by its name: nameOf names exits, so these read "cidr-telegram", "ads".
-        hit.length ? hit.map(x => (((state.profile.routing_lists || []).find(l => l.id === x.id) || {}).name || x.id) + " (" +(x.k ? x.n + " " + t("pkts") : t("{0} conns", x.n)) + ")").join(", ") : t("none yet"),
+        hit.length ? hit.map(x => (((state.profile.routing_lists || []).find(l => l.id === x.id) || {}).name || x.id) + " (" +(x.k ? x.n + " " + t("pkts") : t("{0} conns", x.n)) + ")").join(", ") : uncounted ? t("not counted: the router carries them itself") : t("none yet"),
         hit.some(x => x.k) ? t("packets since the rules were installed") : ""));
     }
 
@@ -1922,7 +1988,7 @@ function diagNowCard() {
     }
     const techBox = el("details", { class: "diag-tech" }, el("summary", { class: "hint" }, t("Technical details")));
     tech.forEach(([k, v]) => techBox.appendChild(row(k, v)));
-    rows.appendChild(techBox);
+    if (tech.length) rows.appendChild(techBox);
     body.replaceChildren(rows);
   };
   load();
@@ -2071,7 +2137,7 @@ const DIAG_SERVER_TEXTS = [
   L("Small packets pass but full-size ones do not: the carrier's MTU is too small for this tunnel."),
   L("Pings were lost through the tunnel."), L("The tunnel answered."),
   L("The tunnel answered; the interfaces dropped packets during the test."),
-  L("{0} — only members with a kernel link can be elected; once none of those is up, that traffic leaves through the provider."),
+  L("{0} — only members with a kernel link can be elected; once none of those works, that traffic stops, or leaves through the provider if the router drops the tunnel itself."),
   L("{0} — only members with a kernel link can be elected; once none of those is up, that traffic is dropped."),
   L("{0} — only the proxy core can match this list, and in this routing mode no LAN traffic reaches the core"),
   L("{0} — neither the kernel plane nor the proxy core carries it"),
@@ -2205,7 +2271,7 @@ async function askRun(kind, value, body) {
 // into the one sentence the question was asked for: reachable, blocked, which exit carries it, or a
 // DNS problem. The tables below stay as the evidence. null when neither half came back.
 function askVerdict(trace, reach) {
-  if (trace && trace.resolve_error) return { cls: "err", text: t("DNS problem: the router cannot resolve this name ({0}).", trace.resolve_error) };
+  if (trace && trace.resolve_error) return { cls: "err", text: t("DNS problem: the router cannot find the address of this name.") };
   const rows = (reach && reach.results) || [];
   const conns = (trace && trace.connections) || [], cfg = (trace && trace.configured) || [];
   const via = (conns.find(c => c.exit) || {}).exit || (cfg[0] && (cfg[0].outbound || "direct")) || "";

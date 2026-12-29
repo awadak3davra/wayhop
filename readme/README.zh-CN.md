@@ -7,7 +7,7 @@
 [English](../README.md) · [Русский](../README.ru.md) · [Українська](README.uk.md) · [Беларуская](README.be.md) · [Deutsch](README.de.md) · [Español](README.es.md) · [Français](README.fr.md) · [Português](README.pt.md) · [Türkçe](README.tr.md) · [فارسی](README.fa.md) · **简体中文**
 
 [![许可证：MIT](https://img.shields.io/badge/license-MIT-22a06b?style=flat-square)](../LICENSE)
-[![版本](https://img.shields.io/badge/release-v0.6.7-0097dc?style=flat-square)](../../../releases/latest)
+[![版本](https://img.shields.io/badge/release-v0.6.8-0097dc?style=flat-square)](../../../releases/latest)
 [![Go](https://img.shields.io/badge/go-1.25+-00ADD8?style=flat-square&logo=go&logoColor=white)](../go.mod)
 [![平台](https://img.shields.io/badge/router-OpenWrt%20%C2%B7%20Keenetic%20%C2%B7%20Entware-151c28?style=flat-square)](#支持的平台和-cpu)
 [![架构](https://img.shields.io/badge/arch-mipsle%20%C2%B7%20mips%20%C2%B7%20arm%20%C2%B7%20arm64%20%C2%B7%20amd64-555?style=flat-square)](#支持的平台和-cpu)
@@ -305,7 +305,7 @@ sing-box 的默认回答是“否”（`fast` 模式不需要它）；要安装�
 
 **组件**页面也可以从面板中更新 WayHop 本身，并可选择开启自动检查。在任何路由器上，
 它都只安装带有维护者签名的版本。从软件源安装的，也可以改用 `opkg upgrade wayhop`（在 OpenWrt 25.12+
-上为 `apk add -u wayhop`）。
+上为 `apk upgrade wayhop`）。
 
 更新之后，请打开**检查并应用**并应用一次：在此之前，路由器会继续使用上一个版本生成的规则。
 变更内容见[更新日志](../CHANGELOG.md)。
@@ -403,15 +403,15 @@ HydraRoute Neo 的 `domain.conf` / `ip.list`。选中的每个组都会成为你
 
 | 模式 | 普通局域网流量 | 单独划出的目标 | 需要 |
 |---|---|---|---|
-| `mixed` *（默认）* | 不拦截；仅限指向本地 SOCKS/HTTP 代理的应用 | 无 | 无 |
+| `mixed` | 不拦截；仅限指向本地 SOCKS/HTTP 代理的应用 | 无 | 无 |
 | `tun` | 全部经过 sing-box TUN | 域名或 IP | sing-box |
 | `hybrid` | 经过 TUN | 内核按 IP/CIDR 划出的目标，加上 TUN 嗅探到的域名 | sing-box + 内核层 |
 | `fast` | 留在内核快速路径上 | 内核按 IP/CIDR 划出的目标，加上路由器 `dnsmasq` 解析的域名 | 内核层 |
 
 `fast` 没有捕获全部流量的 TUN，它的速度由此而来，它的代价也正在于此：没有 TUN 读取 SNI，
 名称只有在路由器的 `dnsmasq` 解析它时才会匹配（OpenWrt 上是 `dnsmasq-full`，KeeneticOS 上是 Entware
-的 `dnsmasq`），因此应用通过自己的加密 DNS 查询的名称会被漏掉。模式在“设置”中选择，
-下次应用时生效；路由器无法实现的模式会被拒绝，而不会被保存。
+的 `dnsmasq`），因此应用通过自己的加密 DNS 查询的名称会被漏掉。在新路由器上，首次检查会根据路由器的能力
+选择 `fast` 或 `hybrid`；其他模式在“设置”中选择，下次应用时生效；路由器无法实现的模式会被拒绝，而不会被保存。
 
 列表还可以限定到已命名的设备组，这样规则只对局域网中的部分设备生效，对其他设备不生效。
 按设备限定范围、源 MAC 匹配和入站接口匹配都是内核层的功能，在内核层不可用的地方无法使用。
@@ -476,6 +476,12 @@ API 服务器。
 **所有者**还可以在倒计时期间从聊天中保留或回滚测试性应用，把已保存的更改作为测试应用，
 刷新路由列表和订阅，接收备份文件，重启 WayHop，以及安装更新。应用、重启、
 更新和发送备份都会先通过一个会过期的按钮请求确认；刷新只是把新内容准备好，等到下次应用时才生效。
+
+**在聊天中设置 WayHop。** 所有者可以向机器人发送 `.conf` 文件、连接链接、订阅地址或二维码照片。机器人会显示其中的内容
+（不含密钥），删除带有密钥的消息，并在你按下按钮后添加连接。`/setup` 一步步把空白路由器设置到可用；`/settings` 打开连接、列表、
+组、DNS 和组件；问“为什么 youtube.com 打不开？”，机器人会说明原因并提供修复办法。与面板中一样，更改需要应用后才会生效。请在面板中设置
+**更改所需的 PIN**：删除、削弱保护以及发送备份时每次都会要求输入。密码、HTTPS、机器人的令牌及其聊天只能在面板中更改。若只想让机器人
+提供状态和维护功能，请取消勾选**所有者可以更改设置**。
 
 `/speed` 将运营商线路与测试网站经由 WayHop 所走的路由进行比较，或者从卡片上与某一条 WireGuard 或
 AmneziaWG 隧道进行比较，测试会绑定到该隧道，因此不会挪动任何人的流量。
@@ -554,7 +560,7 @@ make package           # 同上，在 Unix 构建主机上
 
 ```sh
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath \
-  -ldflags "-s -w -X wayhop/internal/version.Version=0.6.7" \
+  -ldflags "-s -w -X wayhop/internal/version.Version=0.6.8" \
   -o wayhop-arm64 ./cmd/wayhop
 ```
 
@@ -580,6 +586,8 @@ CI 会运行 `go vet` 和 `go test -race`，用两个 sing-box 版本检查生�
 `generator` → `exporter`，而校验部分保持通用。
 
 **报告问题。** 错误和疑问请提交到 [issues](../../../issues)。
+请附上**诊断 → 报告问题**中的文件：其中包含路由器及其固件、哪些功能不工作以及日志的结尾，
+密钥、链接、公网地址和网站名称均已替换。
 凡是影响安全的问题（绕开登录验证的方法、本应走隧道的流量发生泄漏、任何涉及面板所存密钥的问题），
 请提交[安全公告](../../../security/advisories/new)，而不要公开提交 issue，
 以便在问题被公开描述之前得到修复。

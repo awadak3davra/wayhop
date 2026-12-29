@@ -6,6 +6,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"wayhop/internal/config"
 )
 
 // A 200 whose body yields no connections used to return (0, nil), and the panel rendered
@@ -63,5 +65,55 @@ func TestSubrefresh_NothingNewIsStillSuccess(t *testing.T) {
 	}
 	if added != 0 {
 		t.Errorf("the same body twice should add nothing the second time, got %d", added)
+	}
+}
+
+// What is not a subscription is not stored: neither as a new one nor over the working one.
+func TestAnAnswerWithNoServersIsNotStored(t *testing.T) {
+	body, kind := "", ""
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", kind)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer ts.Close()
+	for _, c := range []struct {
+		body, kind, stored string
+		code               int
+	}{
+		{"<!DOCTYPE html>\n<a href=\"happ://add/https://sub.example/s\">Happ</a>", "text/plain", "", 502},
+		{"<p>expired</p>", "text/html; charset=utf-8", "", 502},
+		{"{\"detail\":\"Not Found\"}", "application/json", "", 200},
+		{"", "text/plain", "", 200},
+		{subrefresh_sub(subrefresh_link1), "text/html", ts.URL + "/new", 200},
+		{"vless://11111111-2222-3333-4444-555555555555@:0#Traffic left: 5 GB", "text/plain", ts.URL + "/new", 200}, // an expired account
+	} {
+		body, kind = c.body, c.kind
+		for _, old := range []string{"", "https://sub.example/old"} {
+			s := cfgFileServer(t)
+			s.allowInternalFetch = true
+			s.cfg.Subscription.URL = old
+			sub := "new"
+			if old != "" {
+				sub = config.SubIDOf(s.cfg.Subscription)
+			}
+			w := opshandlers_post(s.handleSubscription, "/api/subscription", `{"url":"`+ts.URL+`/new","sub":"`+sub+`"}`)
+			want := c.stored
+			if want == "" {
+				want = old
+			}
+			if got := s.config().Subscription.URL; w.Code != c.code || got != want {
+				t.Errorf("%.30q over %q: %d %.120s, stored %q", c.body, old, w.Code, w.Body, got)
+			}
+			if c.code == 200 && !strings.Contains(w.Body.String(), `"errors":[`) {
+				t.Errorf("%.30q: %s", c.body, w.Body)
+			}
+			if c.code != 200 && !strings.Contains(w.Body.String(), errSubWebPage.Error()) {
+				t.Errorf("%.30q: %s", c.body, w.Body)
+			}
+		}
+	}
+	body, kind = "<html></html>", ""
+	if _, err := subrefresh_server(t, ts.URL).refreshSubscriptionOnce(context.Background()); err == nil || !strings.Contains(err.Error(), errSubWebPage.Error()) {
+		t.Error(err)
 	}
 }

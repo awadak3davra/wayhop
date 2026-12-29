@@ -259,17 +259,19 @@ func TestNativeResolverStrategyReachesTheForwarder(t *testing.T) {
 // router makes for it. Asked before that device was planned, the answer was sing-box: a router without
 // it said "the fast routing mode still needs it" and could not switch routing on.
 func TestOpenWrtAResolverThroughPlainWireGuardNeedsNoCore(t *testing.T) {
-	f := openwrtCoreFreeTestFixture(t, func(_ *config.Config, p *model.Profile) {
+	f := openwrtCoreFreeTestFixture(t, func(c *config.Config, p *model.Profile) {
+		c.NativeFirewallZone = "vpn"
 		p.RoutingLists = p.RoutingLists[:1]
 		p.Endpoints = append(p.Endpoints, model.Endpoint{ID: "wg-conf", Name: "wg", Engine: model.EngineSingBox,
 			Protocol: model.ProtoWireGuard, Server: "198.51.100.40", Port: 443, Enabled: true, Params: executionAWGEndpoint("k").Params})
 		p.DNS = &model.DNSSettings{Enabled: true, ServeClients: true, Final: "ads", Servers: []model.DNSServer{
 			{Tag: "ads", Type: "https", Server: "192.0.2.53", SNI: "dns.example", Detour: "wg-conf", Enabled: true}}}
 	})
+	f.server.caps.set = openWrtWireGuardCapabilities()
 	if f.server.datapathRequiresCore(f.desired.Config, f.desired.Profile) {
 		t.Fatalf("a resolver through plain WireGuard asks for the core: %v", f.server.datapathCoreReasons(f.desired.Config, f.desired.Profile))
 	}
-	b := openwrtReviewBindings(&f.desired.Profile)
+	b := openwrtReviewBindings(&f.desired.Profile, f.server.openwrtWireGuardDevices(f.desired.Config, &f.desired.Profile))
 	if want := netvpn.InterfaceName(*f.desired.Profile.EndpointByID("wg-conf")); b["wg-conf"] != want {
 		t.Fatalf("bindings = %v, want wg-conf on %s", b, want)
 	}

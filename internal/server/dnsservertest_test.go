@@ -57,6 +57,7 @@ func TestDNSServerTest(t *testing.T) {
 	}
 	want(`{"type":"udp","server":"203.0.113.53"}`, "ok", "203.0.113.53", "wan0")
 	want(`{"type":"udp","server":"203.0.113.53","server_port":5353}`, "ok", "203.0.113.53:5353", "wan0")
+	want(`{"type":"udp","server":" [2001:db8::53] "}`, "ok", "2001:db8::53", "wan0") // as it would be saved
 	// One at home is not behind the provider's interface.
 	want(`{"type":"udp","server":"10.77.0.5"}`, "ok", "10.77.0.5", "")
 	// Ways this router cannot ask from say nothing about the resolver.

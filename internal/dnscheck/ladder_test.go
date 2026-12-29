@@ -302,6 +302,22 @@ func TestSingleUsablePathCountsDistinctInterfaces(t *testing.T) {
 			},
 		},
 	}
+	// The router asks WayHop's own resolver: what counts is whom that one asks.
+	for _, tc := range []struct {
+		own   []Upstream
+		want  bool
+		iface string
+	}{
+		{own: []Upstream{{Address: "192.0.2.1", Iface: "wg0"}, {Address: "192.0.2.2", Iface: "wg0"}}, want: true, iface: "wg0"},
+		{own: []Upstream{{Address: "192.0.2.1", Iface: "wg0"}, {Address: "192.0.2.1"}}, want: true},
+		{own: []Upstream{{Address: "192.0.2.1", Iface: "wg0"}, {Address: "192.0.2.2", Iface: "wg0"}, {Address: "192.0.2.2"}}},
+	} {
+		in := AdviseInput{Path: PathReport{Upstreams: []Upstream{{Address: "127.0.0.1", Port: 5353, Kind: "local"}}}, Own: tc.own}
+		if got, iface := singleUsablePath(in); got != tc.want || iface != tc.iface {
+			t.Errorf("%+v: single = %v %q, want %v %q", tc.own, got, iface, tc.want, tc.iface)
+		}
+	}
+
 	single, iface := singleUsablePath(inTwoOnSame)
 	if !single || iface != "nwg1" {
 		t.Fatalf("two rows on nwg1 should be single usable path 'nwg1', got single=%v, iface=%q", single, iface)

@@ -251,6 +251,18 @@ func TestFuzzParse_ValidSeedsHaveServer(t *testing.T) {
 // FuzzParse drives Parse() with the seed corpus plus mutator-generated inputs.
 // The only hard contract is "must not panic"; everything else is the structural
 // invariant in fuzzimporter_assertParseInvariant.
+// fuzzimporter_storable: whatever a parser hands out can be saved, switched off at worst. One entry that
+// cannot (a port of 70000, no protocol) is refused by the store, and the whole import with it.
+func fuzzimporter_storable(t *testing.T, eps ...model.Endpoint) {
+	t.Helper()
+	for i, e := range eps {
+		e.ID, e.Enabled = "x", false
+		if err := (&model.Profile{Endpoints: []model.Endpoint{e}}).ValidateStored(); err != nil {
+			t.Fatalf("entry %d cannot be stored: %v\n%+v", i, err, e)
+		}
+	}
+}
+
 func FuzzParse(f *testing.F) {
 	for _, s := range fuzzimporter_seeds() {
 		f.Add(s)
@@ -275,6 +287,7 @@ func FuzzParse(f *testing.F) {
 		if e.Protocol == "" {
 			t.Fatalf("Parse(%q): success but empty Protocol", in)
 		}
+		fuzzimporter_storable(t, *e)
 	})
 }
 
@@ -374,6 +387,7 @@ func FuzzParseSubscription(f *testing.F) {
 				t.Fatalf("ParseSubscription(%q): endpoint %d empty Protocol", in, i)
 			}
 		}
+		fuzzimporter_storable(t, eps...)
 	})
 }
 

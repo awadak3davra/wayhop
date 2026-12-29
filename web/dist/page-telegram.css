@@ -54,3 +54,7 @@
 .tg-alerts > summary { cursor:pointer; list-style-position:inside; }
 .tg-alerts > summary::marker { color:var(--ink-3); }
 .tg-status .btn { margin-left:auto; }
+.tg-actions-log { max-height: 220px; overflow-y: auto; }
+.tg-action { display: flex; gap: 10px; padding: 3px 0; font-size: 13px; }
+.tg-action > :first-child { flex: 0 0 7em; }
+.tg-action.err { color: var(--err); }

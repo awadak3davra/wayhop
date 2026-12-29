@@ -57,6 +57,15 @@ func (s *Server) handleHealthCheck(w http.ResponseWriter, r *http.Request) {
 // healthBattery runs every server-side check at once; the Diagnostics page and the Telegram bot's
 // /diag show the same rows.
 func (s *Server) healthBattery(parent context.Context) []healthRow {
+	// The cascade rows run their tunnel tests on their own budget (a 30-ping test can outlast the 15 s
+	// the rest share), beside the other checks.
+	cascade := make(chan []healthRow, 1)
+	go func() { cascade <- s.cascadeRows(parent) }()
+	return append(s.healthRows(parent), <-cascade...)
+}
+
+// healthRows is the battery without the carried tunnels' tests: within 15 seconds.
+func (s *Server) healthRows(parent context.Context) []healthRow {
 	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
 	defer cancel()
 	// The checks are independent + each fans out to remote probes, so run them
@@ -90,10 +99,6 @@ func (s *Server) healthBattery(parent context.Context) []healthRow {
 		func(ctx context.Context) healthRow { return s.diskSpaceCheck(ctx) },
 		func(ctx context.Context) healthRow { return s.firmwareCheck(ctx) },
 		func(ctx context.Context) healthRow { return s.subscriptionCheck(ctx) }}
-	// The cascade rows run their tunnel tests on their own budget (a 30-ping test can outlast the 15 s
-	// the rest share), beside the other checks.
-	cascade := make(chan []healthRow, 1)
-	go func() { cascade <- s.cascadeRows(parent) }()
 	rows := make([]healthRow, len(checks))
 	var wg sync.WaitGroup
 	for i, fn := range checks {
@@ -101,7 +106,7 @@ func (s *Server) healthBattery(parent context.Context) []healthRow {
 		go func(i int, fn func(context.Context) healthRow) { defer wg.Done(); rows[i] = titleFromResult(fn(ctx)) }(i, fn)
 	}
 	wg.Wait()
-	return append(append(rows, s.openPanelRows()...), <-cascade...)
+	return append(rows, s.openPanelRows()...)
 }
 
 // clockSkewCheck compares the router clock to a remote server's Date header.
@@ -650,7 +655,8 @@ func (s *Server) pbrKernelCheck(ctx context.Context) healthRow {
 		row.Status = "warn"
 		row.Summary = "kernel PBR (nftables) not available on this router"
 		row.Detail = "`nft` is absent, so " + mode + " mode can't install its kernel carve-outs."
-		row.Fix = "Switch routing mode to tun or mixed — those route entirely through the sing-box TUN and need no kernel plane."
+		// Not mixed: off KeeneticOS that is a proxy port, and the lists would stop for every device at home.
+		row.Fix = "Install nftables support, or use \"tun\" routing."
 		return row
 	}
 	if plan == nil {

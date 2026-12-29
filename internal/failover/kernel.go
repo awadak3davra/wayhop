@@ -47,9 +47,9 @@ type TableUnit struct {
 	Backup []string
 	Pick   string // selector only: the operator's pick (see DecideInput.Pick)
 	Cfg    Config
-	// LinkDown names the candidates whose kernel link is known to be down (missing or not UP). Such an
-	// incumbent is dead at once; any other incumbent gets the fall hysteresis (Cfg.FailCycles). nil = no
-	// link state known.
+	// LinkDown names the candidates whose kernel link is known to be down (missing or not UP). Such a
+	// candidate is dead at once; an incumbent dead for another reason gets the fall hysteresis
+	// (Cfg.FailCycles). nil = no link state known.
 	LinkDown map[string]bool
 	// NoData names the candidates that answer a handshake and carry no data (the caller downloaded
 	// through them). Each is dead at once, as with LinkDown, while another candidate works.
@@ -547,7 +547,7 @@ func (e *TableElector) statesLocked() []UnitState {
 }
 
 // HealthFor is the health a unit decides over, per candidate in order, with the measurement behind
-// each. A candidate with no link is dead; one whose probes did not run defers to fallback (the
+// each. A candidate with no link, or one that is down, is dead; one whose probes did not run defers to fallback (the
 // endpoint monitor, may be nil).
 func HealthFor(u TableUnit, probes map[ProbeKey]ProbeResult, fallback HealthSource, now int64) ([]MemberHealth, map[string]Measurement) {
 	out := make([]MemberHealth, 0, len(u.Candidates))
@@ -571,6 +571,15 @@ func HealthFor(u TableUnit, probes map[ProbeKey]ProbeResult, fallback HealthSour
 		h.ID = c
 		ms[c] = Measurement{Alive: h.Alive, ScoreMs: h.LatencyMs, MedianMs: h.LatencyMs, Source: "monitor", At: now}
 		out = append(out, h)
+	}
+	// Whatever was measured, or the monitor still says: nothing can be routed into a link that is down.
+	for i := range out {
+		if c := out[i].ID; u.LinkDown[c] {
+			out[i].Alive, out[i].Down = false, true
+			m := ms[c]
+			m.Alive = false
+			ms[c] = m
+		}
 	}
 	// The monitor's latency is a ping to the endpoint's own target, not a handshake to this unit's
 	// targets: compared against probe scores it let an unmeasured tunnel that answers ping but drops
@@ -763,15 +772,16 @@ func (e *TableElector) Tick(units []TableUnit, probes map[ProbeKey]ProbeResult, 
 	return out
 }
 
-// Reseed puts a member back into a unit's table that holds none, and returns the units it wrote. Run after
-// Tick, over the same units and routes.
+// Reseed puts a member back into a unit's table that holds none, and returns the units it wrote. After a
+// Tick it runs over the same units and routes.
 //
 // The kernel drops a table's route with its device (a tunnel restarted, an interface bounced), and Tick
 // writes only a member that answered its check address. While the check addresses are silent (a tunnel
 // into a private network, a router without DNS) nothing put the route back: the table stayed empty until
 // the next Apply, so the unit's traffic was blocked under a kill switch and left by the provider without
 // one. A list decides on its own cycle only, minutes apart, with the same gap even while its tunnels work.
-// An Apply seeds the table without asking anyone; this is that seed.
+// An Apply seeds the table without asking anyone; this is that seed. It may also run without a Tick, when a
+// device went down between two of them.
 //
 // The member that held the table comes first, then the operator's choice, then the order; one that worked
 // at its last measurement goes before one that did not. Only a member whose link is up is written. A list
@@ -786,7 +796,10 @@ func (e *TableElector) Reseed(units []TableUnit, routes TableRoutes, up func(ifa
 	for _, u := range units {
 		st := e.state[u.Key]
 		if st == nil {
-			continue // Tick has not seen it
+			if u.List != nil {
+				continue // Tick has not seen it: whether it keeps its table empty is not known
+			}
+			st = &UnitState{} // a group right after an Apply: no measurements, the order decides
 		}
 		if u.List != nil && st.List != nil && st.List.AllDown && u.List.OnAllDown != "keep" {
 			continue

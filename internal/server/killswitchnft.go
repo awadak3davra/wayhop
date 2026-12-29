@@ -70,8 +70,14 @@ start() {
 	# Only for a WayHop that will start at this boot. Stopped for good (service wayhop disable),
 	# removed, or its binary lost: nothing would route the lists the guard holds, so it stays out.
 	[ -x /usr/sbin/wayhop ] && [ -e /etc/rc.d/S95wayhop ] || return 0
-	[ -s /etc/wayhop/ks-guard.nft ] || return 0
-	nft -f /etc/wayhop/ks-guard.nft 2>&1 | logger -t wayhop-guard
+	# nft refuses a file a power cut damaged as a whole; its second copy stands in.
+	held=
+	for f in /etc/wayhop/ks-guard.nft /etc/wayhop/ks-guard.nft.good; do
+		[ -s "$f" ] || continue
+		said=$(nft -f "$f" 2>&1) && held=1 && break
+		echo "$f: $said" | logger -t wayhop-guard
+	done
+	[ -n "$held" ] || return 0
 	# The addresses kill-switched names were reached at. Its own transaction: a file that does not
 	# fit the guard is refused as a whole and the guard stands without it.
 	[ -s /etc/wayhop/ks-learned.nft ] && nft -f /etc/wayhop/ks-learned.nft 2>&1 | logger -t wayhop-guard
@@ -176,7 +182,7 @@ func (s *Server) syncBootGuardProgram(plan *pbr.Plan, program string) {
 	}
 	if program == "" {
 		s.ksLearn.Store(nil) // no guard, no sets to learn into
-		for _, p := range []string{ksBootGuardEnable, ksBootGuardInit, ksBootGuardFile, ksBootLearnedFile} {
+		for _, p := range []string{ksBootGuardEnable, ksBootGuardInit, ksBootGuardFile, ksBootGuardFile + safeCopyExt, ksBootLearnedFile} {
 			if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
 				log.Printf("kill switch: remove %s: %v", p, err)
 			}
@@ -186,6 +192,11 @@ func (s *Server) syncBootGuardProgram(plan *pbr.Plan, program string) {
 	if err := writeIfChanged(ksBootGuardFile, []byte(program), 0o600); err != nil {
 		log.Printf("kill switch: the boot copy of the guard was not written (the guard holds from WayHop's start, not from boot): %v", err)
 		return
+	}
+	if good := ksBootGuardFile + safeCopyExt; !roomForCopy(filepath.Dir(good), int64(len(program))) {
+		_ = os.Remove(good) // none rather than one with the addresses of another day
+	} else if err := writeIfChanged(good, []byte(program), 0o600); err != nil {
+		log.Printf("kill switch: no second copy of the guard: %v", err)
 	}
 	// The learned file must fit the guard it is loaded into: nft refuses a whole file for one set
 	// the table does not have.

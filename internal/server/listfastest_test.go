@@ -140,6 +140,7 @@ func TestAutoFastestTargets(t *testing.T) {
 		{model.RoutingList{ID: "x", Name: "Instagram"}, "instagram.com:443,facebook.com:443"},
 		{model.RoutingList{ID: "x", Manual: []string{"10.0.0.0/8", "203.0.113.0/24", "198.51.100.0/22", "1.1.1.1"}}, "198.51.100.1:443,203.0.113.1:443"},
 		{model.RoutingList{ID: "x", Manual: []string{"*.example.org", "example.net"}}, "example.org:443,example.net:443"},
+		{model.RoutingList{ID: "x", Manual: []string{"Пример.рф", "Example.net."}}, "xn--e1afmkfd.xn--p1ai:443,example.net:443"},
 	}
 	for _, c := range cases {
 		if got := strings.Join(autoFastestTargets(c.rl), ","); got != c.want {
@@ -228,7 +229,7 @@ func TestUpsertNormalizesOneCandidate(t *testing.T) {
 	}
 	p := s.store.Profile()
 	got := findList(&p, "new")
-	if got.Outbound != "nl4" || got.Fastest.Enabled {
+	if got.Outbound != "nl4" || got.Fastest != nil {
 		t.Fatalf("stored %+v / %+v", got, got.Fastest)
 	}
 }

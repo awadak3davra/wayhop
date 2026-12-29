@@ -41,3 +41,15 @@ func TestMemberHealth(t *testing.T) {
 		t.Errorf("direct = %+v, want always alive (WAN)", byID["direct"])
 	}
 }
+
+// Not alive has two reasons, and only one of them takes a list off its tunnel: judged dead, or nothing
+// known yet.
+func TestMemberHealthTellsDeadFromUnknown(t *testing.T) {
+	m := &Monitor{stats: map[string]*stat{"up": {state: Alive}, "dead": {state: Down}, "new": {state: Unknown}}}
+	got := m.MemberHealth([]string{"up", "dead", "new", "never", "direct"})
+	for i, want := range [][2]bool{{true, false}, {false, true}, {false, false}, {false, false}, {true, false}} {
+		if got[i].Alive != want[0] || got[i].Down != want[1] {
+			t.Errorf("%s: alive %v, down %v, want %v", got[i].ID, got[i].Alive, got[i].Down, want)
+		}
+	}
+}

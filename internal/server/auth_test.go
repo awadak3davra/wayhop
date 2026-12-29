@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"net/http"
@@ -151,7 +152,7 @@ func TestAuthFirstRunBlocksAuthorityAndPersistsOnlyArgon2Record(t *testing.T) {
 		strings.Contains(getConfig.Body.String(), stored.PasswordHash) {
 		t.Fatalf("config API exposed credential record: %d %s", getConfig.Code, getConfig.Body.String())
 	}
-	bundle, err := json.Marshal(s.buildSupportBundle())
+	bundle, err := json.Marshal(s.buildSupportBundle(context.Background(), nil))
 	if err != nil || bytes.Contains(bundle, []byte(stored.PasswordHash)) || bytes.Contains(bundle, []byte(authTestPassword)) {
 		t.Fatalf("support bundle exposed credentials: error=%v body=%s", err, bundle)
 	}

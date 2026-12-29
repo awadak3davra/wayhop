@@ -26,7 +26,7 @@ var sharedAsIs = []string{
 	"dns_auto_fastest.last_from", "dns_auto_fastest.last_to", "dns_auto_fastest.last_to_id", // resolver names
 	"more_subscriptions.id", "more_subscriptions.name", "more_subscriptions.user_agent", "more_subscriptions.include",
 	"more_subscriptions.exclude", "more_subscriptions.target_group",
-	"telegram.via", "telegram.alerts_off", "telegram.quiet_from", "telegram.quiet_to", "telegram.digest",
+	"telegram.via", "telegram.alerts_off", "telegram.control", "telegram.quiet_from", "telegram.quiet_to", "telegram.digest",
 	"telegram.chats.name", "telegram.chats.type", "telegram.chats.role", "telegram.chats.lang", "telegram.chats.alerts_off",
 	"telegram_bridge.cf_domain", "telegram_bridge.cf_worker_domain", // host names
 	"throughput.telegram_channel",                         // a public channel's page

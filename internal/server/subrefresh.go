@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"wayhop/internal/cidrfeed"
 	"wayhop/internal/config"
 	"wayhop/internal/generator"
 	"wayhop/internal/importer"
@@ -351,6 +352,9 @@ func (s *Server) refreshSub(ctx context.Context, id string) (added int, err erro
 	res.InfoN, res.Info, res.Filtered = split.infoN, split.info, split.filtered
 	perrs = split.errs
 	if len(parsed) == 0 && (split.infoN == 0 || len(perrs) > 0) {
+		if cidrfeed.LooksLikeHTML(resp.Header.Get("Content-Type"), b) {
+			return 0, errSubWebPage
+		}
 		if len(perrs) > 0 {
 			return 0, fmt.Errorf("subscription returned nothing usable: %d line(s) failed to parse, first: %s",
 				len(perrs), perrs[0])
@@ -459,7 +463,7 @@ func (s *Server) refreshSub(ctx context.Context, id string) (added int, err erro
 		case extended:
 			on := e
 			on.Enabled = true
-			if code, _ := s.gateEndpoint(ctx, on); code == 0 && model.EndpointParamProblem(&on) == "" {
+			if code, _ := s.gateEndpoint(ctx, on); code == 0 && importProblem(&on) == "" {
 				release[e.ID] = importer.ContentKey(e)
 			}
 		case generator.XHTTPNeedsExtended(&e, coreVer):
@@ -484,14 +488,14 @@ func (s *Server) refreshSub(ctx context.Context, id string) (added int, err erro
 		case http.StatusServiceUnavailable:
 			return 0, fmt.Errorf("capabilities are still unknown, so this refresh would be a guess")
 		default:
-			toAdd[i].Enabled = false
+			toAdd[i].Enabled, toAdd[i].Held = false, &model.Hold{}
 			if generator.XHTTPNeedsExtended(&toAdd[i], coreVer) {
 				toAdd[i].HoldXHTTP() // switched on by a refresh once the core is sing-box-extended
 			}
 			skip(toAdd[i].Name + ": stored disabled: " + msg)
 		}
 		// One the core cannot load at all would fail model.Validate and so every Apply.
-		if p := model.EndpointParamProblem(&toAdd[i]); toAdd[i].Enabled && p != "" {
+		if p := importProblem(&toAdd[i]); toAdd[i].Enabled && p != "" {
 			toAdd[i].Enabled = false
 			skip(toAdd[i].Name + ": stored disabled: " + p)
 		}
@@ -524,7 +528,7 @@ func (s *Server) refreshSub(ctx context.Context, id string) (added int, err erro
 			return 0, fmt.Errorf("capabilities are still unknown, so this refresh would be a guess")
 		}
 		if code == 0 {
-			if msg = model.EndpointParamProblem(&e); msg == "" {
+			if msg = importProblem(&e); msg == "" {
 				msg = model.RealityKeyProblem(&e)
 			}
 		}
@@ -696,7 +700,8 @@ func (s *Server) mergeSubscriptionWith(p *model.Profile, c config.Config, toAdd 
 	for i := range p.Endpoints {
 		e := &p.Endpoints[i]
 		if ck, ok := x.release[e.ID]; ok && e.XHTTPHeld && !e.Enabled && importer.ContentKey(*e) == ck {
-			e.Enabled, e.XHTTPHeld = true, false
+			e.Enabled = true
+			e.SettleHolds()
 			released = append(released, *e)
 			res.XHTTPReleased++
 			changed = true

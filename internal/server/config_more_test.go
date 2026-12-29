@@ -364,7 +364,7 @@ func TestConfigReset_PreservesReachability(t *testing.T) {
 	s.cfg.Listen = "192.168.50.1:8090"
 	s.cfg.Ports = config.Ports{UI: 8090, Clash: 9099, DNS: 5399, Mixed: 7899}
 	s.cfg.AllowedHosts = []string{"router.lan"}
-	s.cfg.RoutingMode = "fast"
+	s.cfg.RoutingMode, s.cfg.NativeFirewallZone = "fast", "vpn"
 
 	if w := opshandlers_post(s.handleConfigReset, "/api/config/reset", ""); w.Code != http.StatusOK {
 		t.Fatalf("reset = %d: %s", w.Code, w.Body.String())
@@ -383,6 +383,9 @@ func TestConfigReset_PreservesReachability(t *testing.T) {
 	}
 	if got.RoutingMode != "fast" {
 		t.Errorf("reset changed the routing mode: %q", got.RoutingMode)
+	}
+	if got.NativeFirewallZone != "vpn" {
+		t.Errorf("reset dropped the firewall zone the router's tunnels are in: %q", got.NativeFirewallZone)
 	}
 }
 

@@ -17,6 +17,7 @@ let nativeGone = {};
 // discoveredVpns: every tunnel the last discover saw (adopted or not), or null when it has not
 // answered. "Replace tunnel" reads it to say up front that there is nothing to replace with.
 let discoveredVpns = null;
+let discoverFailed = ""; // why the last look at the router's tunnels saw none of them, or not all
 
 // discoverTunnels reads /api/vpn/discover for the exits list. The server answers it by bringing the
 // adopted endpoints up to date with the router (a renamed tunnel's endpoint follows it, a deleted
@@ -25,9 +26,10 @@ let discoveredVpns = null;
 // new tunnel that took a deleted one's interface name is offered instead of hiding behind the old
 // record. Best-effort: absent CLI tools or an unreachable endpoint simply means there are none.
 async function discoverTunnels() {
-  nativeGone = {};
   try {
     const dv = (await api.get("/api/vpn/discover")) || {};
+    nativeGone = {}; // not before: a look that failed says nothing about a tunnel known to be gone
+    discoverFailed = dv.discover_error || "";
     tunnelTruthAt = Date.now(); // the health poll need not ask again for a while (C5-02)
     (dv.missing || []).forEach(m => { nativeGone[m.endpoint_id] = m; });
     discoveredVpns = dv.vpns || [];
@@ -36,7 +38,8 @@ async function discoverTunnels() {
       toast(t("Removed {0}: deleted on the router", removed.map(m => m.name || m.endpoint_id).join(", ")), "ok");
     }
     return { tunnels: (dv.vpns || []).filter(tn => !tn.adopted), error: dv.discover_error || "" };
-  } catch (_) {
+  } catch (e) {
+    discoverFailed = e.message;
     return { tunnels: [], error: "" };
   }
 }
@@ -106,7 +109,7 @@ function exitPanelFor(item) {
           // Adopting moves one row from "not an exit yet" to a real exit — a change to this list and
           // nothing else. route() would empty the page to a skeleton and re-fetch for it, which reads
           // as the whole panel reloading; rebuild just the list instead.
-          if (!await refreshConnectionsInPlace()) { await loadProfile(); route(); }
+          if (!await refreshConnectionsInPlace()) { await reread(); route(); }
           const ep = got && findEndpoint(got.id);
           toast(t("Added {0}", tn.name || tn.iface), "ok", ep && !ep.enabled ? { label: t("Turn it on"), onclick: async () => {
             await toggleEndpoint(ep);
@@ -150,8 +153,9 @@ function exitPanelFor(item) {
     panel.appendChild(el("div", { class: "insp-fix" },
       el("button", { class: "btn btn-sm", type: "button", onclick: async ev => {
         const b = ev.currentTarget; b.disabled = true;
-        if (!await refreshConnectionsInPlace()) { await loadProfile(); route(); }
-        toast(nativeGone[e.id] ? t("Still not running on the router") : t("{0} is running again", e.name || e.id), nativeGone[e.id] ? "err" : "ok");
+        if (!await refreshConnectionsInPlace()) route();
+        if (discoverFailed) toast(t("Could not read every tunnel from the router: {0}", discoverFailed), "err");
+        else toast(nativeGone[e.id] ? t("Still not running on the router") : t("{0} is running again", e.name || e.id), nativeGone[e.id] ? "err" : "ok");
       } }, t("Check again")),
       gone.deleted ? replaceTunnelButton(e) : null));
   } else if (gone) {
@@ -184,11 +188,12 @@ function exitPanelFor(item) {
       el("button", { class: "btn btn-sm", type: "button", style: "margin-top:6px", onclick: () => openUpdateFrom(e) }, t("Update from a file or link")));
     box._live = () => {
       const st = exitState(e.id), core = (state.health || {}).singbox || {};
-      box.hidden = st.kind !== "down" || !!st.fix || core.running === false && foGroupNeedsCore({ members: [e.id] }, 1);
+      box.hidden = st.kind !== "down" || !!st.fix || tunnelStopped(e.id) || core.running === false && foGroupNeedsCore({ members: [e.id] }, 1);
     };
     box._live();
     panel.appendChild(box);
   }
+  panel.appendChild(stoppedBlock(e));
 
   const deps = dependentsOf(e.id);
   const depBox = el("div", { class: "insp-deps" },
@@ -196,6 +201,18 @@ function exitPanelFor(item) {
   if (!deps.length) {
     depBox.appendChild(el("div", { class: "insp-deps-none" },
       t("No list uses this connection yet."), " ", connJustAdded === e.id ? "" : chooseSitesLink("")));
+    // The same offer once the card is closed, or when the other one dies while this one waits unused.
+    const box = el("div", { "data-live": "1", hidden: "", style: "margin-top:8px" });
+    let shown = null;
+    box._live = () => {
+      const old = !e.enabled || panel.querySelector(".conn-next [data-take]") ? null : deadBefore(e.id, [e.id]);
+      if ((old && old.id) === shown) return;
+      shown = old && old.id;
+      box.hidden = !old;
+      box.replaceChildren(...(old ? [el("div", { class: "hint", style: "margin-bottom:6px" }, takeText(old, e.id)), takeButton(old, e.id)] : []));
+    };
+    box._live();
+    depBox.appendChild(box);
   } else {
     deps.forEach(d => depBox.appendChild(el("div", { class: "insp-dep" + (d.weak ? " weak" : "") },
       el("span", { class: "insp-dep-i", "aria-hidden": "true" }, d.icon),
@@ -262,6 +279,41 @@ function exitPanelFor(item) {
     isExternal ? replaceTunnelButton(e) : null,
     el("button", { class: "btn btn-danger", "aria-label": t("Delete") + " " + (e.name || e.id), onclick: () => delEndpoint(e) }, t("Delete")))));
   return panel;
+}
+
+// tunnelStopped: the router has the tunnel WayHop made for this connection, and does not run it.
+const tunnelStopped = id => (healthMap[id] || {}).cause_id === "tunnel-stopped" && exitState(id).kind === "down";
+// stoppedBlock is under the fault of a connection that is down: that its sites open past it meanwhile, and
+// the button that starts a tunnel stopped on the router.
+function stoppedBlock(e) {
+  const box = el("div", { "data-live": "1", style: "margin-top:8px" });
+  let shown = null;
+  box._live = () => {
+    const past = exitState(e.id).kind === "down" && !!(failoverState.past || {})[e.id], stopped = tunnelStopped(e.id);
+    if (shown === past + "|" + stopped) return;
+    shown = past + "|" + stopped;
+    box.hidden = !past && !stopped;
+    box.replaceChildren(past ? el("div", { class: "hint field-warn", style: "margin-bottom:6px" }, t("What is sent through this connection goes through your provider now.")) : "",
+      stopped ? el("button", { class: "btn btn-sm btn-primary", type: "button", onclick: ev => startTunnel(e, ev.currentTarget) }, t("Start the tunnel")) : "");
+  };
+  box._live();
+  return box;
+}
+// What the daemon says of a tunnel that did not start (tunnelstart.go), beside the network service's codes.
+const TUNNEL_START_WHY = [L("the router gives no reason"), L("it is disabled in the router's network settings")];
+async function startTunnel(e, btn) {
+  btn.disabled = true;
+  btn.textContent = t("Starting…");
+  try {
+    await api.post("/api/endpoints/" + encodeURIComponent(e.id) + "/start", {});
+    // The tunnel shakes hands with its server on the first packet: the test sends it.
+    await testEndpoint(e);
+  } catch (err) {
+    const why = err.message || "";
+    toast(t("The tunnel did not start: {0}", TUNNEL_START_WHY.includes(why) ? t(why) : errSaid(why)), "err");
+  }
+  btn.disabled = false;
+  btn.textContent = t("Start the tunnel");
 }
 
 // exitTrafficBlock is what this connection carried in the last 5 minutes, hour and day, with the
@@ -386,7 +438,7 @@ function paintExitsList() {
 // Every row is in exactly one state chip, so the chips add up to All (wave 7): a connection checked for
 // the first time is "Not checked yet" and a router tunnel that is not a connection here is "Not used yet".
 // Those two show only while they hold a row (or are the chosen filter), so a settled list keeps three.
-const CONN_STATES = [["all", "All"], ["ok", "Working"], ["down", "Not working"], ["off", "Switched off by you"],
+const CONN_STATES = [["all", "All"], ["ok", "Working"], ["down", "Not working"], ["off", "Switched off"],
   ["checking", L("Not checked yet")], ["native", L("Not used yet")]];
 const CONN_STATES_OPTIONAL = new Set(["checking", "native"]);
 const connSel = new Set();
@@ -413,7 +465,7 @@ function connStateOf(item) {
   if (item.kind !== "exit") return "native";
   const e = item.ep, st = exitState(e.id);
   if (st.kind === "off") return "off";
-  if (nativeGone[e.id] || st.kind === "down") return "down";
+  if (nativeGone[e.id] || st.kind === "down" || st.kind === "silent") return "down";
   return st.kind === "ok" ? "ok" : "checking";
 }
 // connChipCounts counts the rows per chip. Every chip starts at 0 from CONN_STATES, so a chip is never
@@ -604,7 +656,7 @@ function connListControls(items, getPanel, onVisible) {
 // connAfterBatch reloads what a batch changed and clears the selection it acted on.
 async function connAfterBatch() {
   connSel.clear();
-  try { await loadProfile(); } catch (_) { /* the rebuild below reads it again */ }
+  await reread();
   if (!await refreshConnectionsInPlace()) route();
 }
 // connStopped says where a batch stopped and how far it got before that.
@@ -759,7 +811,7 @@ async function connBulkDelete(ids, run) {
     }
     let refErr = "";
     try { await restoreExitRefs(refsWithout(before, new Set(failed.keys()))); } catch (err) { refErr = err.message; }
-    await loadProfile(); route();
+    await reread(); route();
     const nm = s => s.name || s.id, back = mine.filter(s => !failed.has(s.id)).map(nm);
     if (failed.size || refErr) {
       toast(t("Could not undo everything for {0}: {1}", (failed.size ? mine.filter(s => failed.has(s.id)).map(nm) : back).join(", "),
@@ -831,7 +883,7 @@ async function connAddToGroup(gid, ids) {
   }
   try { await api.post("/api/groups", Object.assign({}, g, { members: had.concat(add) }), ifMatch(g)); }
   catch (err) { toast(err.message, "err"); return false; }
-  await loadProfile();
+  await reread();
   // Ticked connections the group already held were left out without a word: "1 connection added" for
   // two ticked read as one of them lost.
   const already = ids.filter(id => had.includes(id)).map(id => nameOf(id) || id);
@@ -844,7 +896,7 @@ async function connAddToGroup(gid, ids) {
     const cur = findGroup(gid);
     try { if (cur) await api.post("/api/groups", Object.assign({}, cur, { members: had }), ifMatch(cur)); }
     catch (err) { toast(err.message, "err"); }
-    await loadProfile();
+    await reread();
     if (!await refreshConnectionsInPlace()) route();
   } });
   return true;
@@ -882,7 +934,7 @@ function connPickGroup(ids, title) {
     const back = modal({ title, body,
       footer: el("div", { style: "display:flex;gap:10px;justify-content:flex-end" },
         el("button", { class: "btn", type: "button", onclick: () => done(null) }, t("Cancel")), ok) });
-    back.addEventListener("click", ev => { if (ev.target === back) done(null); });
+    back.onDismiss = () => done(null);
   });
 }
 
@@ -1049,7 +1101,7 @@ function askDependentsChoice(name, dependents, replacements, words) {
       body,
       footer: el("div", { style: "display:flex;gap:10px;justify-content:flex-end" }, cancel, okBtn),
     });
-    back.addEventListener("click", ev => { if (ev.target === back) done(null); });
+    back.onDismiss = () => done(null);
   });
 }
 
@@ -1064,6 +1116,108 @@ let connJustMany = null; // {ids, msg} when that was an import of several: the c
 const connCouldGroup = () => ((state.profile && state.profile.endpoints) || []).filter(e => e.enabled).length > 1;
 const chooseSitesLink = cls => el("a", { class: cls, href: "#routing" }, t("Choose sites"));
 let byedpiPresent = null; // whether the ByeDPI form last found its component installed (null: not checked)
+// connRouterCan: OpenWrt could run WireGuard itself, without sing-box, and Settings does not say so
+// (engine_plugin's router). routerRunsIt says so there: saved from here, a connection being added is not
+// left behind for another page. The zones are judged in internal/server/tunnelzone.go.
+// connWgLacksCore: here WireGuard is sing-box's to run, and there is none.
+let connRouterCan = false, connWgLacksCore = false;
+// wgReady brings what the router lacks to run WireGuard itself, on a yes (internal/server/nativewg.go), and
+// says whether it now can. The restart of the network service cuts this page off for a few seconds.
+const WG_FAILED = {
+  room: L("There is no room for it: WireGuard needs about 1 MB of the router's storage."),
+  install: L("WireGuard could not be installed. Check that the router has Internet access. If it has, its package source does not offer wireguard-tools for this firmware."),
+};
+async function wgReady(st) {
+  const add = st.wireguard_need === "install";
+  if (!await modalConfirm(add ? t("WayHop will install WireGuard (packages wireguard-tools and kmod-wireguard) from the router's package source and restart the network service. Every connection drops for a few seconds.")
+    : t("WireGuard is installed, but the router has not read it yet: for that its network service has to restart. Every connection drops for a few seconds."),
+  { title: t("Let the router itself run it") + "?", okLabel: add ? t("Install") : t("Restart the network service") })) return false;
+  let note = null;
+  try {
+    await api.post("/api/native/wireguard", {});
+    note = toast(add ? t("Installing WireGuard on the router. This takes up to a minute…") : t("The network service is restarting…"), "info", { keep: 4e5 });
+    for (let i = 0; i < 180; i++) {
+      await new Promise(r => setTimeout(r, 2000));
+      let now = null;
+      try { now = await api.get("/api/native/zones"); } catch (_) {} // the network is away
+      if (now && now.wireguard) return true;
+      if (now && !now.wireguard_busy) { toast(t(WG_FAILED[now.wireguard_failed] || L("The network service did not take WireGuard in. Reboot the router, then try again.")), "err"); return false; }
+    }
+    toast(t("The network service did not take WireGuard in. Reboot the router, then try again."), "err");
+  } catch (e) { toast(e.message, "err"); } finally { if (note) note.remove(); }
+  return false;
+}
+async function routerRunsIt() {
+  try {
+    const st = await api.get("/api/native/zones");
+    const fit = (st.zones || []).filter(z => z.fits).map(z => z.name), zone = fit.includes("wan") ? "wan" : fit[0];
+    if (!zone) {
+      toast(t("No firewall zone here fits: it has to be closed from outside, hide the home network (masquerading) and be open to it, as the standard zone wan is."), "err");
+      return false;
+    }
+    if (!st.wireguard && st.wireguard_need && !await wgReady(st)) return false;
+    const cfg = await api.get("/api/config");
+    await api.put("/api/config", Object.assign(cfg, { native_firewall_zone: zone }), { "If-Match": cfg.rev });
+    connRouterCan = connWgLacksCore = false;
+    toast(t("The router itself now runs WireGuard, in firewall zone {0}. Settings can change it back.", zone), "ok");
+    return true;
+  } catch (e) { toast(e.message, "err"); return false; }
+}
+// switchOnNow switches ep on unless the daemon did already, as it does with what waited for the router.
+async function switchOnNow(ep) {
+  await reread();
+  const e = findEndpoint(ep.id);
+  if (e && !e.enabled) await toggleEndpoint(e, null);
+}
+// letRouterRun is the button for it; then runs once it is saved.
+const letRouterRun = (cls, then) => el("button", { class: cls, type: "button", onclick: async ev => {
+  const b = ev.currentTarget; b.disabled = true;
+  if (await routerRunsIt()) await then(); else b.disabled = false;
+} }, t("Let the router itself run it"));
+// coreLack is the way out beside the daemon's refusal of a connection for want of sing-box: the router
+// itself where it could run it (letRouterRun in tunnelzone.go), else Components.
+const noCoreHere = msg => /engine\.singbox is unavailable: sing-box is not installed/.test(msg);
+const byRouter = msg => /Or let the router run it: /.test(msg);
+function coreLack(msg, ep) {
+  if (!noCoreHere(msg)) return null;
+  if (!byRouter(msg)) return { label: t("Install it on Components"), onclick: () => { location.hash = "#updater"; } };
+  return { label: t("Let the router itself run it"), onclick: async () => {
+    if (!await routerRunsIt()) return;
+    await switchOnNow(ep);
+    if (!await refreshConnectionsInPlace()) route();
+  } };
+}
+// deadBefore is the connection a just-added one most likely stands in for: the only one that is on, does
+// not work, and has something going through it that to (a connection or a group) can take over. The
+// provider's new file is added with "Add connection" more often than put into the old one, and then the
+// lists stayed on the dead tunnel.
+function deadBefore(to, ids) {
+  const dead = to && exitState(to).kind !== "down" ? ((state.profile && state.profile.endpoints) || []).filter(e => e.enabled && !ids.includes(e.id) && exitState(e.id).kind === "down") : [];
+  if (dead.length !== 1) return null;
+  const b = localDisableBlockers(dead[0].id);
+  return b.dependents.length && b.replacements.includes(to) ? dead[0] : null;
+}
+// takePlace moves what goes through old to to and switches old off, in one save.
+async function takePlace(old, to) {
+  const before = exitRefsSnapshot(old.id);
+  try {
+    await api.post("/api/endpoints/" + encodeURIComponent(old.id) + "?replace_with=" + encodeURIComponent(to), { enabled: false }, 0, "PATCH");
+  } catch (err) { toast(err.message, "err"); return false; }
+  rememberMemberships(old.id, before.groups);
+  connJustAdded = null;
+  await reread();
+  if (!await refreshConnectionsInPlace()) route();
+  toast(t("«{0}» is switched off. What went through it goes through «{1}» after “Review & Apply”.", takeName(old, to), nameOf(to) || to), "ok",
+    { label: t("Undo"), onclick: () => undoDisable(old.id, before) });
+  return true;
+}
+// Two connections of one name (the same server, added before names were told apart) are told by address.
+const takeName = (old, to) => old.name && old.name !== nameOf(to) ? old.name : old.server ? hostPort(old.server, old.port) : old.id;
+const takeText = (old, to) => t("«{0}» does not work, and your lists still go through it. One press moves them here.", takeName(old, to));
+const takeButton = (old, to) => el("button", { class: "btn btn-sm btn-primary", type: "button", "data-take": "1", onclick: async ev => {
+  const b = ev.currentTarget; b.disabled = true;
+  if (!await takePlace(old, to)) b.disabled = false;
+} }, t("Use it instead of «{0}»", takeName(old, to)));
 function connectionNextStep(ep) {
   const name = ep.name || ep.id;
   const many = connJustMany && connJustMany.ids.includes(ep.id) ? connJustMany : null, ids = many ? many.ids : [ep.id];
@@ -1074,7 +1228,8 @@ function connectionNextStep(ep) {
   // a member that needs the proxy core on a router without one (foGroupNeedsCore, as the group dialog).
   let st = exitState(ep.id), coreMissing = false;
   if (!st.fix && (state.health && state.health.singbox || {}).available === false
-    && typeof foGroupNeedsCore === "function" && foGroupNeedsCore({ members: ids }, 1)) {
+    && (typeof foGroupNeedsCore === "function" && foGroupNeedsCore({ members: ids }, 1)
+      || connWgLacksCore && ids.some(id => { const e = findEndpoint(id) || {}; return e.engine === "singbox" && e.protocol === "wireguard"; }))) {
     coreMissing = true;
     st = { reason: t("the proxy core (sing-box) is not installed"), fix: { label: t("Install sing-box"), href: "#updater", title: t("Install it on Components") } };
   }
@@ -1088,26 +1243,36 @@ function connectionNextStep(ep) {
       fix: { label: t("Install"), href: "#updater", title: t("Install it on Components") } };
   }
   const off = !st.fix && !many && !ep.enabled; // nothing is missing any more: it only has to be turned on
+  // Files imported into a group of their own are in one already.
+  const holds = ((state.profile && state.profile.groups) || []).find(x => ids.every(id => (x.members || []).includes(id)));
+  const to = many ? holds && holds.id : ep.id, old = st.fix || !ep.enabled ? null : deadBefore(to, ids);
   const card = el("div", { class: "conn-next", role: "status" },
     el("div", { class: "conn-next-t" }, many ? many.msg : t("Connection «{0}» added", name)),
     el("div", { class: "hint" }, broken ? t("Not working: {0}", st.reason)
       : off ? t("It is switched off. Turn it on, then choose which sites go through it.")
       : st.fix && !ep.enabled
-      ? t("Saved switched off: {0}. Install that first, then turn the connection on.", st.reason)
+      ? ep.held ? t("Saved switched off: {0}. Once that is installed, the connection goes on by itself.", st.reason)
+        : t("Saved switched off: {0}. Install that first, then turn the connection on.", st.reason)
       : st.fix ? t("Cannot run yet: {0}. Install that first, then choose which sites go through the VPN.", st.reason)
+      : old ? takeText(old, to)
       : many ? t("Next: choose which sites go through the VPN.") : t("Nothing goes through it yet. Next: choose which sites go through it.")));
   const acts = el("div", { class: "conn-next-acts" });
   const close = () => { connJustAdded = null; card.remove(); };
-  if (st.fix) acts.appendChild(el("a", { class: "btn btn-sm btn-primary", href: st.fix.href, title: st.fix.title || null }, st.fix.label));
+  const byItself = coreMissing && connRouterCan && !many && ep.protocol === "wireguard";
+  if (byItself) acts.appendChild(letRouterRun("btn btn-sm btn-primary", async () => {
+    await switchOnNow(ep);
+    if (!await refreshConnectionsInPlace()) route();
+  }));
+  if (st.fix) acts.appendChild(el("a", { class: byItself ? "btn btn-sm" : "btn btn-sm btn-primary", href: st.fix.href, title: st.fix.title || null }, st.fix.label));
   if (off) acts.appendChild(el("button", { class: "btn btn-sm btn-primary", type: "button", onclick: async ev => {
     const b = ev.currentTarget; b.disabled = true;
     await toggleEndpoint(ep, null); // says itself why it was refused
     if (!await refreshConnectionsInPlace()) route();
   } }, t("Turn on")));
-  acts.appendChild(chooseSitesLink(st.fix || off ? "btn btn-sm" : "btn btn-sm btn-primary"));
+  if (old) acts.appendChild(takeButton(old, to));
+  acts.appendChild(chooseSitesLink(st.fix || off || old ? "btn btn-sm" : "btn btn-sm btn-primary"));
   const second = "btn btn-sm";
-  // Files imported into a group of their own are in one already.
-  const grouped = ((state.profile && state.profile.groups) || []).some(x => ids.every(id => (x.members || []).includes(id)));
+  const grouped = !!holds || !!old; // taking the old one's place takes it in its groups too
   const g = grouped ? null : connGroupGuess(ep);
   if (g && ep.enabled) {
     acts.appendChild(el("button", { class: second, type: "button", onclick: async ev => {
@@ -1194,12 +1359,12 @@ async function replaceTunnel(e) {
     const back = modal({ title: t("Replace tunnel of {0}", name), body,
       footer: el("div", { style: "display:flex;justify-content:flex-end" },
         el("button", { class: "btn", onclick: () => done(null) }, t("Cancel"))) });
-    back.addEventListener("click", ev => { if (ev.target === back) done(null); });
+    back.onDismiss = () => done(null);
   });
   if (!picked) return;
   try {
     await api.post("/api/endpoints/" + encodeURIComponent(e.id) + "/replace-tunnel", { iface: picked.iface });
-    await loadProfile(); route();
+    await reread(); route();
     toast(t("{0} now uses {1}", name, picked.name || picked.iface), "ok");
   } catch (err) { toast(err.message, "err"); }
 }
@@ -1224,7 +1389,8 @@ function fileLabel(name) {
 
 // pickBar is the selection line under a list of data-subpick boxes (T2, A-08): a three-state "all", how many
 // are ticked, and go, which is off while none is. sync brings it up to date with the list.
-function pickBar(list, go) {
+// also runs with every change of the ticks.
+function pickBar(list, go, also) {
   const picks = () => $$("input[data-subpick]:not(:disabled)", list);
   const all = el("input", { type: "checkbox", "aria-label": t("Select all") });
   const count = el("span", { class: "hint" });
@@ -1234,6 +1400,7 @@ function pickBar(list, go) {
     all.indeterminate = n > 0 && n < b.length;
     count.textContent = t("{0} of {1} selected", n, b.length);
     if (n) go.removeAttribute("disabled"); else go.setAttribute("disabled", "true");
+    if (also) also();
   };
   all.addEventListener("change", () => { picks().forEach(c => { c.checked = all.checked; }); sync(); });
   return { node: el("div", { class: "sub-go", hidden: "" }, el("label", { class: "check sub-all" }, all, el("span", {}, t("All"))), count, go), sync };
@@ -1246,6 +1413,26 @@ function pickRow(e, i, sync, have, note) {
   cb.addEventListener("change", sync);
   return el("label", { class: "check" }, cb, el("span", { translate: "no" }, (e.name || e.id) + "  "), el("span", { class: "badge" }, e.protocol),
     e.server ? el("span", { class: "sub-host" }, hostPort(e.server, e.port)) : null, note || null);
+}
+
+// keptOff says which connections a save stored switched off, and why. The daemon names each with its reason
+// ("name (protocol): reason"); one reason, such as a missing sing-box, is said once for all it holds back.
+function keptOff(lines) {
+  const why = new Map();
+  for (const line of lines) {
+    const [, name, reason] = /^([\s\S]*?) \([\w-]+\): ([\s\S]*)$/.exec(line) || [line, line, ""];
+    why.set(reason, [...(why.get(reason) || []), name]);
+  }
+  const cores = [...why.keys()].filter(noCoreHere), router = cores.length > 0 && cores.every(byRouter);
+  const said = r => noCoreHere(r) ? router ? t("sing-box is not installed. Install it on Components or let the router itself run WireGuard: they switch on by themselves then.")
+      : t("sing-box is not installed. Install it on Components: they switch on by themselves then.")
+    : /^(?:this host cannot|XHTTP needs|protocol )/.test(r) ? t("This router cannot run them now: the details name what is missing.") : errSaid(r);
+  const node = el("span", { class: "err-human" },
+    el("span", {}, t("Saved switched off: {0}.", lines.length) + " "
+      + [...new Set([...why.keys()].map(said))].map(redactSecrets).join(" ")),
+    el("details", { class: "err-raw" }, el("summary", {}, t("Technical details")),
+      el("code", {}, redactSecrets([...why].map(([r, names]) => names.join(", ") + (r ? ": " + r : "")).join("\n")))));
+  return { node, action: router ? { label: t("Let the router itself run it"), onclick: async () => { if (await routerRunsIt() && !await refreshConnectionsInPlace()) route(); } } : cores.length ? { label: t("Install it on Components"), onclick: () => { location.hash = "#updater"; } } : null };
 }
 
 // bulkAdd saves the chosen connections, and a new group of them when one is asked for, in one save, and says
@@ -1262,7 +1449,7 @@ async function bulkAdd(chosen, group) {
     + (r.updated ? tn(", {0} updated|, {0} updated", r.updated) : "")
     + (r.unchanged ? tn(", {0} unchanged|, {0} unchanged", r.unchanged) : "")
     + (r.duplicates ? tn(", {0} duplicate skipped|, {0} duplicates skipped", r.duplicates) : "") + (r.errors && r.errors.length ? t(", {0} failed", r.errors.length) : "");
-  if (off.length) toast(t("disabled") + ": " + redactSecrets(off.join("; ")), "err");
+  if (off.length) { await errWords(); const k = keptOff(off); toast(k.node, "err", k.action); }
   if (r.notes && r.notes.length) toast(redactSecrets(r.notes.join("; ")), "info"); // e.g. an ECH config on a Reality link, not used
   r.ids = [...new Set(r.ids || chosen.map(x => x.id))].filter(Boolean);
   return r;
@@ -1285,24 +1472,36 @@ function importFilesView(files, done, alive) {
   const groupFields = el("div", { hidden: "", style: "margin-top:12px" }, el("div", { class: "field" }, el("label", {}, t("Group name")), name),
     el("div", { class: "field" }, el("label", {}, t("Type")), type));
   inGroup.addEventListener("change", () => { groupFields.hidden = !inGroup.checked; if (inGroup.checked) name.focus(); });
+  // A provider's .ovpn files ask for a login and do not hold it, one login for them all: it is asked for
+  // here once, as the form asks for it after one file. Added without it they never connected.
+  const noLogin = e => e.protocol === "openvpn" && e.params.auth_user_pass && !e.params.username;
+  const ticked = () => $$("input[data-subpick]:checked", list).map(c => found[+c.value]);
+  const user = el("input", { type: "text", autocomplete: "off" }), pass = el("input", { type: "password", autocomplete: "new-password" });
+  const loginBox = el("div", { hidden: "", style: "margin-top:12px" },
+    el("div", { class: "hint", style: "margin-bottom:8px" }, t("Some of these files sign in with a user name and password and do not hold them. Enter the ones from your provider: they go into each such connection.")),
+    el("div", { class: "field" }, el("label", {}, "Username"), user),
+    el("div", { class: "field" }, el("label", {}, "Password"), el("div", { class: "secret-row" }, pass, fReveal(pass, "Password"))));
   const go = el("button", { class: "btn btn-primary", type: "button", disabled: "true", onclick: async () => {
-    const chosen = $$("input[data-subpick]:checked", list).map(c => found[+c.value]);
-    if (!chosen.length || go.disabled) return;
-    if (inGroup.checked && !checkFields([[name, name.value.trim() ? "" : t("Name required")]])) return;
+    if (!ticked().length || go.disabled) return;
+    const login = { username: user.value.trim(), ...(pass.value && { password: pass.value }) };
+    if (!checkFields([[user, login.username || !ticked().some(noLogin) ? "" : t("Enter the user name from your provider: this profile signs in with it.")],
+      [name, name.value.trim() || !inGroup.checked ? "" : t("Name required")]])) return;
+    const chosen = ticked().map(e => noLogin(e) ? { ...e, params: { ...e.params, ...login } } : e);
     // As a new group starts in its own dialog (groupDialog); the daemon gives it its id and members.
     const group = inGroup.checked ? { name: name.value.trim(), type: type.value, interrupt_on_switch: type.value !== "selector",
       test: { url: "http://cp.cloudflare.com/generate_204", interval: 60, tolerance: 50 } } : null;
     go.disabled = true;
     try {
       const r = await bulkAdd(chosen, group);
-      if (group && !r.group) toast(t("The group was not created: none of these connections is switched on."), "err");
+      if (r.group_waits) toast(t("The group «{0}» appears once these connections are switched on.", group.name), "info");
+      else if (group && !r.group) toast(t("The group was not created: none of these connections is switched on."), "err");
       await done(r.summary + (r.group ? ". " + t("Created {0}", group.name) : ""), r.ids, r.added > 0);
     } catch (err) {
       go.disabled = false; // nothing was saved: the list stays for another try
       if (!fieldFromServer(err.message, [[/^A group named /, name]])) toast(redactSecrets(err.message), "err");
     }
   } }, t("Add selected"));
-  const bar = pickBar(list, go);
+  const bar = pickBar(list, go, () => { loginBox.hidden = !ticked().some(noLogin); });
   const groupBox = el("div", { hidden: "", style: "margin-top:12px" }, el("label", { class: "check" }, inGroup, el("span", {}, t("Put them into one group"))), groupFields);
   const fail = (f, err) => {
     // The daemon's own reason is in the importer's English: said as an import's error, the original under it.
@@ -1333,7 +1532,7 @@ function importFilesView(files, done, alive) {
     bar.node.hidden = groupBox.hidden = !found.length;
     bar.sync();
   })();
-  return el("div", {}, list, groupBox, bar.node, el("div", { style: "margin-top:12px" }, status, failed));
+  return el("div", {}, list, loginBox, groupBox, bar.node, el("div", { style: "margin-top:12px" }, status, failed));
 }
 
 // takeFiles lets files be dropped anywhere on node: left to itself the browser opens a dropped file in
@@ -1408,7 +1607,7 @@ function openUpdateFrom(e) {
       const cur = findEndpoint(e.id), snap = cur && cur._rev === pre.rev ? JSON.parse(JSON.stringify(cur)) : null;
       const saved = await api.post(path, { link: text }, { "If-Match": pre.rev });
       back.remove();
-      await loadProfile(); route();
+      await reread(); route();
       toast(t("Updated {0}", name), "ok", snap ? { label: t("Undo"), onclick: () => undoUpdate(snap, saved.rev) } : null);
     } catch (err) {
       toast(redactSecrets(err.message), "err");
@@ -1444,7 +1643,7 @@ async function undoUpdate(snap, rev) {
   let failed = "";
   try { await api.post("/api/endpoints", snap, { "If-Match": rev }); }
   catch (err) { failed = redactSecrets(err.message); }
-  await loadProfile(); route();
+  await reread(); route();
   if (failed) toast(t("Could not undo everything for {0}: {1}", name, failed), "err");
   else toast(t("{0} is back as it was", name), "ok");
 }
@@ -1485,7 +1684,7 @@ async function delEndpoint(e) {
     dependents: lines, dependentsTitle: direct.length ? t("Also uses it (you choose what happens to them next):") : t("Also uses it:") })) return;
   const base = "/api/endpoints/" + encodeURIComponent(e.id);
   const finish = async () => {
-    await loadProfile(); route();
+    await reread(); route();
     toast(t("{0} deleted", name), "ok", { label: t("Undo"), onclick: () => undoDelete(snap, before, at) });
   };
   try { await api.del(base); await finish(); return; }
@@ -1512,10 +1711,10 @@ async function undoDelete(snap, before, at) {
     await restoreExitRefs(before);
   } catch (err) {
     toast(t("Could not undo everything for {0}: {1}", name, err.message), "err");
-    await loadProfile(); route();
+    await reread(); route();
     return;
   }
-  await loadProfile(); route();
+  await reread(); route();
   toast(t("{0} is back as it was", name), "ok");
 }
 
@@ -1813,10 +2012,11 @@ function awgFieldRefused(msg, root) {
 // off: refused, the link had to be found and pasted a second time after the install.
 function gateAdd(btn, form, say) {
   form.onSupport(() => {
-    const s = form.support(), why = s.busy ? "" : form.supportError(), off = !s.busy && s.needsCore && !why;
+    const s = form.support(), why = s.busy ? "" : form.supportError(), off = !s.busy && s.needsCore && !why, other = off && s.other();
+    btn.className = "btn " + (other ? "btn-ghost" : "btn-primary"); // the one that makes it work is the one to press
     btn.disabled = s.busy || !!say && !!why;
     btn.textContent = s.busy ? t("Checking your router…") : off ? t("Save switched off") : t("Add");
-    if (say) say.replaceChildren(...(off ? [s.note] : !why ? [] : [why, " ",
+    if (say) say.replaceChildren(...(off ? [s.note, other] : !why ? [] : [why, " ",
       s.verified ? "" : el("button", { class: "btn btn-sm", type: "button", onclick: s.retry }, t("Retry"))]));
   });
 }
@@ -1841,7 +2041,7 @@ function openEditEndpoint(ep) {
     else if (!byedpi && needsServer(e) && (!e.server || !e.port)) return toast("Server and port required", "err");
     // Refused, nothing saved, if this connection was saved by anything else since it was loaded (QA-152).
     saving = true; if (btn) btn.disabled = true;
-    try { await api.post("/api/endpoints", e, ifMatch(ep)); back.remove(); await loadProfile(); route(); toast(t("Updated {0}", e.name || e.id), "ok"); afterFix("connection"); }
+    try { await api.post("/api/endpoints", e, ifMatch(ep)); back.remove(); await reread(); route(); toast(t("Updated {0}", e.name || e.id), "ok"); afterFix("connection"); }
     catch (err) { if (!(byedpi && byedpiStrategyRefused(err.message, form.el)) && !awgFieldRefused(err.message, form.el)) toast(redactSecrets(err.message), "err"); } // a validation error can echo a credential (e.g. a malformed TUIC uuid); redact like the paste/subscription paths
     finally { saving = false; if (btn) btn.disabled = false; }
   }
@@ -1871,6 +2071,9 @@ function masqueTexts() {
   ];
 }
 
+// A link a provider's page made for one app: its address cannot be read here.
+function appOnlyLink() { return t("This link is encrypted for one app. Ask your provider for the subscription address itself: it starts with https://."); }
+
 function friendlyImportError(raw, onRetry, onSubscription) {
   raw = String(raw == null ? "" : raw);
   const low = raw.toLowerCase();
@@ -1885,6 +2088,7 @@ function friendlyImportError(raw, onRetry, onSubscription) {
   // Two refusals the importer words itself; the generic "invalid" headline hid both under details.
   else if (low.includes("several links found")) msg = t("Several links found: paste one link, or add them all at once on the Subscription tab.");
   else if (low.includes("ipv6 address in brackets")) msg = t("Put the IPv6 address in square brackets, for example [2001:db8::1]:443.");
+  else if (low.includes("encrypted for one app")) msg = appOnlyLink();
   else if (web) msg = t("This is a web address, not a connection link. If your provider gave it as a subscription, add it on the Subscription tab.");
   else if (low.includes("unsupported scheme") || low.includes("unknown scheme") || (low.includes("unsupported") && low.includes("type"))) msg = t("This connection format is not supported.");
   else if (low.includes("decode") || low.includes("base64")) msg = t("The link could not be decoded.");
@@ -1969,7 +2173,7 @@ function openAddConnection() {
     connJustAdded = ids.length && isNew ? ids[0] : null;
     connJustMany = connJustAdded && ids.length > 1 ? { ids, msg } : null;
     if (ids.length && /^#connections\?/.test(location.hash)) history.replaceState(null, "", "#connections");
-    try { await loadProfile(); route(); } catch (e) { toast(e.message, "err"); return; }
+    await reread(); route();
     if (!connJustAdded && msg) toast(msg, "ok");
   };
 
@@ -1979,6 +2183,15 @@ function openAddConnection() {
   // uuid and its name, the connection count did not change, and the toast said "Added". The paste tab
   // grew a check for that; the manual tab kept posting blind and saying "Added" for a silent
   // overwrite. One helper now guards both, so the two tabs cannot drift apart again.
+  // A pasted WireGuard config has no name of its own and is called after its server: the second one from
+  // the same server read exactly like the first in the list and in every menu.
+  function freeName(e) {
+    const taken = n => ((state.profile && state.profile.endpoints) || []).some(x => x.id !== e.id && x.name === n);
+    if (!e.name || !taken(e.name)) return e;
+    let n = 2;
+    while (taken(e.name + " (" + n + ")")) n++;
+    return Object.assign(e, { name: e.name + " (" + n + ")" });
+  }
   async function confirmEndpointReplace(e) {
     let replacing = null;
     try {
@@ -2038,7 +2251,7 @@ function openAddConnection() {
           const missing = form.requiredChecks();
           if (missing.some(([, m]) => m)) { adv.open = true; checkFields(missing); return; } // open the fold so the marked field is in view
           const invalid = invalidFieldError(form); if (invalid) return refuse(invalid);
-          const e = form.collect(); if (needsServer(e) && (!e.server || !e.port)) return refuse("Server and port required");
+          const e = freeName(form.collect()); if (needsServer(e) && (!e.server || !e.port)) return refuse("Server and port required");
           const b = ev.currentTarget; if (b.disabled) return; b.disabled = true; // guard against double-submit firing two POSTs before done() removes the modal
           // The id is derived from protocol+server+port at import time, and POST /api/endpoints is an
           // UPSERT — so a second account on a host that already has one lands on the same id and
@@ -2057,13 +2270,16 @@ function openAddConnection() {
         const detProto = String(parsed.protocol || "?").toUpperCase();
         const detEng = parsed.engine && parsed.engine !== "singbox" ? parsed.engine : "";
         const where = parsed.server ? hostPort(parsed.server, parsed.port) : "";
+        // Most .ovpn files ask for a login and do not hold it; added without one it never connected.
+        const login = parsed.protocol === "openvpn" && parsed.params.auth_user_pass && !parsed.params.username;
         confirm.appendChild(el("div", { class: "toast info", style: "margin:0 0 12px" },
-          el("div", {}, detEng
+          el("div", {}, login ? t("Detected {0}. Fill in the user name and password from your provider, then add it.", detProto) : detEng
             ? t("Detected {0} · {1} engine. Add it, or open Advanced to check the details.", detProto, detEng)
             : t("Detected {0}. Add it, or open Advanced to check the details.", detProto)),
           (parsed.name || where) ? el("div", { class: "import-what" }, [parsed.name, where].filter(Boolean).join(" · ")) : null));
         confirm.appendChild(el("div", { style: "margin-bottom:12px" }, saveBtn, say));
         confirm.appendChild(adv);
+        if (login) { adv.open = true; form.el.querySelector("#f-user").focus(); }
         parseBtn.hidden = true; // parsed: Add is the one action (C3-13)
       } catch (e) {
         if (gen !== parseGen) return; // ...and a superseded parse must not replace a good form with ITS error
@@ -2187,6 +2403,12 @@ function openAddConnection() {
       el("option", { value: "new" }, t("A new subscription")));
     const targetField = el("div", { class: "field", hidden: true }, el("label", {}, t("Save the link as")), target);
     let subId = ""; // the subscription the last fetch was saved as
+    // Several servers of one provider are one way out to the person who bought it. Left apart they were 73 choices
+    // for the exit of a site, the first of them dead, and a group to build by hand on another page.
+    const asOne = el("input", { type: "checkbox" }), oneName = el("span", {});
+    let groupName = "";
+    const oneBox = el("label", { class: "check", hidden: "", style: "margin-top:12px" }, asOne,
+      el("span", {}, t("Use them as one connection"), el("small", { class: "hint", style: "display:block" }, oneName)));
     // The User-Agent and HWID shown are those of the chosen target: a stored HWID identifies this router to
     // its own provider and is never offered to another one, so "a new subscription" starts with none.
     const stored = {}; let uaTouched = false;
@@ -2222,23 +2444,42 @@ function openAddConnection() {
       if (!chosen.length) return toast("Nothing selected", "err");
       const b = ev.currentTarget; if (b.disabled) return; b.disabled = true; // guard against double-submit firing two bulk POSTs
       try {
-        const r = await bulkAdd(chosen);
-        await subImported(r.summary, r.ids);
+        const one = asOne.checked && chosen.length > 1 && groupName;
+        const r = await bulkAdd(chosen, one ? { name: groupName, type: "urltest", interrupt_on_switch: true } : null);
+        await subImported(r.summary, r.ids, r.group, r.group_waits && one);
       } catch (e) { b.disabled = false; toast(redactSecrets(e.message), "err"); }
     } }, "Add selected");
     // The selection line and the import button sit UNDER the list they act on (A-08).
-    const { node: goBar, sync: syncSel } = pickBar(list, importBtn);
+    const { node: goBar, sync: syncSel } = pickBar(list, importBtn, () => { oneBox.hidden = $$("input[data-subpick]:checked", list).length < 2; });
     // subImported replaces the tab with what to do next (A-08): the summary, the way to choosing the sites,
-    // "add them to a group" with the likely group preselected (where groups make sense), and the auto-update interval when the list came from a URL. The
+    // the group they are now (made), or "add them to a group" with the likely one preselected (where groups make sense), and the auto-update interval when the list came from a URL. The
     // page behind is brought up to date now; "Done" closes and opens the first imported connection.
-    async function subImported(summary, ids) {
+    async function subImported(summary, ids, made, waits) {
       try { await loadProfile(); await refreshConnectionsInPlace(); } catch (_) { /* Done reloads */ }
       const finish = () => done("", ids); // the summary is already on screen: no toast after it
       const steps = el("div", { class: "sub-done", role: "status" }, el("div", { class: "conn-next-t" }, summary),
         el("div", { class: "hint" }, t("Next: choose which sites go through the VPN.")));
       const groups = (state.profile && state.profile.groups) || [];
-      const grp = el("div", { class: "sub-step" }, el("div", {}, t("Add the imported connections to an exit group")));
-      if (groups.length) {
+      const grp = el("div", { class: "sub-step" }, el("div", {}, made ? t("They are one connection now, «{0}»: the fastest of them that works carries the traffic.", groupName)
+        : waits ? t("The group «{0}» appears once these connections are switched on.", waits) : t("Add the imported connections to an exit group")));
+      // Automation item c: the group is remembered for this subscription, so the servers later
+      // refreshes bring join it too (never a manual group: there the member is the operator's pick).
+      const joinLater = async (g, box) => {
+        if (!fetchedUrl || !g || g.type === "selector") return;
+        try {
+          await api.post("/api/subscription/target", { sub: subId, group: g.id });
+          const stop = el("button", { class: "btn btn-sm btn-ghost", type: "button", onclick: async () => {
+            stop.disabled = true;
+            try { await api.post("/api/subscription/target", { sub: subId, group: "" }); note.replaceChildren(t("New servers will not be added to a group.")); }
+            catch (err) { stop.disabled = false; toast(err.message, "err"); }
+          } }, t("Don't"));
+          const note = el("div", { class: "hint" }, t("New servers this subscription brings later join «{0}» too (Settings › Automation).", g.name || g.id), " ", stop);
+          box.appendChild(note);
+        } catch (_) { /* the import itself worked; Settings › Automation can set it */ }
+      };
+      if (made) await joinLater(findGroup(made), grp);
+      else if (waits) { /* said above */ }
+      else if (groups.length) {
         const first = ids.map(findEndpoint).find(Boolean);
         const guess = first ? connGroupGuess(first) : null;
         const sel = el("select", { class: "inp", "data-nodirty": "", "aria-label": t("Group") },
@@ -2249,20 +2490,7 @@ function openAddConnection() {
           if (await connAddToGroup(sel.value, ids)) {
             const g = findGroup(sel.value);
             row.replaceChildren(el("span", {}, t("Added to «{0}»", (g && (g.name || g.id)) || sel.value)));
-            // Automation item c: the group is remembered for this subscription, so the servers later
-            // refreshes bring join it too (never a manual group: there the member is the operator's pick).
-            if (fetchedUrl && g && g.type !== "selector") {
-              try {
-                await api.post("/api/subscription/target", { sub: subId, group: g.id });
-                const stop = el("button", { class: "btn btn-sm btn-ghost", type: "button", onclick: async () => {
-                  stop.disabled = true;
-                  try { await api.post("/api/subscription/target", { sub: subId, group: "" }); note.replaceChildren(t("New servers will not be added to a group.")); }
-                  catch (err) { stop.disabled = false; toast(err.message, "err"); }
-                } }, t("Don't"));
-                const note = el("div", { class: "hint" }, t("New servers this subscription brings later join «{0}» too (Settings › Automation).", g.name || g.id), " ", stop);
-                row.appendChild(note);
-              } catch (_) { /* the import itself worked; Settings › Automation can set it */ }
-            }
+            await joinLater(g, row);
             await refreshConnectionsInPlace();
           } else add.disabled = false;
         } }, t("Add to group"));
@@ -2272,7 +2500,7 @@ function openAddConnection() {
         grp.appendChild(el("div", { class: "sub-step-row" }, el("span", { class: "hint" }, t("There is no exit group yet.")),
           el("a", { class: "btn btn-sm", href: "#failover" }, t("Open Exit groups"))));
       }
-      if (groups.length || connCouldGroup()) steps.appendChild(grp);
+      if (made || waits || groups.length || connCouldGroup()) steps.appendChild(grp);
       if (fetchedUrl) {
         let info = null;
         try { info = await api.get("/api/subscription/info" + (subId ? "?sub=" + encodeURIComponent(subId) : "")); } catch (_) { /* the step is left out */ }
@@ -2283,7 +2511,7 @@ function openAddConnection() {
     }
     const fetchBtn = el("button", { class: "btn btn-primary", onclick: async (ev) => {
       const b = ev.currentTarget; if (b.disabled) return; b.disabled = true; // guard against a double-click firing two overlapping fetches that each clear `list` and reassign `found`, desyncing the checkbox indices
-      list.innerHTML = ""; importBtn.setAttribute("disabled", "true"); goBar.hidden = true;
+      list.innerHTML = ""; importBtn.setAttribute("disabled", "true"); goBar.hidden = oneBox.hidden = true;
       fetchedUrl = !!url.value.trim();
       // Nothing submitted is not the same answer as nothing found. With both fields empty this said
       // "No connections found." — a report on a search that never ran, in the same dialog whose Paste
@@ -2294,6 +2522,8 @@ function openAddConnection() {
         b.disabled = false;
         return;
       }
+      // The address itself in the box for the text it opens: it was reported as one bad line.
+      if (!fetchedUrl && /^\s*https?:\/\/\S+\s*$/i.test(ta.value)) { url.value = ta.value.trim(); ta.value = ""; fetchedUrl = true; }
       try {
         const body = { url: url.value.trim(), text: ta.value, user_agent: ua.value.trim(), ...hw.body() };
         // Always named: before the list of subscriptions arrives (or if it failed) a link is a new one,
@@ -2317,6 +2547,13 @@ function openAddConnection() {
         found.forEach((e, i) => list.appendChild(pickRow(e, i, syncSel)));
         if (r.errors && r.errors.length) list.appendChild(skippedLines(r.errors, tn("{0} line skipped|{0} lines skipped", r.errors.length)));
         if (r.notes && r.notes.length) list.appendChild(skippedLines(r.notes, tn("{0} note|{0} notes", r.notes.length))); // e.g. a Clash smux setting sing-box has no field for
+        // Ticked where there is no group yet; a router that has one keeps its order, and the step after the import asks.
+        const groups = (state.profile && state.profile.groups) || [], taken = groups.map(g => String(g.name || "").toLowerCase());
+        const base = [...String(r.name || t("Subscription")).trim()].slice(0, 40).join("");
+        groupName = base;
+        for (let n = 2; taken.includes(groupName.toLowerCase()); n++) groupName = base + " " + n;
+        oneName.textContent = t("WayHop sends the traffic through the fastest of them that works and moves to another when it fails. They become the group «{0}».", groupName);
+        asOne.checked = !groups.length;
         goBar.hidden = false;
         syncSel();
       } catch (e) {
@@ -2325,6 +2562,12 @@ function openAddConnection() {
         if (/^subscription url must be an http\(s\) URL|^bad url: /.test(e.message || "")) {
           fieldError(url, t("Enter the full subscription address: it starts with https:// and has no spaces."));
           url.focus();
+        } else if (/encrypted for one app/.test(e.message || "")) {
+          fieldError(url, appOnlyLink());
+          url.focus();
+        } else if (/answered with a web page/.test(e.message || "")) {
+          fieldError(url, t("This address opens a web page, not a list of servers. Open it in a browser, copy the subscription link there (a Copy button or an app's button) and paste it here."));
+          url.focus();
         } else list.appendChild(el("div", { class: "hint", style: "color:var(--err)" }, errNode(redactSecrets(e.message)))); // a raw fetch error in words, raw under details (U-A10)
         // A panel that refuses the request may want its User-Agent or device ID (HWID), which are in there.
         if (fetchedUrl && /\b40[0134]\b/.test(e.message || "")) adv.open = true;
@@ -2332,7 +2575,7 @@ function openAddConnection() {
       finally { b.disabled = false; b.classList.toggle("btn-primary", goBar.hidden); } // then "Add selected" is the one primary
     } }, t("Get the list"));
     const root = el("div", {}, el("div", { class: "field" }, el("label", {}, "Subscription URL"), url), targetField, adv,
-      el("div", { style: "display:flex;gap:10px" }, fetchBtn), list, goBar);
+      el("div", { style: "display:flex;gap:10px" }, fetchBtn), list, oneBox, goBar);
     return root;
   }
 
@@ -2491,7 +2734,7 @@ function needsServer(e) { return !(e.protocol === "hysteria2" && e.params && e.p
 // WayHop's AmneziaWG engine runs it instead, "" when a save switched on is refused. "engine" is the
 // daemon's own save check (engine_plugin in /api/native/capabilities, QA-133), not a second rule.
 function connectionProtocolSupport(proto, items, plugins) {
-  if (plugins && plugins[proto] && plugins[proto].core) return "engine"; // sing-box runs it on OpenWrt
+  if (plugins && plugins[proto] && plugins[proto].core) return plugins[proto].carried ? "engine" : ""; // sing-box runs it on OpenWrt
   if (connectionProtocolRequirementIDs(proto).every(id => items[id] && items[id].state === "supported")) return "native";
   return plugins && plugins[proto] && plugins[proto].carried ? "engine" : "";
 }
@@ -2501,7 +2744,7 @@ function connectionProtocolSupport(proto, items, plugins) {
 // run it either, why. The daemon's words are shown as sent, like a capability's detail.
 function enginePluginNote(offer) {
   if (!offer) return "";
-  if (offer.core) return t("Runs inside sing-box, not as an interface of the router's own.");
+  if (offer.core) return offer.carried ? t("Runs inside sing-box, not as an interface of the router's own.") : "";
   const sentence = s => s ? s.charAt(0).toUpperCase() + s.slice(1) + (/[.!?]$/.test(s) ? "" : ".") : "";
   if (!offer.carried) return sentence(offer.blocked || "");
   // KeeneticOS runs AmneziaWG itself; the plugin is for a router that has no such update.
@@ -2783,6 +3026,12 @@ function manualForm(ep, saved) {
   const portErr = el("span", { class: "hint", style: "color:var(--err);display:block;font-size:.82em" });
   serverInp.addEventListener("input", () => { serverErr.textContent = serverInp.value.trim() ? "" : t("required"); });
   portInp.addEventListener("input", () => { const v = parseInt(portInp.value, 10); portErr.textContent = (v >= 1 && v <= 65535) ? "" : t("1–65535"); });
+  serverInp.addEventListener("change", () => { // "vpn.example:8443" is a host and a port
+    const a = splitAddress(serverInp.value);
+    if (!a || !["", "http", "https"].includes(a.scheme) || a.path.length > 1) return;
+    serverInp.value = a.host;
+    if (a.port) { portInp.value = a.port; portInp.dispatchEvent(new Event("input", { bubbles: true })); }
+  });
   // Path to server: set in its own dialog; here only a read-only line (WireGuard / AmneziaWG only).
   const pathLine = ufPathField(ep);
   const pathSync = p => { if (pathLine) ufShow(pathLine, UF_CARRIED.includes(p)); };
@@ -2826,6 +3075,9 @@ function manualForm(ep, saved) {
     if (!item) return t("Support was not reported by this router.");
     return [item.detail, item.remedy].filter(Boolean).join(" ");
   }
+  // otherWay: the button beside "needs sing-box", where the router could run this connection without it.
+  const otherWay = () => needsCore && connRouterCan && protoSel.value === "wireguard"
+    ? el("div", { style: "margin-top:6px" }, letRouterRun("btn btn-sm btn-primary", loadProtocolCapabilities)) : "";
   function paintProtocolCapabilities(response, error) {
     const set = response && response.capability_set ? response.capability_set : response;
     const items = set && set.items;
@@ -2834,11 +3086,14 @@ function manualForm(ep, saved) {
     lastProtocolSet = verified ? response : null;
     protocolCapabilitiesVerified = verified;
     const plugins = (verified && response.engine_plugin) || {};
+    connRouterCan = !!(plugins.wireguard && plugins.wireguard.router);
+    connWgLacksCore = !!(plugins.wireguard && plugins.wireguard.core && !plugins.wireguard.carried);
+    const requirementsOf = proto => plugins[proto] && plugins[proto].core ? ["engine.singbox"] : connectionProtocolRequirementIDs(proto);
     // Lacking the core alone, a type can still be filled in: it is saved switched off (gateAdd).
     const core = verified && items["engine.singbox"];
     const coreBroken = !!core && core.state !== "unknown" && core.reason_code === "BINARY_NOT_RUNNABLE"; // it is there and cannot start
     const coreGone = proto => !!core && core.state !== "supported" && (core.reason_code === "MISSING_BINARY" || coreBroken) && proto !== "olcrtc" &&
-      connectionProtocolRequirementIDs(proto).includes("engine.singbox") && !connectionProtocolSupport(proto, items, plugins);
+      requirementsOf(proto).includes("engine.singbox") && !connectionProtocolSupport(proto, items, plugins);
     let enabledCount = 0;
     [...protoSel.options].forEach(option => {
       const supported = verified && ((demo && option.value !== "olcrtc") ||
@@ -2856,7 +3111,7 @@ function manualForm(ep, saved) {
     protoSel.disabled = !verified || enabledCount === 0;
     protoSel.dataset.capabilityReady = verified ? "true" : "false";
     const selected = protoSel.selectedOptions[0];
-    const requirements = connectionProtocolRequirementIDs(protoSel.value);
+    const requirements = requirementsOf(protoSel.value);
     const failed = verified ? requirements.map(id => items[id]).find(item => !item || item.state !== "supported") : null;
     protoSupportText.classList.remove("field-warn");
     needsCore = !demo && coreGone(protoSel.value);
@@ -2871,8 +3126,9 @@ function manualForm(ep, saved) {
       // "Retained" is said of a stored connection only: a link that was just pasted is not saved.
       protoSupportText.textContent = needsCore && coreBroken ? t("sing-box is installed, but it does not start on this router, so {0} cannot run. Save it switched off; Components says why.", protoSel.value.toUpperCase())
         : saved ? t("This saved or imported type is retained but cannot be activated on this router. ") + why
-        : needsCore ? t("{0} needs sing-box, which is not installed. The connection is saved switched off: install sing-box, then turn it on.", protoSel.value.toUpperCase())
+        : needsCore ? t("{0} needs sing-box, which is not installed. The connection is saved switched off and goes on by itself once sing-box is installed.", protoSel.value.toUpperCase())
           : t("This router cannot run {0}: {1}", protoSel.value, why);
+      protoSupportText.append(otherWay());
       protoRetry.style.display = "none";
     } else if (connectionProtocolSupport(protoSel.value, items, plugins) === "engine") {
       protoSupportText.textContent = enginePluginNote(plugins[protoSel.value]);
@@ -2924,6 +3180,8 @@ function manualForm(ep, saved) {
     const proto = g("f-proto");
     const out = { id: ep.id || "", name: g("f-name"), protocol: proto, engine: proto === "amneziawg" ? "amneziawg" : proto === "olcrtc" ? "olcrtc" : "singbox", server: g("f-server"), port: parseInt(g("f-port"), 10) || (proto === "openconnect" ? 443 : proto === "ssh" ? 22 : 0), enabled: ep.enabled !== false && !needsCore, params: {} };
     if (!out.id) out.id = (proto + "-" + out.server + "-" + out.port).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+    // Off only for what this router lacks: the daemon switches it on once that is there.
+    if (needsCore && ep.enabled !== false || ep.xhttp_held) out.held = {};
     const p = out.params;
     if (["vless", "vmess", "tuic"].includes(proto)) p.uuid = g("f-uuid");
     if (proto === "vless" && g("f-flow")) p.flow = g("f-flow");
@@ -3179,6 +3437,8 @@ function manualForm(ep, saved) {
     // Pushed whatever the TLS type, so switching away from Reality clears the mark it left.
     if (q("f-pbk")) out.push([q("f-pbk"), v("f-sec") === "reality" && !v("f-pbk") ? t("Enter the Reality public key from your provider.") : ""]);
     if (["vless", "vmess", "tuic"].includes(proto) && q("f-uuid")) out.push([q("f-uuid"), v("f-uuid") ? "" : t("Enter the UUID from your provider.")]);
+    // One saved without it before is left to edit as it is.
+    if (proto === "openvpn" && q("f-user")) out.push([q("f-user"), P.auth_user_pass && !v("f-user") && (!saved || P.username) ? t("Enter the user name from your provider: this profile signs in with it.") : ""]);
     // An SSH exit with neither a password nor a key was refused at Add in the daemon's English
     // ("missing required password or private_key").
     if (proto === "ssh" && q("f-password")) out.push([q("f-password"), v("f-password") || v("f-ssh-key") ? "" : t("Enter the password or paste the private key.")]);
@@ -3190,7 +3450,7 @@ function manualForm(ep, saved) {
     return out;
   }
   return { el: wrap, collect, supportError, requiredChecks,
-    support: () => ({ busy: protocolCheckBusy, verified: protocolCapabilitiesVerified, needsCore, note: protoSupportText.textContent, retry: loadProtocolCapabilities }),
+    support: () => ({ busy: protocolCheckBusy, verified: protocolCapabilitiesVerified, needsCore, note: protoSupportText.firstChild ? protoSupportText.firstChild.textContent : "", other: otherWay, retry: loadProtocolCapabilities }),
     onSupport: fn => { onSupport = fn; fn(); } };
 }
 
@@ -3834,7 +4094,7 @@ async function openPathEditor(e) {
       await api.post("/api/endpoints", out, ifMatch(e));
       back.remove();
       ufLiveForget();
-      if (!await refreshConnectionsInPlace()) { await loadProfile(); route(); }
+      if (!await refreshConnectionsInPlace()) { await reread(); route(); }
       toast(t("Path saved for {0}", short), "ok");
     } catch (err) {
       saveBtn.disabled = false;

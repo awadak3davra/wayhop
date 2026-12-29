@@ -237,9 +237,13 @@ func (s *Server) keepDNSForward(prev *nativedns.OpenWrtForward) (*nativedns.Open
 }
 
 // removeDNSForward sets dnsmasq's forward to WayHop's resolver aside when it is in force.
-func (s *Server) removeDNSForward(_ context.Context) error {
+func (s *Server) removeDNSForward(ctx context.Context) error {
 	if !s.dnsForwardHere() {
 		return nil
+	}
+	// WayHop's own forward goes with its resolver and comes back by itself (routerdns.go).
+	if err := s.dropRouterDNS(ctx); err != nil {
+		return err
 	}
 	dhcp, err := s.dnsRunner()("uci", "show", "dhcp")
 	if errors.Is(err, exec.ErrNotFound) {

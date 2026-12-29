@@ -226,6 +226,13 @@ func TestFeedOnlyDelta_noKernel(t *testing.T) {
 	if why := feedOnlyDelta(old, &next); why != feedHoldMigrate {
 		t.Errorf("migration: %q", why)
 	}
+	// Without sing-box there is nothing to restart, whatever its config would say.
+	noCore, noCoreNext := *coreOnly, *coreOnly
+	noCore.Core.Action, noCoreNext.Core.Action = ExecutionEnsureAbsent, ExecutionEnsureAbsent
+	noCoreNext.Core.Config = []byte(`{"log":{"level":"debug"}}`)
+	if why := feedOnlyDelta(&noCore, &noCoreNext); why != "" {
+		t.Errorf("a config nobody runs: %q", why)
+	}
 	// After that one Apply both sides carry files: a config change is the generic restart again.
 	changed := next
 	changed.Core.Config = []byte(`{"log":{"level":"debug"}}`)
@@ -732,18 +739,25 @@ func TestCoreRestartsToDatapath(t *testing.T) {
 			{Subsystem: changeset.SubRouting, Restarts: changeset.RestartsCore},
 			{Subsystem: changeset.SubConnections, Restarts: changeset.RestartsCore},
 			{Subsystem: changeset.SubNativeVPN, Restarts: changeset.RestartsTunnel},
+			{Subsystem: changeset.SubDNS, Restarts: changeset.RestartsCore},
 		}
 	}
 	noCore := &appliedRevision{Materialization: *applytest_materialization(ExecutionEnsureAbsent, ExecutionEnsurePresent, ExecutionEnsureAbsent, true)}
+	needsCore, free := func() bool { return false }, func() bool { return true }
 	c := mk()
-	coreRestartsToDatapath(c, noCore)
-	if c[0].Restarts != changeset.RestartsDatapath || c[1].Restarts != changeset.RestartsCore || c[2].Restarts != changeset.RestartsTunnel {
-		t.Errorf("no core: %+v", c)
+	coreRestartsToDatapath(c, noCore, needsCore)
+	if c[0].Restarts != changeset.RestartsDatapath || c[1].Restarts != changeset.RestartsCore || c[2].Restarts != changeset.RestartsTunnel || c[3].Restarts != changeset.RestartsCore {
+		t.Errorf("no core, and the saved state starts one: %+v", c)
+	}
+	c = mk()
+	coreRestartsToDatapath(c, noCore, free)
+	if c[0].Restarts != changeset.RestartsDatapath || c[1].Restarts != changeset.RestartsTunnel || c[2].Restarts != changeset.RestartsTunnel || c[3].Restarts != changeset.RestartsDatapath {
+		t.Errorf("no core before or after, yet the core is named: %+v", c)
 	}
 	withCore := &appliedRevision{Materialization: *applytest_materialization(ExecutionEnsurePresent, ExecutionEnsurePresent, ExecutionEnsureAbsent, true)}
 	c = mk()
-	coreRestartsToDatapath(c, withCore)
-	if c[0].Restarts != changeset.RestartsCore {
+	coreRestartsToDatapath(c, withCore, free)
+	if c[0].Restarts != changeset.RestartsCore || c[1].Restarts != changeset.RestartsCore {
 		t.Errorf("with a core the list change still restarts it: %+v", c[0])
 	}
 }
@@ -753,7 +767,7 @@ func TestFeedRowsRestartNothingWithoutCore(t *testing.T) {
 	c := []changeset.Change{{Subsystem: changeset.SubRouting, Source: "external", Restarts: changeset.RestartsCore,
 		RequiresServiceRestart: true, MayInterrupt: true}}
 	noCore := &appliedRevision{Materialization: *applytest_materialization(ExecutionEnsureAbsent, ExecutionEnsurePresent, ExecutionEnsureAbsent, true)}
-	coreRestartsToDatapath(c, noCore)
+	coreRestartsToDatapath(c, noCore, func() bool { t.Error("asked about the core for a feed row"); return false })
 	if c[0].Restarts != "" || c[0].RequiresServiceRestart || c[0].MayInterrupt {
 		t.Fatalf("feed row %+v", c[0])
 	}

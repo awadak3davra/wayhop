@@ -94,14 +94,14 @@ type apiTokenView struct {
 }
 
 func (s *Server) apiTokenViews() []apiTokenView {
-	tokens := s.auth.credentials().Tokens
+	tokens, now := s.auth.credentials().Tokens, s.auth.now()
 	s.auth.mu.Lock()
 	defer s.auth.mu.Unlock()
 	out := make([]apiTokenView, 0, len(tokens))
 	for _, t := range tokens {
 		v := apiTokenView{ID: t.ID, Name: t.Name, Scope: t.Scope, Created: t.Created}
 		if at, ok := s.auth.tokenUsed[t.ID]; ok {
-			v.LastUsed = at.Unix()
+			v.LastUsed = now.Add(-now.Sub(at)).Unix() // not at.Unix(): the clock may have been set since
 		}
 		out = append(out, v)
 	}
@@ -159,7 +159,7 @@ func (s *Server) handleTokenCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	creds := s.auth.credentials()
-	ok := verifyPasswordRecord(req.Password, creds.PasswordHash)
+	ok := verifyPasswordRecord(typedPassword(req.Password), creds.PasswordHash)
 	s.auth.recordLogin(ip, ok)
 	if !ok {
 		writeAuthError(w, http.StatusUnauthorized, AuthCodeInvalidCredential, "the current password is not correct")
@@ -180,7 +180,7 @@ func (s *Server) handleTokenCreate(w http.ResponseWriter, r *http.Request) {
 	next := creds
 	next.Tokens = append(append([]config.APIToken(nil), creds.Tokens...), t) // copy: snapshots share the old slice
 	if err := s.auth.save(next); err != nil {
-		writeAuthError(w, http.StatusServiceUnavailable, AuthCodeUnavailable, "the token could not be saved")
+		writeAuthError(w, http.StatusServiceUnavailable, AuthCodeUnavailable, "the token could not be saved: "+saveCause(err))
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{
@@ -214,7 +214,7 @@ func (s *Server) handleTokenDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	creds.Tokens = kept
 	if err := s.auth.save(creds); err != nil {
-		writeAuthError(w, http.StatusServiceUnavailable, AuthCodeUnavailable, "the change could not be saved")
+		writeAuthError(w, http.StatusServiceUnavailable, AuthCodeUnavailable, "the change could not be saved: "+saveCause(err))
 		return
 	}
 	s.auth.mu.Lock()

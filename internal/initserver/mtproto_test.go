@@ -16,7 +16,7 @@ func TestScriptMTProto(t *testing.T) {
 		`sha256sum -c -`, "refusing it",
 		"[ -f /etc/telemt/wr-secret ] ||",
 		"port = " + mtprotoPort, `tls_domain = "` + mtprotoCover + `"`, "tls = true", "enabled = false",
-		"User=telemt", "systemctl is-active --quiet telemt",
+		"User=telemt", "wr_steady telemt || {",
 		"WR_PROTO=mtproto", ShareLinkMarker + "tg://proxy?server=$PUBLIC_IP&port=" + mtprotoPort + "&secret=ee${TMSEC}${TMHEX}",
 	} {
 		if !strings.Contains(s, want) {

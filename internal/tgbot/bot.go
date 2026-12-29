@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"wayhop/internal/config"
@@ -83,6 +84,13 @@ type Bot struct {
 	watch    *watcher
 	asks     asks
 	confirms confirms
+	acts     acts
+	pins     pins
+	reading  sync.Mutex   // one file at a time, see oneRead
+	reads    atomic.Int32 // files waiting for it
+	tokens   tokenWatch
+	skipDNS  skips
+	doctorMu sync.Mutex // one look into a site at a time
 	menus    menus      // touched only by menuLoop
 	diagMu   sync.Mutex // one Diagnostics run at a time
 	// lateTold is when each chat was last told a message came too late (see late).
@@ -268,6 +276,7 @@ func (b *Bot) Run(ctx context.Context) {
 			wait := bo.next()
 			switch {
 			case IsConflict(err):
+				b.noteConflict()
 				b.setState(StateConflict, "another program is reading this bot's updates (the same token is used elsewhere)")
 				wait = 30 * time.Second
 			case IsUnauthorized(err):
@@ -406,12 +415,12 @@ func commandMenu(lang string) []Command { return chatMenu(lang, roleViewer) }
 // chats share all slots but one, and an update from a group that finds its share taken is dropped
 // instead of waited for; a private chat always has a slot no group can hold.
 func (b *Bot) dispatch(ctx context.Context, u Update) {
+	b.pins.key(u.CallbackQuery, b.now()) // in the order the digits were pressed: the workers keep none
 	group := false
 	// A Keep or Roll back press is never dropped: Telegram does not send a press again, and the test
-	// Apply it answers rolls back by itself when its window ends. It waits for a slot like a private
-	// chat's update. Only from a chat that may decide: every other group is refused the press, and a
-	// member sending forged ones in a loop took all the slots, the owner's among them.
-	if chat, ok := updateChat(u); ok && chat < 0 && !(isDecision(u) && b.isOwner(chat)) {
+	// Apply it answers rolls back by itself when its window ends. Only an owner's private chat may
+	// decide, and a private chat's update waits for a slot instead.
+	if chat, ok := updateChat(u); ok && chat < 0 {
 		select {
 		case b.groupSem <- struct{}{}:
 			group = true
@@ -493,17 +502,6 @@ func (b *Bot) handle(ctx context.Context, u Update) {
 	}
 }
 
-func (b *Bot) isOwner(chat int64) bool {
-	rec, ok := b.chatRecord(chat)
-	return ok && rec.Role == roleOwner
-}
-
-// isDecision reports whether u is a press of Keep or Roll back on a test Apply's prompt.
-func isDecision(u Update) bool {
-	q := u.CallbackQuery
-	return q != nil && (strings.HasPrefix(q.Data, cbKeep) || strings.HasPrefix(q.Data, cbRollbackOld))
-}
-
 // updateChat is the chat an update came from; Telegram gives groups, supergroups and channels
 // negative ids and private chats positive ones.
 func updateChat(u Update) (int64, bool) {
@@ -542,6 +540,11 @@ func (b *Bot) pairedChat(chat Chat) (config.TelegramChat, bool) {
 		}
 		rec.Type, rec.Role = "channel", roleAlerts
 	}
+	if ok && rec.ID < 0 && rec.Role == roleOwner {
+		// The panel refuses this; a config.json edited by hand can still say it. A group's members are
+		// not its owner.
+		rec.Role = roleViewer
+	}
 	return rec, ok
 }
 
@@ -551,6 +554,9 @@ func (b *Bot) pairedChat(chat Chat) (config.TelegramChat, bool) {
 // every alert, for any subscriber to press. Saved once: afterwards the record says channel. The
 // menu goes back as the panel's role change takes it (StaleMenus).
 func (b *Bot) recordChannel(rec config.TelegramChat) {
+	if rec.ID > 0 {
+		return // a person's chat, whatever the message says
+	}
 	err := b.st.UpdateTelegram(func(t *config.Telegram) error {
 		for i := range t.Chats {
 			c := &t.Chats[i]
@@ -587,6 +593,7 @@ func (b *Bot) view(lang string) view {
 func (b *Bot) chatView(lang string, rec config.TelegramChat) view {
 	v := b.view(lang)
 	v.role, v.muted = rec.Role, b.out.mutedUntil(rec.ID, v.now)
+	v.config = b.refusal(rec, rec.ID) == ""
 	return v
 }
 
@@ -616,7 +623,7 @@ func (b *Bot) onMessage(ctx context.Context, m *Message) {
 		b.migrate(m.MigrateFromChatID, m.Chat.ID)
 		return
 	}
-	if m.Text == "" {
+	if m.Text == "" && !m.carries() {
 		return
 	}
 	if m.Date > 0 {
@@ -625,6 +632,16 @@ func (b *Bot) onMessage(ctx context.Context, m *Message) {
 			ref = b.now()
 		}
 		if ref.Sub(time.Unix(m.Date, 0)) > staleCommand {
+			// A file with keys is read however late it comes: reading changes nothing without a yes, and
+			// left alone it would stay in the chat.
+			if rec, ok := b.pairedChat(m.Chat); ok && (m.carries() || holdsConfig(m.Text) || loneURL(m.Text) != nil) {
+				if cmd, arg, _ := parseCommand(m.Text, b.Me().Username); cmd != "" {
+					m.Text = arg
+				}
+				if b.intake(ctx, b.chatView(b.langOf(rec, m.From), rec), rec, m) {
+					return
+				}
+			}
 			b.late(ctx, m)
 			return
 		}
@@ -657,10 +674,24 @@ func (b *Bot) onMessage(ctx context.Context, m *Message) {
 	lang := b.langOf(rec, m.From)
 	v := b.chatView(lang, rec)
 	if cmd == "" && rec.Role != roleAlerts {
+		if b.intake(ctx, v, rec, m) {
+			return
+		}
+		who := actorOfMessage(m)
+		if private && v.config && b.answered(ctx, v, who, arg) {
+			return
+		}
 		// A plain message answers the question the bot asked, and in a private chat a bare site
 		// name is a question in itself: "youtube.com" means "where does youtube.com go?".
-		if b.asks.take(m.Chat.ID, b.now()) == "route" || (private && looksLikeHost(arg)) {
+		switch asked := b.asks.take(m.Chat.ID, b.now()); {
+		case asked == "fix":
+			b.doctor(ctx, v, who, arg, nil)
+			return
+		case asked == "route" || private && looksLikeHost(arg):
 			b.route(ctx, v, m.Chat.ID, arg, nil)
+			return
+		}
+		if private && b.understand(ctx, v, who, arg) {
 			return
 		}
 	}
@@ -703,8 +734,8 @@ func (b *Bot) onMessage(ctx context.Context, m *Message) {
 		if m.From != nil {
 			from = m.From.ID
 		}
-		if !b.maySet(rec, from) {
-			b.reply(ctx, m.Chat.ID, T(lang, "grp.owner"), nil)
+		if why := b.muteRefusal(rec, from); why != "" {
+			b.reply(ctx, m.Chat.ID, T(lang, why), nil)
 			return
 		}
 		if cmd == "unmute" {
@@ -712,7 +743,7 @@ func (b *Bot) onMessage(ctx context.Context, m *Message) {
 		}
 		b.setMute(ctx, rec, lang, arg, nil)
 	default:
-		if !b.toolCommand(ctx, v, rec, cmd, arg) && !b.maintCommand(ctx, v, rec, cmd) {
+		if !b.toolCommand(ctx, v, rec, cmd, arg) && !b.maintCommand(ctx, v, rec, cmd) && !b.configCommand(ctx, v, rec, m, cmd, arg) {
 			b.reply(ctx, m.Chat.ID, T(lang, "unknown.cmd"), nil)
 		}
 	}
@@ -746,7 +777,11 @@ func (b *Bot) late(ctx context.Context, m *Message) {
 	b.lateTold[m.Chat.ID] = now
 	b.lateMu.Unlock()
 	lang := b.langOf(rec, m.From)
-	b.reply(ctx, m.Chat.ID, T(lang, "late", esc(truncate(m.Text, 40)), b.view(lang).clock(time.Unix(m.Date, 0))), nil)
+	text := truncate(m.Text, 40)
+	if strings.Contains(m.Text, "://") {
+		text = "…" // an address may be a key by itself
+	}
+	b.reply(ctx, m.Chat.ID, T(lang, "late", esc(text), b.view(lang).clock(time.Unix(m.Date, 0))), nil)
 }
 
 // pair redeems a code for the chat that sent it and records the chat.
@@ -764,6 +799,11 @@ func (b *Bot) pair(ctx context.Context, m *Message, code string) {
 		// Answered each time: a person who mistyped must hear it, and the attempt limit bounds these to
 		// maxBadCodes an hour per chat.
 		b.replyStranger(ctx, m.Chat.ID, T(lang, "pair.bad"))
+		return
+	}
+	if role == roleOwner && b.be.Access().Untrusted {
+		// Whoever is on the way could put its own chat in place of this one, and stay the owner afterwards.
+		b.replyStranger(ctx, m.Chat.ID, T(lang, "cfg.server"))
 		return
 	}
 	name := m.Chat.DisplayName()
@@ -795,6 +835,20 @@ func (b *Bot) pair(ctx context.Context, m *Message, code string) {
 		// In the chat's own role: an owner's status carries Keep / Roll back while a test runs.
 		v := b.chatView(lang, rec)
 		b.reply(ctx, m.Chat.ID, "", func() (string, *Keyboard) { return v.Status(b.status(ctx)) })
+		b.offerSetup(ctx, v, actorOfMessage(m))
+	}
+}
+
+// offerSetup starts a new owner on the setup when the router was never set up.
+func (b *Bot) offerSetup(ctx context.Context, v view, who Actor) {
+	if !v.config {
+		return
+	}
+	cctx, cancel := context.WithTimeout(ctx, backendWait)
+	c := b.be.Config(cctx)
+	cancel()
+	if c.Known && !c.Applied && !setupOf(c, false).sites {
+		b.postPage(ctx, v, who, "setup", "")
 	}
 }
 
@@ -888,25 +942,30 @@ func (b *Bot) sendOnce(ctx context.Context, chat int64, text string) error {
 // (too old to edit, deleted: a Bad Request) is the view sent as a new message instead. Flood control
 // is waited out and the edit tried again; a timeout, a dropped connection or a server error leaves
 // it there, since the edit may have landed, and a second copy of every view pressed during a bad
-// minute was worse than one that is late.
-func (b *Bot) show(ctx context.Context, m *Message, text string, kb *Keyboard) {
+// minute was worse than one that is late. It returns the number of the message the view is in, 0 when
+// it reached none.
+func (b *Bot) show(ctx context.Context, m *Message, text string, kb *Keyboard) int64 {
 	err := b.interactive(ctx, func(c context.Context) error {
 		return b.api.EditMessage(c, m.Chat.ID, m.MessageID, text, kb)
 	})
 	if err == nil {
-		return
+		return m.MessageID
 	}
 	b.logf("telegram: edit in %d: %v", m.Chat.ID, err)
 	var ae *APIError
 	if !errors.As(err, &ae) || ae.Code != http.StatusBadRequest {
-		return
+		return m.MessageID
 	}
+	var sent Message
 	if err := b.interactive(ctx, func(c context.Context) error {
-		_, err := b.api.SendMessage(c, m.Chat.ID, text, SendOptions{Keyboard: kb, NoPreview: true})
+		var err error
+		sent, err = b.api.SendMessage(c, m.Chat.ID, text, SendOptions{Keyboard: kb, NoPreview: true})
 		return err
 	}); err != nil {
 		b.logf("telegram: send to %d: %v", m.Chat.ID, err)
+		return 0
 	}
+	return sent.MessageID
 }
 
 func (b *Bot) answer(ctx context.Context, q *CallbackQuery, text string, alert bool) {
@@ -945,8 +1004,8 @@ func (b *Bot) onCallback(ctx context.Context, q *CallbackQuery) {
 		text, kb := v.Alerts(b.st.Telegram(), rec)
 		b.show(ctx, q.Message, text, kb)
 	case strings.HasPrefix(data, cbAlertKind):
-		if !b.maySet(rec, q.From.ID) {
-			b.answer(ctx, q, v.t("grp.owner"), true)
+		if why := b.muteRefusal(rec, q.From.ID); why != "" {
+			b.answer(ctx, q, v.t(why), true)
 			return
 		}
 		b.toggleAlert(ctx, v, q, rec, strings.TrimPrefix(data, cbAlertKind))
@@ -985,8 +1044,8 @@ func (b *Bot) onCallback(ctx context.Context, q *CallbackQuery) {
 		}
 		b.setLang(ctx, q, rec, strings.TrimPrefix(data, cbLang))
 	case strings.HasPrefix(data, cbMute):
-		if !b.maySet(rec, q.From.ID) {
-			b.answer(ctx, q, v.t("grp.owner"), true)
+		if why := b.muteRefusal(rec, q.From.ID); why != "" {
+			b.answer(ctx, q, v.t(why), true)
 			return
 		}
 		b.setMute(ctx, rec, lang, strings.TrimPrefix(data, cbMute), q)
@@ -997,6 +1056,7 @@ func (b *Bot) onCallback(ctx context.Context, q *CallbackQuery) {
 	case data == cbKeepOld || data == cbRollbackOld:
 		b.staleApply(ctx, q, v, false)
 	case b.maintCallback(ctx, v, q, rec):
+	case b.configCallback(ctx, v, q, rec):
 	case b.toolCallback(ctx, v, q):
 	default:
 		// A button from an older build or a restarted daemon. Show the present instead of an error.
@@ -1071,6 +1131,18 @@ func (b *Bot) setLang(ctx context.Context, q *CallbackQuery, rec config.Telegram
 	v := b.chatView(lang, rec) // the new language, the chat's own role and mute
 	text, kb := v.Status(b.status(ctx))
 	b.show(ctx, q.Message, text, kb)
+}
+
+// muteRefusal is why the alerts of a chat may not be changed by user, as a text's key, or "". Over a
+// server that can forge presses they are what tells the owners about it.
+func (b *Bot) muteRefusal(rec config.TelegramChat, user int64) string {
+	switch {
+	case b.be.Access().Untrusted:
+		return "cfg.server"
+	case !b.maySet(rec, user):
+		return "grp.owner"
+	}
+	return ""
 }
 
 // maySet says whether the user who pressed or wrote may change the settings of chat rec: its alert
@@ -1254,6 +1326,10 @@ func (b *Bot) decideApply(ctx context.Context, q *CallbackQuery, v view, rec con
 		b.answer(ctx, q, T(lang, "err.denied"), true)
 		return
 	}
+	if b.be.Access().Untrusted { // a press may be forged on the way; the fail-safe still decides by itself
+		b.answer(ctx, q, v.t("cfg.server"), true)
+		return
+	}
 	f := b.failSafeNow(ctx)
 	if !windowIs(f, window) {
 		b.staleApply(ctx, q, v, false)
@@ -1294,9 +1370,9 @@ func (b *Bot) runDecision(ctx context.Context, q *CallbackQuery, v view, rec con
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 	var err error
 	if keep {
-		err = b.be.ConfirmApply(cctx, window)
+		err = b.be.ConfirmApply(cctx, actorOf(q), window)
 	} else {
-		err = b.be.RollbackApply(cctx, window)
+		err = b.be.RollbackApply(cctx, actorOf(q), window)
 	}
 	cancel()
 	who := q.From.DisplayName()
@@ -1321,7 +1397,7 @@ func (b *Bot) runDecision(ctx context.Context, q *CallbackQuery, v view, rec con
 		b.reply(ctx, rec.ID, "⚠️ "+T(lang, "apply.failed", esc(errorText(v, err))), nil)
 		return
 	}
-	b.logf("telegram: %s (chat %d) pressed %s", who, rec.ID, map[bool]string{true: "keep", false: "roll back"}[keep])
+	b.journal(actorOf(q), map[bool]string{true: "keep", false: "rollback"}[keep], "", nil)
 	// This chat's message now says who decided; the watcher's closing edit is for the other chats.
 	b.out.closeOpen(rec.ID, "apply")
 	key := "apply.rolledback_by"

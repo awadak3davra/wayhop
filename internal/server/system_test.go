@@ -3,6 +3,7 @@ package server
 import (
 	"math"
 	"testing"
+	"time"
 )
 
 func TestParseSystem(t *testing.T) {
@@ -27,8 +28,11 @@ func TestParseSystem(t *testing.T) {
 	if si.Load1 != 0.5 {
 		t.Errorf("Load1 = %v, want 0.5", si.Load1)
 	}
-	if si.UptimeS != 3600 {
-		t.Errorf("UptimeS = %d, want 3600", si.UptimeS)
+	if si.UptimeS != 3600 || si.UptimeMs != 3600420 {
+		t.Errorf("uptime = %d s, %d ms, want 3600 and 3600420", si.UptimeS, si.UptimeMs)
+	}
+	if a, b := demoSystemInfo(time.UnixMilli(demoEpochMs+7000)), demoSystemInfo(time.UnixMilli(demoEpochMs+12345)); b.UptimeMs-a.UptimeMs != 5345 {
+		t.Errorf("the demo's clock went %d ms in 5345", b.UptimeMs-a.UptimeMs)
 	}
 }
 

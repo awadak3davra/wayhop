@@ -302,6 +302,9 @@ func TestBootGuardFollowsTheInstalledPlan(t *testing.T) {
 	if string(body) != guard+pbr.GuardProofProgram(guard) {
 		t.Fatalf("the boot copy is not the guard the daemon loads:\n%s", body)
 	}
+	if good, err := os.ReadFile(ksBootGuardFile + safeCopyExt); err != nil || string(good) != string(body) {
+		t.Fatalf("its second copy says something else: %v\n%s", err, good)
+	}
 	// Every tunnel the group may hold is let through by name, so the copy loads with no device up.
 	if !strings.Contains(string(body), `oifname { "awg0", "awg1", "awg2" } accept`) {
 		t.Fatalf("boot copy:\n%s", body)
@@ -310,7 +313,7 @@ func TestBootGuardFollowsTheInstalledPlan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"#!/bin/sh /etc/rc.common\n", "\nSTART=18\n", "nft -f /etc/wayhop/ks-guard.nft", "return 0"} {
+	for _, want := range []string{"#!/bin/sh /etc/rc.common\n", "\nSTART=18\n", "for f in /etc/wayhop/ks-guard.nft /etc/wayhop/ks-guard.nft.good; do", "nft -f \"$f\"", "return 0"} {
 		if !strings.Contains(string(script), want) {
 			t.Fatalf("loader lacks %q:\n%s", want, script)
 		}
@@ -327,7 +330,7 @@ func TestBootGuardFollowsTheInstalledPlan(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.syncBootGuard(plain)
-	for _, p := range []string{ksBootGuardFile, ksBootGuardInit, ksBootGuardEnable} {
+	for _, p := range []string{ksBootGuardFile, ksBootGuardFile + safeCopyExt, ksBootGuardInit, ksBootGuardEnable} {
 		if _, err := os.Lstat(p); !os.IsNotExist(err) {
 			t.Fatalf("%s is left behind (%v)", p, err)
 		}
@@ -519,7 +522,7 @@ func TestOpenWrtAllDownListMeasuresANewTunnelAtOnce(t *testing.T) {
 	tables.probes[reference] = answered
 	s.listFailoverTick(context.Background())
 	s.listFailoverTick(context.Background())
-	if len(tables.writes) != 0 {
+	if len(tables.writesTo(list)) != 0 {
 		t.Fatalf("setup: an unchanged all-down list must not be measured every tick: %v", tables.writes)
 	}
 	// The operator adds fi (awg2) to the list and applies.
@@ -536,10 +539,10 @@ func TestOpenWrtAllDownListMeasuresANewTunnelAtOnce(t *testing.T) {
 	}
 	s.applyState.rec.Committed.Desired.Profile = profile
 	s.applyState.rec.Committed.Materialization.Kernel.Plan = next
-	for i := 0; i < 3 && len(tables.writes) == 0; i++ {
+	for i := 0; i < 3 && len(tables.writesTo(list)) == 0; i++ {
 		s.listFailoverTick(context.Background())
 	}
-	if want := "v4 awg2 " + itoa(list); len(tables.writes) == 0 || tables.writes[0] != want {
+	if want := "v4 awg2 " + itoa(list); len(tables.writesTo(list)) == 0 || tables.writesTo(list)[0] != want {
 		t.Fatalf("the new tunnel was not measured and elected at once: writes %v, want %s", tables.writes, want)
 	}
 }

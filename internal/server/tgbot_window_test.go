@@ -53,9 +53,9 @@ func TestBotDecisionOnAReplacedTestChangesNothing(t *testing.T) {
 			done := make(chan error, 1)
 			go func() {
 				if tc.keep {
-					done <- tgBackend{s}.ConfirmApply(context.Background(), wA)
+					done <- tgBackend{s}.ConfirmApply(context.Background(), asOwner(s), wA)
 				} else {
-					done <- tgBackend{s}.RollbackApply(context.Background(), wA)
+					done <- tgBackend{s}.RollbackApply(context.Background(), asOwner(s), wA)
 				}
 			}()
 			time.Sleep(50 * time.Millisecond) // the press reaches applyMu and waits there
@@ -80,9 +80,9 @@ func TestBotDecisionOnAReplacedTestChangesNothing(t *testing.T) {
 			// B's own name still decides B.
 			wB := applyWindow(s.liveRevision())
 			if tc.keep {
-				err = tgBackend{s}.ConfirmApply(context.Background(), wB)
+				err = tgBackend{s}.ConfirmApply(context.Background(), asOwner(s), wB)
 			} else {
-				err = tgBackend{s}.RollbackApply(context.Background(), wB)
+				err = tgBackend{s}.RollbackApply(context.Background(), asOwner(s), wB)
 			}
 			if err != nil || s.liveRevision() != nil {
 				t.Fatalf("deciding B by its own name: %v, live %+v", err, s.liveRevision())

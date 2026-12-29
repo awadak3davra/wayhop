@@ -9,7 +9,7 @@ import (
 func TestTelegramBackendSwitchesRouting(t *testing.T) {
 	s, _, _ := routingtest_server(t)
 	be := tgBackend{s: s}
-	if err := be.SetRouting(context.Background(), false); err != nil {
+	if err := be.SetRouting(context.Background(), asOwner(s), false); err != nil {
 		t.Fatal(err)
 	}
 	if v := s.routingSwitchView(); v.Enabled || v.By != routingByTelegram {
@@ -18,7 +18,7 @@ func TestTelegramBackendSwitchesRouting(t *testing.T) {
 	if p := be.Pulse(context.Background()); !p.RoutingOff || p.LocalFault {
 		t.Fatalf("pulse with routing off: %+v", p)
 	}
-	if err := be.SetRouting(context.Background(), true); err != nil || s.routingIsOff() {
+	if err := be.SetRouting(context.Background(), asOwner(s), true); err != nil || s.routingIsOff() {
 		t.Fatalf("switch on from Telegram: %v, off=%v", err, s.routingIsOff())
 	}
 	if p := be.Pulse(context.Background()); p.RoutingOff {

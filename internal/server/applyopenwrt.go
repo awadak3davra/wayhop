@@ -21,9 +21,12 @@ var (
 
 const (
 	exactOpenWrtCommandTimeout = 15 * time.Second
-	exactOpenWrtOutputLimit    = 1 << 20
-	exactOpenWrtMaxCommand     = 64 << 10
-	exactOpenWrtShellPath      = "/bin/sh"
+	// A reload waits for whoever holds the service: seconds on a router still starting up, and its limit
+	// passing undoes an Apply that was good.
+	exactOpenWrtReloadTimeout = 45 * time.Second
+	exactOpenWrtOutputLimit   = 1 << 20
+	exactOpenWrtMaxCommand    = 64 << 10
+	exactOpenWrtShellPath     = "/bin/sh"
 )
 
 type exactOpenWrtCommandRunner interface {
@@ -42,12 +45,48 @@ func (exactOpenWrtContextRunner) Run(
 		!validExactOpenWrtCommand(args[1]) {
 		return "", errExactOpenWrtPlan
 	}
-	output, err := runHostCommandBounded(ctx, exactOpenWrtCommandTimeout, exactOpenWrtOutputLimit,
+	if line, ok := strings.CutPrefix(args[1], "uci "); ok && netvpn.CarriesKey(line) {
+		return "", feedExactOpenWrtUCI(ctx, exactOpenWrtShellPath, line)
+	}
+	limit := exactOpenWrtTimeout(args[1])
+	output, err := runHostCommandBounded(ctx, limit, exactOpenWrtOutputLimit,
 		applyHostCommandWaitDelay, exactOpenWrtShellPath, "-c", args[1])
 	if err != nil {
-		return "", errExactOpenWrtOperation
+		return "", exactOpenWrtFailure(err, limit)
 	}
 	return output, nil
+}
+
+func exactOpenWrtTimeout(command string) time.Duration {
+	if strings.HasPrefix(command, "/etc/init.d/") {
+		return exactOpenWrtReloadTimeout
+	}
+	return exactOpenWrtCommandTimeout
+}
+
+// exactOpenWrtFailure says how a command failed, never what it printed: that may hold a key.
+func exactOpenWrtFailure(err error, limit time.Duration) error {
+	switch {
+	case errors.Is(err, errApplyHostCommandTimeout):
+		return fmt.Errorf("%w: it did not finish within %s", errExactOpenWrtOperation, limit)
+	case errors.Is(err, errApplyHostCommandCanceled):
+		return fmt.Errorf("%w: it was stopped with the Apply", errExactOpenWrtOperation)
+	}
+	return errExactOpenWrtOperation
+}
+
+// feedExactOpenWrtUCI hands uci one command on its input instead of among its arguments, which stand in
+// /proc/<pid>/cmdline for every process on the router to read: a tunnel's key was there while it was
+// written, though /etc/config/network is root's alone. "uci batch" takes the same words with the same
+// quotes. It exits 0 whatever became of them and prints only what went wrong, so anything it says is a
+// failure.
+func feedExactOpenWrtUCI(ctx context.Context, shell, line string) error {
+	said, err := runHostCommandFed(ctx, exactOpenWrtCommandTimeout, exactOpenWrtOutputLimit,
+		applyHostCommandWaitDelay, line+"\n", nil, shell, "-c", "uci batch 2>&1")
+	if err != nil || strings.TrimSpace(said) != "" {
+		return errExactOpenWrtOperation
+	}
+	return nil
 }
 
 type exactOpenWrtPlanRunner struct {
@@ -97,6 +136,9 @@ func (adapter *exactOpenWrtNativeAdapter) prepare(
 		if converged {
 			continue
 		}
+		if plan, err = adapter.remade(ctx, plan); err != nil {
+			return err
+		}
 		result, err := plan.Apply(exactOpenWrtPlanRunner{ctx: ctx, runner: adapter.runner})
 		if err != nil || !result.Applied {
 			if err == nil {
@@ -108,7 +150,11 @@ func (adapter *exactOpenWrtNativeAdapter) prepare(
 	// The engine-plugin devices join the reviewed zone before the plugins start, so the first packet
 	// forwarded into a new TUN already has a policy.
 	for _, binding := range target.OpenWrtBindings {
-		if err := context.Cause(ctx); err != nil {
+		err := context.Cause(ctx)
+		if err != nil {
+			return err
+		}
+		if binding, err = adapter.rebound(ctx, binding); err != nil {
 			return err
 		}
 		result, err := binding.Apply(exactOpenWrtPlanRunner{ctx: ctx, runner: adapter.runner})
@@ -120,6 +166,44 @@ func (adapter *exactOpenWrtNativeAdapter) prepare(
 		}
 	}
 	return nil
+}
+
+// remade is plan as it has to run where its interface is gone (netvpn.Plan.Remade).
+func (adapter *exactOpenWrtNativeAdapter) remade(ctx context.Context, plan netvpn.Plan) (netvpn.Plan, error) {
+	if plan.Expected.Name == "" {
+		return plan, nil
+	}
+	runner := exactOpenWrtPlanRunner{ctx: ctx, runner: adapter.runner}
+	network, err := runner.Run("", "sh", "-c", "uci show network")
+	if err != nil {
+		return plan, errExactOpenWrtOperation
+	}
+	firewall, err := runner.Run("", "sh", "-c", "uci show firewall")
+	if err != nil {
+		return plan, errExactOpenWrtOperation
+	}
+	fresh, ok, err := plan.Remade(network, firewall)
+	if err != nil || ok && !validExactOpenWrtWritePlan(fresh) {
+		return plan, fmt.Errorf("%w: interface %q is gone and cannot be made again: %v", errExactOpenWrtPlan, plan.Iface, err)
+	}
+	return fresh, nil
+}
+
+// rebound is binding as it has to run where its zone listed the device when it was built and does not now:
+// it carries no command to add the device then.
+func (adapter *exactOpenWrtNativeAdapter) rebound(ctx context.Context, binding netvpn.DeviceBinding) (netvpn.DeviceBinding, error) {
+	if len(binding.Commands) > 0 {
+		return binding, nil
+	}
+	firewall, err := exactOpenWrtPlanRunner{ctx: ctx, runner: adapter.runner}.Run("", "sh", "-c", "uci show firewall")
+	if err != nil {
+		return binding, errExactOpenWrtOperation
+	}
+	fresh, err := netvpn.BuildDeviceBinding(binding.Device, binding.Zone, firewall)
+	if err != nil {
+		return binding, fmt.Errorf("%w: bind device %q: %v", errExactOpenWrtPlan, binding.Device, err)
+	}
+	return fresh, nil
 }
 
 func (adapter *exactOpenWrtNativeAdapter) commit(
@@ -154,6 +238,12 @@ func (adapter *exactOpenWrtNativeAdapter) commit(
 			continue
 		}
 		result, err := removal.Apply(exactOpenWrtPlanRunner{ctx: ctx, runner: adapter.runner})
+		if !result.Applied {
+			// The tunnel stays in the configuration, and the removal's first step has stopped it, or will when
+			// the busy network service comes to it. The Apply after it finds nothing to write: it said "saved
+			// and working" over a stopped tunnel (28.12).
+			setOwed(removal.Iface)
+		}
 		if err != nil || !result.Applied {
 			if err == nil {
 				err = errExactOpenWrtPlan
@@ -179,6 +269,44 @@ func (adapter *exactOpenWrtNativeAdapter) commit(
 		}
 	}
 	return nil
+}
+
+// abort takes off the router what target's Apply put there, where no native plan is under it to go back
+// to. Plan.Apply undoes only its own unfinished write: a first Apply that failed at a later step left the
+// tunnel up, with its keys, while the answer said the previous configuration was restored; and as no
+// record owned that interface, every later Apply refused to touch it. Each piece goes on its own, so one
+// that cannot be removed does not keep the rest, and one already gone is no error: an abort is retried.
+func (adapter *exactOpenWrtNativeAdapter) abort(ctx context.Context, target nativeplan.Plan) error {
+	if adapter == nil || adapter.runner == nil {
+		return errExactOpenWrtUnavailable
+	}
+	if err := validateExactOpenWrtTarget(target); err != nil {
+		return err
+	}
+	runner := exactOpenWrtPlanRunner{ctx: ctx, runner: adapter.runner}
+	network, err := runner.Run("", "sh", "-c", "uci show network")
+	if err != nil {
+		return errExactOpenWrtOperation
+	}
+	firewall, err := runner.Run("", "sh", "-c", "uci show firewall")
+	if err != nil {
+		return errExactOpenWrtOperation
+	}
+	undo, err := nativeplan.UndoOpenWrt(&target, network, firewall)
+	if err != nil {
+		return fmt.Errorf("%w: %v", errExactOpenWrtPlan, err)
+	}
+	var errs []error
+	one := *undo
+	for i := range undo.OpenWrtRemovals {
+		one.OpenWrtRemovals, one.OpenWrtUnbindings = undo.OpenWrtRemovals[i:i+1], nil
+		errs = append(errs, adapter.commit(ctx, one))
+	}
+	for i := range undo.OpenWrtUnbindings {
+		one.OpenWrtRemovals, one.OpenWrtUnbindings = nil, undo.OpenWrtUnbindings[i:i+1]
+		errs = append(errs, adapter.commit(ctx, one))
+	}
+	return errors.Join(errs...)
 }
 
 // targetConverged makes authenticated replay idempotent without rebuilding the plan from mutable
@@ -341,7 +469,7 @@ func validExactOpenWrtCommand(command string) bool {
 		return false
 	}
 	exact := []string{
-		"uci changes", "uci show network", "uci show firewall",
+		"uci changes", "uci changes network", "uci changes firewall", "uci show network", "uci show firewall",
 		"uci revert network", "uci revert firewall",
 		"uci commit network", "uci commit firewall",
 		"/etc/init.d/network reload", "/etc/init.d/firewall reload",

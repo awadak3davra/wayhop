@@ -246,10 +246,11 @@ func TestQA133PanelOffer(t *testing.T) {
 	}
 }
 
-// /api/native/capabilities asks for the offers on every request. On OpenWrt the answer is always
-// empty - a connection with no settings and the engine on Automatic stays on the router's own, or
-// with no native AmneziaWG is not in the lane at all - so nothing there asks the host: the kernel
-// module probe the lane would take may load the module.
+// /api/native/capabilities asks for the offers on every request. On OpenWrt AmneziaWG is never offered
+// a plugin here - a connection with no settings and the engine on Automatic stays on the router's own,
+// or with no native AmneziaWG is not in the lane at all - and WireGuard is the core's while no zone is
+// named for the router's own. Neither asks the host: the kernel module probe the lane would take may load
+// the module.
 func TestQA133OffersAskNoKernelOnOpenWrt(t *testing.T) {
 	set := platform.Evaluate(platform.Capabilities{Platform: string(platform.OpenWrt), Native: map[string]bool{"amneziawg": true},
 		NetifdProtos: map[string]bool{"wireguard": true, "amneziawg": true}, Installable: map[string]string{}}, platform.RuntimeFacts{})
@@ -261,8 +262,8 @@ func TestQA133OffersAskNoKernelOnOpenWrt(t *testing.T) {
 		handler: func() ([]byte, bool) { probes++; return nil, false },
 		module:  func() (string, bool) { probes++; return "", false },
 	}
-	if offers := s.enginePluginOffers(set); len(offers) != 0 {
-		t.Fatalf("OpenWrt offers = %+v, want none", offers)
+	if offers := s.enginePluginOffers(set); len(offers) != 1 || !offers["wireguard"].Core || offers["wireguard"].Carried {
+		t.Fatalf("OpenWrt offers = %+v, want only WireGuard in the core", offers)
 	}
 	if probes != 0 {
 		t.Fatalf("the offers asked the host %d time(s) on OpenWrt, want none", probes)

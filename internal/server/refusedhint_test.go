@@ -45,11 +45,14 @@ func TestRefusedHint_NamesWhatStillNeedsTheMissingCore(t *testing.T) {
 	cfg := &config.Config{}
 	s := &Server{cfg: cfg, store: st, platformOf: func() platform.Platform { return platform.OpenWrt }}
 
-	if got := s.refusedHint(nil); got != "" {
+	hint := func(a []updater.Attempt) string {
+		return s.refusedHint(a).In(func(sentence string) string { return sentence })
+	}
+	if got := hint(nil); got != "" {
 		t.Fatalf("no attempts: hint %q, want none", got)
 	}
-	generic := s.refusedHint(refused)
-	if !strings.Contains(generic, "refused the connection at once") || strings.Contains(generic, "needs sing-box") {
+	generic := hint(refused)
+	if !strings.Contains(generic, "refused the connection at once") || strings.Contains(generic, "still needs sing-box") || strings.Contains(generic, "Still needs sing-box") {
 		t.Fatalf("empty profile: hint %q, want the generic refusal", generic)
 	}
 
@@ -61,8 +64,18 @@ func TestRefusedHint_NamesWhatStillNeedsTheMissingCore(t *testing.T) {
 		Engine: model.EngineSingBox, Protocol: model.Protocol(need[0]), Server: "203.0.113.10", Port: 443, Enabled: true}}}); err != nil {
 		t.Fatal(err)
 	}
-	got := s.refusedHint(refused)
-	if !strings.Contains(got, "still needs sing-box") || !strings.Contains(got, "Pretzel Pipeline") {
+	got := hint(refused)
+	if !strings.Contains(got, "Still needs sing-box: Pretzel Pipeline.") || !strings.Contains(got, "Pretzel Pipeline") {
 		t.Fatalf("core-only exit, no core: hint %q, want it to name the exit", got)
+	}
+
+	// One that is switched off carries nothing, so it is no reason for a refusal.
+	off := st.Profile()
+	off.Endpoints[0].Enabled = false
+	if err := st.Replace(off); err != nil {
+		t.Fatal(err)
+	}
+	if got := hint(refused); strings.Contains(got, "Pretzel Pipeline") {
+		t.Fatalf("the exit is off: hint %q names it", got)
 	}
 }

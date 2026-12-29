@@ -84,6 +84,36 @@ function rlMarkExits(sel) {
   return sel;
 }
 
+// rlExitLine says under a list's exit that it is dead, with the way to it. The Dashboard counted the list as
+// one with a problem and sent the reader here, where its row was green and said nothing. A list that names more
+// tunnels and does not choose between them gets that choice with one press.
+function rlExitLine(rl) {
+  const n = el("div", { class: "hint field-warn rl-exit", role: "status", "data-live": "", hidden: "" });
+  n._live = () => {
+    const dead = dashListExitDead(rl), x = listExit(rl), more = dead && !failoverState.local_fault && rlSpare(rl);
+    const key = dead ? [x, listExitReason(rl), more].join("|") : "";
+    if (n._key === key) return;
+    n._key = key;
+    n.hidden = !dead;
+    n.replaceChildren(...(dead ? [listExitReason(rl) + " ",
+      el("a", { class: "conn-link", href: findGroup(x) ? "#failover" : "#connections", onclick: ev => { ev.preventDefault(); dashOpenItem(x); } }, t("Open «{0}»", nameOf(x) || x)),
+      more ? el("button", { class: "btn btn-sm rl-exit-more", type: "button", onclick: () => {
+        const was = rl.fastest;
+        rl.fastest = Object.assign({}, was, { enabled: true });
+        n._live();
+        saveRoutingList(rl, t("«{0}» will go through the fastest working one of its tunnels", rl.name || rl.id), () => { rl.fastest = was; n._live(); });
+      } }, t("Use the list's other tunnels")) : ""] : []));
+  };
+  n._live();
+  return n;
+}
+// rlSpare: the list names other tunnels, the router could move it between them, and nothing told it to.
+function rlSpare(rl) {
+  const f = state.fastestInfo || {};
+  return !!f.supported && !(rl.fastest && rl.fastest.enabled) &&
+    rlExpandCandidates(rl.candidates || []).filter(id => (f.linked || []).includes(id)).length > 1;
+}
+
 // rlKeepsFormat is the daemon's rule for a rule-set format carried to a new URL
 // (model.CarriedRuleSetFormat, QA-150): kept when the new URL's file name has no extension (a mirror,
 // a query-string feed: dropped, the generator would skip the list) or names the same format; dropped,
@@ -253,10 +283,10 @@ function rlDownloadWarn(dlSel) {
     const v = dlSel.value, p = (typeof state !== "undefined" && state.profile) || {};
     const ep = (p.endpoints || []).find(e => e.id === v), g = (p.groups || []).find(x => x.id === v);
     let proxyOnly = false;
-    if (ep) proxyOnly = !rlFeedLink(ep);
+    if (ep) proxyOnly = !rlFeedCarried(ep);
     else if (g) {
       const mem = (g.members || []).filter(m => m !== "direct").map(m => (p.endpoints || []).find(e => e.id === m)).filter(Boolean);
-      proxyOnly = !(g.members || []).includes("direct") && mem.length > 0 && !mem.some(rlFeedLink);
+      proxyOnly = !(g.members || []).includes("direct") && mem.length > 0 && !mem.some(rlFeedCarried);
     }
     dlWarn.textContent = "";
     dlWarn.hidden = !proxyOnly;
@@ -265,7 +295,7 @@ function rlDownloadWarn(dlSel) {
     const tunnels = (p.endpoints || []).filter(e => e.enabled && rlFeedLink(e)).map(e => "«" + (e.name || e.id) + "»");
     dlWarn.append("⚠ ", tunnels.length
       ? t("{0} cannot carry the download, so it goes over your provider. A tunnel can: {1}.", (ep || g).name || v, tunnels.join(", "))
-      : t("{0} cannot carry the download, so it goes over your provider. Only a tunnel (WireGuard, AmneziaWG, a router tunnel) keeps it off the provider.", (ep || g).name || v));
+      : t("{0} cannot carry the download, so it goes over your provider.", (ep || g).name || v));
   };
   dlSel.addEventListener("change", paint);
   paint();
@@ -400,7 +430,7 @@ async function rlDeleteLists(lists, detachIds) {
     }
   }
   rlSelected.clear();
-  if (gone.length) { await loadProfile(); route(); }
+  if (gone.length) { await reread(); route(); }
   const what = gone.length === 1 ? t("Deleted «{0}»", gone[0]) : tn("{0} list deleted|{0} lists deleted", gone.length);
   const undo = gone.length && tokens.length === gone.length ? { label: t("Undo"), onclick: () => rlUndoDelete(tokens, gone) } : null;
   // A refusal of one list is said together with what did go, and keeps the Undo for those.
@@ -414,7 +444,7 @@ async function rlDeleteLists(lists, detachIds) {
 async function rlUndoDelete(tokens, names) {
   try {
     await api.post("/api/routing/restore", { tokens });
-    await loadProfile();
+    await reread();
     route();
     toastSavedPendingApply(names.length === 1 ? t("Restored «{0}»", names[0]) : tn("{0} list restored|{0} lists restored", names.length));
   } catch (e) { toast(e && e.status === 410 ? t("Too late to undo: the deleted list is no longer kept.") : e.message, "err"); }
@@ -445,7 +475,7 @@ function rlFilterBar(table, lists) {
   const count = el("div", { class: "hint rl-find-n", role: "status" });
   const rowOf = rl => table.querySelector('[data-rlframe="' + CSS.escape(rl.id) + '"]');
   const pending = rl => { const m = rowOf(rl) && rowOf(rl).querySelector(".pend-mark"); return !!(m && !m.hidden); };
-  const failing = rl => { const sw = rowOf(rl) && rowOf(rl).querySelector("[data-rlswitch]"); return !!(sw && sw.classList.contains("src-err") || rl.enabled && (routingFeedInfo(rl.id) || {}).error); };
+  const failing = rl => { const sw = rowOf(rl) && rowOf(rl).querySelector("[data-rlswitch]"); return !!(sw && sw.classList.contains("src-err") || rl.enabled && (routingFeedInfo(rl.id) || {}).error) || dashListExitDead(rl); };
   const CHIPS = [["on", t("Turned on"), rl => !!rl.enabled], ["off", t("Turned off"), rl => !rl.enabled],
     ["pending", t("Awaiting apply"), pending], ["error", t("With an error"), failing]];
   const chipBtns = CHIPS.map(([id, label]) => {
@@ -621,7 +651,7 @@ function routingRow(rl, idx, total) {
       err),
     // The active tunnel of a list in fastest mode rides under its route select (paintFastestRows): the
     // row grid's column tracks are measured by the layout gates, so it is a second line, not a column.
-    el("div", { class: "rl-cell", "data-col": t("route via") }, routeSel,
+    el("div", { class: "rl-cell", "data-col": t("route via") }, routeSel, rlExitLine(rl),
       el("div", { class: "rl-fast", "data-rlfast": rl.id })),
     el("div", { class: "rl-cell rl-traffic", "data-col": t("matched"), "data-rltraffic": rl.id },
       el("span", { class: "rl-tr-none" }, t("checking…"))),
@@ -721,8 +751,206 @@ async function delDeviceGroup(g, rerender) {
   if (!await modalConfirm(msg, { danger: true, title: t("Delete device group {0}?", g.name || g.id), okLabel: t("Delete device group «{0}»", g.name || g.id),
     dependents: scoped.map(nameOfList), dependentsTitle: t("Routing lists scoped to it:") })) return;
   // QA-246: "Deleted" alone read as done; like the group's save (d68292bf) it waits for Apply.
-  try { await api.del("/api/device-groups/" + encodeURIComponent(g.id)); await loadProfile(); if (rerender) rerender(); toastSavedPendingApply(t("Deleted")); }
+  try { await api.del("/api/device-groups/" + encodeURIComponent(g.id)); await reread(); if (rerender) rerender(); toastSavedPendingApply(t("Deleted")); }
   catch (e) { toast(e.message, "err"); }
+}
+
+// openDeviceGroups: manage the named device groups a routing list can be limited to.
+function openDeviceGroups() {
+  // One dialog: the list and the editor take turns in it. Edit and "+ Add" used to open a second
+  // dialog over this one (about 11 clicks to a first group, per the review); with no group yet the
+  // editor is what opens.
+  const host = el("div", {});
+  const showList = () => {
+    host.replaceChildren();
+    const listWrap = el("div", {});
+    const groups = deviceGroups();
+    if (!groups.length) listWrap.appendChild(el("div", { class: "hint", style: "margin:8px 0" }, t("No device groups yet. Create one, then scope a routing list to it.")));
+    groups.forEach(g => {
+      const who = el("span", { class: "addr" }, tn("{0} device|{0} devices", (g.members || []).length));
+      lanDevices().then(devs => { const names = (g.members || []).map(m => deviceName(m, devs)); if (names.length) who.textContent = names.join(", "); }, () => {});
+      listWrap.appendChild(el("div", { class: "conn" },
+        el("div", { class: "body" },
+          el("div", { class: "name" }, g.name || g.id),
+          el("div", { class: "sub", translate: "no" }, who)),
+        el("div", { class: "acts" },
+          el("button", { class: "btn btn-sm", onclick: () => edit(g) }, t("Edit")),
+          el("button", { class: "btn btn-danger btn-sm", "aria-label": t("Delete") + " " + (g.name || g.id), onclick: () => delDeviceGroup(g, showList) }, t("Delete")))));
+    });
+    host.append(
+      el("div", { class: "hint", style: "margin-bottom:10px" }, t("Named sets of devices (by MAC or IP) that a routing list can apply to — or be blocked for.")),
+      listWrap,
+      el("div", { style: "margin-top:12px" }, addButton(t("+ Add device group"), () => edit(null))));
+  };
+  // The inline editor closes on Save (already stored) or Cancel (dropped on purpose): either way the
+  // dialog holds no unsaved edit after it, so closing it must not ask "Close without saving?" (U-B3).
+  let back = null;
+  const edit = (g) => openDeviceGroup(g, null, { host, close: () => { showList(); if (back) back.markClean(); } });
+  back = modal({ title: t("Device groups"), body: host });
+  if (deviceGroups().length) showList(); else edit(null);
+}
+
+// lanDevices: what the router sees on the home network now ({ hostname, mac, ip }).
+async function lanDevices() { return ((await api.get("/api/devices")) || {}).devices || []; }
+
+// deviceName: how a group member is called. A group stores addresses only, and a year later nobody
+// knows whose "72:6e:46:…" is: the router still does while the device has a lease.
+function deviceName(m, devs) {
+  const mac = (m.mac || "").toLowerCase();
+  const d = devs.find(x => mac ? (x.mac || "").toLowerCase() === mac : !!m.ip && x.ip === m.ip);
+  return (d && d.hostname) || m.mac || m.ip;
+}
+
+// openDeviceGroup: create/edit one group: a name, and members picked from the live device list or typed
+// as a MAC/IP. onSaved(id) tells the form that opened it. inline = { host, close } draws it inside an
+// element of an already-open dialog instead of opening a dialog over that one; close() is called on
+// Cancel and after a save. Returns its save: true once the group is stored.
+function openDeviceGroup(g, onSaved, inline) {
+  const editing = !!g;
+  g = g || { id: "", name: "", members: [] };
+  let members = (g.members || []).map(m => ({ mac: m.mac || "", ip: m.ip || "" })), devs = null;
+  const name = el("input", { type: "text", value: g.name || "", placeholder: t("e.g. {0}", t("Kids")) });
+  const has = (mac, ip) => members.some(m => (mac && m.mac.toLowerCase() === mac.toLowerCase()) || (ip && m.ip === ip));
+  const memWrap = el("div", { style: "max-height:30vh;overflow:auto;margin:6px 0" });
+  const pickWrap = el("div", { style: "max-height:24vh;overflow:auto" }, el("div", { class: "hint" }, t("loading devices…")));
+  // The members as a field, so the dialog sees ✕ and a picked device as edits: removing one changed
+  // no input, and Escape dropped it without "Close without saving?".
+  const memSig = el("input", { type: "hidden" });
+  // A new group is called after its devices until the user types a name: "TV" needs no inventing.
+  let auto = "";
+  const edited = () => {
+    if (!editing && name.value.trim() === auto) name.value = auto = members.map(m => deviceName(m, devs || [])).slice(0, 3).join(", ");
+    renderMembers(); renderPicks(); memSig.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+  const renderMembers = () => {
+    memWrap.innerHTML = "";
+    memSig.value = JSON.stringify(members); memWrap.appendChild(memSig);
+    if (!members.length) { memWrap.appendChild(el("div", { class: "hint" }, t("No devices yet — pick one below or add a MAC/IP."))); return; }
+    members.forEach((m, i) => {
+      // QA-245: the line under the name does not repeat it ("aa:bb:… / aa:bb:…").
+      const label = deviceName(m, devs || []), sub = [m.mac, m.ip].filter(x => x && x !== label).join(" · ");
+      memWrap.appendChild(el("div", { class: "conn" },
+        el("div", { class: "body" }, el("div", { class: "name", translate: "no" }, label), sub ? el("div", { class: "sub" }, el("span", { class: "addr" }, sub)) : null),
+        el("div", { class: "acts" }, el("button", { class: "btn btn-sm btn-ghost", title: t("Remove"), "aria-label": t("Remove") + " " + label, onclick: () => { members.splice(i, 1); edited(); } }, "✕"))));
+    });
+  };
+  const renderPicks = () => {
+    if (!devs) return;
+    pickWrap.innerHTML = "";
+    const free = devs.filter(d => !has(d.mac, d.ip));
+    if (!free.length) { pickWrap.appendChild(el("div", { class: "hint" }, devs.length ? t("Already added") : t("No devices seen on the LAN right now."))); return; }
+    free.forEach(d => {
+      // Use the same visible primary label as the accessible name. A hostname is preferred;
+      // IP/MAC are fallbacks only when the device has no human name, avoiding gratuitous raw IDs.
+      const deviceLabel = d.hostname || d.ip || d.mac || t("Device");
+      pickWrap.appendChild(el("div", { class: "conn" },
+        el("div", { class: "body" }, el("div", { class: "name", translate: "no" }, deviceLabel),
+          el("div", { class: "sub" }, el("span", { class: "addr" }, [d.mac, d.ip].filter(Boolean).join(" · ")))),
+        el("div", { class: "acts" }, el("button", { class: "btn btn-sm", type: "button", "aria-label": t("Add") + " " + deviceLabel, onclick: () => { members.push({ mac: (d.mac || "").toLowerCase(), ip: d.ip || "" }); edited(); } }, "+"))));
+    });
+  };
+  renderMembers();
+  lanDevices().then(r => { devs = r; renderMembers(); renderPicks(); })
+    .catch(() => { pickWrap.innerHTML = ""; pickWrap.appendChild(el("div", { class: "hint" }, t("Couldn't load the device list."))); });
+  const manIn = el("input", { type: "text", placeholder: t("MAC (aa:bb:…) or IP") });
+  // Anything that is not a 6-byte MAC used to be filed as an IP, whatever it was: typing
+  // "not-a-device" added a chip and the field said nothing, and only Save came back with "invalid
+  // IP/CIDR" from the server. The rule is checkable where it is typed, so it is checked there - the
+  // connection dialog marks a bad Reality key the same way rather than waiting for the save.
+  //
+  // Deliberately permissive about IPv6: any hex-and-colon form passes here. Rejecting a valid address
+  // the router would have accepted is the worse failure, and the server stays the authority either way.
+  const looksLikeAddress = (v) => {
+    const slash = v.indexOf("/");
+    const addr = slash < 0 ? v : v.slice(0, slash);
+    const len = slash < 0 ? "" : v.slice(slash + 1);
+    if (slash >= 0 && !/^[0-9]{1,3}$/.test(len)) return false;
+    if (/^[0-9]{1,3}(\.[0-9]{1,3}){3}$/.test(addr)) {
+      return addr.split(".").every(o => Number(o) <= 255) && (len === "" || Number(len) <= 32);
+    }
+    if (addr.includes(":") && /^[0-9a-fA-F:]+$/.test(addr)) return len === "" || Number(len) <= 128;
+    return false;
+  };
+  const addManual = () => {
+    const v = manIn.value.trim(); if (!v) return true;
+    const isMAC = /^[0-9a-fA-F]{2}([:-][0-9a-fA-F]{2}){5}$/.test(v);
+    // Said at the field it was typed in; a MAC is kept in the colon form the hint shows (a dash form
+    // was listed as typed, though the planes render it with colons: pbr.canonicalMACs).
+    if (!isMAC && !looksLikeAddress(v)) return fieldError(manIn, t("{0} is neither a MAC (aa:bb:cc:dd:ee:ff) nor an IP address", JSON.stringify(v))), false;
+    const m = isMAC ? { mac: v.toLowerCase().replace(/-/g, ":"), ip: "" } : { mac: "", ip: v };
+    if (has(m.mac, m.ip)) return fieldError(manIn, t("Already added")), false;
+    members.push(m); manIn.value = ""; edited(); return true;
+  };
+  let busy = false;
+  async function save(btn) {
+    if (busy || !addManual()) return false; // an address typed and not yet added belongs to the group too
+    // A second "Kids" could not be told apart in the device picker of a list (the daemon refuses it too).
+    const nm = name.value.trim().toLowerCase();
+    const twin = nm && nm !== (g.name || "").trim().toLowerCase() && (state.profile.device_groups || []).find(x => x.id !== g.id && (x.name || "").trim().toLowerCase() === nm);
+    if (!checkFields([[name, members.length && !nm ? t("Name required") : twin ? t("Another device group is already named {0}.", twin.name.trim()) : ""], [manIn, members.length ? "" : t("Add at least one device")]])) return false;
+    busy = true; // in-flight guard: no duplicate POST from a double-click (mirrors the group editors)
+    if (btn) btn.disabled = true;
+    const dbody = { id: g.id || rlUniqueId(rlSlug(name.value)), name: name.value.trim(), members: members.map(m => { const o = {}; if (m.mac) o.mac = m.mac; if (m.ip) o.ip = m.ip; return o; }) };
+    try {
+      await api.post("/api/device-groups", dbody); await reread(); close();
+      // Inside the form of a list there is more to do before anything can be applied.
+      if (onSaved) onSaved(dbody.id); else toastSavedPendingApply(editing ? dbody.name : t("Added {0}", dbody.name)); // waits for Apply like a list
+      return true;
+    } catch (e) {
+      busy = false; if (btn) btn.disabled = false;
+      const dup = /^A device group named "(.*)" already exists/.exec(e.message);
+      if (dup) checkFields([[name, t("Another device group is already named {0}.", dup[1])]]); else toast(e.message, "err");
+      return false;
+    }
+  }
+  const body = el("div", {},
+    el("div", { class: "field" }, el("label", {}, t("Name")), name),
+    el("div", { class: "field" }, el("label", {}, t("Devices in this group")), memWrap),
+    el("div", { class: "field" }, el("label", {}, t("Pick from devices on the network")), pickWrap),
+    el("div", { class: "field" }, el("label", {}, t("Add by MAC or IP")), el("div", { style: "display:flex;gap:8px" }, manIn, el("button", { class: "btn", type: "button", onclick: addManual }, t("Add"))),
+      el("div", { class: "hint", style: "margin-top:6px" }, t("MAC matches most reliably — but turn off the device's Private/Random Wi-Fi address for this network, or its MAC will change and drop out of the group."))));
+  const cancelBtn = el("button", { class: "btn btn-ghost", type: "button", onclick: () => close() }, t("Cancel"));
+  const saveBtn = el("button", { class: "btn btn-primary", type: "button", onclick: (e) => save(e.currentTarget) }, editing ? t("Save") : t("Create"));
+  let back = null;
+  const close = () => { if (inline) inline.close(); else if (back) back.remove(); };
+  if (inline) {
+    inline.host.replaceChildren(
+      el("div", { class: "card-title", style: "margin-bottom:var(--sp-2)" }, editing ? t("Edit device group") : t("New device group")),
+      body, el("div", { class: "acts", style: "margin-top:var(--sp-3)" }, cancelBtn, saveBtn));
+    name.focus();
+    return save;
+  }
+  back = modal({ title: editing ? t("Edit device group") : t("New device group"), body, footer: [cancelBtn, saveBtn] });
+  return save;
+}
+
+// moveRoutingList persists a new order through the endpoint that validates it. The visible order
+// is the ENABLED-list order the page renders, so the ids sent back are rebuilt from the full stored
+// list — sending only what is on screen would look like a request to drop the rest.
+async function moveRoutingList(from, to) {
+  const all = (state.profile.routing_lists || []).map(x => x.id);
+  const shown = renderedRoutingOrder();
+  if (shown.length !== all.length) {
+    // Defensive: the page currently renders every list. If that ever changes, refuse rather than
+    // submit an order that the store would read as "these are all the lists there are".
+    toast(t("Cannot reorder while the list is filtered — clear the filter and try again."), "err");
+    return;
+  }
+  const next = moveInArray(shown, from, to);
+  try {
+    await api.post("/api/routing/reorder", { ids: next });
+    await reread();
+    route();
+  } catch (e) { toast(e.message, "err"); }
+}
+
+// renderedRoutingOrder is the order the user is actually looking at.
+// A row the search or a chip hides is left out, so moving while filtered is refused as the filter's
+// count line says.
+function renderedRoutingOrder() {
+  return [...document.querySelectorAll("[data-rlstatus]")]
+    .filter(n => { const row = n.closest("[data-rlframe]"); return !row || row.style.display !== "none"; })
+    .map(n => n.getAttribute("data-rlstatus"));
 }
 
 // fill starts a new list with something in it: a site Diagnostics sent here, and the exit that opened it.
@@ -739,7 +967,7 @@ function openRoutingList(rl, fill) {
   const routeSel = addKeeneticPolicies(rlMarkExits(routingOutboundSelect(rl.outbound, true)));
   if (!editing && !(fill && fill.outbound)) rlRememberExit(routeSel); // a new list starts on the exit picked last (O5)
   const dlSel = routingOutboundSelect(rl.download_via || "direct", false);
-  // C5-30: when the chosen exit cannot carry the download (a proxy, or a group of proxies only), the
+  // C5-30: when the chosen exit cannot carry the download (no link and nothing sing-box can lend), the
   // feed goes over the provider; said at the field in one line, with the tunnels that can carry it.
   const dlWarn = rlDownloadWarn(dlSel);
   const srcField = el("div", { class: "field" }, el("label", {}, "Rule-set URL"), source);
@@ -806,22 +1034,26 @@ function openRoutingList(rl, fill) {
   const scopeSel = el("select", {}, el("option", { value: "all" }, t("All devices")), el("option", { value: "only" }, t("Only selected groups")), el("option", { value: "except" }, t("All except selected groups")));
   scopeSel.value = (rl.scope_mode === "only" || rl.scope_mode === "except") ? rl.scope_mode : "all";
   const scopeGroupsWrap = el("div", { style: "margin-top:8px" });
+  // scoped: the ticked groups, kept while the select goes from "only" to "except". groupSave: the save of
+  // a new group being filled in here, which the save of the list does first.
+  const scoped = new Set(rl.scope_groups || []);
+  let groupSave = null;
   const renderScopeGroups = () => {
+    scopeGroupsWrap.style.display = scopeSel.value === "all" ? "none" : "";
+    if (groupSave) return;
     scopeGroupsWrap.innerHTML = "";
-    if (scopeSel.value === "all") { scopeGroupsWrap.style.display = "none"; return; }
-    scopeGroupsWrap.style.display = "";
+    if (scopeSel.value === "all") return;
     const groups = deviceGroups();
-    if (!groups.length) {
-      scopeGroupsWrap.appendChild(el("div", { class: "hint" }, t("No device groups yet.")));
-      scopeGroupsWrap.appendChild(el("button", { class: "btn btn-sm", type: "button", style: "margin-top:6px", onclick: () => openDeviceGroup(null, null, { host: scopeGroupsWrap, close: renderScopeGroups }) }, t("+ New group")));
-      return;
-    }
-    const sel = new Set(rl.scope_groups || []);
+    if (!groups.length) scopeGroupsWrap.appendChild(el("div", { class: "hint" }, t("No device groups yet.")));
     groups.forEach(g => {
-      const cb = el("input", { type: "checkbox", value: g.id });
-      if (sel.has(g.id)) cb.checked = true;
+      const cb = el("input", { type: "checkbox", value: g.id, onchange: () => scoped[cb.checked ? "add" : "delete"](g.id) });
+      if (scoped.has(g.id)) cb.checked = true;
       scopeGroupsWrap.appendChild(el("label", { class: "check" }, cb, el("span", {}, g.name || g.id)));
     });
+    scopeGroupsWrap.appendChild(el("button", { class: "btn btn-sm", type: "button", style: "margin-top:6px", onclick: () => {
+      fieldError(scopeSel, "");
+      groupSave = openDeviceGroup(null, id => { scoped.add(id); renderScopeGroups(); }, { host: scopeGroupsWrap, close: () => { groupSave = null; renderScopeGroups(); } });
+    } }, t("+ New group")));
   };
   scopeSel.onchange = renderScopeGroups; renderScopeGroups();
   const scopeField = el("div", { class: "field" }, el("label", {}, t("Applies to")), scopeSel, scopeGroupsWrap,
@@ -911,7 +1143,9 @@ function openRoutingList(rl, fill) {
     const twin = nm && nm !== (rl.name || "").trim().toLowerCase() && (state.profile.routing_lists || []).find(x => x.id !== rl.id && (x.name || "").trim().toLowerCase() === nm);
     const nameBad = !nm ? t("Give the list a name.") : twin ? t("Another list is already named {0}.", twin.name.trim()) : "";
     const noFeed = !cidrSrc.value.trim() && !rl.domain_source;
-    const entriesBad = mode.value === "manual" && !lines.length && noFeed ? t("Add at least one domain or IP address, one per line.") : "";
+    const ready = mode.value === "manual" && lines.find(x => /^https?:\/\/\S+\.(srs|json)(\?\S*)?$/i.test(x));
+    const entriesBad = ready ? t("{0} is the address of a ready list, not of a site. Choose «From URL» under Source to use it.", ready)
+      : mode.value === "manual" && !lines.length && noFeed ? t("Add at least one domain or IP address, one per line.") : "";
     const sourceBad = mode.value === "url" && !source.value.trim() ? t("Enter the URL of the list.") : "";
     if (nameBad || entriesBad || sourceBad) return checkFields([[name, nameBad], [source, sourceBad], [manual, entriesBad]]);
     const body = { id: rl.id || rlUniqueId(rlSlug(name.value)), name: name.value.trim(), outbound: routeSel.value,
@@ -949,6 +1183,7 @@ function openRoutingList(rl, fill) {
     // Device scope: "" (all clients) or "only" + the checked device-group ids.
     body.scope_mode = (scopeSel.value === "only" || scopeSel.value === "except") ? scopeSel.value : "";
     if (body.scope_mode) {
+      if (groupSave && !(await groupSave())) return;
       body.scope_groups = $$("input[type=checkbox]:checked", scopeGroupsWrap).map(c => c.value);
       if (!body.scope_groups.length) {
         adv.open = true;
@@ -963,10 +1198,12 @@ function openRoutingList(rl, fill) {
     if (btn) { if (btn.disabled) return; btn.disabled = true; } // in-flight guard — no duplicate POST from a double-click (mirrors the group editors)
     // An edit is refused, nothing saved, if the list was saved by anything else since it was loaded (QA-152).
     try {
-      const r = await api.post("/api/routing", body, ifMatch(rl)); back.remove(); await loadProfile(); route();
+      const r = await api.post("/api/routing", body, ifMatch(rl)); back.remove(); await reread(); route();
       // Saved, not applied, said the way every other Routing save says it (B-R1): "Saved Streaming
       // unblock" read as done while the row said "awaiting apply".
-      toastSavedPendingApply(editing ? body.name : t("Added {0}", body.name));
+      // A link pasted from the browser is kept as its site (model.TypedEntries): say which, as the form is closed.
+      const sites = ((r && r.manual) || []).filter(x => !lines.includes(x));
+      toastSavedPendingApply((editing ? body.name : t("Added {0}", body.name)) + (sites.length ? ": " + sites.slice(0, 5).join(", ") + (sites.length > 5 ? " …" : "") : ""));
       if (r && r.unmatchable_entries && r.unmatchable_entries.length) unmatchableToast(r.unmatchable_entries);
     }
     catch (e) {
@@ -985,7 +1222,7 @@ function openRoutingList(rl, fill) {
       // A refusal that names a field is written under that field; anything else stays a toast.
       const dup = /^A list named "(.*)" already exists/.exec(e.message);
       if (dup) return checkFields([[name, t("Another list is already named {0}.", dup[1])]]);
-      if (!fieldFromServer(e.message, [[/names up through|looked up through|asked through/, ownCb], [/\bname\b/i, name], [/\bsource\b|\burl\b/i, mode.value === "url" ? source : null],
+      if (!fieldFromServer(e.message, [[/names up through|looked up through|asked through/, ownCb], [/^Entr(y|ies) /, mode.value === "manual" || both ? manual : null], [/\bname\b/i, name], [/\bsource\b|\burl\b/i, mode.value === "url" ? source : null],
         [/\bmanual\b|\bentr(y|ies)\b|\bdomain\b/i, mode.value === "manual" ? manual : null]])) toast(e.message, "err");
     }
   }
@@ -993,11 +1230,11 @@ function openRoutingList(rl, fill) {
   // scope, the download path) is folded away, and opens by itself for a list that already uses any of
   // it, so nothing that is set is ever hidden.
   const adv = el("details", { class: "form-adv" }, el("summary", {}, t("Advanced")),
+    scopeField,
     cidrField,
     fakeField,
-    scopeField,
     el("div", { class: "field" }, el("label", {}, "Download the list via"), dlSel, dlWarn,
-      el("div", { class: "hint full" }, t("Feeds and rule sets leave through this connection. If it is down the list keeps what it has and tries again, and never falls to your provider, unless this is an exit group ending in direct. A proxy connection has no network link to bind to, so its feeds leave over your provider."))),
+      el("div", { class: "hint full" }, t("Feeds and rule sets leave through this connection. If it is down the list keeps what it has and tries again, and never falls to your provider, unless this is an exit group ending in direct. Through a proxy connection they need sing-box installed."))),
     el("div", { class: "hint" }, "With «Direct», a source that does not open is asked for once more through the list's own connection. Choose a tunnel to always download through it."));
   adv.open = !!(rl.cidr_source || rl.download_via || rl.fake_ip || rl.scope_mode === "only" || rl.scope_mode === "except");
   const body = el("div", {},
@@ -1042,7 +1279,15 @@ function rlProxyOnlyNote() {
   const box = el("div", { class: "warn-block", role: "status", "data-live": "1" },
     el("div", { class: "warn-block-t" }, t("Your lists do not work yet: WayHop only offers a proxy now, and your devices go out directly.")),
     el("a", { class: "btn btn-sm", href: "#settings?q=" + encodeURIComponent(t("Routing mode")) }, t("Choose how lists work")));
-  box._live = () => { const r = (state.applyState || {}).routing; box.hidden = !(r && r.enabled && r.proxy_only); };
+  let asked = false;
+  box._live = () => {
+    const r = (state.applyState || {}).routing, sb = (state.health || {}).singbox || {};
+    box.hidden = !(r && r.enabled && r.proxy_only) || modeSettles(); // the first Apply sees to it
+    // One press, where the router can take the mode: hybrid is refused without the core.
+    if (box.hidden || asked || !r.suggest_mode || r.suggest_core && sb.available === false) return;
+    asked = true;
+    loadChunk("page-errors").then(() => box.insertBefore(window.cureButton(() => (state.profile.routing_lists || []).length && openReviewChanges(), { action: "set_routing_mode", id: r.suggest_mode, label: t("Switch on") }), box.lastChild), () => { asked = false; });
+  };
   box._live();
   return box;
 }
@@ -1252,7 +1497,7 @@ async function addPreset(p, back, via, btn, opts) {
         refusedLines(r, () => p.name).forEach(m => toast(m, "info")); // loaded, without lines no list may carry
       } catch (e) { toast(t("{0} was added but its source could not be fetched: {1}", p.name, e.message), "err"); }
     }
-    await loadProfile();
+    await reread();
     if (!opts.keepOpen) route();
     return true;
   } catch (e) { if (btn) btn.disabled = false; toast(e.message, "err"); return false; }
@@ -1346,7 +1591,7 @@ async function openRoutingImport() {
       for (let i = 2; taken(name); i++) name = s.name.trim() + " " + i;
       const body = { id: rlUniqueId(rlSlug(name)), name, manual: s.manual, outbound: routeSel.value, enabled: true };
       // One at a time, each against the profile the previous one changed, so ids stay unique.
-      try { await api.post("/api/routing", body); n++; await loadProfile(); }
+      try { await api.post("/api/routing", body); n++; await reread(); }
       catch (e) { refused.push(s.name + ": " + e.message); }
     }
     back.remove();
@@ -1371,11 +1616,16 @@ async function openRoutingImport() {
 // policy, the row shows the active tunnel, and the panel shows the measurements and the journal.
 
 // rlFeedLink mirrors pbr.KernelDevice: whether a list feed can be bound to this exit's network link
-// (an adopted router tunnel, AmneziaWG, WireGuard). A proxy has none, so its feeds use the provider.
+// (an adopted router tunnel, AmneziaWG, WireGuard).
 function rlFeedLink(e) {
   if (!e) return false;
   if (e.engine === "external") return !!(e.params && e.params.interface);
   return e.engine === "amneziawg" || e.protocol === "wireguard";
+}
+// rlFeedCarried: whether a download can go through this exit: by its link, or lent by sing-box for the length
+// of it (server/feedcore.go).
+function rlFeedCarried(e) {
+  return rlFeedLink(e) || !!e && (!e.engine || e.engine === "singbox") && e.protocol !== "openvpn" && e.protocol !== "openconnect";
 }
 // rlTunnelLike: an outbound that can be one of several tunnels (not direct/block or an NDM policy).
 function rlTunnelLike(id) { return !!id && id !== "direct" && id !== "block" && !String(id).startsWith("ndm-policy:"); }
@@ -1393,6 +1643,8 @@ function rlExpandCandidates(ids) {
   return out;
 }
 
+// The server's own line about what the choice covers (fastestNamesNote), for the i18n gate.
+const FASTEST_NOTE = L("On this router the choice steers the list's addresses (IP and CIDR entries). Names in the list are matched by the proxy core and keep the first tunnel.");
 const FASTEST_MODE_WORDS = { auto: "auto", pinned: "pinned", fallback: "fallback", all_down: "all down", targets_down: "targets unreachable" };
 function fastestModeBadge(mode) {
   const cls = mode === "all_down" ? "badge rl-fast-err" : mode === "pinned" || mode === "fallback" || mode === "targets_down" ? "badge rl-fast-warn" : "badge";
@@ -1464,6 +1716,11 @@ function fastestEditor(rl, routeSel) {
   // until the router said). note: what the choice covers on a router whose kernel plane routes
   // addresses only (OpenWrt), in the router's own words.
   let supported = true, why = "", linked = null, note = "";
+  // More tunnels are ticked to have somewhere to go when the first one dies, and without the box below they
+  // did nothing. The first one ticked ticks it too; a choice made before stays as it was.
+  let chosen = !!rl.fastest || extra.size > 0;
+  // A subscription brings dozens: laid out one by one they pushed the rest of the form out of sight.
+  let unfolded = extra.size > 0;
   const sync = () => {
     const first = routeSel.value;
     tunnels.innerHTML = "";
@@ -1475,12 +1732,20 @@ function fastestEditor(rl, routeSel) {
         .concat((p.groups || []).map(g => [g.id, "▣ " + (g.name || g.id)]));
       // With one tunnel there is nothing to choose from, and a first list was asked about it anyway.
       node.hidden = opts.length < 2 && !extra.size && !pol.enabled;
-      opts.filter(([id]) => id !== first).forEach(([id, label]) => {
+      const tiles = opts.filter(([id]) => id !== first).map(([id, label]) => {
         const cb = el("input", { type: "checkbox", value: id });
         cb.checked = extra.has(id);
-        cb.onchange = () => { if (cb.checked) extra.add(id); else extra.delete(id); sync(); };
-        tunnels.appendChild(el("label", { class: "check" }, cb, el("span", {}, label)));
+        cb.onchange = () => { if (cb.checked) extra.add(id); else extra.delete(id); sync();
+          if (cb.checked && !chosen && !fastCb.disabled) { chosen = fastCb.checked = true; sync(); } };
+        return el("label", { class: "check" }, cb, el("span", {}, label));
       });
+      if (tiles.length <= 12) tiles.forEach(x => tunnels.appendChild(x));
+      else {
+        const fold = el("details", { class: "form-adv", open: unfolded ? "" : null, style: "margin:0;border:0;padding:0" },
+          el("summary", {}, t("Show all {0}", tiles.length)), el("div", { class: "rl-fast-tunnels" }, ...tiles));
+        fold.addEventListener("toggle", () => { unfolded = fold.open; });
+        tunnels.appendChild(fold);
+      }
     }
     const cands = rlTunnelLike(first) ? rlExpandCandidates([first].concat([...extra])) : [];
     const n = cands.length;
@@ -1495,11 +1760,11 @@ function fastestEditor(rl, routeSel) {
     else if (n < 2) fastHint.textContent = t("Needs at least two tunnels.");
     else if (!supported) fastHint.textContent = t(why || "Not available on this router.");
     else if (nLinked < 2) fastHint.textContent = t("Needs at least two tunnels with an interface of their own on the router (WireGuard, AmneziaWG). Tunnels that run inside the proxy core cannot be switched between.");
-    else fastHint.textContent = t("Measures each tunnel to this list's own destinations and uses the fastest working one.") + (note ? " " + note : "");
+    else fastHint.textContent = t("Measures each tunnel to this list's own destinations and uses the fastest working one.") + (note ? " " + t(note) : "");
     if (!can && !holds) fastCb.checked = false;
     adv.style.display = fastCb.checked ? "" : "none";
   };
-  fastCb.onchange = sync;
+  fastCb.onchange = () => { chosen = true; sync(); };
   routeSel.addEventListener("change", sync);
   sync();
   const info = state.fastestInfo ? Promise.resolve(state.fastestInfo) : (typeof loadFastestInfo === "function" ? loadFastestInfo() : Promise.resolve(null));
@@ -1580,7 +1845,7 @@ async function openFastestPanel(id) {
   const staged = async (path, payload, msg) => {
     try {
       await api.post("/api/lists/" + encodeURIComponent(id) + "/fastest/" + path, payload || {});
-      await loadProfile(); updateDirty();
+      await reread(); updateDirty();
       toast(msg + " — " + t("staged: Review and Apply to run it"), "ok");
       reload();
     } catch (e) { toast(e.message, "err"); }
@@ -1708,7 +1973,7 @@ function routeHintsCard() {
     const pick = el("select", { "aria-label": t("Add to list"), style: "width:auto;max-width:260px" }, ...lists.map(l => el("option", { value: l.id }, l.name || l.id)));
     const add = el("button", { type: "button", class: "btn btn-sm" }, t("Add to list"));
     add.addEventListener("click", () => post("/api/routehints/add", { key: h.key, list: pick.value },
-      async () => { toastSavedPendingApply(t("Added to «{0}»", pick.selectedOptions[0].textContent)) /* no full stop: toastSavedPendingApply adds one */; await loadProfile(); route(); }));
+      async () => { toastSavedPendingApply(t("Added to «{0}»", pick.selectedOptions[0].textContent)) /* no full stop: toastSavedPendingApply adds one */; await reread(); route(); }));
     const check = el("button", { type: "button", class: "btn btn-ghost btn-sm" }, t("Check"));
     check.addEventListener("click", () => { check.disabled = true; post("/api/routehints/check", { key: h.key }); });
     const aside = el("button", { type: "button", class: "btn btn-ghost btn-sm" }, t("Set aside"));

@@ -45,9 +45,53 @@ type backupBundle struct {
 	// travel (by design, like the first's): a restore that finds no subscription with the ID makes a
 	// placeholder with the name and the HWID, which the import dialog offers as the target of a link.
 	MoreSubscriptionHWIDs []backupSubHWID `json:"more_subscription_hwids,omitempty"`
+	backupSwitches
 	// PanelTLS is the panel's HTTPS: the setting and the certificate with its private key, not the DNS
 	// token (panelbackup.go). A restore offers it; the operator decides.
 	PanelTLS *backupPanelTLS `json:"panel_tls,omitempty"`
+}
+
+// backupSwitches are the two switches that stand on the DNS and Routing pages, beside what the profile
+// holds, and are kept in the config: a restored router had its resolvers back but no longer looked for
+// the fastest one, and counted sites that do not open directly after the operator had turned that off.
+// nil (an older file) leaves the router's own.
+type backupSwitches struct {
+	DNSAutoFastest *bool `json:"dns_auto_fastest,omitempty"`
+	RouteHintsOff  *bool `json:"route_hints_off,omitempty"`
+}
+
+// switchesOf reads them from a config; one never touched there is nil.
+func switchesOf(c config.Config) (out backupSwitches) {
+	if c.DNSAutoFastest != nil {
+		v := c.DNSAutoFastest.Enabled
+		out.DNSAutoFastest = &v
+	}
+	if c.RouteHints != nil {
+		v := c.RouteHints.Off
+		out.RouteHintsOff = &v
+	}
+	return out
+}
+
+// restoreSwitches sets them on the live config, under cfgMu. New structs: config() copies share the old
+// ones. What the router noted beside them (the last switch, the hints set aside) stays its own.
+func restoreSwitches(c *config.Config, in backupSwitches) {
+	if in.DNSAutoFastest != nil {
+		next := config.DNSAutoFastest{}
+		if c.DNSAutoFastest != nil {
+			next = *c.DNSAutoFastest
+		}
+		next.Enabled = *in.DNSAutoFastest
+		c.DNSAutoFastest = &next
+	}
+	if in.RouteHintsOff != nil {
+		next := config.RouteHints{}
+		if c.RouteHints != nil {
+			next = *c.RouteHints
+		}
+		next.Off = *in.RouteHintsOff
+		c.RouteHints = &next
+	}
 }
 
 // backupSubHWID is one subscription's HWID in a backup.
@@ -138,6 +182,7 @@ func (s *Server) buildBackupBundle() backupBundle {
 		SubscriptionHWID:          cfg.Subscription.HWID,
 		SubscriptionGeneratedHWID: cfg.Subscription.GeneratedHWID,
 		MoreSubscriptionHWIDs:     moreSubHWIDs(cfg),
+		backupSwitches:            switchesOf(cfg),
 		PanelTLS:                  s.backupPanel(cfg),
 	}
 }
@@ -288,7 +333,7 @@ func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 		modeNote = fmt.Sprintf("The backup's routing mode (%s) was not restored; this router stays in %s mode: %s",
 			s.routingMode(cand), s.routingMode(cur), why)
 	}
-	if err := s.restoreConfig(mode, gateway, bundle.SubscriptionHWID, bundle.SubscriptionGeneratedHWID, bundle.MoreSubscriptionHWIDs); err != nil {
+	if err := s.restoreConfig(mode, gateway, bundle.SubscriptionHWID, bundle.SubscriptionGeneratedHWID, bundle.MoreSubscriptionHWIDs, bundle.backupSwitches); err != nil {
 		undo("restore config", err)
 		return
 	}
@@ -350,7 +395,7 @@ func (s *Server) validateRestoreConfig(routingMode string, gateway bool) error {
 // AFTER the in-memory mutation, so — like persistConfig — we snapshot the
 // knobs and roll them back on a failed Save, keeping the live config consistent
 // with the (atomically-untouched) disk file rather than diverging until reboot.
-func (s *Server) restoreConfig(routingMode string, gateway bool, hwid, generatedHWID string, more []backupSubHWID) error {
+func (s *Server) restoreConfig(routingMode string, gateway bool, hwid, generatedHWID string, more []backupSubHWID, sw backupSwitches) error {
 	s.cfgMu.Lock()
 	defer s.cfgMu.Unlock()
 	candidate := *s.cfg
@@ -365,15 +410,18 @@ func (s *Server) restoreConfig(routingMode string, gateway bool, hwid, generated
 	}
 	oldMode, oldGateway, oldSub := s.cfg.RoutingMode, s.cfg.Gateway, s.cfg.Subscription
 	oldMore := append([]config.Subscription(nil), s.cfg.MoreSubscriptions...)
+	oldAuto, oldHints := s.cfg.DNSAutoFastest, s.cfg.RouteHints
 	s.cfg.RoutingMode = routingMode
 	s.cfg.Gateway = gateway
 	s.cfg.Subscription.HWID, s.cfg.Subscription.GeneratedHWID = keep, keepGen
 	// A new slice: config() copies share the old one.
 	s.cfg.MoreSubscriptions = append([]config.Subscription(nil), s.cfg.MoreSubscriptions...)
 	restoreMoreSubHWIDs(s.cfg, more)
+	restoreSwitches(s.cfg, sw)
 	if err := s.cfg.Save(); err != nil {
 		s.cfg.RoutingMode, s.cfg.Gateway, s.cfg.Subscription = oldMode, oldGateway, oldSub // roll back: keep memory == disk
 		s.cfg.MoreSubscriptions = oldMore
+		s.cfg.DNSAutoFastest, s.cfg.RouteHints = oldAuto, oldHints
 		return err
 	}
 	return nil

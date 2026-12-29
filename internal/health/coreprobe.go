@@ -17,7 +17,7 @@ func (m *Monitor) MemberProbes(ids []string) []failover.MemberProbe {
 		} else if s := m.stats[id]; s != nil && (s.state == Alive || s.state == Down) {
 			p.Known = true
 			p.Alive = s.state == Alive
-			p.LatencyMs = s.lastLatency
+			p.LatencyMs = s.steadyLatency()
 			p.ConsecFail = s.consecFail
 		}
 		out = append(out, p)

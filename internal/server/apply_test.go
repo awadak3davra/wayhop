@@ -2,12 +2,16 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"wayhop/internal/health"
 	"wayhop/internal/keenetic"
 	"wayhop/internal/model"
 	"wayhop/internal/nativeplan"
@@ -446,7 +450,7 @@ func TestDecodeApplyRequest(t *testing.T) {
 // capability the user cannot act on.
 func TestRunApply_InvalidProfileIsNamed(t *testing.T) {
 	s, fake := applytest_server(t)
-	if err := s.store.UpsertRule(model.Rule{ID: "r1", Outbound: "does-not-exist"}); err != nil {
+	if err := s.store.UpsertRule(model.Rule{ID: "r1", Domain: []string{"a.example"}, Outbound: "does-not-exist"}); err != nil {
 		t.Fatal(err)
 	}
 	_, aerr := s.runApply(context.Background(), applyRequest{})
@@ -703,5 +707,49 @@ func TestRunApply_ARequestCancelledBeforeAnyChangeTouchesNothing(t *testing.T) {
 	}
 	if rec, _ := s.applyStateSnapshot(); rec.InFlight != nil || s.committedRevision() != nil {
 		t.Errorf("nothing may be recorded: %+v", rec)
+	}
+}
+
+// The core names a connection it cannot use by its place in the config; the answer names the connection.
+func TestRunApply_NamesTheConnectionTheCoreRefuses(t *testing.T) {
+	s, _ := applytest_server(t)
+	apply_seedVLESS(t, s)
+	ops := *s.execOps
+	ops.checkCore = func(_ context.Context, a executionCoreArtifactV1) error {
+		var c struct{ Outbounds []struct{ Tag string } }
+		if err := json.Unmarshal(a.Config, &c); err != nil {
+			return err
+		}
+		at := slices.IndexFunc(c.Outbounds, func(o struct{ Tag string }) bool { return o.Tag == "v1" })
+		return fmt.Errorf("FATAL[0000] initialize outbound[%d]: a setting it cannot read", at)
+	}
+	s.execOps = &ops
+	_, aerr := s.runApply(context.Background(), applyRequest{Save: true})
+	if aerr == nil || aerr.Code != applyCodeInvalidConfig || aerr.Message != `sing-box cannot use the connection "NL"` ||
+		!strings.HasPrefix(aerr.Remedy, "Switch that connection off") || !strings.Contains(aerr.Detail, "initialize outbound") {
+		t.Fatalf("refusal = %+v", aerr)
+	}
+}
+
+// New connections carry traffic only once one of them is known to work, so an Apply does not leave the
+// first check to the monitor's next turn, up to ten seconds away.
+func TestAnApplyHasTheExitsAskedAtOnce(t *testing.T) {
+	s, _ := applytest_server(t)
+	apply_seedVLESS(t, s)
+	s.monitor = health.NewMonitor(nil, s.store, nil, true)
+	rounds := make(chan struct{}, 100)
+	s.monitor.SetRoundDone(func() { rounds <- struct{}{} })
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { s.monitor.Run(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+	<-rounds
+	if _, aerr := s.runApply(context.Background(), applyRequest{Save: true}); aerr != nil {
+		t.Fatalf("apply: %v", aerr.body())
+	}
+	select {
+	case <-rounds:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no check within five seconds of an Apply")
 	}
 }

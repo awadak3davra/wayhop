@@ -62,6 +62,7 @@ func importProblem(e *model.Endpoint) string {
 // address a connection can be made to ("120" is 0.0.0.120) is left as written, for importProblem to
 // refuse and the subscription to count among its info entries.
 func canonicalServer(e *model.Endpoint) {
+	e.CanonicalizeNames()
 	raw := strings.TrimSpace(e.Server)
 	ip, ok := NumericIPv4(raw)
 	if !ok || placeholderIP(ip) {

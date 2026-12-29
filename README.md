@@ -7,7 +7,7 @@
 **English** · [Русский](README.ru.md) · [Українська](readme/README.uk.md) · [Беларуская](readme/README.be.md) · [Deutsch](readme/README.de.md) · [Español](readme/README.es.md) · [Français](readme/README.fr.md) · [Português](readme/README.pt.md) · [Türkçe](readme/README.tr.md) · [فارسی](readme/README.fa.md) · [简体中文](readme/README.zh-CN.md)
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-22a06b?style=flat-square)](LICENSE)
-[![Release](https://img.shields.io/badge/release-v0.6.7-0097dc?style=flat-square)](../../releases/latest)
+[![Release](https://img.shields.io/badge/release-v0.6.8-0097dc?style=flat-square)](../../releases/latest)
 [![Go](https://img.shields.io/badge/go-1.25+-00ADD8?style=flat-square&logo=go&logoColor=white)](go.mod)
 [![Platforms](https://img.shields.io/badge/router-OpenWrt%20%C2%B7%20Keenetic%20%C2%B7%20Entware-151c28?style=flat-square)](#supported-platforms-and-cpus)
 [![Arches](https://img.shields.io/badge/arch-mipsle%20%C2%B7%20mips%20%C2%B7%20arm%20%C2%B7%20arm64%20%C2%B7%20amd64-555?style=flat-square)](#supported-platforms-and-cpus)
@@ -322,7 +322,7 @@ and exits non-zero; the old version keeps running. Only WayHop's own service is 
 
 The **Components** page can also update WayHop itself from the panel, with an optional automatic
 check. It installs a release only with the maintainer's signature, on every router. Installs from the
-package feed can use `opkg upgrade wayhop` (or `apk add -u wayhop` on OpenWrt 25.12+) instead.
+package feed can use `opkg upgrade wayhop` (or `apk upgrade wayhop` on OpenWrt 25.12+) instead.
 
 After an update open **Review & Apply** and apply once: until then the router keeps the rules the
 previous version made. What changed is in the [changelog](CHANGELOG.md).
@@ -424,14 +424,15 @@ Four routing modes trade throughput against how finely traffic can be matched:
 
 | Mode | General LAN traffic | Carve-outs | Requires |
 |---|---|---|---|
-| `mixed` *(default)* | not intercepted; only apps pointed at the local SOCKS/HTTP proxy | none | nothing |
+| `mixed` | not intercepted; only apps pointed at the local SOCKS/HTTP proxy | none | nothing |
 | `tun` | all through the sing-box TUN | domain or IP | sing-box |
 | `hybrid` | through the TUN | kernel IP/CIDR carve-outs, plus domains sniffed by the TUN | sing-box + kernel plane |
 | `fast` | stays on the kernel fast path | kernel IP/CIDR carve-outs, plus domains the router's `dnsmasq` resolves | kernel plane |
 
 `fast` has no capture-all TUN, which is exactly why it is fast and exactly what it costs: with no TUN
 to read SNI, a name is matched when the router's `dnsmasq` resolves it (`dnsmasq-full` on OpenWrt,
-Entware's `dnsmasq` on KeeneticOS), so a name an app looks up over its own encrypted DNS is missed. The mode is picked in Settings and
+Entware's `dnsmasq` on KeeneticOS), so a name an app looks up over its own encrypted DNS is missed. On a fresh router the first
+review picks `fast` or `hybrid`, whichever the router can run; another mode is picked in Settings and
 takes effect on the next Apply; a mode the router cannot realise is refused rather than stored.
 
 A list can also be scoped to named device groups, so a rule applies to some LAN devices and not
@@ -506,6 +507,15 @@ daily summary at a time you choose is optional.
 the saved changes as a test, refresh routing lists and the subscription, receive a backup file,
 restart WayHop and install an update. Applying, restarting, updating and sending a backup ask
 first, with a button that expires; a refresh only stages new content until the next Apply.
+
+**Setting WayHop up from the chat.** An owner can send the bot a `.conf` file, a connection link, a
+subscription address or a photo of a QR code. It shows what is inside without the keys, deletes the
+message that held them and adds the connection when you press the button. `/setup` goes from an empty
+router to a working one in steps; `/settings` opens the connections, lists, groups, DNS and components;
+"Why does youtube.com not open?" names the reason and offers a fix. Changes wait for Apply, as in the
+panel. Set a **PIN for changes** in the panel: deleting, weakening the protection and sending a backup
+ask for it every time. The password, HTTPS and the bot's own token and chats change only in the panel. To
+leave the bot status and maintenance only, clear **Owners may change the settings**.
 
 `/speed` measures the provider's line against the route the test's site takes through WayHop, or
 against one WireGuard or AmneziaWG tunnel from its card, bound to that tunnel so nobody's traffic is
@@ -591,7 +601,7 @@ One arch by hand:
 
 ```sh
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath \
-  -ldflags "-s -w -X wayhop/internal/version.Version=0.6.7" \
+  -ldflags "-s -w -X wayhop/internal/version.Version=0.6.8" \
   -o wayhop-arm64 ./cmd/wayhop
 ```
 
@@ -616,7 +626,10 @@ per-arch tarballs, the `.ipk` and `.apk` packages, `SHA256SUMS.txt` and its sign
 Issues and pull requests are welcome. The core is protocol-agnostic: adding a protocol touches
 `model` → `importer` → `generator` → `exporter`, and validation stays generic.
 
-**Reporting problems.** Bugs and questions belong in [issues](../../issues). For anything with a
+**Reporting problems.** Bugs and questions belong in [issues](../../issues).
+Attach the file from **Diagnostics → Report a problem**: it holds the router and its firmware, what does
+not work and the end of the log, with keys, links, public addresses and site names replaced.
+For anything with a
 security impact — a way past the login gate, a leak of traffic that should have gone through a
 tunnel, anything touching the keys the panel stores — open a
 [security advisory](../../security/advisories/new) instead of a public issue, so it can be fixed

@@ -214,6 +214,21 @@ func TestDNSAutoSwitchStagesOnceADay(t *testing.T) {
 	}
 }
 
+// The last switch is on disk, so one dated by a clock that stood ahead outlives the restart after it.
+func TestDNSAutoSwitchDatedByAClockAhead(t *testing.T) {
+	for ahead, want := range map[time.Duration]string{2 * time.Hour: "fast_cloudflare", 3 * 365 * 24 * time.Hour: "fast_google"} {
+		s, now := newDNSAutoServer(t)
+		s.cfg.DNSAutoFastest.LastSwitchAt = now.Add(ahead)
+		for i := 0; i < 3; i++ {
+			dnsAutoMeasure(s, 38, 95)
+		}
+		s.dnsAutoTick()
+		if got := s.store.Profile().DNS.Final; got != want {
+			t.Errorf("the last switch %v ahead: final = %q, want %q", ahead, got, want)
+		}
+	}
+}
+
 func TestDNSAutoKeepsWithoutClearWinner(t *testing.T) {
 	s, _ := newDNSAutoServer(t)
 	for i := 0; i < 3; i++ {

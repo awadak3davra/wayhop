@@ -127,6 +127,26 @@ else
 fi
 
 # ===========================================================================
+# 1a. ROUTING OFF: the panel's own routing switch, run by the binary with the daemon stopped
+#     (`wayhop routing-off`, internal/server/uninstallrouting.go). It alone knows the tunnels WayHop made
+#     in /etc/config/network: with `--purge` too they stayed there with their keys, up and connected. An
+#     interface it did not make is never touched. The shell steps below run either way: after it they find
+#     little, and without it (no binary, no config, a failure) they remove the kernel side by name.
+# ===========================================================================
+hdr "Routing"
+if [ -x "$BINARY" ] && { [ -f "$ETC/config.json" ] || [ -s "$ETC/config.json.good" ]; }; then
+  say "switching WayHop's routing off"
+  if _ro_out="$("$BINARY" --config "$ETC/config.json" routing-off 2>&1)"; then
+    ok "routing switched off; the tunnels WayHop made in the router's configuration were removed"
+  else
+    warn "WayHop could not switch its routing off: $(printf '%s\n' "$_ro_out" | tail -n 1)"
+    warn "the kernel side is removed below; tunnels WayHop made (wr_... in /etc/config/network) may remain"
+  fi
+else
+  info "no WayHop binary or config to switch routing off with: removing the kernel side by name"
+fi
+
+# ===========================================================================
 # 1b. NETWORK RULES: tear down ONLY WayHop's own kernel routing (its nft table +
 #     its fwmark ip rules, both IPv4 and IPv6). Never touches a foreign table/rule. Idempotent.
 #     (The daemon deliberately leaves its plane up across a restart/upgrade so routing never
@@ -171,7 +191,7 @@ fi
 _f="$R/etc/nftables.d/0-sing-box-auto-redirect.nft"
 if [ -z "$_core" ] && grep -q '"whtun0"' "$_f" 2>/dev/null; then rm -f "$_f"; ok "removed the firewall file sing-box wrote for WayHop's TUN"; fi
 # The guard's boot loader (S18, before the firewall) and its rule files.
-rm -f "$R/etc/rc.d/S18wayhop-guard" "$INITD/wayhop-guard" "$ETC/ks-guard.nft" "$ETC/ks-learned.nft"
+rm -f "$R/etc/rc.d/S18wayhop-guard" "$INITD/wayhop-guard" "$ETC/ks-guard.nft" "$ETC/ks-guard.nft.good" "$ETC/ks-learned.nft"
 # WayHop's ip rules, told apart the way the daemon's own sweep tells them (internal/pbr:
 # sweep.go SweepStrandedRules, backstop.go foreignRulePrefs) with its fixed defaults (pbr.go
 # withDefaults: RulePref 150, TableBase 151, mark mask 0x00ff0000; the server never overrides them):
@@ -286,7 +306,8 @@ hdr "DNS"
 # The snippet (internal/server/fastdns.go writeFastSnippet): wayhop-fastpath.conf in every dnsmasq
 # conf-dir it was written to (the default /tmp/dnsmasq.d, an instance's /tmp/dnsmasq.<name>.d, a
 # conf-dir named in a running /var/etc/dnsmasq.conf.*, /etc/dnsmasq.d on 25.12) and, where the
-# conf-dir is on flash, the RAM copy /var/run/dnsmasq/*.wayhop-fastpath it points at.
+# conf-dir is on flash, the RAM copy /var/run/dnsmasq/*.wayhop-fastpath it points at. wayhop-dns.conf
+# beside it is the forward to WayHop's resolver (internal/server/routerdns.go).
 _dirs="$R/tmp/dnsmasq.d $R/etc/dnsmasq.d"
 for _d in "$R"/tmp/dnsmasq.*.d; do [ -d "$_d" ] && _dirs="$_dirs $_d"; done
 for _c in "$R"/var/etc/dnsmasq.conf.*; do
@@ -295,8 +316,8 @@ for _c in "$R"/var/etc/dnsmasq.conf.*; do
     case "$_d" in /*) _dirs="$_dirs $R$_d" ;; esac
   done
 done
-for _f in $(for _d in $_dirs; do printf '%s\n' "$_d/wayhop-fastpath.conf"; done | sort -u) \
-          "$R"/var/run/dnsmasq/*.wayhop-fastpath; do
+for _f in $(for _d in $_dirs; do printf '%s\n' "$_d/wayhop-fastpath.conf" "$_d/wayhop-dns.conf"; done | sort -u) \
+          "$R"/var/run/dnsmasq/*.wayhop-fastpath "$R"/var/run/dnsmasq/*.wayhop-dns; do
   [ -f "$_f" ] || continue
   if rm -f "$_f"; then ok "removed ${_f#"$R"}"; DNS_CHANGED=1; else warn "could not remove ${_f#"$R"}"; fi
 done

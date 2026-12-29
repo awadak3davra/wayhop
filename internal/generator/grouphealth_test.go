@@ -29,7 +29,7 @@ func TestGroupOutboundIntervalFloor(t *testing.T) {
 		if c.interval > 0 {
 			g.Test = &model.Health{Interval: c.interval}
 		}
-		ob := groupOutbound(g)
+		ob := urltestOutbound(g)
 		if got, _ := ob["interval"].(string); got != c.want {
 			t.Errorf("%s: Test.Interval=%d → interval %q, want %q", c.name, c.interval, got, c.want)
 		}
@@ -46,7 +46,7 @@ func secOf(t *testing.T, s string) int {
 	return int(d.Seconds())
 }
 
-// TestGroupOutboundIdleTimeoutInvariant pins F2: every urltest/fallback group emits an explicit
+// TestGroupOutboundIdleTimeoutInvariant pins F2: every group the core measures emits an explicit
 // idle_timeout that is ALWAYS >= interval, so sing-box 1.12.x (which rejects the whole config when
 // interval > idle_timeout) can never be tripped — even by a pathological interval far above the 30m
 // default, which is only floored, never capped.
@@ -67,7 +67,7 @@ func TestGroupOutboundIdleTimeoutInvariant(t *testing.T) {
 		if c.interval > 0 {
 			g.Test = &model.Health{Interval: c.interval}
 		}
-		ob := groupOutbound(g)
+		ob := urltestOutbound(g)
 		idle, ok := ob["idle_timeout"].(string)
 		if !ok {
 			t.Fatalf("%s: no idle_timeout emitted", c.name)

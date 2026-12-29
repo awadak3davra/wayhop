@@ -53,17 +53,13 @@ func fromRouterItself(r *http.Request) bool {
 // requestHTTPS reports a request whose browser used HTTPS: TLS on this connection, or a proxy on
 // this router saying so in X-Forwarded-Proto (its first value, the hop nearest the browser).
 func requestHTTPS(r *http.Request) bool {
-	if r == nil {
-		return false
-	}
-	if r.TLS != nil {
-		return true
-	}
-	if !viaRouterProxy(r) {
-		return false
-	}
+	return r != nil && (r.TLS != nil || viaRouterProxy(r) && forwardedProto(r) == "https")
+}
+
+// forwardedProto is the first value of X-Forwarded-Proto.
+func forwardedProto(r *http.Request) string {
 	proto, _, _ := strings.Cut(r.Header.Get("X-Forwarded-Proto"), ",")
-	return strings.EqualFold(strings.TrimSpace(proto), "https")
+	return strings.ToLower(strings.TrimSpace(proto))
 }
 
 // forwardedClient is the client a proxy on this router named: the last address in X-Forwarded-For,

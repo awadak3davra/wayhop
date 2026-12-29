@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -329,7 +330,7 @@ func TestOpenWrtReinstallKeepsIPv6AndAnAllDownClear(t *testing.T) {
 	tables.probes = handshakes("149.154.167.51:443", map[string]int{nl: 140, ru: 60})
 	s.monitor = healthWith(t, []string{"nl", "ru", "fi", "gw"}, "spare")
 	s.listFailoverTick(context.Background())
-	if want := []string{"v4 " + ru + " " + itoa(list), "v6 " + ru + " " + itoa(list)}; !reflect.DeepEqual(tables.writes, want) {
+	if want := []string{"v4 " + ru + " " + itoa(list), "v6 " + ru + " " + itoa(list)}; !reflect.DeepEqual(tables.writesTo(list), want) {
 		t.Fatalf("writes %v, want both families on %s", tables.writes, ru)
 	}
 	tables.show = map[bool]string{false: openwrtTableDump(map[int]string{list: ru}), true: v6dump(ru)}
@@ -433,14 +434,32 @@ func TestOpenWrtFastestSupportAndFindings(t *testing.T) {
 	if !body.Supported || !strings.Contains(body.Note, "Names in the list") || !reflect.DeepEqual(body.Linked, []string{"nl", "ru", "fi"}) {
 		t.Fatalf("GET /api/lists/fastest: %+v", body)
 	}
-	// KeeneticOS carries names in the list's own set: no note, no names finding.
-	s.platformOf = func() platform.Platform { return platform.Keenetic }
-	if s.fastestNamesNote() != "" {
-		t.Fatal("KeeneticOS steers names too")
-	}
-	for _, f := range s.fastestFindings(&profile) {
-		if f.ID == "routing_list.fastest_names" {
-			t.Fatalf("KeeneticOS: %+v", f)
+	// KeeneticOS and the fast mode carry names in the list's own set: no note, no names finding.
+	quiet := func(where string) {
+		t.Helper()
+		if s.fastestNamesNote() != "" {
+			t.Fatal(where + " steers names too")
+		}
+		for _, f := range s.fastestFindings(&profile) {
+			if f.ID == "routing_list.fastest_names" {
+				t.Fatalf("%s: %+v", where, f)
+			}
 		}
 	}
+	s.cfg.RoutingMode = "fast"
+	quiet("the fast mode")
+	plan, _, err := pbr.Compile(&profile, pbr.Options{FastDNS: true, ListEgresses: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	own := false
+	for _, z := range plan.Zones {
+		own = own || z.EgressTag == model.ListEgressTag("names") && slices.Contains(z.Domains, "instagram.com")
+	}
+	if !own {
+		t.Fatalf("the fast plane must carry a fastest list's names by its own exit: %+v", plan.Zones)
+	}
+	s.cfg.RoutingMode = "hybrid"
+	s.platformOf = func() platform.Platform { return platform.Keenetic }
+	quiet("KeeneticOS")
 }

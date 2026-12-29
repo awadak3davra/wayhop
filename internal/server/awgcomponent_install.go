@@ -46,6 +46,9 @@ const awgKmodFlash = "about 0.3 MB of flash"
 // awgFeedModes are the paths the installer may take on this router. KeeneticOS is userspace only:
 // its kernels have no SDK and MODVERSIONS off, so a kmod built elsewhere could crash the router.
 func (s *Server) awgFeedModes() []string {
+	if s.feedOnly() {
+		return nil // the installer adds WayHop's own feed and its key, which a distribution's build may not
+	}
 	if s.config().Demo {
 		return []string{updater.AWGPathKmod, updater.AWGPathUserspace}
 	}
@@ -181,11 +184,19 @@ func (s *Server) awgAnswer(run updater.AWGRun, probe awg.Probe) awgFeedAnswer {
 	return ans
 }
 
+// awgNoModesWhy is why the installer has no path here.
+func (s *Server) awgNoModesWhy() string {
+	if s.feedOnly() {
+		return updater.ErrFeedOnly.Error() + ": install the packages kmod-amneziawg and amneziawg-tools with it"
+	}
+	return "WayHop's AmneziaWG installer supports OpenWrt and Entware, and this router is neither"
+}
+
 // handleAWGPlan answers GET /api/updater/awg/fit: the installer's dry run, which changes nothing.
 func (s *Server) handleAWGPlan(w http.ResponseWriter, r *http.Request) {
 	modes := s.awgFeedModes()
 	if len(modes) == 0 {
-		writeErr(w, http.StatusUnprocessableEntity, "WayHop's AmneziaWG installer supports OpenWrt and Entware, and this router is neither")
+		writeErr(w, http.StatusUnprocessableEntity, s.awgNoModesWhy())
 		return
 	}
 	// The dry run reads the package database and refreshes the feed index; a package operation running
@@ -222,7 +233,7 @@ func (s *Server) handleAWGInstall(w http.ResponseWriter, r *http.Request) {
 	modes := s.awgFeedModes()
 	if !containsString(modes, body.Mode) {
 		if len(modes) == 0 {
-			writeErr(w, http.StatusUnprocessableEntity, "WayHop's AmneziaWG installer supports OpenWrt and Entware, and this router is neither")
+			writeErr(w, http.StatusUnprocessableEntity, s.awgNoModesWhy())
 			return
 		}
 		writeErr(w, http.StatusBadRequest, fmt.Sprintf("mode must be the path the plan showed: one of %s here", strings.Join(modes, ", ")))
@@ -283,7 +294,7 @@ func (s *Server) handleAWGInstall(w http.ResponseWriter, r *http.Request) {
 // handleAWGUninstall answers DELETE /api/updater/awg: the installer removes what it installed.
 func (s *Server) handleAWGUninstall(w http.ResponseWriter, r *http.Request) {
 	if len(s.awgFeedModes()) == 0 {
-		writeErr(w, http.StatusUnprocessableEntity, "WayHop's AmneziaWG installer supports OpenWrt and Entware, and this router is neither")
+		writeErr(w, http.StatusUnprocessableEntity, s.awgNoModesWhy())
 		return
 	}
 	if !pmMu.TryLock() {

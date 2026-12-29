@@ -1,8 +1,10 @@
 package generator
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -1270,6 +1272,45 @@ func TestTransportHTTPUpgradeNonEdQueryUntouched(t *testing.T) {
 	}
 }
 
+// Clash gives a WireGuard tunnel's address as a bare IP, and wg-quick takes a bare AllowedIPs: the core
+// takes neither, and refused the whole shared config over it ("no '/'").
+func TestWireGuardAddressesGetAPrefix(t *testing.T) {
+	key := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32))
+	e := generator_singBoxEndpoint("w", model.ProtoWireGuard, map[string]any{"private_key": key, "peer_public_key": key,
+		"local_address": []any{"10.77.0.2", "fd00::2", "10.78.0.2/24", "fd01::2/64", "odd", "10.0.0.1/33"},
+		"peers": []any{
+			map[string]any{"server": "a.example", "port": 1, "public_key": key, "allowed_ips": []any{"10.77.0.5", "10.79.0.0/16", "odd"}},
+			map[string]any{"server": "b.example", "port": 1, "public_key": key, "allowed_ips": []any{"odd"}}}})
+	got, err := endpointFor(&e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a := fmt.Sprint(got["address"]); a != "[10.77.0.2/32 fd00::2/128 10.78.0.2/24 fd01::2/64]" {
+		t.Errorf("address = %v", a)
+	}
+	peers := got["peers"].([]map[string]any)
+	if a, b := fmt.Sprint(peers[0]["allowed_ips"]), fmt.Sprint(peers[1]["allowed_ips"]); a != "[10.77.0.5/32 10.79.0.0/16]" || b != "[0.0.0.0/0 ::/0]" {
+		t.Errorf("allowed_ips = %s and %s", a, b)
+	}
+	e.Params["local_address"] = "10.77.0.2, fd00::2"
+	if got, _ = endpointFor(&e); fmt.Sprint(got["address"]) != "[10.77.0.2/32 fd00::2/128]" {
+		t.Errorf("one string of two: %v", got["address"])
+	}
+}
+
+// A "%" that starts no escape failed the whole shared config ("parse path: invalid URL escape").
+func TestAPathWithALonePercent(t *testing.T) {
+	for _, typ := range []string{"ws", "http", "httpupgrade"} {
+		for p, want := range map[string]string{"/50%": "/50%25", "/a%zz%2Fb": "/a%25zz%2Fb", "/%%%": "/%25%25%25", "/%2": "/%252", "/%E4%F6": "/%E4%F6", "/a b": "/a b"} {
+			e := generator_singBoxEndpoint("a", model.ProtoVLESS, map[string]any{"uuid": "u"})
+			e.Transport = &model.Transport{Type: typ, Path: p}
+			if got := generator_genOne(t, e)["transport"].(map[string]any)["path"]; got != want {
+				t.Errorf("%s %q: %v, want %q", typ, p, got, want)
+			}
+		}
+	}
+}
+
 // TestTransportHTTPEmpty confirms http with no path/host omits both keys.
 func TestTransportHTTPEmpty(t *testing.T) {
 	e := generator_singBoxEndpoint("vmess-http2", model.ProtoVMess, map[string]any{"uuid": "u"})
@@ -1289,6 +1330,7 @@ func TestTransportHTTPEmpty(t *testing.T) {
 func TestTransportUnknownType(t *testing.T) {
 	e := generator_singBoxEndpoint("vless-quic", model.ProtoVLESS, map[string]any{"uuid": "u"})
 	e.Transport = &model.Transport{Type: "quic", Path: "/ignored"}
+	e.TLS = &model.TLS{Enabled: true, Type: "tls", SNI: "site.example"}
 	ob := generator_genOne(t, e)
 	tr := ob["transport"].(map[string]any)
 	if tr["type"] != "quic" {

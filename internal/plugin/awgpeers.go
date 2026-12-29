@@ -42,12 +42,13 @@ func awgPeers(e model.Endpoint) []awgPeer {
 	for _, p := range more {
 		peer := awgPeer{key: str(p, "public_key"), psk: str(p, "pre_shared_key"), host: str(p, "server"),
 			allowed: awgAllowed(p, own.allowed), keepalive: numStr(p["persistent_keepalive"])}
-		peer.port, _ = strconv.Atoi(numStr(p["port"]))
+		port, noPort := strconv.ParseUint(numStr(p["port"]), 10, 16)
+		peer.port = int(port)
 		if peer.keepalive == "" {
 			peer.keepalive = "20" // awgKeepalive's
 		}
 		// Left out rather than sent: one bad key, port or keepalive refuses the whole tunnel.
-		if _, err := awgPeerLines(peer); err != nil || peer.host == "" || peer.port <= 0 || peer.port > 65535 {
+		if _, err := awgPeerLines(peer); err != nil || peer.host == "" || noPort != nil || port == 0 {
 			log.Printf("wayhop: awg %s: a [Peer] is left out: it has no usable address or key", util.AWGIface(e.ID))
 			continue
 		}

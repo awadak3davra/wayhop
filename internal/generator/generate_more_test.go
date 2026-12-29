@@ -166,7 +166,7 @@ func TestGenerateFullPluginProfile(t *testing.T) {
 		Groups: []model.Group{
 			{
 				ID: "auto", Name: "Auto", Type: model.GroupURLTest,
-				Members: []string{vless.ID, hy2.ID},
+				Members: []string{vless.ID, awg.ID}, // a tunnel beside a proxy: the core measures it (coreMeasures)
 				Test:    &model.Health{URL: "http://example.com/gen204", Interval: 30, Tolerance: 80},
 			},
 			{
@@ -325,7 +325,7 @@ func TestGenerateFullPluginProfile(t *testing.T) {
 		t.Fatalf("urltest tolerance = %v, want 80", auto["tolerance"])
 	}
 	autoMembers, ok := auto["outbounds"].([]string)
-	if !ok || len(autoMembers) != 2 || autoMembers[0] != vless.ID || autoMembers[1] != hy2.ID {
+	if !ok || len(autoMembers) != 2 || autoMembers[0] != vless.ID || autoMembers[1] != awg.ID {
 		t.Fatalf("urltest members = %v", auto["outbounds"])
 	}
 

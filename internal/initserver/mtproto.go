@@ -43,7 +43,8 @@ log "installing telemt (MTProto proxy for Telegram)..."
 if { systemctl cat telemt >/dev/null 2>&1 && ! systemctl cat telemt 2>/dev/null | grep -q 'proxy (WayHop)'; } || { [ -e /etc/telemt ] && [ ! -f /etc/telemt/wr-secret ]; }; then
   log "a telemt not installed by WayHop is already on this server - leaving it alone (remove it to install WayHop's)"; exit 1
 fi
-command -v curl >/dev/null 2>&1 || { apt-get update >/dev/null 2>&1; apt-get install -y curl tar >/dev/null 2>&1 || true; }
+wr_port_free tcp ` + mtprotoPort + ` telemt
+command -v curl >/dev/null 2>&1 || { wr_apt update || true; wr_apt install -y curl tar || true; }
 case "$(uname -m)" in
   x86_64|amd64) TMA=x86_64; TMSUM=` + telemtSHA256["x86_64"] + `;;
   aarch64|arm64) TMA=aarch64; TMSUM=` + telemtSHA256["aarch64"] + `;;
@@ -95,6 +96,7 @@ Type=simple
 User=telemt
 Group=telemt
 WorkingDirectory=/opt/telemt
+$(wr_open -+ tcp ` + mtprotoPort + `)
 ExecStart=/usr/local/bin/telemt /etc/telemt/telemt.toml
 Restart=on-failure
 LimitNOFILE=65536
@@ -106,10 +108,7 @@ WantedBy=multi-user.target
 EOF
 systemctl daemon-reload
 systemctl enable telemt >/dev/null 2>&1 || true
-systemctl restart telemt
-iptables -C INPUT -p tcp --dport ` + mtprotoPort + ` -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport ` + mtprotoPort + ` -j ACCEPT 2>/dev/null || true
-sleep 2
-systemctl is-active --quiet telemt || { log "telemt did not start: $(journalctl -u telemt -n 3 --no-pager 2>/dev/null | tail -n 3)"; exit 1; }
+wr_steady telemt || { log "telemt did not start: $(journalctl -u telemt -n 3 --no-pager 2>/dev/null | tail -n 3)"; exit 1; }
 TMHEX=$(printf '%s' "` + mtprotoCover + `" | od -An -tx1 | tr -d ' \n')
 echo "WR_PROTO=mtproto"
 echo "` + ShareLinkMarker + `tg://proxy?server=$PUBLIC_IP&port=` + mtprotoPort + `&secret=ee${TMSEC}${TMHEX}"

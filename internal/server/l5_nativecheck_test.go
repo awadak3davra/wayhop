@@ -68,7 +68,7 @@ func TestEndpointCheckJudgesTheInterface(t *testing.T) {
 func TestEndpointCheckSparesManagedTunnels(t *testing.T) {
 	s := dnsSeed(t)
 	s.cfg.Demo = false
-	ep := model.Endpoint{ID: "awg-new", Name: "awg-new", Engine: model.EngineAmneziaWG, Enabled: true,
+	ep := model.Endpoint{ID: "awg-new", Name: "awg-new", Engine: model.EngineAmneziaWG, Protocol: model.ProtoAmneziaWG, Enabled: true,
 		Server: "198.51.100.9", Port: 51820, Params: map[string]any{
 			"private_key":     "aGVsbG8gd29ybGQgdGhpcyBpcyAzMiBieXRlcyEh",
 			"peer_public_key": "aGVsbG8gd29ybGQgdGhpcyBpcyAzMiBieXRlcyEh"}}

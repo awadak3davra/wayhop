@@ -44,14 +44,17 @@ type Runner interface {
 type ExecRunner struct{}
 
 func (ExecRunner) Run(ctx context.Context, name string, args ...string) (string, error) {
-	out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
-	return string(out), err
+	return runTool(ctx, "", name, args...)
 }
 
 // Manager wraps a detected PM Kind and a Runner. The zero value (Kind None) inspects/drives nothing.
 type Manager struct {
 	Kind   Kind
 	Runner Runner
+	// HasLists says whether opkg has any package list; nil is a manager not asked.
+	HasLists func() bool
+	// Kept says whether the manager was told to keep a package at one build (apkKept); nil is not asked.
+	Kept func(pkg string) bool
 }
 
 // Detect picks the host PM by PATH lookup, apk winning over opkg when both exist (a transitional
@@ -60,10 +63,10 @@ func Detect() Manager { return detect(exec.LookPath) }
 
 func detect(lookPath func(string) (string, error)) Manager {
 	if _, err := lookPath("apk"); err == nil {
-		return Manager{Kind: Apk, Runner: ExecRunner{}}
+		return Manager{Kind: Apk, Runner: ExecRunner{}, Kept: apkKept}
 	}
 	if _, err := lookPath("opkg"); err == nil {
-		return Manager{Kind: Opkg, Runner: ExecRunner{}}
+		return Manager{Kind: Opkg, Runner: ExecRunner{}, HasLists: opkgHasLists}
 	}
 	return Manager{Kind: None, Runner: ExecRunner{}}
 }
