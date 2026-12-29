@@ -293,13 +293,9 @@ func (s *Server) feedFetchedOverWAN(note *feedDialNote, rl model.RoutingList) bo
 	return s.feedLeftOverWAN(rl)
 }
 
-// listFetchClient is subscriptionFetchClient for one list's feeds: the same SSRF guard and capped
-// redirects, with its sockets bound under the rule above. A direct list gets exactly the old client.
-func (s *Server) listFetchClient(via string) *http.Client {
-	return s.listFetchClientNoting(via, nil)
-}
-
-// listFetchClientNoting is listFetchClient whose sockets are recorded in note (nil records nothing).
+// listFetchClientNoting is subscriptionFetchClient for one list's feeds: the same SSRF guard and capped
+// redirects, with its sockets bound under the rule above and recorded in note (nil records nothing).
+// A direct list gets exactly subscriptionFetchClient's client.
 func (s *Server) listFetchClientNoting(via string, note *feedDialNote) *http.Client {
 	if via == "" || via == model.OutboundDirect {
 		return s.subscriptionFetchClient()

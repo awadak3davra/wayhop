@@ -2,6 +2,8 @@
 // repository's root before such a build:
 //
 //	go run ./web/pack && go build -tags packed_ui ./cmd/wayhop
+//
+// With an argument it writes that file instead.
 package main
 
 import (
@@ -18,7 +20,11 @@ func main() {
 	if err := web.Pack(&b, os.DirFS("web/dist"), uimin.Minify); err != nil {
 		log.Fatal(err)
 	}
-	if err := os.WriteFile("web/ui.zip", b.Bytes(), 0o644); err != nil { //nolint:gosec // the panel's public files
+	out := "web/ui.zip"
+	if len(os.Args) > 1 {
+		out = os.Args[1]
+	}
+	if err := os.WriteFile(out, b.Bytes(), 0o644); err != nil { //nolint:gosec // the panel's public files
 		log.Fatal(err)
 	}
 }

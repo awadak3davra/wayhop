@@ -9,6 +9,12 @@ import (
 	"syscall"
 )
 
+// The multicast groups: RTNLGRP_LINK, RTNLGRP_IPV4_RULE and RTNLGRP_IPV6_RULE.
+const (
+	linkGroup  = 1
+	ruleGroups = 1<<(8-1) | 1<<(19-1)
+)
+
 // RulesRemoved gives a channel that holds one signal once rules have been taken away since it was last
 // read, however many. nil where the kernel does not tell: a receive from it then never comes.
 func RulesRemoved(ctx context.Context) <-chan struct{} {

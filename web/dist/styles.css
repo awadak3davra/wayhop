@@ -2553,7 +2553,7 @@ svg.ico { display:block; }
 .dns-fast-count { color:var(--ink-3); font-variant-numeric:tabular-nums; }
 .dns-fast-host-note, .dns-fast-empty { margin-bottom:var(--sp-2); }
 .dns-fast-list { min-width:0; container:dnsfast / inline-size; }
-.dns-fast-row { display:grid; grid-template-columns:12px minmax(170px,1fr) 84px minmax(116px,.62fr) minmax(112px,.58fr) 90px;
+.dns-fast-row { display:grid; grid-template-columns:12px minmax(170px,1fr) 84px minmax(116px,.62fr) minmax(112px,.58fr) 108px;
   gap:var(--sp-2); align-items:center; padding:10px 0; border-bottom:1px solid var(--divider); min-width:0; }
 .dns-fast-row { cursor:pointer; }
 .dns-fast-row:hover .dns-fast-name { color:var(--accent); }
@@ -2605,10 +2605,10 @@ svg.ico { display:block; }
 .dns-fast-clock { margin-top:var(--sp-3); padding:var(--sp-3); border-left:3px solid var(--err); background:var(--err-tint); }
 .dns-fast-use-summary { display:flex; align-items:center; flex-wrap:wrap; gap:var(--sp-2); margin-bottom:var(--sp-4); font-size:var(--fs-lg); font-weight:650; }
 .dns-fast-use-error:empty { display:none; }
-/* The six columns need ~600px. The phone rule below keys on the window (760px), but beside the 220px
-   sidebar a 761-1000px window leaves the list 430-600px, and the rows pushed the whole DNS page
+/* The six columns need ~645px. The phone rule below keys on the window (760px), but beside the 220px
+   sidebar a 761-1000px window leaves the list 430-645px, and the rows pushed the whole DNS page
    sideways (a 768px tablet: 112px off the edge). The list's own width picks the stacked rows. */
-@container dnsfast (max-width:600px) {
+@container dnsfast (max-width:645px) {
   .dns-fast-row { grid-template-columns:12px minmax(0,1fr) auto; gap:6px var(--sp-2); padding:12px 0; }
   .dns-fast-row > .dns-fast-dot { grid-column:1; grid-row:1; align-self:start; margin-top:12px; }
   .dns-fast-name-cell { grid-column:2 / -1; grid-row:1; }

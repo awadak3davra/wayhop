@@ -6105,10 +6105,10 @@ globalThis.colours = (wan, order) => { graphWan = wan; ifaceOrder = order; retur
       && !/hbat-copy[^\n]*\.disabled =/.test(diagSrc) && !/copyBtn\.disabled =/.test(diagSrc),
       'Diagnostics "Copy report" says why it is off until the full check has run');
     const cssSrc = fs.readFileSync('web/dist/styles.css', 'utf8');
-    const cqAt = cssSrc.indexOf('@container dnsfast (max-width:600px)');
+    const cqAt = cssSrc.indexOf('@container dnsfast (max-width:645px)');
     check(/\.dns-fast-list \{[^}]*container:dnsfast \/ inline-size;/.test(cssSrc)
       && cqAt > cssSrc.indexOf('.dns-fast-row { display:grid;') && cqAt > cssSrc.indexOf('.dns-fast-detail-transports { display:none; }')
-      && /@container dnsfast \(max-width:600px\) \{\s*\.dns-fast-row \{ grid-template-columns:12px minmax\(0,1fr\) auto;/.test(cssSrc)
+      && /@container dnsfast \(max-width:645px\) \{\s*\.dns-fast-row \{ grid-template-columns:12px minmax\(0,1fr\) auto;/.test(cssSrc)
       // the block is closed and nothing stray closes early: a misplaced brace here once left the rows display:block on every width
       && /\.dns-fast-detail-proto \{ flex-basis:34px; \}\n\}\n@media \(max-width:760px\) \{\n  \.dns-fast-controls/.test(cssSrc)
       && /container:dnsfast \/ inline-size; \}\n\.dns-fast-row \{ display:grid;/.test(cssSrc),

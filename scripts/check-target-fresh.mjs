@@ -14,6 +14,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import os from 'node:os';
+import zlib from 'node:zlib';
+import { execFileSync } from 'node:child_process';
 
 const URL_ARG = process.argv[2];
 if (!URL_ARG) {
@@ -55,6 +58,38 @@ if (want.length < 10) {
   process.exit(1);
 }
 
+// A build with the tag packed_ui serves this tree's files as web/pack leaves them. They are packed anew here:
+// a web/ui.zip lying about may be as old as the build it went into.
+const unzip = (z) => {
+  const files = new Map();
+  let at = z.readUInt32LE(z.length - 22 + 16);
+  while (z.readUInt32LE(at) === 0x02014b50) {
+    const [name, extra, note] = [28, 30, 32].map((o) => z.readUInt16LE(at + o));
+    const head = z.readUInt32LE(at + 42);
+    const from = head + 30 + z.readUInt16LE(head + 26) + z.readUInt16LE(head + 28);
+    const body = z.subarray(from, from + z.readUInt32LE(at + 20));
+    files.set(z.toString('utf8', at + 46, at + 46 + name), zlib.gunzipSync(body));
+    at += 46 + name + extra + note;
+  }
+  return files;
+};
+let packedFiles;
+const packed = (f) => {
+  if (!packedFiles) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wayhop-pack-'));
+    try {
+      execFileSync('go', ['run', './web/pack', path.join(dir, 'ui.zip')], { stdio: ['ignore', 'ignore', 'inherit'] });
+      packedFiles = unzip(fs.readFileSync(path.join(dir, 'ui.zip')));
+    } catch (e) {
+      console.error(`cannot pack this tree to compare with: ${e.message}`);
+      packedFiles = new Map();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  return packedFiles.get(f);
+};
+
 const sha = (b) => crypto.createHash('sha256').update(b).digest('hex').slice(0, 12);
 let bad = 0;
 for (const f of want) {
@@ -76,7 +111,7 @@ for (const f of want) {
     continue;
   }
   const served = Buffer.from(await res.arrayBuffer());
-  if (!served.equals(local)) {
+  if (!served.equals(local) && !packed(f)?.equals(served)) {
     console.error(`FAIL  ${f}: served ${served.length} B (${sha(served)}) but disk has ` +
       `${local.length} B (${sha(local)}) — the target is NOT running this tree's build.`);
     bad++;

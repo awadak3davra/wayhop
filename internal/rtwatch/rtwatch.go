@@ -21,10 +21,6 @@ const (
 	rtmDelRule   = 33
 	iflaIfname   = 3
 	iffUp        = 1
-
-	// The multicast groups: RTNLGRP_LINK, RTNLGRP_IPV4_RULE and RTNLGRP_IPV6_RULE.
-	linkGroup  = 1
-	ruleGroups = 1<<(8-1) | 1<<(19-1)
 )
 
 // messages calls visit with the type and the body of every message in a datagram from the kernel.

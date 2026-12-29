@@ -28,11 +28,11 @@ func TestListFetchClientBindsItsSocket(t *testing.T) {
 	s := bindTestServer(t, profile, "")
 	s.allowInternalFetch = true
 
-	got, _, err := cidrfeed.Fetch(context.Background(), s.listFetchClient("through-lo"), h.URL)
+	got, _, err := cidrfeed.Fetch(context.Background(), s.listFetchClientNoting("through-lo", nil), h.URL)
 	if err != nil || len(got) != 1 {
 		t.Fatalf("through a link that reaches the feed: %v %v", got, err)
 	}
-	if got, _, err := cidrfeed.Fetch(context.Background(), s.listFetchClient("gone"), h.URL); err == nil {
+	if got, _, err := cidrfeed.Fetch(context.Background(), s.listFetchClientNoting("gone", nil), h.URL); err == nil {
 		t.Fatalf("a socket bound to a missing link reached the feed: %v", got)
 	}
 }
